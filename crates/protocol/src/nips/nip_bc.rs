@@ -48,6 +48,10 @@ pub const DUST_SILENT_PAYMENT_SATS: u64 = 330;
 
 const BASE58_ALPHABET: &[u8; 58] =
     b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/// Explicit upper bound on Base58Check input length before O(N^2) big-int decoding.
+const MAX_BASE58_INPUT_LEN: usize = 128;
+/// Maximum character length of a mainnet P2PKH (`1...`) or P2SH (`3...`) 25-byte Base58Check address.
+const MAX_BASE58_BTC_ADDR_LEN: usize = 35;
 
 static SECP_VERIFY: LazyLock<Secp256k1<VerifyOnly>> =
     LazyLock::new(Secp256k1::verification_only);
@@ -369,6 +373,12 @@ pub fn encode_silent_payment_address(
 }
 
 fn decode_base58_checked(raw: &str) -> Result<Vec<u8>, String> {
+    if raw.is_empty() || raw.len() > MAX_BASE58_INPUT_LEN {
+        return Err(format!(
+            "Base58Check input length {} out of bounds (1..={MAX_BASE58_INPUT_LEN})",
+            raw.len()
+        ));
+    }
     let zeros = raw.bytes().take_while(|&b| b == b'1').count();
     let mut digits: Vec<u8> = Vec::with_capacity(raw.len());
     for ch in raw.bytes() {
@@ -481,6 +491,12 @@ pub fn parse_btc_address(addr: &str) -> Result<ParsedBtcAddress, String> {
     }
 
     if trimmed.starts_with('1') || trimmed.starts_with('3') {
+        if trimmed.len() > MAX_BASE58_BTC_ADDR_LEN {
+            return Err(format!(
+                "Legacy Bitcoin address exceeds maximum length ({} > {MAX_BASE58_BTC_ADDR_LEN})",
+                trimmed.len()
+            ));
+        }
         let payload = decode_base58_checked(trimmed)?;
         if payload.len() != 21 {
             return Err(format!(
@@ -1297,5 +1313,20 @@ mod tests {
             0
         )
         .unwrap());
+    }
+
+    #[test]
+    fn rejects_oversized_base58_input_before_quadratic_decode() {
+        let ten_thousand_ones = "1".repeat(10_000);
+        let addr_err = parse_btc_address(&ten_thousand_ones)
+            .expect_err("10k-char Base58 address must fail immediately");
+        assert!(addr_err.contains("maximum length"), "unexpected error: {addr_err}");
+
+        let raw_err = decode_base58_checked(&ten_thousand_ones)
+            .expect_err("10k-char Base58Check input must fail immediately");
+        assert!(raw_err.contains("out of bounds"), "unexpected error: {raw_err}");
+
+        let oversized_p2sh = format!("3{}", "z".repeat(40));
+        assert!(parse_btc_address(&oversized_p2sh).is_err());
     }
 }

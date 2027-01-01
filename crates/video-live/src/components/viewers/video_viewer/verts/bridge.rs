@@ -83,6 +83,7 @@ pub(crate) enum StageCmd {
         dom_id: String,
         is_active: bool,
         is_hls: bool,
+        preserve_hls: bool,
         muted: bool,
         playback_rate: f64,
         resume_secs: Option<f64>,
@@ -220,9 +221,18 @@ pub(crate) enum StageEvent {
         effective_type: String,
     },
     #[serde(rename_all = "camelCase")]
+    ViewportChange {
+        is_desktop: bool,
+    },
+    #[serde(rename_all = "camelCase")]
     SlotObjectUrl {
         url: String,
         object_url: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SlotBlobRevoked {
+        url: String,
+        blob_url: String,
     },
     #[serde(rename_all = "camelCase")]
     PrefetchMetric {
@@ -290,6 +300,9 @@ pub(crate) fn open_stage_bridge(instance_id: &str, container_id: &str) -> docume
 
 /// Synchronously kick off disposal for a `VertsPlayer` stage inside `use_drop`.
 pub(crate) fn dispose_stage_bridge(instance_id: &str) {
+    if dioxus::core::try_consume_context::<std::rc::Rc<dyn dioxus::document::Document>>().is_none() {
+        return;
+    }
     let eval = document::eval(
         r#"
         const id = await dioxus.recv();

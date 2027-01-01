@@ -69,12 +69,20 @@ pub const MIP05_V2_MAX_REAL_CHUNKS_PER_BATCH: usize = MIP05_V2_TRIGGER_BATCH_SIZ
 
 /// MIP-05 anonymous push notification trigger rumor kind (`446`).
 pub const KIND_MIP05_TRIGGER: u16 = 446;
-/// MIP-05 MLS-internal push token list / announce kind (`447`).
-pub const KIND_MIP05_TOKEN_LIST: u16 = 447;
-/// MIP-05 MLS-internal push token list/request gossip kind (`448`).
-pub const KIND_MIP05_TOKEN_REQUEST: u16 = 448;
-/// MIP-05 MLS-internal push token removal gossip kind (`449`).
-pub const KIND_MIP05_TOKEN_REMOVE: u16 = 449;
+/// MIP-05 MLS-internal push token update / announce / repair-ask kind (`447`),
+/// aliased directly to canonical MDK `MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE`.
+pub const KIND_MIP05_TOKEN_UPDATE: u16 =
+    cgka_traits::push_notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE as u16;
+/// MIP-05 MLS-internal push token list gossip response kind (`448`),
+/// aliased directly to canonical MDK `MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST`.
+pub const KIND_MIP05_TOKEN_LIST: u16 =
+    cgka_traits::push_notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST as u16;
+/// MIP-05 MLS-internal push token removal gossip kind (`449`),
+/// aliased directly to canonical MDK `MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL`.
+pub const KIND_MIP05_TOKEN_REMOVAL: u16 =
+    cgka_traits::push_notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL as u16;
+/// Alias for [`KIND_MIP05_TOKEN_REMOVAL`] (`449`).
+pub const KIND_MIP05_TOKEN_REMOVE: u16 = KIND_MIP05_TOKEN_REMOVAL;
 
 /// Wire version string carried in `kind 446` `["v", "marmot-push-v2"]` tags and
 /// `447`/`448`/`449` JSON payloads.
@@ -235,6 +243,23 @@ impl PushServerKemConfig {
             }
             None => None,
         };
+
+        // Perform a trial XWingDraft06 (0x647a) HPKE Base Mode seal verifying
+        // `enc.len() == 1,120` so malformed ML-KEM-768 polynomial coefficients
+        // (`>= 3329`) are rejected fail-closed at config save time.
+        let trial_info = build_hpke_info(&server_pubkey_bytes, &derived_key_id);
+        let crypto = new_crypto();
+        let trial_sealed = crypto
+            .hpke_seal(xwing_hpke_config(), &server_kem_pk, &trial_info, &[], &[])
+            .map_err(|e| {
+                format!("Invalid MIP-05 XWingDraft06 server KEM public key (trial HPKE seal failed): {e}")
+            })?;
+        let enc_len = trial_sealed.kem_output.as_slice().len();
+        if enc_len != MIP05_V2_ENC_LEN {
+            return Err(format!(
+                "Invalid MIP-05 XWingDraft06 server KEM public key: trial seal enc length {enc_len} != {MIP05_V2_ENC_LEN}"
+            ));
+        }
 
         Ok(ValidatedPushServerKemConfig {
             server_pubkey,
@@ -994,5 +1019,57 @@ mod tests {
         assert!(ensure_gossip_allowed_for_group(false, true, false).is_err());
         assert!(ensure_gossip_allowed_for_group(false, false, true).is_err());
         assert!(ensure_gossip_allowed_for_group(false, false, false).is_ok());
+    }
+
+    #[test]
+    fn mip05_kind_constants_match_canonical_mdk_values() {
+        assert_eq!(KIND_MIP05_TRIGGER, 446);
+        assert_eq!(
+            u64::from(KIND_MIP05_TOKEN_UPDATE),
+            cgka_traits::push_notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE
+        );
+        assert_eq!(KIND_MIP05_TOKEN_UPDATE, 447);
+        assert_eq!(
+            u64::from(KIND_MIP05_TOKEN_LIST),
+            cgka_traits::push_notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST
+        );
+        assert_eq!(KIND_MIP05_TOKEN_LIST, 448);
+        assert_eq!(
+            u64::from(KIND_MIP05_TOKEN_REMOVAL),
+            cgka_traits::push_notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL
+        );
+        assert_eq!(KIND_MIP05_TOKEN_REMOVAL, 449);
+        assert_eq!(KIND_MIP05_TOKEN_REMOVE, 449);
+    }
+
+    #[test]
+    fn validate_rejects_malformed_ml_kem_768_coefficients_via_trial_seal() {
+        let server_keys = Keys::generate();
+        // Every 12-bit ML-KEM-768 polynomial coefficient in 0xFF..FF is 4095 >= 3329.
+        let malformed_kem_pk = vec![0xFFu8; MIP05_V2_SERVER_KEM_PK_LEN];
+        let bad_cfg = PushServerKemConfig {
+            server_pubkey_hex: server_keys.public_key().to_hex(),
+            server_kem_pk_hex: hex::encode(&malformed_kem_pk),
+            server_key_id_hex: String::new(),
+            relay_hint: None,
+        };
+        let err = bad_cfg
+            .validate()
+            .expect_err("malformed ML-KEM-768 public key must fail trial XWingDraft06 HPKE seal");
+        assert!(
+            err.contains("trial HPKE seal") || err.contains("Invalid MIP-05"),
+            "unexpected error: {err}"
+        );
+
+        // A genuine generated XWingDraft06 keypair passes trial seal validation.
+        let (_sk, good_pk) = generate_xwing_server_keypair().expect("XWing keygen");
+        let good_cfg = PushServerKemConfig {
+            server_pubkey_hex: server_keys.public_key().to_hex(),
+            server_kem_pk_hex: hex::encode(&good_pk),
+            server_key_id_hex: String::new(),
+            relay_hint: Some("wss://push.example.org".to_string()),
+        };
+        let validated = good_cfg.validate().expect("valid XWing key passes trial seal");
+        assert_eq!(validated.server_kem_pk.len(), MIP05_V2_SERVER_KEM_PK_LEN);
     }
 }

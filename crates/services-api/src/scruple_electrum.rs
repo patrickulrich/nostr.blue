@@ -353,16 +353,30 @@ pub fn evaluate_tx_for_payment_with_constraints(
             reason: "Transaction ID is already linked to another trade or order".to_string(),
         };
     }
-    if let (Some(min_ts), Some(tx_ts)) = (constraints.min_timestamp_secs, tx.timestamp)
+    if let Some(min_ts) = constraints.min_timestamp_secs
         && min_ts > 0
-        && tx_ts > 0
-        && tx_ts < min_ts.saturating_sub(600)
     {
-        return ScruplePaymentVerification::StaleOrReplayed {
-            txid: tx.txid.clone(),
-            reason: "Transaction timestamp predates this trade (historical TXID replay rejected)"
-                .to_string(),
-        };
+        match tx.timestamp {
+            Some(tx_ts) if tx_ts > 0 => {
+                if tx_ts < min_ts.saturating_sub(600) {
+                    return ScruplePaymentVerification::StaleOrReplayed {
+                        txid: tx.txid.clone(),
+                        reason:
+                            "Transaction timestamp predates this trade (historical TXID replay rejected)"
+                                .to_string(),
+                    };
+                }
+            }
+            _ if tx.confirmations > 0 => {
+                return ScruplePaymentVerification::StaleOrReplayed {
+                    txid: tx.txid.clone(),
+                    reason:
+                        "Confirmed transaction is missing a valid block timestamp (cannot verify anti-replay window)"
+                            .to_string(),
+                };
+            }
+            _ => {}
+        }
     }
 
     let target_hash = expected_addr_hash_hex.trim().to_ascii_lowercase();
@@ -1048,5 +1062,88 @@ mod tests {
 
         // Mismatched txid must fail closed
         assert!(bind_raw_tx_hex_outputs(&"99".repeat(32), forged_tx, &raw_hex).is_err());
+    }
+
+    /// `W1-P1-15`: when `min_timestamp_secs` is required, a confirmed tx (`confirmations >= 1`)
+    /// with missing (`None`) or non-positive (`0` / negative) block timestamp must fail closed
+    /// as `StaleOrReplayed` rather than bypassing the anti-replay window.
+    #[test]
+    fn confirmed_tx_missing_or_zero_timestamp_fails_closed_when_min_timestamp_required() {
+        let target_hash = "aa".repeat(32);
+        let base_tx = ScrupleTransaction {
+            txid: "12".repeat(32),
+            block_hash: Some("34".repeat(32)),
+            block_height: Some(100),
+            confirmations: 2,
+            double_spend_detected: false,
+            fee: Some(10),
+            status: "confirmed".to_string(),
+            timestamp: None,
+            hex: None,
+            outputs: vec![ScrupleTxOutput {
+                index: 0,
+                amount: 1_000_000,
+                address: "xsl1ptest".to_string(),
+                addr_hash: target_hash.clone(),
+                addr_version: 1,
+            }],
+        };
+        let constraints = ScrupleVerifyConstraints {
+            expected_addr_version: Some(1),
+            min_timestamp_secs: Some(1_750_000_000),
+            excluded_txids: &[],
+            expected_network: None,
+        };
+
+        // 1. Confirmed with `timestamp: None` -> StaleOrReplayed (fail closed).
+        assert!(matches!(
+            evaluate_tx_for_payment_with_constraints(&base_tx, &target_hash, 1_000_000, &constraints),
+            ScruplePaymentVerification::StaleOrReplayed { .. }
+        ));
+
+        // 2. Confirmed with `timestamp: Some(0)` or negative -> StaleOrReplayed.
+        let mut zero_ts = base_tx.clone();
+        zero_ts.timestamp = Some(0);
+        assert!(matches!(
+            evaluate_tx_for_payment_with_constraints(&zero_ts, &target_hash, 1_000_000, &constraints),
+            ScruplePaymentVerification::StaleOrReplayed { .. }
+        ));
+
+        let mut neg_ts = base_tx.clone();
+        neg_ts.timestamp = Some(-10);
+        assert!(matches!(
+            evaluate_tx_for_payment_with_constraints(&neg_ts, &target_hash, 1_000_000, &constraints),
+            ScruplePaymentVerification::StaleOrReplayed { .. }
+        ));
+
+        // 3. Unconfirmed mempool tx (`confirmations == 0`) with `timestamp: None` remains `Unconfirmed`.
+        let mut unconf = base_tx.clone();
+        unconf.confirmations = 0;
+        assert!(matches!(
+            evaluate_tx_for_payment_with_constraints(&unconf, &target_hash, 1_000_000, &constraints),
+            ScruplePaymentVerification::Unconfirmed {
+                received_grains: 1_000_000,
+                ..
+            }
+        ));
+
+        // 4. Confirmed with fresh timestamp within skew window succeeds; older timestamp is rejected.
+        let mut fresh_ts = base_tx.clone();
+        fresh_ts.timestamp = Some(1_750_000_000 - 300);
+        assert!(matches!(
+            evaluate_tx_for_payment_with_constraints(&fresh_ts, &target_hash, 1_000_000, &constraints),
+            ScruplePaymentVerification::Confirmed {
+                received_grains: 1_000_000,
+                confirmations: 2,
+                ..
+            }
+        ));
+
+        let mut stale_ts = base_tx;
+        stale_ts.timestamp = Some(1_750_000_000 - 601);
+        assert!(matches!(
+            evaluate_tx_for_payment_with_constraints(&stale_ts, &target_hash, 1_000_000, &constraints),
+            ScruplePaymentVerification::StaleOrReplayed { .. }
+        ));
     }
 }

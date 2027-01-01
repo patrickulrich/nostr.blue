@@ -481,7 +481,8 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
     let expires_at = tag_value(event, "expires_at").and_then(|s| s.parse::<u64>().ok());
     let expiration = tag_value(event, "expiration").and_then(|s| s.parse::<u64>().ok());
     let published_at = tag_value(event, "published_at").and_then(|s| s.parse::<u64>().ok());
-    let cashu_mint_url = tag_value(event, "cashu_mint_url");
+    let cashu_mint_url = tag_value(event, "cashu_mint_url")
+        .and_then(|u| nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&u).ok());
     Ok(P2POrder {
         order_id,
         event_id: event.id.to_hex(),
@@ -770,5 +771,32 @@ mod tests {
         let with_inf_bond = parse_p2p_order(&make(vec!["fa", "100"], Some(("bond", "inf"))))
             .expect("order with inf bond tag parses with bond=None");
         assert_eq!(with_inf_bond.bond, None);
+
+        // Untrusted cashu_mint_url tags are canonicalized and SSRF/non-public URLs are dropped.
+        let good_mint = parse_p2p_order(&make(
+            vec!["fa", "100"],
+            Some(("cashu_mint_url", "HTTPS://Mint.Example.com:443/")),
+        ))
+        .unwrap();
+        assert_eq!(
+            good_mint.cashu_mint_url.as_deref(),
+            Some("https://mint.example.com")
+        );
+        for bad_mint in [
+            "http://127.0.0.1:3338",
+            "https://169.254.169.254/latest",
+            "https://10.0.0.1/",
+            "http://mint.example.com",
+        ] {
+            let parsed = parse_p2p_order(&make(
+                vec!["fa", "100"],
+                Some(("cashu_mint_url", bad_mint)),
+            ))
+            .unwrap();
+            assert_eq!(
+                parsed.cashu_mint_url, None,
+                "untrusted mint {bad_mint} must be dropped"
+            );
+        }
     }
 }

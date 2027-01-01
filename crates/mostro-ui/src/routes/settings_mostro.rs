@@ -19,6 +19,7 @@ use crate::components::settings_ui::{
     SettingsToggleRow, SettingsTone,
 };
 use crate::components::{ClientInitializing, ConfirmModal, CopyButton, DaemonDiscoveryModal};
+use crate::stores::mostro::i18n;
 use crate::stores::mostro::{
     self, admin_keys, MostroKeyState, ADMIN_KEYS, MOSTRO_KEYS, MOSTRO_NODE_CONFIG,
     MOSTRO_PRIVACY_MODE, RESTORE_STATE,
@@ -1082,7 +1083,7 @@ pub fn SettingsMostro() -> Element {
 
                     // 4. Trading Preferences & Notifications
                     SettingsSectionCard {
-                        title: "Trading Preferences & Notifications".to_string(),
+                        title: i18n::tr("mostro.preferences"),
                         description: Some(
                             "Set default trading currency, Lightning payout address, history retention, Scruple verification, and trade alert preferences."
                                 .to_string(),
@@ -1094,7 +1095,7 @@ pub fn SettingsMostro() -> Element {
                         div { class: "space-y-4",
                             div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                                 div {
-                                    label { class: "text-xs font-medium text-muted-foreground", "Default Fiat Currency" }
+                                    label { class: "text-xs font-medium text-muted-foreground", {i18n::tr("mostro.default_fiat")} }
                                     input {
                                         class: "mt-1 w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono uppercase focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                         r#type: "text",
@@ -1113,7 +1114,7 @@ pub fn SettingsMostro() -> Element {
                                     }
                                 }
                                 div {
-                                    label { class: "text-xs font-medium text-muted-foreground", "Default Lightning Address" }
+                                    label { class: "text-xs font-medium text-muted-foreground", {i18n::tr("mostro.default_ln_address")} }
                                     input {
                                         class: "mt-1 w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                         r#type: "text",
@@ -1134,7 +1135,7 @@ pub fn SettingsMostro() -> Element {
                             }
 
                             SettingsSegmentedRow {
-                                title: "Local Trade History Retention".to_string(),
+                                title: i18n::tr("mostro.history_expiration"),
                                 description: Some("Controls how long terminal trades stay cached before local auto-pruning. Cloud NIP-78 sync keeps up to 50 prioritized trades.".to_string()),
                                 options: vec![
                                     SegmentedChoice::new("7", "7 days"),
@@ -1225,10 +1226,10 @@ pub fn SettingsMostro() -> Element {
                             // Notification toggles + Privacy lock-screen redaction toggle
                             div { class: "pt-3 border-t border-border/60 space-y-2.5",
                                 p { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
-                                    "Mostro Trade Alerts"
+                                    {i18n::tr("mostro.notifications_label")}
                                 }
                                 SettingsToggleRow {
-                                    title: "Trade updates".to_string(),
+                                    title: i18n::tr("mostro.trade_updates"),
                                     checked: p2p_settings.notify_trade_updates,
                                     on_change: move |v| {
                                         draft_settings.write().notify_trade_updates = v;
@@ -1236,7 +1237,7 @@ pub fn SettingsMostro() -> Element {
                                     },
                                 }
                                 SettingsToggleRow {
-                                    title: "Chat messages".to_string(),
+                                    title: i18n::tr("mostro.chat_messages"),
                                     checked: p2p_settings.notify_chat_messages,
                                     on_change: move |v| {
                                         draft_settings.write().notify_chat_messages = v;
@@ -1244,7 +1245,7 @@ pub fn SettingsMostro() -> Element {
                                     },
                                 }
                                 SettingsToggleRow {
-                                    title: "Dispute updates".to_string(),
+                                    title: i18n::tr("mostro.dispute_updates"),
                                     checked: p2p_settings.notify_dispute_updates,
                                     on_change: move |v| {
                                         draft_settings.write().notify_dispute_updates = v;
@@ -1261,7 +1262,7 @@ pub fn SettingsMostro() -> Element {
                                     },
                                 }
                                 SettingsToggleRow {
-                                    title: "Sound".to_string(),
+                                    title: i18n::tr("mostro.sound"),
                                     checked: p2p_settings.notify_sound,
                                     on_change: move |v| {
                                         draft_settings.write().notify_sound = v;
@@ -1269,7 +1270,7 @@ pub fn SettingsMostro() -> Element {
                                     },
                                 }
                                 SettingsToggleRow {
-                                    title: "Vibration".to_string(),
+                                    title: i18n::tr("mostro.vibration"),
                                     checked: p2p_settings.notify_vibration,
                                     on_change: move |v| {
                                         draft_settings.write().notify_vibration = v;
@@ -1498,7 +1499,7 @@ pub fn SettingsMostro() -> Element {
                                                 prefs_saving.set(false);
                                             });
                                         },
-                                        if *prefs_saving.read() { "Saving…" } else { "Save Preferences" }
+                                        if *prefs_saving.read() { "Saving…" } else { {i18n::tr("mostro.save_preferences")} }
                                     }
                                     if *prefs_dirty.read() {
                                         button {
@@ -1547,8 +1548,12 @@ pub fn SettingsMostro() -> Element {
                                                     }
                                                 });
                                             },
-                                            "Enable OS Alerts"
+                                            {i18n::tr("mostro.enable_notifications")}
                                         }
+                                    }
+                                } else {
+                                    p { class: "text-xs text-emerald-600 dark:text-emerald-400 font-medium",
+                                        {i18n::tr("mostro.notifications_enabled")}
                                     }
                                 }
                                 SettingsNavRow {

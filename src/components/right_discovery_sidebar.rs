@@ -406,7 +406,9 @@ fn SidebarError(message: String, on_switch_source: EventHandler<MouseEvent>) -> 
 fn format_sidebar_error(source_label: &str, raw: &str) -> String {
     log::warn!("Discovery sidebar ({source_label}) error: {raw}");
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("jsvalue")
+    if lower.contains("tor/socks5 proxy") || lower.contains("proxy is active") {
+        format!("{source_label} is disabled while Tor/SOCKS5 proxy is active.")
+    } else if lower.contains("jsvalue")
         || lower.contains("typeerror")
         || lower.contains("failed to fetch")
         || lower.contains("network")
@@ -547,5 +549,17 @@ mod tests {
     fn format_sidebar_error_uses_generic_copy_for_other_errors() {
         let msg = format_sidebar_error("Ditto", "HTTP 500 internal error");
         assert_eq!(msg, "Couldn't load from Ditto right now.");
+    }
+
+    #[test]
+    fn format_sidebar_error_surfaces_proxy_disabled_notice() {
+        let msg = format_sidebar_error(
+            "nostr.wine",
+            "Third-party trending API disabled while Tor/SOCKS5 proxy is active",
+        );
+        assert_eq!(
+            msg,
+            "nostr.wine is disabled while Tor/SOCKS5 proxy is active."
+        );
     }
 }

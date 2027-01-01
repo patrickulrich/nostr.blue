@@ -436,9 +436,9 @@ pub fn PublicationsHome() -> Element {
                         Link {
                             to: crate::route_paths::citations_home(),
                             title: "NKBIP-03 Citations Library",
-                            class: "hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                            class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition",
                             BookmarkIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Citations"
+                            span { class: "hidden sm:inline", "Citations" }
                         }
                         if cur_lens == LibraryLens::Global {
                             WotTogglePill {

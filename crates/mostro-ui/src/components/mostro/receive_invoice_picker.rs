@@ -13,10 +13,13 @@
 //!   Cashu mint quote receive (`#[cfg(feature = "cashu")]`) blocking short-TTL quotes
 //!   that violate `invoice_expiration_window`, QR scan, and manual paste.
 
+#[cfg(feature = "cashu")]
+use crate::components::icons::WalletIcon;
 use crate::components::icons::{
-    AlertTriangleIcon, BoltIcon, CheckCircleIcon, UserIcon, WalletIcon,
+    AlertTriangleIcon, BoltIcon, CheckCircleIcon, UserIcon,
 };
 use crate::components::qr_scanner::QrScanner;
+use crate::stores::mostro::i18n;
 use crate::stores::{auth_store, mostro, nwc_store, profiles};
 use crate::utils::format::format_sats_with_separator;
 use dioxus::prelude::*;
@@ -74,10 +77,8 @@ pub fn validate_receive_target(
     if trimmed.is_empty() {
         return ReceiveTargetValidation::Empty;
     }
-    let stripped = trimmed
-        .strip_prefix("lightning:")
-        .or_else(|| trimmed.strip_prefix("LIGHTNING:"))
-        .unwrap_or(trimmed);
+    let normalized = mostro::flow::normalize_payment_request(trimmed);
+    let stripped = normalized.as_str();
     let lower = stripped.to_ascii_lowercase();
 
     let expected_for_val = if is_fixed_sats {
@@ -103,7 +104,7 @@ pub fn validate_receive_target(
         return ReceiveTargetValidation::Invalid { message: err };
     }
 
-    if lower.starts_with("lnbc") || lower.starts_with("lntb") {
+    if lower.starts_with("lnbc") || lower.starts_with("lntb") || lower.starts_with("lnsb") {
         match lightning_invoice::Bolt11Invoice::from_str(stripped) {
             Ok(inv) => {
                 let amount_part = match inv.amount_milli_satoshis() {
@@ -293,6 +294,11 @@ pub fn ReceiveInvoicePicker(
         min_order_sats,
         crate::platform::timestamp::now_secs(),
     );
+    let cltv_warning = if matches!(validation, ReceiveTargetValidation::Valid { .. }) {
+        mostro::flow::bolt11_cltv_expiry_warning(&current_val)
+    } else {
+        None
+    };
     let shown_error = error.or_else(|| local_err.read().clone());
 
     rsx! {
@@ -318,12 +324,7 @@ pub fn ReceiveInvoicePicker(
                 QrScanner {
                     label: "Scan".to_string(),
                     on_scan: move |decoded: String| {
-                        let cleaned = decoded
-                            .trim()
-                            .strip_prefix("lightning:")
-                            .or_else(|| decoded.trim().strip_prefix("LIGHTNING:"))
-                            .unwrap_or(decoded.trim())
-                            .to_string();
+                        let cleaned = mostro::flow::normalize_payment_request(&decoded);
                         apply_value(cleaned);
                     },
                     on_error: move |err: String| {
@@ -347,6 +348,15 @@ pub fn ReceiveInvoicePicker(
                     }
                 },
                 ReceiveTargetValidation::Empty => rsx! {},
+            }
+
+            if let Some(ref warn) = cltv_warning {
+                div {
+                    role: "alert",
+                    class: "flex items-start gap-1.5 p-2 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[11px] font-medium text-amber-800 dark:text-amber-300",
+                    AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0 mt-0.5".to_string() }
+                    span { "{warn}" }
+                }
             }
 
             // Quick-fill wallet & address pills
@@ -430,7 +440,7 @@ pub fn ReceiveInvoicePicker(
                                 if *generating_nwc.read() {
                                     "Generating NWC…"
                                 } else {
-                                    "NWC Invoice ({sats_fmt} sats)"
+                                    {format!("{} ({sats_fmt} sats)", i18n::tr("mostro.generate_nwc"))}
                                 }
                             }
                         }
@@ -727,5 +737,22 @@ mod tests {
             validate_receive_target(&testnet, Some(50_000), true, &[], Some(3600), None, now),
             ReceiveTargetValidation::Invalid { .. }
         ));
+
+        // Accepts simnet (`lnsb...`) when daemon advertises simnet
+        let simnet = make_signed_invoice(Currency::Simnet, Some(50_000_000), now, 7200);
+        match validate_receive_target(
+            &simnet,
+            Some(50_000),
+            true,
+            &["simnet".to_string()],
+            Some(3600),
+            None,
+            now,
+        ) {
+            ReceiveTargetValidation::Valid { summary } => {
+                assert!(summary.contains("simnet"));
+            }
+            other => panic!("expected Valid simnet target, got {other:?}"),
+        }
     }
 }

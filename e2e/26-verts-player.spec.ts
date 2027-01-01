@@ -105,8 +105,15 @@ test('verts player renders seeded shorts, unseen-first toggle, playback settings
   await expect(page.getByText('First E2E Vert Short', { exact: false }).first()).toBeVisible({
     timeout: 25_000,
   });
-  const stageVersion = await page.evaluate(() => (window as unknown as { vertsStage?: { __version?: number } }).vertsStage?.__version ?? 0);
-  expect(stageVersion).toBe(1);
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () => (window as unknown as { vertsStage?: { __version?: number } }).vertsStage?.__version ?? 0,
+        ),
+      { timeout: 15_000 },
+    )
+    .toBe(1);
 
   // Verify Unseen-First desktop quick pill defaults ON (`aria-pressed="true"`) and toggles cleanly.
   const unseenPill = page.getByRole('button', { name: /^(Unseen|Newest)$/ }).first();

@@ -12,7 +12,9 @@ use crate::components::icons::{
     MapPinIcon, MessageCircleIcon, StarFilledIcon,
 };
 use crate::components::{EncryptedMediaImage, MomentCard, ResilientImage, WotAuthorCue};
-use crate::hooks::{get_global_interaction, use_author_metadata};
+use crate::hooks::{
+    get_global_interaction, use_author_metadata, use_windowed_list_scoped, WindowConfig,
+};
 use crate::stores::close_friends_store::{CLOSE_FRIENDS_INTERACTIONS, CLOSE_FRIENDS_REVISION};
 use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::social::wot_store;
@@ -33,6 +35,35 @@ pub fn PhotoGridSkeleton() -> Element {
     }
 }
 
+/// Row-based DOM windowing config for the contact-sheet photo grid.
+/// Keeps at most 14 rows (~42–56 tiles) mounted while scrolling long photo feeds.
+const PHOTO_GRID_WINDOW_CONFIG: WindowConfig = WindowConfig {
+    activation_threshold: 16,
+    max_rendered: 14,
+    overscan: 4,
+    estimated_item_height_px: 240.0,
+    hysteresis_items: 2,
+};
+
+/// Match Tailwind's `md:` (768px) breakpoint: 3 columns on narrow viewports,
+/// 4 columns on desktop.
+#[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
+fn grid_columns_for_width(width_px: f64) -> usize {
+    if width_px >= 768.0 {
+        4
+    } else {
+        3
+    }
+}
+
+/// Tile index bounds `[start..end)` for virtual grid row `row_idx`.
+fn grid_row_bounds(row_idx: usize, cols: usize, total: usize) -> std::ops::Range<usize> {
+    let safe_cols = cols.max(1);
+    let start = row_idx.saturating_mul(safe_cols).min(total);
+    let end = start.saturating_add(safe_cols).min(total);
+    start..end
+}
+
 #[component]
 pub fn PhotoGrid(
     posts: Vec<Arc<PhotoPost>>,
@@ -43,21 +74,135 @@ pub fn PhotoGrid(
 ) -> Element {
     let mut selected_index = use_signal(|| Option::<usize>::None);
     let mut modal_open = use_signal(|| false);
+    let grid_id = use_hook(|| format!("nb-photo-grid-{}", uuid::Uuid::new_v4()));
+    #[cfg_attr(not(all(feature = "web", target_arch = "wasm32")), allow(unused_mut))]
+    let mut cols = use_signal(|| {
+        #[cfg(all(feature = "web", target_arch = "wasm32"))]
+        {
+            web_sys::window()
+                .and_then(|w| w.inner_width().ok())
+                .and_then(|v| v.as_f64())
+                .map(grid_columns_for_width)
+                .unwrap_or(4)
+        }
+        #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+        {
+            if cfg!(feature = "mobile_platform") {
+                3usize
+            } else {
+                4usize
+            }
+        }
+    });
+
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use wasm_bindgen::{closure::Closure, JsCast};
+
+        type MqlHandle = (
+            web_sys::MediaQueryList,
+            Closure<dyn FnMut(web_sys::Event)>,
+        );
+        let mql_handle: Rc<RefCell<Option<MqlHandle>>> = use_hook(|| Rc::new(RefCell::new(None)));
+        let mql_for_effect = Rc::clone(&mql_handle);
+        use_effect(move || {
+            if mql_for_effect.borrow().is_some() {
+                return;
+            }
+            if let Some(mql) = web_sys::window()
+                .and_then(|w| w.match_media("(min-width: 768px)").ok().flatten())
+            {
+                let initial_cols = if mql.matches() { 4 } else { 3 };
+                if *cols.peek() != initial_cols {
+                    cols.set(initial_cols);
+                }
+                let mql_cb = mql.clone();
+                let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_evt: web_sys::Event| {
+                    let next = if mql_cb.matches() { 4 } else { 3 };
+                    if *cols.peek() != next {
+                        cols.set(next);
+                    }
+                });
+                let _ = mql.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+                *mql_for_effect.borrow_mut() = Some((mql, cb));
+            }
+        });
+        let mql_for_drop = Rc::clone(&mql_handle);
+        use_drop(move || {
+            if let Some((mql, cb)) = mql_for_drop.borrow_mut().take() {
+                let _ =
+                    mql.remove_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+            }
+        });
+    }
 
     let total = posts.len();
+    let cols_now = (*cols.read()).max(1);
+    let row_count = total.div_ceil(cols_now);
+    let head_key = posts.first().map(|p| format!("{cols_now}:{}", p.id));
+    let grid_window = use_windowed_list_scoped(
+        row_count,
+        head_key,
+        Some(grid_id.clone()),
+        PHOTO_GRID_WINDOW_CONFIG,
+    );
+    let row_range = grid_window.range();
+    let row_grid_class = if cols_now == 4 {
+        "grid grid-cols-4 gap-1 sm:gap-1.5"
+    } else {
+        "grid grid-cols-3 gap-1 sm:gap-1.5"
+    };
     let active_idx = *selected_index.read();
 
     rsx! {
-        div { class: "grid grid-cols-3 md:grid-cols-4 gap-1 sm:gap-1.5",
-            for (idx, post) in posts.iter().enumerate() {
-                PhotoGridTile {
-                    key: "{post.id}",
-                    post: post.clone(),
-                    show_wot_cue,
-                    on_select: move |_| {
-                        selected_index.set(Some(idx));
-                        modal_open.set(true);
-                    },
+        div {
+            id: "{grid_id}",
+            class: "flex flex-col gap-1 sm:gap-1.5",
+            if grid_window.top_spacer_px > 0.0 {
+                div {
+                    aria_hidden: "true",
+                    style: "height: {grid_window.top_spacer_px:.0}px;",
+                }
+            }
+            for row_idx in row_range {
+                {
+                    let bounds = grid_row_bounds(row_idx, cols_now, total);
+                    let row_posts = &posts[bounds.clone()];
+                    let row_key = row_posts
+                        .first()
+                        .map(|p| format!("photo-row-{row_idx}-{}", p.id))
+                        .unwrap_or_else(|| format!("photo-row-{row_idx}"));
+                    rsx! {
+                        div {
+                            key: "{row_key}",
+                            class: "nb-virtual-item {row_grid_class}",
+                            "data-virtual-index": "{row_idx}",
+                            for (offset, post) in row_posts.iter().enumerate() {
+                                {
+                                    let global_idx = bounds.start + offset;
+                                    rsx! {
+                                        PhotoGridTile {
+                                            key: "{post.id}",
+                                            post: post.clone(),
+                                            show_wot_cue,
+                                            on_select: move |_| {
+                                                selected_index.set(Some(global_idx));
+                                                modal_open.set(true);
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if grid_window.bottom_spacer_px > 0.0 {
+                div {
+                    aria_hidden: "true",
+                    style: "height: {grid_window.bottom_spacer_px:.0}px;",
                 }
             }
         }
@@ -100,10 +245,15 @@ fn PhotoGridTile(
     show_wot_cue: bool,
     on_select: EventHandler<()>,
 ) -> Element {
-    let Some(first) = post.images.first() else {
+    let first_opt = post.images.first();
+    let meta = use_author_metadata(if first_opt.is_some() {
+        post.author.clone()
+    } else {
+        String::new()
+    });
+    let Some(first) = first_opt else {
         return rsx! {};
     };
-    let meta = use_author_metadata(post.author.clone());
     let name = meta
         .read()
         .as_ref()
@@ -324,5 +474,25 @@ fn MomentDetailModal(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_columns_and_row_bounds_handle_breakpoints_and_partial_rows() {
+        assert_eq!(grid_columns_for_width(375.0), 3);
+        assert_eq!(grid_columns_for_width(767.9), 3);
+        assert_eq!(grid_columns_for_width(768.0), 4);
+        assert_eq!(grid_columns_for_width(1440.0), 4);
+
+        assert_eq!(grid_row_bounds(0, 4, 0), 0..0);
+        assert_eq!(grid_row_bounds(0, 4, 10), 0..4);
+        assert_eq!(grid_row_bounds(1, 4, 10), 4..8);
+        assert_eq!(grid_row_bounds(2, 4, 10), 8..10);
+        assert_eq!(grid_row_bounds(3, 4, 10), 10..10);
+        assert_eq!(grid_row_bounds(0, 0, 5), 0..1);
     }
 }

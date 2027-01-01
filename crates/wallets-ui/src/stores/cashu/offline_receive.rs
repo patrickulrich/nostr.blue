@@ -12,6 +12,10 @@ pub struct PendingOfflineToken {
     #[serde(default = "super::types::default_unit")]
     pub unit: String,
     pub stored_at: u64,
+    #[serde(default)]
+    pub preimages: Vec<String>,
+    #[serde(default)]
+    pub require_dleq: bool,
 }
 
 pub static PENDING_OFFLINE_TOKENS: GlobalSignal<Vec<PendingOfflineToken>> =
@@ -85,6 +89,17 @@ pub async fn store_offline_token_unit(
     value: u64,
     unit: String,
 ) -> Result<(), String> {
+    store_offline_token_with_options(token_string, mint_url, value, unit, Vec::new(), true).await
+}
+
+pub async fn store_offline_token_with_options(
+    token_string: String,
+    mint_url: String,
+    value: u64,
+    unit: String,
+    preimages: Vec<String>,
+    require_dleq: bool,
+) -> Result<(), String> {
     let id = uuid::Uuid::new_v4().to_string();
     let pending = PendingOfflineToken {
         id,
@@ -93,6 +108,8 @@ pub async fn store_offline_token_unit(
         value,
         unit: normalize_cashu_unit(&unit),
         stored_at: crate::platform::timestamp::now_millis(),
+        preimages,
+        require_dleq,
     };
     {
         let mut tokens = PENDING_OFFLINE_TOKENS.write();
@@ -138,7 +155,10 @@ pub async fn redeem_offline_tokens() {
         }
         match super::receive::receive_tokens_with_details(
             token.token_string.clone(),
-            super::receive::ReceiveTokensOptions::default(),
+            super::receive::ReceiveTokensOptions {
+                preimages: token.preimages.clone(),
+                require_dleq: token.require_dleq,
+            },
         )
         .await
         {

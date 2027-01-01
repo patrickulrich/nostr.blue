@@ -7,14 +7,17 @@
 //! then mutates local `BUYER_ORDERS`/`SELLER_ORDERS` state.
 
 use super::codec::{
-    build_order_message_wire_parts, canonical_payment_medium, canonicalize_shipping_coord,
-    is_valid_scruplepay_settled_proof, normalize_type2_payment_option,
-    proof_anti_replay_fingerprints, send_gift_wrapped_rumor, validate_payment_proof,
-    OrderMessageContent,
+    build_order_encrypted_file_rumor, build_order_message_wire_parts, canonical_payment_medium,
+    canonicalize_shipping_coord, is_valid_scruplepay_settled_proof, normalize_type2_payment_option,
+    parse_order_encrypted_file_rumor, proof_anti_replay_fingerprints, send_gift_wrapped_rumor,
+    validate_payment_proof, OrderEncryptedFileDelivery, OrderMessageContent,
+    OrderReturnRequestRecord, ReturnRequestKind, ReturnRequestResolution,
+    MAX_ORDER_ENCRYPTED_FILE_BYTES,
 };
 use super::sync::{
-    active_future_market_ready_event_id, pending_type2_amount_update, persist_local_order_rumor,
-    push_timeline_entry, resolve_order_causal_status,
+    active_future_market_ready_event_id, get_order_return_request, pending_type2_amount_update,
+    persist_local_order_rumor, push_timeline_entry, record_order_encrypted_file,
+    record_order_return_request, resolve_order_causal_status,
 };
 use super::*;
 use crate::stores::shop_database::{composite_order_key, composite_order_key_for_order};
@@ -23,9 +26,10 @@ use nostrblue_protocol::nip99_commerce::{
     build_event_order_tags_v2, build_future_market_handoff_rumor_parts,
     compute_pickup_claim_commitment, decode_pickup_claim_qr_payload, derive_pickup_claim_bundle,
     derive_pickup_claim_ref, format_pickup_claim_code, is_valid_nostr_event_id_hex,
-    parse_coord_parts, try_build_reopen_status_tags, verify_event_receipt_commitment,
-    verify_pickup_claim_preimage, verify_pickup_claim_preimage_for_market, EventOrderTagsInput,
-    FutureMarketHandoffKind, FutureMarketHandoffRumor, WIRE_TAG_OPENMARKETS,
+    parse_coord_parts, sanitize_public_https_commerce_url, try_build_reopen_status_tags,
+    verify_event_receipt_commitment, verify_pickup_claim_preimage,
+    verify_pickup_claim_preimage_for_market, EventOrderTagsInput, FutureMarketHandoffKind,
+    FutureMarketHandoffRumor, WIRE_TAG_OPENMARKETS,
 };
 
 /// Send an encrypted Kind-16 order message with optional validated extra tags (e.g. Open
@@ -85,9 +89,14 @@ pub(super) async fn send_order_message_internal(
         t
     };
 
+    let rumor_kind = if content.get_type() == Some(OrderMessageType::PaymentReceipt) {
+        KIND_PAYMENT_RECEIPT
+    } else {
+        KIND_ORDER_MESSAGE
+    };
     let rumor = {
         use nostr::event::FinalizeUnsignedEvent;
-        let mut rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), wire_content)
+        let mut rumor = EventBuilder::new(Kind::Custom(rumor_kind), wire_content)
             .tags(order_tags)
             .finalize_unsigned(sender_pk);
         rumor.ensure_id();
@@ -423,6 +432,9 @@ fn apply_meta_to_order_message(
 /// Kind-16 `OrderCreation` & Kind-17 `PaymentReceipt` (shared contract across checkout & orders).
 #[derive(Clone, Debug, Default)]
 pub struct MerchantCheckoutMeta {
+    /// Explicit settlement asset selected by checkout (e.g. `PaymentAsset::BchSats`
+    /// when settling fiat-priced items in Bitcoin Cash — `P0-18`).
+    pub settlement_asset: Option<crate::services::payments::asset::PaymentAsset>,
     pub total_minor: Option<u64>,
     pub shipping_option: Option<String>,
     pub shipping_cost_minor: Option<u64>,
@@ -1221,26 +1233,70 @@ pub async fn create_bch_shop_order_with_proofs(
     Ok(primary_return_order_id.unwrap_or(base_order_id))
 }
 
-/// Place a Pay-Later / Request-Invoice order partitioned strictly by `(merchant, asset)`
-/// with full per-merchant shipping/policy/Event Market checkout metadata (`P1-26`, `P1-116`).
-pub async fn create_pay_later_order_with_meta(
-    items: Vec<CartItem>,
-    shipping_address: Option<String>,
-    shipping_option: Option<String>,
-    buyer_note: Option<String>,
-    merchant_meta: HashMap<String, MerchantCheckoutMeta>,
-) -> Result<String> {
+/// Pure, resolved `(merchant, settlement_asset)` Pay-Later order partition (`P0-18`).
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedPayLaterGroup {
+    pub merchant_pubkey: String,
+    pub asset: crate::services::payments::asset::PaymentAsset,
+    pub order_items: Vec<OrderItem>,
+    pub cart_items: Vec<CartItem>,
+    pub currency: &'static str,
+    pub amount_sats: u64,
+    pub amount_grains: Option<u64>,
+    pub amount_bch_sats: Option<u64>,
+}
+
+/// Partition Pay-Later cart items by `(merchant_pubkey, effective_settlement_asset)`
+/// BEFORE grouping and subtotaling (`P0-18`), resolving fiat-to-BCH settlement from
+/// `merchant_meta` keyed by `(merchant_pubkey, PaymentAsset)` and failing closed on
+/// incompatible native-asset overrides.
+pub(crate) fn resolve_pay_later_groups(
+    items: &[CartItem],
+    merchant_meta: &HashMap<(String, crate::services::payments::asset::PaymentAsset), MerchantCheckoutMeta>,
+) -> Result<Vec<ResolvedPayLaterGroup>> {
     use crate::services::payments::asset::PaymentAsset;
-    let buyer_pubkey = nostr_client::get_cached_pubkey()
-        .map(|pk| pk.to_hex().to_ascii_lowercase())
-        .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
     if items.is_empty() {
         return Err("Cannot create order with no items".to_string());
     }
-    let base_order_id = crate::utils::format::generate_unique_id();
-    let mut groups: HashMap<(String, PaymentAsset), (Vec<OrderItem>, u64)> = HashMap::new();
-    for item in &items {
-        let asset = item_payment_asset(item);
+    for ((pk, key_asset), meta) in merchant_meta {
+        if let Some(sa) = meta.settlement_asset
+            && sa != *key_asset
+        {
+            return Err(format!(
+                "Checkout metadata settlement asset mismatch for merchant {}",
+                truncate_pubkey(pk)
+            ));
+        }
+    }
+
+    type PayLaterGroupValue = (Vec<OrderItem>, Vec<CartItem>, u64);
+    let mut groups: HashMap<(String, PaymentAsset), PayLaterGroupValue> = HashMap::new();
+    for item in items {
+        let pk = &item.product.pubkey;
+        let asset = if item.product.price.is_fiat() {
+            let has_btc = merchant_meta.contains_key(&(pk.clone(), PaymentAsset::BtcSats));
+            let has_bch = merchant_meta
+                .get(&(pk.clone(), PaymentAsset::BchSats))
+                .is_some_and(|m| m.settlement_asset == Some(PaymentAsset::BchSats));
+            let has_xsl = merchant_meta
+                .get(&(pk.clone(), PaymentAsset::ScrupleGrains))
+                .is_some_and(|m| m.settlement_asset == Some(PaymentAsset::ScrupleGrains));
+            if has_bch && !has_btc {
+                PaymentAsset::BchSats
+            } else if has_btc {
+                PaymentAsset::BtcSats
+            } else if has_xsl {
+                return Err(format!(
+                    "Fiat-priced item '{}' cannot settle in Scruple (XSL)",
+                    item.product.title
+                ));
+            } else {
+                PaymentAsset::BtcSats
+            }
+        } else {
+            item_payment_asset(item)
+        };
+
         let item_minor = match asset {
             PaymentAsset::BtcSats => calculate_item_total_sats(item).unwrap_or_else(|_| {
                 item.product
@@ -1256,30 +1312,97 @@ pub async fn create_pay_later_order_with_meta(
                     .unwrap_or(0)
                     .saturating_mul(item.quantity as u64)
             }),
-            PaymentAsset::BchSats => calculate_item_total_bch_sats(item).unwrap_or_else(|_| {
-                item.product
-                    .price
-                    .to_bch_sats()
-                    .unwrap_or(0)
-                    .saturating_mul(item.quantity as u64)
-            }),
+            PaymentAsset::BchSats => {
+                if item.product.price.is_fiat() {
+                    calculate_fiat_item_total_bch_sats(item).unwrap_or(0)
+                } else {
+                    calculate_item_total_bch_sats(item).unwrap_or_else(|_| {
+                        item.product
+                            .price
+                            .to_bch_sats()
+                            .unwrap_or(0)
+                            .saturating_mul(item.quantity as u64)
+                    })
+                }
+            }
         };
+
         let entry = groups
-            .entry((item.product.pubkey.clone(), asset))
-            .or_insert((Vec::new(), 0u64));
+            .entry((pk.clone(), asset))
+            .or_insert_with(|| (Vec::new(), Vec::new(), 0u64));
         entry.0.push(OrderItem {
             product_coordinate: item.product.coordinate.clone(),
             quantity: item.quantity,
         });
-        entry.1 = entry.1.saturating_add(item_minor);
+        entry.1.push(item.clone());
+        entry.2 = entry.2.saturating_add(item_minor);
     }
 
+    // Reject explicit `settlement_asset` overrides that conflict with a merchant's native items.
+    for ((meta_pk, meta_asset), meta) in merchant_meta {
+        if meta.settlement_asset.is_some()
+            && !groups.contains_key(&(meta_pk.clone(), *meta_asset))
+            && items.iter().any(|i| &i.product.pubkey == meta_pk)
+        {
+            return Err(format!(
+                "Settlement asset {:?} is incompatible with item currencies for merchant {}",
+                meta_asset,
+                truncate_pubkey(meta_pk)
+            ));
+        }
+    }
+
+    let mut out: Vec<ResolvedPayLaterGroup> = Vec::with_capacity(groups.len());
+    for ((merchant_pubkey, asset), (order_items, cart_items, subtotal)) in groups {
+        let meta = merchant_meta.get(&(merchant_pubkey.clone(), asset));
+        let effective_minor = meta
+            .and_then(|m| m.total_minor)
+            .filter(|&v| v > 0)
+            .unwrap_or(subtotal);
+        let (amount_sats, currency, amount_grains, amount_bch_sats) = match asset {
+            PaymentAsset::BtcSats => (effective_minor, "sat", None, None),
+            PaymentAsset::ScrupleGrains => (0, "grains", Some(effective_minor), None),
+            PaymentAsset::BchSats => (0, "bch-sat", None, Some(effective_minor)),
+        };
+        out.push(ResolvedPayLaterGroup {
+            merchant_pubkey,
+            asset,
+            order_items,
+            cart_items,
+            currency,
+            amount_sats,
+            amount_grains,
+            amount_bch_sats,
+        });
+    }
+    Ok(out)
+}
+
+/// Place a Pay-Later / Request-Invoice order partitioned strictly by `(merchant, settlement_asset)`
+/// with full per-`(merchant, asset)` shipping/policy/Event Market checkout metadata (`P0-18`, `P1-26`, `P1-116`).
+pub async fn create_pay_later_order_with_meta(
+    items: Vec<CartItem>,
+    shipping_address: Option<String>,
+    shipping_option: Option<String>,
+    buyer_note: Option<String>,
+    merchant_meta: HashMap<(String, crate::services::payments::asset::PaymentAsset), MerchantCheckoutMeta>,
+) -> Result<String> {
+    use crate::services::payments::asset::PaymentAsset;
+    let buyer_pubkey = nostr_client::get_cached_pubkey()
+        .map(|pk| pk.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
+    let base_order_id = crate::utils::format::generate_unique_id();
+    let resolved_groups = resolve_pay_later_groups(&items, &merchant_meta)?;
+
     let now = now_secs();
-    let group_count = groups.len();
+    let group_count = resolved_groups.len();
     let mut primary_return_order_id: Option<String> = None;
 
-    for ((merchant_pubkey, asset), (merchant_items, subtotal)) in &groups {
-        let meta = merchant_meta.get(merchant_pubkey);
+    for group in &resolved_groups {
+        let merchant_pubkey = &group.merchant_pubkey;
+        let asset = group.asset;
+        let merchant_items = &group.order_items;
+        let meta = merchant_meta.get(&(merchant_pubkey.clone(), asset));
         let asset_suffix = match asset {
             PaymentAsset::BtcSats => "btc",
             PaymentAsset::ScrupleGrains => "xsl",
@@ -1301,18 +1424,13 @@ pub async fn create_pay_later_order_with_meta(
             continue;
         }
 
-        let pickup_item = find_merchant_pickup_item(&items, merchant_pubkey, Some(*asset));
+        let pickup_item = find_merchant_pickup_item(&group.cart_items, merchant_pubkey, None);
         let eff_shipping_option = meta
             .and_then(|m| m.shipping_option.clone())
             .or_else(|| shipping_option.clone())
-            .or_else(|| find_merchant_shipping_selection(&items, merchant_pubkey, Some(*asset)))
+            .or_else(|| find_merchant_shipping_selection(&group.cart_items, merchant_pubkey, None))
             .map(|s| canonicalize_shipping_coord(&s))
             .filter(|s| !s.is_empty());
-
-        let effective_minor = meta
-            .and_then(|m| m.total_minor)
-            .filter(|&v| v > 0)
-            .unwrap_or(*subtotal);
 
         let claim = generate_pickup_claim_info(
             pickup_item,
@@ -1334,11 +1452,10 @@ pub async fn create_pay_later_order_with_meta(
             .map(|t| t.fulfillment_mode.clone())
             .or_else(|| pickup_item.and_then(|i| i.fulfillment_mode.clone()));
 
-        let (amount_sats, currency, amount_grains, amount_bch_sats) = match asset {
-            PaymentAsset::BtcSats => (effective_minor, Some("sat"), None, None),
-            PaymentAsset::ScrupleGrains => (0, Some("grains"), Some(effective_minor), None),
-            PaymentAsset::BchSats => (0, Some("bch-sat"), None, Some(effective_minor)),
-        };
+        let amount_sats = group.amount_sats;
+        let currency = Some(group.currency);
+        let amount_grains = group.amount_grains;
+        let amount_bch_sats = group.amount_bch_sats;
 
         let mut order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
@@ -2200,9 +2317,50 @@ pub async fn reopen_cancelled_seller_order(
     Ok(())
 }
 
-/// Seller action: deliver digital download URL / license key / SHA-256 hash to buyer.
-/// Enforces `http://`/`https://` validation on `download_url` (`P1-28`), rejects delivering
-/// on `Cancelled` orders (`P1-153`), and awaits relay ACK BEFORE mutating local state (`P1-156`).
+/// Pure validation for seller digital delivery (`3.14-CRIT`):
+/// - Rejects `Cancelled` orders.
+/// - Fails closed on unpaid `Pending` orders (`payment_verified_at.is_none()`) unless
+///   `allow_unpaid == true` (explicit merchant confirmation).
+/// - Restricts `download_url` strictly to public `https://` URLs (`is_public_host`,
+///   rejecting `http://`, loopback, RFC1918/link-local IPs, and embedded credentials).
+pub(crate) fn validate_digital_delivery_input(
+    status: OrderStatus,
+    payment_verified_at: Option<u64>,
+    allow_unpaid: bool,
+    download_url: Option<&str>,
+    license_key: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    if status == OrderStatus::Cancelled {
+        return Err("Cannot deliver digital goods for a cancelled order".to_string());
+    }
+    if !allow_unpaid && status == OrderStatus::Pending && payment_verified_at.is_none() {
+        return Err(
+            "Payment has not been verified for this Pending order. Confirm payment before delivering digital goods."
+                .to_string(),
+        );
+    }
+    let clean_download_url = match download_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(sanitize_public_https_commerce_url(raw).ok_or_else(|| {
+            "Download URL must use a public https:// address".to_string()
+        })?),
+        None => None,
+    };
+    let clean_license_key = license_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if clean_download_url.is_none() && clean_license_key.is_none() {
+        return Err("Provide a valid public https:// download URL or license key".to_string());
+    }
+    Ok((clean_download_url, clean_license_key))
+}
+
+/// Seller action: deliver digital download URL / license key / SHA-256 hash to buyer
+/// via encrypted NIP-17 Kind-16 Type-4 fulfillment (`3.14-CRIT`).
+///
+/// Fails closed on unpaid `Pending` orders unless explicit merchant override is passed
+/// via [`deliver_digital_order_with_confirmation`].
+#[allow(dead_code)]
 pub async fn deliver_digital_order(
     order_id: &str,
     download_url: Option<String>,
@@ -2210,21 +2368,29 @@ pub async fn deliver_digital_order(
     content_hash: Option<String>,
     note: Option<String>,
 ) -> Result<()> {
-    let clean_download_url = match download_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(sanitize_commerce_http_url(raw).ok_or_else(|| {
-            "Download URL must use a valid http:// or https:// address".to_string()
-        })?),
-        None => None,
-    };
-    let clean_license_key = license_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    deliver_digital_order_with_confirmation(
+        order_id,
+        download_url,
+        license_key,
+        content_hash,
+        note,
+        false,
+    )
+    .await
+}
+
+/// Seller action: deliver digital download URL / license key / SHA-256 hash to buyer
+/// via encrypted NIP-17 Kind-16 Type-4 fulfillment, enforcing public `https://` URLs
+/// (`is_public_host`), unpaid `Pending` gating, `Cancelled` rejection, and relay ACK
+/// BEFORE mutating local state (`3.14-CRIT`, `P1-153`, `P1-156`).
+pub async fn deliver_digital_order_with_confirmation(
+    order_id: &str,
+    download_url: Option<String>,
+    license_key: Option<String>,
+    content_hash: Option<String>,
+    note: Option<String>,
+    allow_unpaid: bool,
+) -> Result<()> {
     let clean_content_hash = content_hash
         .as_deref()
         .map(str::trim)
@@ -2236,10 +2402,6 @@ pub async fn deliver_digital_order(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if clean_download_url.is_none() && clean_license_key.is_none() {
-        return Err("Provide a valid http(s) download URL or license key".to_string());
-    }
-
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
         .map(|p| p.to_hex().to_ascii_lowercase())
@@ -2247,9 +2409,13 @@ pub async fn deliver_digital_order(
     let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
         .cloned()
         .ok_or("Order not found")?;
-    if snapshot.status == OrderStatus::Cancelled {
-        return Err("Cannot deliver digital goods for a cancelled order".to_string());
-    }
+    let (clean_download_url, clean_license_key) = validate_digital_delivery_input(
+        snapshot.status,
+        snapshot.payment_verified_at,
+        allow_unpaid,
+        download_url.as_deref(),
+        license_key.as_deref(),
+    )?;
 
     let msg = OrderMessageContent::new_digital_delivery(
         &snapshot.order_id,
@@ -2299,6 +2465,323 @@ pub async fn deliver_digital_order(
     };
     let _ = update_persisted_order(&updated).await;
     Ok(())
+}
+
+/// Seller action: encrypt digital file bytes with AES-256-GCM, upload ciphertext to
+/// Blossom over public HTTPS, send a NIP-17 `kind:15` encrypted file rumor bound to
+/// `order_id`, await recipient relay ACK BEFORE mutating local state, and persist both
+/// the rumor and updated seller order (`3.14e`).
+pub async fn deliver_encrypted_digital_file(
+    order_id: &str,
+    plaintext_bytes: Vec<u8>,
+    filename: &str,
+    mime_type: &str,
+    note: Option<String>,
+    allow_unpaid: bool,
+) -> Result<OrderEncryptedFileDelivery> {
+    if plaintext_bytes.is_empty() {
+        return Err("Select a non-empty file to encrypt and deliver".to_string());
+    }
+    if plaintext_bytes.len() > MAX_ORDER_ENCRYPTED_FILE_BYTES {
+        return Err(format!(
+            "File exceeds maximum encrypted delivery size ({} MiB)",
+            MAX_ORDER_ENCRYPTED_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let now = now_secs();
+    let client = nostr_client::NOSTR_CLIENT
+        .peek()
+        .as_ref()
+        .ok_or("Client not initialized")?
+        .clone();
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("Sign in to deliver encrypted digital goods".to_string());
+    }
+    let signer = crate::stores::signer::get_signer()
+        .ok_or("Failed to get signer: no signer available")?;
+    let sender_pk = nostr_client::get_cached_pubkey()
+        .map_err(|_| "Sign in to deliver encrypted digital goods".to_string())?;
+    let my_pk = sender_pk.to_hex().to_ascii_lowercase();
+
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if snapshot.status == OrderStatus::Cancelled {
+        return Err("Cannot deliver encrypted files for a cancelled order".to_string());
+    }
+    if !allow_unpaid
+        && snapshot.status == OrderStatus::Pending
+        && snapshot.payment_verified_at.is_none()
+    {
+        return Err(
+            "Payment has not been verified for this Pending order. Confirm payment before delivering encrypted digital goods."
+                .to_string(),
+        );
+    }
+
+    let recipient_pk = PublicKey::parse(&snapshot.buyer_pubkey)
+        .map_err(|e| format!("Invalid buyer pubkey: {e}"))?;
+
+    // 1. Encrypt plaintext with fresh random AES-256-GCM key + 12-byte nonce (`x` + `ox`).
+    let encrypted = nostrblue_protocol::nip17_media::encrypt_nip17_file(&plaintext_bytes)?;
+
+    // 2. Upload ciphertext to Blossom via ephemeral keypair over public HTTPS.
+    let uploaded_url = crate::stores::media::blossom_store::upload_encrypted_blob_ephemeral(
+        encrypted.ciphertext.clone(),
+        None,
+    )
+    .await
+    .map_err(|e| format!("Encrypted file upload to Blossom failed: {e}"))?;
+
+    let clean_filename = nostrblue_protocol::nip17_media::sanitize_nip17_filename(filename);
+    let clean_note = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // 3. Build NIP-17 `kind:15` rumor and await recipient relay ACK BEFORE local mutation.
+    let rumor = build_order_encrypted_file_rumor(
+        sender_pk,
+        recipient_pk,
+        &snapshot.order_id,
+        &uploaded_url,
+        mime_type,
+        &encrypted,
+        clean_filename.as_deref(),
+        clean_note.as_deref(),
+    )?;
+    let (_, delivery) = parse_order_encrypted_file_rumor(&rumor)
+        .ok_or("Constructed encrypted file rumor failed validation")?;
+
+    send_gift_wrapped_rumor(
+        &client,
+        &signer,
+        recipient_pk,
+        sender_pk,
+        rumor.clone(),
+        "encrypted order file",
+    )
+    .await?;
+
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+    record_order_encrypted_file(&order_key, delivery.clone());
+
+    let fname_label = delivery
+        .filename
+        .as_deref()
+        .unwrap_or("encrypted-file")
+        .to_string();
+    let updated = {
+        let mut orders = SELLER_ORDERS.write();
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
+            .ok_or("Order not found")?;
+        order.digital_content_hash = Some(delivery.plaintext_sha256.clone());
+        order.status = OrderStatus::Completed;
+        order.shipping_status = Some(ShippingStatus::Delivered);
+        order.delivered_at = Some(now);
+        order.updated_at = now;
+        push_timeline_entry(
+            order,
+            OrderTimelineEntry {
+                event_id: delivery.rumor_id.clone(),
+                timestamp: now,
+                actor_pubkey: my_pk,
+                kind: OrderMessageKind::ShippingUpdate,
+                status: Some("delivered".into()),
+                summary: format!("Encrypted digital file delivered ({fname_label})"),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        order.clone()
+    };
+    let _ = update_persisted_order(&updated).await;
+    Ok(delivery)
+}
+
+/// Buyer action: submit a structured Return / Refund / Exchange request (`3.14e`) via
+/// encrypted Kind-16 StatusUpdate (`status: "refund_requested"`, `request_type: ...`).
+pub async fn submit_buyer_return_request(
+    order_id: &str,
+    request_kind: ReturnRequestKind,
+    reason: &str,
+) -> Result<OrderReturnRequestRecord> {
+    let clean_reason = reason.trim();
+    if clean_reason.is_empty() {
+        return Err("Please provide a brief reason for your request".to_string());
+    }
+    let now = now_secs();
+    let my_pk = nostr_client::get_cached_pubkey()
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to submit a return or refund request".to_string())?;
+    let snapshot = find_order_by_key_or_id(&BUYER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if snapshot.status == OrderStatus::Cancelled {
+        return Err("Cannot request a return or refund on a cancelled order".to_string());
+    }
+
+    let msg = OrderMessageContent::new_return_request(&snapshot.order_id, request_kind, clean_reason);
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.merchant_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let record = OrderReturnRequestRecord {
+        order_id: snapshot.order_id.clone(),
+        request_rumor_id: rumor_id.clone(),
+        request_kind,
+        reason: clean_reason.to_string(),
+        requested_by: my_pk.clone(),
+        requested_at: now,
+        resolution: ReturnRequestResolution::PendingReview,
+    };
+    record_order_return_request(&order_key, record.clone());
+
+    let updated = {
+        let mut orders = BUYER_ORDERS.write();
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
+            .ok_or("Order not found")?;
+        order.refund_requested = true;
+        order.updated_at = now;
+        push_timeline_entry(
+            order,
+            OrderTimelineEntry {
+                event_id: rumor_id,
+                timestamp: now,
+                actor_pubkey: my_pk,
+                kind: OrderMessageKind::StatusUpdate,
+                status: Some("refund_requested".into()),
+                summary: format!("Buyer requested {}: {}", request_kind.label(), clean_reason),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        order.clone()
+    };
+    let _ = update_persisted_order(&updated).await;
+    Ok(record)
+}
+
+/// Seller action: Accept or Decline a buyer's pending Return / Refund / Exchange request (`3.14e`).
+pub async fn resolve_seller_return_request(
+    order_id: &str,
+    accept: bool,
+    note: Option<&str>,
+) -> Result<OrderReturnRequestRecord> {
+    let clean_note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let now = now_secs();
+    let my_pk = nostr_client::get_cached_pubkey()
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to review return requests".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    let existing = get_order_return_request(&snapshot);
+    if existing.is_none() && !snapshot.refund_requested {
+        return Err("No pending return, refund, or exchange request on this order".to_string());
+    }
+
+    let msg = OrderMessageContent::new_return_resolution(
+        &snapshot.order_id,
+        accept,
+        clean_note.as_deref(),
+    );
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.buyer_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let resolution = if accept {
+        ReturnRequestResolution::Accepted {
+            note: clean_note.clone(),
+            resolved_at: now,
+            rumor_id: rumor_id.clone(),
+        }
+    } else {
+        ReturnRequestResolution::Declined {
+            note: clean_note.clone(),
+            resolved_at: now,
+            rumor_id: rumor_id.clone(),
+        }
+    };
+    let mut record = existing.unwrap_or(OrderReturnRequestRecord {
+        order_id: snapshot.order_id.clone(),
+        request_rumor_id: rumor_id.clone(),
+        request_kind: ReturnRequestKind::Refund,
+        reason: String::new(),
+        requested_by: snapshot.buyer_pubkey.clone(),
+        requested_at: snapshot.created_at,
+        resolution: ReturnRequestResolution::PendingReview,
+    });
+    record.resolution = resolution;
+    let kind_label = record.request_kind.label();
+    record_order_return_request(&order_key, record.clone());
+
+    let status_wire = if accept {
+        "refund_accepted"
+    } else {
+        "refund_declined"
+    };
+    let verb = if accept { "accepted" } else { "declined" };
+    let summary = match clean_note {
+        Some(ref n) => format!("Merchant {verb} {kind_label} request: {n}"),
+        None => format!("Merchant {verb} {kind_label} request"),
+    };
+
+    let updated = {
+        let mut orders = SELLER_ORDERS.write();
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
+            .ok_or("Order not found")?;
+        order.refund_requested = false;
+        order.updated_at = now;
+        push_timeline_entry(
+            order,
+            OrderTimelineEntry {
+                event_id: rumor_id,
+                timestamp: now,
+                actor_pubkey: my_pk,
+                kind: OrderMessageKind::StatusUpdate,
+                status: Some(status_wire.into()),
+                summary,
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        order.clone()
+    };
+    let _ = update_persisted_order(&updated).await;
+    Ok(record)
 }
 
 /// Buyer action: cancel an unpaid pending order and notify the merchant.
@@ -2843,5 +3326,180 @@ mod order_action_tests {
             derive_merchant_order_id(Some(&id_a_btc), "ord-rand", pk_a, 2, Some("btc")),
             id_a_btc
         );
+    }
+
+    #[test]
+    fn pay_later_fiat_to_bch_preserves_bch_asset_and_never_overcharges_btc_sats() {
+        use crate::services::payments::asset::PaymentAsset;
+
+        let merch = "22".repeat(32);
+        let mut usd_item = sample_cart_item(&merch, "hoodie", Some("shipping"), None, None);
+        usd_item.product.price = ProductPrice::new(100.0, "USD");
+
+        // Buyer chose "Pay Fiat in BCH" -> total_minor = 25,000,000 BCH sats (~0.25 BCH @ $400)
+        let mut meta_map = HashMap::new();
+        meta_map.insert(
+            (merch.clone(), PaymentAsset::BchSats),
+            MerchantCheckoutMeta {
+                settlement_asset: Some(PaymentAsset::BchSats),
+                total_minor: Some(25_000_000),
+                ..Default::default()
+            },
+        );
+
+        let groups = resolve_pay_later_groups(&[usd_item], &meta_map)
+            .expect("fiat->BCH pay-later grouping succeeds");
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(g.asset, PaymentAsset::BchSats);
+        assert_eq!(g.currency, "bch-sat");
+        // CRITICAL (`P0-18`): BCH sats MUST NEVER be stamped into BTC `amount_sats`!
+        assert_eq!(g.amount_sats, 0);
+        assert_eq!(g.amount_bch_sats, Some(25_000_000));
+        assert_eq!(g.amount_grains, None);
+    }
+
+    #[test]
+    fn pay_later_mixed_asset_same_merchant_never_collides_and_rejects_bad_override() {
+        use crate::services::payments::asset::PaymentAsset;
+
+        let merch = "33".repeat(32);
+        let mut btc_item = sample_cart_item(&merch, "sticker", None, None, None);
+        btc_item.product.price = ProductPrice::new(5_000.0, "sats");
+        let mut bch_item = sample_cart_item(&merch, "tea", None, None, None);
+        bch_item.product.price = ProductPrice::new(0.05, "BCH");
+        let mut xsl_item = sample_cart_item(&merch, "art", None, None, None);
+        xsl_item.product.price = ProductPrice::new(1.5, "XSL");
+
+        let mut meta_map = HashMap::new();
+        meta_map.insert(
+            (merch.clone(), PaymentAsset::BtcSats),
+            MerchantCheckoutMeta {
+                settlement_asset: Some(PaymentAsset::BtcSats),
+                total_minor: Some(6_500),
+                ..Default::default()
+            },
+        );
+        meta_map.insert(
+            (merch.clone(), PaymentAsset::BchSats),
+            MerchantCheckoutMeta {
+                settlement_asset: Some(PaymentAsset::BchSats),
+                total_minor: Some(5_500_000),
+                ..Default::default()
+            },
+        );
+        meta_map.insert(
+            (merch.clone(), PaymentAsset::ScrupleGrains),
+            MerchantCheckoutMeta {
+                settlement_asset: Some(PaymentAsset::ScrupleGrains),
+                total_minor: Some(150_000_000),
+                ..Default::default()
+            },
+        );
+
+        let groups = resolve_pay_later_groups(&[btc_item, bch_item, xsl_item.clone()], &meta_map)
+            .expect("mixed-asset same-merchant resolves cleanly");
+        assert_eq!(groups.len(), 3);
+        let btc_g = groups.iter().find(|g| g.asset == PaymentAsset::BtcSats).unwrap();
+        let bch_g = groups.iter().find(|g| g.asset == PaymentAsset::BchSats).unwrap();
+        let xsl_g = groups
+            .iter()
+            .find(|g| g.asset == PaymentAsset::ScrupleGrains)
+            .unwrap();
+        assert_eq!(btc_g.amount_sats, 6_500);
+        assert_eq!(btc_g.amount_bch_sats, None);
+        assert_eq!(bch_g.amount_sats, 0);
+        assert_eq!(bch_g.amount_bch_sats, Some(5_500_000));
+        assert_eq!(xsl_g.amount_sats, 0);
+        assert_eq!(xsl_g.amount_grains, Some(150_000_000));
+
+        // Conflicting settlement_asset override on native XSL item MUST fail closed
+        let mut bad_override = HashMap::new();
+        bad_override.insert(
+            (merch.clone(), PaymentAsset::BchSats),
+            MerchantCheckoutMeta {
+                settlement_asset: Some(PaymentAsset::BchSats),
+                total_minor: Some(123_456),
+                ..Default::default()
+            },
+        );
+        assert!(resolve_pay_later_groups(&[xsl_item], &bad_override).is_err());
+
+        // Map-key vs `meta.settlement_asset` mismatch MUST fail closed
+        let mut bad_key = HashMap::new();
+        bad_key.insert(
+            (merch, PaymentAsset::BtcSats),
+            MerchantCheckoutMeta {
+                settlement_asset: Some(PaymentAsset::BchSats),
+                total_minor: Some(123_456),
+                ..Default::default()
+            },
+        );
+        assert!(resolve_pay_later_groups(&[sample_cart_item(&"33".repeat(32), "a", None, None, None)], &bad_key).is_err());
+    }
+
+    #[test]
+    fn digital_delivery_validation_enforces_public_https_and_unpaid_pending_gate() {
+        // Unpaid Pending fails closed by default (`allow_unpaid == false`)
+        assert!(validate_digital_delivery_input(
+            OrderStatus::Pending,
+            None,
+            false,
+            Some("https://downloads.example.com/file.zip"),
+            None,
+        )
+        .is_err());
+
+        // Explicit merchant confirmation permits Pending delivery with public https:// URL
+        let (dl, lic) = validate_digital_delivery_input(
+            OrderStatus::Pending,
+            None,
+            true,
+            Some("https://downloads.example.com/file.zip"),
+            Some("KEY-123"),
+        )
+        .expect("explicit unpaid override succeeds");
+        assert_eq!(dl.as_deref(), Some("https://downloads.example.com/file.zip"));
+        assert_eq!(lic.as_deref(), Some("KEY-123"));
+
+        // Verified/Confirmed orders deliver without override
+        assert!(validate_digital_delivery_input(
+            OrderStatus::Confirmed,
+            Some(1_700_000_000),
+            false,
+            Some("https://downloads.example.com/file.zip"),
+            None,
+        )
+        .is_ok());
+
+        // Plaintext http://, loopback, RFC1918, link-local, and Cancelled MUST fail closed
+        for bad_url in [
+            "http://downloads.example.com/file.zip",
+            "https://127.0.0.1/file.zip",
+            "https://localhost/file.zip",
+            "https://10.0.0.5/file.zip",
+            "https://169.254.169.254/latest",
+            "https://user:pass@downloads.example.com/file.zip",
+        ] {
+            assert!(
+                validate_digital_delivery_input(
+                    OrderStatus::Confirmed,
+                    Some(1_700_000_000),
+                    false,
+                    Some(bad_url),
+                    None,
+                )
+                .is_err(),
+                "expected '{bad_url}' to be rejected"
+            );
+        }
+        assert!(validate_digital_delivery_input(
+            OrderStatus::Cancelled,
+            Some(1_700_000_000),
+            true,
+            Some("https://downloads.example.com/file.zip"),
+            None,
+        )
+        .is_err());
     }
 }

@@ -16,6 +16,7 @@ use crate::components::copy_button::CopyButton;
 use crate::components::icons::ExternalLinkIcon;
 use crate::hooks::use_stale_guard;
 use crate::stores::spark::{self, SparkWalletStoreStoreExt, SPARK_WALLET};
+use crate::stores::ui::i18n::tr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivityFilter {
@@ -471,7 +472,7 @@ pub fn SparkActivityTab() -> Element {
                             disabled: is_loading,
                             class: "px-2.5 py-1 rounded-lg border border-destructive/40 bg-background hover:bg-accent text-foreground text-xs font-medium transition cursor-pointer disabled:opacity-50 shrink-0",
                             onclick: move |_| trigger_load_more.call(()),
-                            "Retry"
+                            {tr("common.retry")}
                         }
                     }
                 }
@@ -483,7 +484,7 @@ pub fn SparkActivityTab() -> Element {
                             disabled: is_loading,
                             class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| trigger_load_more.call(()),
-                            if is_loading { "Loading…" } else { "Load more" }
+                            if is_loading { {tr("common.loading")} } else { "Load more" }
                         }
                     }
                 } else if !filtered.is_empty() && !is_loading && error_msg.is_none() {

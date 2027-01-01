@@ -15,6 +15,9 @@ use crate::stores::shop_database::{composite_order_key_for_order, PersistedShopR
 mod actions;
 mod chat;
 mod codec;
+#[cfg(feature = "cashu")]
+mod escrow;
+mod stock;
 mod sync;
 
 #[allow(unused_imports)]
@@ -22,8 +25,109 @@ pub use actions::*;
 #[allow(unused_imports)]
 pub use chat::*;
 #[allow(unused_imports)]
-pub use codec::{sender_is_buyer, sender_is_merchant, OrderMessageContent};
+pub use codec::{
+    build_order_encrypted_file_rumor, download_and_decrypt_order_file,
+    parse_order_encrypted_file_rumor, sender_is_buyer, sender_is_merchant,
+    verify_and_decrypt_order_file, OrderEncryptedFileDelivery, OrderMessageContent,
+    OrderReturnRequestRecord, ReturnRequestKind, ReturnRequestResolution,
+    MAX_ORDER_ENCRYPTED_FILE_BYTES,
+};
+#[cfg(feature = "cashu")]
+#[allow(unused_imports)]
+pub use escrow::*;
+#[allow(unused_imports)]
+pub use stock::*;
 pub use sync::*;
+
+/// Clear seller-side organizer fee verification records (called from `shop_store::clear_caches`).
+pub(super) fn clear_organizer_fee_records() {
+    sync::clear_organizer_fee_records();
+}
+
+static IN_FLIGHT_ORDER_PAYMENTS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// RAII claim lease preventing concurrent in-flight payment debits for the same
+/// composite order key across rapid clicks, remounts, or tab switches (`P2-35`).
+#[derive(Debug)]
+pub struct OrderPaymentClaimGuard {
+    key: String,
+}
+
+impl Drop for OrderPaymentClaimGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_ORDER_PAYMENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Atomically claim exclusive in-flight payment ownership for `order_key`.
+/// Returns `None` if a payment attempt for `order_key` is already in flight.
+pub fn try_acquire_order_payment_claim(order_key: &str) -> Option<OrderPaymentClaimGuard> {
+    let key = order_key.trim().to_string();
+    if key.is_empty() {
+        return None;
+    }
+    let mut guard = IN_FLIGHT_ORDER_PAYMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.insert(key.clone()) {
+        Some(OrderPaymentClaimGuard { key })
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if a payment attempt for `order_key` currently holds an active claim lease.
+pub fn is_order_payment_in_flight(order_key: &str) -> bool {
+    let key = order_key.trim();
+    if key.is_empty() {
+        return false;
+    }
+    IN_FLIGHT_ORDER_PAYMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
+}
+
+/// Clear all in-flight order payment claim leases (called on logout / account transition).
+pub(super) fn clear_in_flight_order_payments() {
+    IN_FLIGHT_ORDER_PAYMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Durable pre-debit state of a persisted `paylater:{order_key}` crash receipt (`P2-35`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExistingPayLaterReceiptState {
+    /// No persisted crash receipt exists for this order — safe to proceed.
+    None,
+    /// An interrupted `"in_flight"` attempt already exists — MUST surface as Ambiguous
+    /// rather than overwriting and double-paying.
+    InFlight(PersistedShopReceipt),
+    /// A settled payment proof already exists locally — MUST resend proof instead of debiting again.
+    Settled(PersistedShopReceipt),
+}
+
+/// Classify a persisted `paylater:{order_key}` receipt before debiting a wallet.
+pub fn classify_existing_paylater_receipt(
+    existing: Option<PersistedShopReceipt>,
+) -> ExistingPayLaterReceiptState {
+    match existing {
+        None => ExistingPayLaterReceiptState::None,
+        Some(rec) => {
+            let trimmed = rec.proof.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("in_flight") {
+                ExistingPayLaterReceiptState::InFlight(rec)
+            } else {
+                ExistingPayLaterReceiptState::Settled(rec)
+            }
+        }
+    }
+}
 
 /// Canonical composite key scoping an order to `(order_id, buyer_pubkey, merchant_pubkey)`.
 pub fn order_composite_key(order: &ShopOrder) -> String {
@@ -113,13 +217,117 @@ pub(super) async fn upsert_projected_order(order: ShopOrder, is_seller_side: boo
     Ok(())
 }
 
-/// Ensure orders are loaded from DB (call when auth becomes available).
-/// Idempotent: returns `Ok(())` if already loaded or no DB.
+/// Single-flight serializer guarding `ShopDatabase` open / scope-transition reopen (`P0-19`).
+static SHOP_DB_INIT_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Single-flight, account-scope-aware `ShopDatabase` opener & hydrator (`P0-19`).
+///
+/// Automatically opens or re-opens `SHOP_DB` whenever:
+/// - `SHOP_DB` is `None` (initial boot or after logout/account switch), OR
+/// - `SHOP_DB`'s opened `account_scope()` differs from `current_account_scope()`
+///   (including `guest -> <pk16>`, `<pkA> -> <pkB>`, and `<pk16> -> guest`).
+///
+/// On any scope change, drops the previous handle, clears account-scoped in-memory
+/// state (`BUYER_ORDERS`, `SELLER_ORDERS`, `CART_ITEMS`, `SHOPPER_PRESETS`,
+/// `PROCESSED_ORDER_EVENTS`), resets `ORDERS_LOADED_FROM_DB` & `SHOP_INITIALIZED`,
+/// opens the properly scoped `ShopDatabase`, and restores cart, orders, and encrypted
+/// device-local shopper presets.
+pub async fn ensure_shop_db_for_current_account() -> Result<Arc<ShopDatabase>> {
+    ensure_shop_reset_hook_registered();
+    let _guard = SHOP_DB_INIT_LOCK.lock().await;
+    let has_rt = dioxus::core::Runtime::try_current().is_some();
+    let target_scope = crate::stores::shop_database::current_account_scope();
+
+    let existing = if has_rt {
+        SHOP_DB.peek().clone()
+    } else {
+        None
+    };
+    if let Some(db) = existing.as_ref()
+        && !crate::stores::shop_database::shop_db_needs_reopen(
+            Some(db.account_scope()),
+            &target_scope,
+        )
+    {
+        if has_rt && !*SHOP_INITIALIZED.peek() {
+            *SHOP_INITIALIZED.write() = true;
+        }
+        return Ok(db.clone());
+    }
+
+    let scope_changed = existing
+        .as_ref()
+        .is_some_and(|db| db.account_scope() != target_scope);
+    if scope_changed {
+        log::info!(
+            "ShopDatabase account scope transitioned ({} -> {}); reopening scoped storage",
+            existing.as_ref().map(|d| d.account_scope()).unwrap_or("none"),
+            target_scope
+        );
+        use std::sync::atomic::Ordering;
+        ORDERS_LOADED_FROM_DB.store(false, Ordering::SeqCst);
+        PROCESSED_ORDER_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if has_rt {
+            *SHOP_DB.write() = None;
+            *SHOP_INITIALIZED.write() = false;
+            BUYER_ORDERS.write().clear();
+            SELLER_ORDERS.write().clear();
+            CART_ITEMS.write().clear();
+            *CART_TOTAL_SATS.write() = 0;
+            *CART_TOTAL_GRAINS.write() = 0;
+            *CART_TOTAL_BCH_SATS.write() = 0;
+            super::presets::clear_shopper_presets_memory();
+        }
+    } else if has_rt {
+        *SHOP_INITIALIZED.write() = false;
+    }
+
+    let db = ShopDatabase::new().await.map_err(|e| {
+        format!("Failed to initialize shop database for scope {target_scope}: {e}")
+    })?;
+    let db_arc = Arc::new(db);
+    if has_rt {
+        *SHOP_DB.write() = Some(db_arc.clone());
+        restore_persisted_cart();
+    }
+    match restore_orders_from_db(&db_arc).await {
+        Ok(true) => {
+            use std::sync::atomic::Ordering;
+            ORDERS_LOADED_FROM_DB.store(true, Ordering::SeqCst);
+            log::info!(
+                "Orders restored from database for scope {}, flag set",
+                db_arc.account_scope()
+            );
+        }
+        Ok(false) => {
+            log::debug!("Order restore skipped (no auth), will retry on auth");
+        }
+        Err(e) => {
+            log::warn!("Failed to restore orders from database: {}", e);
+        }
+    }
+    super::presets::load_device_local_shopper_presets_from_db(&db_arc).await;
+    if has_rt {
+        *SHOP_INITIALIZED.write() = true;
+    }
+    Ok(db_arc)
+}
+
+/// Ensure orders are loaded from the current account's `ShopDatabase` (call when auth
+/// becomes available or after an account switch). Automatically re-opens `SHOP_DB` if
+/// cleared on logout or still bound to a previous/guest scope (`P0-19`).
 pub async fn ensure_orders_loaded() -> Result<()> {
     use std::sync::atomic::Ordering;
-    let db = match SHOP_DB.read().as_ref() {
-        Some(db) => db.clone(),
-        None => return Ok(()),
+    let db = match ensure_shop_db_for_current_account().await {
+        Ok(db) => db,
+        Err(e) => {
+            log::warn!("Cannot load shop orders — ShopDatabase unavailable: {e}");
+            return Ok(());
+        }
     };
     if !ORDERS_LOADED_FROM_DB.load(Ordering::SeqCst) && restore_orders_from_db(&db).await? {
         ORDERS_LOADED_FROM_DB.store(true, Ordering::SeqCst);
@@ -134,41 +342,31 @@ pub fn reset_orders_loaded_flag() {
     log::debug!("Orders loaded flag reset");
 }
 
-/// Initialize the shop store, restore persisted cart/orders/presets, and hydrate
-/// cached NIP-09 commerce deletions into `event_cache` for `nostr-ndb` parity.
+/// Initialize the shop store for the current account scope, restore persisted
+/// cart/orders/presets, and hydrate cached NIP-09 commerce deletions into
+/// `event_cache` for `nostr-ndb` parity (`P0-19`).
 pub async fn init_shop_store() -> Result<()> {
-    if *SHOP_INITIALIZED.read() {
-        log::debug!("Shop store already initialized");
+    let target_scope = crate::stores::shop_database::current_account_scope();
+    let already_ready = dioxus::core::Runtime::try_current().is_some()
+        && *SHOP_INITIALIZED.peek()
+        && SHOP_DB.peek().as_ref().is_some_and(|db| {
+            !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(db.account_scope()),
+                &target_scope,
+            )
+        });
+    if already_ready {
+        log::debug!("Shop store already initialized for scope {target_scope}");
         return Ok(());
     }
-    log::info!("Initializing shop store...");
-    restore_persisted_cart();
-    match ShopDatabase::new().await {
-        Ok(db) => {
-            let db_arc = Arc::new(db);
-            *SHOP_DB.write() = Some(db_arc.clone());
-            log::info!("Shop database initialized");
-            match restore_orders_from_db(&db_arc).await {
-                Ok(true) => {
-                    use std::sync::atomic::Ordering;
-                    ORDERS_LOADED_FROM_DB.store(true, Ordering::SeqCst);
-                    log::info!("Orders restored from database, flag set");
-                }
-                Ok(false) => {
-                    log::debug!("Order restore skipped (no auth), will retry on auth");
-                }
-                Err(e) => {
-                    log::warn!("Failed to restore orders from database: {}", e);
-                }
-            }
-            super::presets::load_device_local_shopper_presets().await;
-        }
-        Err(e) => {
-            log::warn!("Failed to initialize shop database: {:?}", e);
+    log::info!("Initializing shop store for scope {target_scope}...");
+    if let Err(e) = ensure_shop_db_for_current_account().await {
+        log::warn!("{e}");
+        if dioxus::core::Runtime::try_current().is_some() {
+            restore_persisted_cart();
         }
     }
     super::feeds::hydrate_commerce_deletions_from_db().await;
-    *SHOP_INITIALIZED.write() = true;
     Ok(())
 }
 
@@ -203,8 +401,10 @@ async fn restore_orders_from_db(db: &ShopDatabase) -> Result<bool> {
         buyer_orders.len(),
         seller_orders.len()
     );
-    *BUYER_ORDERS.write() = buyer_orders;
-    *SELLER_ORDERS.write() = seller_orders;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *BUYER_ORDERS.write() = buyer_orders;
+        *SELLER_ORDERS.write() = seller_orders;
+    }
     // Replay any durably stored rumors that may have arrived out of order prior to restart.
     if let Err(e) = sync::reconcile_persisted_order_rumors(db, &user_pubkey).await {
         log::warn!("Failed to reconcile persisted order rumors: {e}");
@@ -215,7 +415,18 @@ async fn restore_orders_from_db(db: &ShopDatabase) -> Result<bool> {
 /// Persist an order to `ShopDatabase` under its composite `(order_id, buyer_pubkey, merchant_pubkey)` key.
 pub async fn persist_order(order: &ShopOrder) -> Result<()> {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        let target_scope = crate::stores::shop_database::current_account_scope();
+        let cached = SHOP_DB.peek().clone();
+        if let Some(existing) = cached
+            && !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(existing.account_scope()),
+                &target_scope,
+            )
+        {
+            Some(existing)
+        } else {
+            Box::pin(ensure_shop_db_for_current_account()).await.ok()
+        }
     } else {
         None
     };
@@ -240,7 +451,18 @@ pub async fn update_persisted_order(order: &ShopOrder) -> Result<()> {
 /// Save a crash-recovery payment receipt into encrypted per-account `ShopDatabase`.
 pub async fn save_crash_receipt(receipt: &PersistedShopReceipt) -> Result<()> {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        let target_scope = crate::stores::shop_database::current_account_scope();
+        let cached = SHOP_DB.peek().clone();
+        if let Some(existing) = cached
+            && !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(existing.account_scope()),
+                &target_scope,
+            )
+        {
+            Some(existing)
+        } else {
+            Box::pin(ensure_shop_db_for_current_account()).await.ok()
+        }
     } else {
         None
     };
@@ -253,7 +475,18 @@ pub async fn save_crash_receipt(receipt: &PersistedShopReceipt) -> Result<()> {
 /// Load any pending crash-recovery payment receipts from encrypted `ShopDatabase`.
 pub async fn load_crash_receipts() -> Result<Vec<PersistedShopReceipt>> {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        let target_scope = crate::stores::shop_database::current_account_scope();
+        let cached = SHOP_DB.peek().clone();
+        if let Some(existing) = cached
+            && !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(existing.account_scope()),
+                &target_scope,
+            )
+        {
+            Some(existing)
+        } else {
+            Box::pin(ensure_shop_db_for_current_account()).await.ok()
+        }
     } else {
         None
     };
@@ -263,10 +496,43 @@ pub async fn load_crash_receipts() -> Result<Vec<PersistedShopReceipt>> {
     }
 }
 
+/// Inspect `ShopDatabase` for an existing `paylater:{order_key}` crash receipt
+/// BEFORE initiating a wallet debit (`P2-35`).
+pub async fn inspect_existing_paylater_receipt(
+    receipt_id: &str,
+) -> Result<ExistingPayLaterReceiptState> {
+    let receipts = load_crash_receipts().await?;
+    let found = receipts.into_iter().find(|r| r.id == receipt_id);
+    Ok(classify_existing_paylater_receipt(found))
+}
+
+/// Remove an interrupted `"in_flight"` crash receipt after the buyer explicitly
+/// verifies their wallet did not debit and unlocks retry. NEVER deletes a settled proof.
+pub async fn clear_interrupted_in_flight_receipt(receipt_id: &str) -> Result<bool> {
+    match inspect_existing_paylater_receipt(receipt_id).await? {
+        ExistingPayLaterReceiptState::InFlight(_) => {
+            remove_crash_receipt(receipt_id).await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Remove a crash-recovery payment receipt once checkout finishes cleanly.
 pub async fn remove_crash_receipt(receipt_id: &str) -> Result<()> {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        let target_scope = crate::stores::shop_database::current_account_scope();
+        let cached = SHOP_DB.peek().clone();
+        if let Some(existing) = cached
+            && !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(existing.account_scope()),
+                &target_scope,
+            )
+        {
+            Some(existing)
+        } else {
+            Box::pin(ensure_shop_db_for_current_account()).await.ok()
+        }
     } else {
         None
     };
@@ -365,7 +631,18 @@ pub(crate) fn evaluate_scoped_consumed_proof_owner(
 /// unavailable or errors so replays can never bypass verification).
 pub async fn is_proof_consumed_by_other_order(fingerprint: &str, order_key_or_id: &str) -> bool {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        let target_scope = crate::stores::shop_database::current_account_scope();
+        let cached = SHOP_DB.peek().clone();
+        if let Some(existing) = cached
+            && !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(existing.account_scope()),
+                &target_scope,
+            )
+        {
+            Some(existing)
+        } else {
+            Box::pin(ensure_shop_db_for_current_account()).await.ok()
+        }
     } else {
         None
     };
@@ -393,7 +670,18 @@ pub(super) async fn is_proof_consumed_by_other_scoped_order(
     order: &ShopOrder,
 ) -> bool {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        let target_scope = crate::stores::shop_database::current_account_scope();
+        let cached = SHOP_DB.peek().clone();
+        if let Some(existing) = cached
+            && !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(existing.account_scope()),
+                &target_scope,
+            )
+        {
+            Some(existing)
+        } else {
+            Box::pin(ensure_shop_db_for_current_account()).await.ok()
+        }
     } else {
         None
     };
@@ -445,7 +733,18 @@ pub(super) async fn is_proof_consumed_by_other_scoped_order(
 /// Durably record a **verified** payment proof fingerprint against a scoped order key.
 pub async fn record_consumed_proof_for_order(fingerprint: &str, order_key_or_id: &str) {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        let target_scope = crate::stores::shop_database::current_account_scope();
+        let cached = SHOP_DB.peek().clone();
+        if let Some(existing) = cached
+            && !crate::stores::shop_database::shop_db_needs_reopen(
+                Some(existing.account_scope()),
+                &target_scope,
+            )
+        {
+            Some(existing)
+        } else {
+            Box::pin(ensure_shop_db_for_current_account()).await.ok()
+        }
     } else {
         None
     };
@@ -596,5 +895,62 @@ mod tests {
             evaluate_scoped_consumed_proof_owner(Some("shared-id"), &order_a, Some(&both)),
             ScopedProofCheckOutcome::RejectedOrUnavailable
         );
+    }
+
+    #[test]
+    fn p2_35_order_payment_claim_guard_is_exclusive_and_receipt_classifier_preserves_inflight() {
+        let key = "v2:buyer_p2_35:merchant_p2_35:ord-unique-1";
+        assert!(!is_order_payment_in_flight(key));
+
+        {
+            let guard = try_acquire_order_payment_claim(key).expect("first claim succeeds");
+            assert!(is_order_payment_in_flight(key));
+            assert!(
+                try_acquire_order_payment_claim(key).is_none(),
+                "concurrent duplicate claim for same order must fail closed"
+            );
+            drop(guard);
+        }
+        assert!(!is_order_payment_in_flight(key));
+        assert!(try_acquire_order_payment_claim(key).is_some());
+
+        // Empty key always fails closed.
+        assert!(try_acquire_order_payment_claim("   ").is_none());
+
+        // Clear hook releases leaked keys cleanly.
+        let leaked = try_acquire_order_payment_claim("v2:b:m:ord-logout").unwrap();
+        std::mem::forget(leaked);
+        assert!(is_order_payment_in_flight("v2:b:m:ord-logout"));
+        clear_in_flight_order_payments();
+        assert!(!is_order_payment_in_flight("v2:b:m:ord-logout"));
+
+        // Durable receipt classification: None vs InFlight vs Settled.
+        assert_eq!(
+            classify_existing_paylater_receipt(None),
+            ExistingPayLaterReceiptState::None
+        );
+        let mk_rec = |proof: &str| PersistedShopReceipt {
+            id: format!("paylater:{key}"),
+            merchant_pubkey: "aa".repeat(32),
+            merchant_name: String::new(),
+            asset: "btc".to_string(),
+            amount_minor: 10_000,
+            proof_medium: "spark".to_string(),
+            proof: proof.to_string(),
+            reference: Some(key.to_string()),
+            paid_at: 1_700_000_000,
+        };
+        assert!(matches!(
+            classify_existing_paylater_receipt(Some(mk_rec("in_flight"))),
+            ExistingPayLaterReceiptState::InFlight(_)
+        ));
+        assert!(matches!(
+            classify_existing_paylater_receipt(Some(mk_rec(""))),
+            ExistingPayLaterReceiptState::InFlight(_)
+        ));
+        assert!(matches!(
+            classify_existing_paylater_receipt(Some(mk_rec(&"cd".repeat(32)))),
+            ExistingPayLaterReceiptState::Settled(_)
+        ));
     }
 }

@@ -773,10 +773,13 @@ where
             return Err("truncated chunk payload".to_string());
         }
         let mut crlf = String::new();
-        let cn = reader
-            .read_line(&mut crlf)
-            .await
-            .map_err(|e| format!("read chunk CRLF: {e}"))?;
+        let cn = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            reader.read_line(&mut crlf),
+        )
+        .await
+        .map_err(|_| "chunk CRLF timeout".to_string())?
+        .map_err(|e| format!("read chunk CRLF: {e}"))?;
         if cn == 0 {
             return Err("missing chunk CRLF".to_string());
         }
@@ -940,7 +943,7 @@ async fn connect_target_for_tunnel(
     }
 
     if is_loopback_host(dial_target) {
-        let stream = TcpStream::connect((dial_target, target_port))
+        let stream = connect_tcp_with_timeout(dial_target, target_port)
             .await
             .map_err(|e| format!("direct loopback connect failed: {e}"))?;
         return Ok((stream, Vec::new()));
@@ -955,7 +958,7 @@ async fn connect_target_for_tunnel(
             onion_only,
         } => {
             if *onion_only && !crate::http::is_onion_host(dial_target) {
-                let stream = TcpStream::connect((dial_target, target_port))
+                let stream = connect_tcp_with_timeout(dial_target, target_port)
                     .await
                     .map_err(|e| format!("direct clearnet connect failed: {e}"))?;
                 return Ok((stream, Vec::new()));
@@ -1028,23 +1031,28 @@ pub async fn connect_via_socks5h(
     .map_err(|e| format!("SOCKS5 connect error: {e}"))?;
     let _ = stream.set_nodelay(true);
 
+    const SOCKS5_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
     let has_auth = has_proxy_auth(username, password);
     if has_auth {
-        stream
-            .write_all(&[0x05, 0x02, 0x00, 0x02])
-            .await
-            .map_err(|e| format!("SOCKS5 greeting write: {e}"))?;
+        tokio::time::timeout(
+            SOCKS5_IO_TIMEOUT,
+            stream.write_all(&[0x05, 0x02, 0x00, 0x02]),
+        )
+        .await
+        .map_err(|_| "SOCKS5 greeting write timeout".to_string())?
+        .map_err(|e| format!("SOCKS5 greeting write: {e}"))?;
     } else {
-        stream
-            .write_all(&[0x05, 0x01, 0x00])
+        tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.write_all(&[0x05, 0x01, 0x00]))
             .await
+            .map_err(|_| "SOCKS5 greeting write timeout".to_string())?
             .map_err(|e| format!("SOCKS5 greeting write: {e}"))?;
     }
 
     let mut resp = [0u8; 2];
-    stream
-        .read_exact(&mut resp)
+    tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut resp))
         .await
+        .map_err(|_| "SOCKS5 greeting read timeout".to_string())?
         .map_err(|e| format!("SOCKS5 greeting read: {e}"))?;
     if resp[0] != 0x05 {
         return Err(format!("invalid SOCKS5 version {}", resp[0]));
@@ -1063,14 +1071,14 @@ pub async fn connect_via_socks5h(
             auth.extend_from_slice(user);
             auth.push(pass.len() as u8);
             auth.extend_from_slice(pass);
-            stream
-                .write_all(&auth)
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.write_all(&auth))
                 .await
+                .map_err(|_| "SOCKS5 auth write timeout".to_string())?
                 .map_err(|e| format!("SOCKS5 auth write: {e}"))?;
             let mut auth_resp = [0u8; 2];
-            stream
-                .read_exact(&mut auth_resp)
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut auth_resp))
                 .await
+                .map_err(|_| "SOCKS5 auth read timeout".to_string())?
                 .map_err(|e| format!("SOCKS5 auth read: {e}"))?;
             if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
                 return Err("SOCKS5 authentication failed".to_string());
@@ -1111,9 +1119,9 @@ pub async fn connect_via_socks5h(
         }
     }
     req.extend_from_slice(&target_port.to_be_bytes());
-    stream
-        .write_all(&req)
+    tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.write_all(&req))
         .await
+        .map_err(|_| "SOCKS5 CONNECT write timeout".to_string())?
         .map_err(|e| format!("SOCKS5 CONNECT write: {e}"))?;
 
     let mut hdr = [0u8; 4];
@@ -1127,28 +1135,28 @@ pub async fn connect_via_socks5h(
     match hdr[3] {
         0x01 => {
             let mut skip = [0u8; 6];
-            stream
-                .read_exact(&mut skip)
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut skip))
                 .await
+                .map_err(|_| "SOCKS5 IPv4 reply read timeout".to_string())?
                 .map_err(|e| format!("SOCKS5 IPv4 reply read: {e}"))?;
         }
         0x03 => {
             let mut len = [0u8; 1];
-            stream
-                .read_exact(&mut len)
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut len))
                 .await
+                .map_err(|_| "SOCKS5 domain len read timeout".to_string())?
                 .map_err(|e| format!("SOCKS5 domain len read: {e}"))?;
             let mut skip = vec![0u8; len[0] as usize + 2];
-            stream
-                .read_exact(&mut skip)
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut skip))
                 .await
+                .map_err(|_| "SOCKS5 domain reply read timeout".to_string())?
                 .map_err(|e| format!("SOCKS5 domain reply read: {e}"))?;
         }
         0x04 => {
             let mut skip = [0u8; 18];
-            stream
-                .read_exact(&mut skip)
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut skip))
                 .await
+                .map_err(|_| "SOCKS5 IPv6 reply read timeout".to_string())?
                 .map_err(|e| format!("SOCKS5 IPv6 reply read: {e}"))?;
         }
         atyp => return Err(format!("SOCKS5 unexpected ATYP 0x{atyp:02x}")),

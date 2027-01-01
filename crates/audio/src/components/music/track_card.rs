@@ -2,6 +2,7 @@
 //! Both are drawn from one state: whether the track is the one playing,
 //! who its artist is, where its links lead, and the library.
 
+use crate::components::downloads::DownloadMenuItem;
 use crate::components::{
     icons, is_target_pinned_reactive, ActionMenuPanel, ActionMenuTrigger, PinReferencePort,
     PinToBoardModal, WotAuthorCue,
@@ -16,7 +17,7 @@ use crate::stores::profiles;
 use crate::utils::duration::format_duration_timecode_padded;
 use crate::utils::format::format_sats_with_unit;
 use dioxus::prelude::*;
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 use dioxus::web::WebEventExt;
 use nostrblue_ui::action_menu::MENU_ITEM_CLASS;
 use std::sync::Arc;
@@ -193,15 +194,17 @@ fn artist_route(track: &MusicTrack) -> Option<crate::route_paths::RoutePath> {
 
 /// Whether a key press inside the row was made on one of its controls — a
 /// link, a button — rather than on the row itself.
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 fn key_press_is_on_a_control(evt: &KeyboardEvent) -> bool {
-    crate::platform::dom::target_matches(
-        evt.data.as_web_event().as_ref(),
-        crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
-    )
+    evt.data.try_as_web_event().is_some_and(|event| {
+        crate::platform::dom::target_matches(
+            event.as_ref(),
+            crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
+        )
+    })
 }
 
-#[cfg(not(feature = "web"))]
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
 fn key_press_is_on_a_control(_evt: &KeyboardEvent) -> bool {
     false
 }
@@ -398,7 +401,7 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                     ActionMenuPanel {
                         label: format!("Actions for {}", track.title),
                         is_open: menu_open,
-                        class: Some("absolute right-0 mt-1.5 w-52 bg-background border border-border rounded-lg shadow-lg z-50 py-1 text-xs font-medium text-foreground".to_string()),
+                        class: Some("absolute end-0 top-full mt-1.5 w-52 bg-background border border-border rounded-lg shadow-lg z-50 py-1 text-xs font-medium text-foreground max-h-[70vh] overflow-y-auto".to_string()),
                         button {
                             r#type: "button",
                             role: "menuitem",
@@ -479,9 +482,9 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                                 icons::PlusIcon { class: "w-4 h-4 shrink-0" }
                                 span { "Add to Queue" }
                             }
-                            TrackDownloadMenuItem {
+                            DownloadMenuItem {
                                 track: track.clone(),
-                                menu_open: menu_open,
+                                menu_open,
                             }
                         }
                     }
@@ -490,6 +493,7 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
             if *sheet_open.read() {
                 div {
                     onclick: move |e: MouseEvent| e.stop_propagation(),
+                    onkeydown: move |e: KeyboardEvent| e.stop_propagation(),
                     AddToPlaylistSheet {
                         open: sheet_open,
                         track: track.clone(),
@@ -500,6 +504,7 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                 if let Some(ref coord) = nostr_coordinate {
                     div {
                         onclick: move |e: MouseEvent| e.stop_propagation(),
+                        onkeydown: move |e: KeyboardEvent| e.stop_propagation(),
                         PinToBoardModal {
                             content_type: PinContentType::Music,
                             reference: PinReferencePort::Coordinate {
@@ -635,165 +640,6 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
                     AddToPlaylistSheet {
                         open: sheet_open,
                         track: track.clone(),
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Offline download action rendered inside the track row overflow menu,
-/// mirroring `DownloadButton`'s cross-platform state machine.
-#[component]
-fn TrackDownloadMenuItem(track: MusicTrack, mut menu_open: Signal<bool>) -> Element {
-    if track.is_live_stream || track.media_url.is_empty() {
-        return rsx! {};
-    }
-    #[cfg(feature = "web")]
-    {
-        if !crate::stores::downloads::store::DOWNLOADS
-            .read()
-            .web_opfs_supported
-        {
-            return rsx! {};
-        }
-    }
-    #[cfg(all(not(feature = "native"), not(feature = "web")))]
-    {
-        let _ = (track, menu_open);
-        return rsx! {};
-    }
-    #[cfg(any(feature = "native", feature = "web"))]
-    {
-        use crate::stores::downloads::model::DownloadStatus;
-        use crate::stores::downloads::store as downloads_store;
-
-        let item = downloads_store::find_item_for_track(&track);
-        match item.as_ref().map(|i| i.status) {
-            None => rsx! {
-                button {
-                    r#type: "button",
-                    role: "menuitem",
-                    class: "{MENU_ITEM_CLASS} cursor-pointer",
-                    onclick: {
-                        let track = track.clone();
-                        move |e: MouseEvent| {
-                            e.stop_propagation();
-                            downloads_store::enqueue_manual(&track);
-                            menu_open.set(false);
-                        }
-                    },
-                    icons::DownloadIcon { class: "w-4 h-4 shrink-0".to_string() }
-                    span { "Download for offline" }
-                }
-            },
-            Some(DownloadStatus::Queued) => {
-                let id = item
-                    .as_ref()
-                    .map(|i| i.id.clone())
-                    .unwrap_or_else(|| track.id.clone());
-                rsx! {
-                    button {
-                        r#type: "button",
-                        role: "menuitem",
-                        class: "{MENU_ITEM_CLASS} cursor-pointer",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            downloads_store::delete_download(&id);
-                            menu_open.set(false);
-                        },
-                        icons::DownloadIcon { class: "w-4 h-4 shrink-0 animate-pulse".to_string() }
-                        span { "Cancel queued download" }
-                    }
-                }
-            }
-            Some(DownloadStatus::Downloading) => {
-                let id = item
-                    .as_ref()
-                    .map(|i| i.id.clone())
-                    .unwrap_or_else(|| track.id.clone());
-                let progress = item
-                    .as_ref()
-                    .and_then(|i| i.progress())
-                    .map(|p| format!("{}%", (p * 100.0) as u32))
-                    .unwrap_or_else(|| "...".to_string());
-                let action_label = if cfg!(feature = "native") {
-                    format!("Pause download ({progress})")
-                } else {
-                    format!("Cancel download ({progress})")
-                };
-                rsx! {
-                    button {
-                        r#type: "button",
-                        role: "menuitem",
-                        class: "{MENU_ITEM_CLASS} cursor-pointer tabular-nums",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            downloads_store::pause_download(&id);
-                            menu_open.set(false);
-                        },
-                        icons::DownloadIcon { class: "w-4 h-4 shrink-0".to_string() }
-                        span { "{action_label}" }
-                    }
-                }
-            }
-            Some(DownloadStatus::Paused) => {
-                let id = item
-                    .as_ref()
-                    .map(|i| i.id.clone())
-                    .unwrap_or_else(|| track.id.clone());
-                rsx! {
-                    button {
-                        r#type: "button",
-                        role: "menuitem",
-                        class: "{MENU_ITEM_CLASS} cursor-pointer",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            downloads_store::resume_download(&id);
-                            menu_open.set(false);
-                        },
-                        icons::DownloadIcon { class: "w-4 h-4 shrink-0".to_string() }
-                        span { "Resume download" }
-                    }
-                }
-            }
-            Some(DownloadStatus::Completed) => {
-                let id = item
-                    .as_ref()
-                    .map(|i| i.id.clone())
-                    .unwrap_or_else(|| track.id.clone());
-                rsx! {
-                    button {
-                        r#type: "button",
-                        role: "menuitem",
-                        class: "{MENU_ITEM_CLASS} text-primary cursor-pointer",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            downloads_store::delete_download(&id);
-                            menu_open.set(false);
-                        },
-                        icons::CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
-                        span { "Remove offline download" }
-                    }
-                }
-            }
-            Some(DownloadStatus::Failed) => {
-                let id = item
-                    .as_ref()
-                    .map(|i| i.id.clone())
-                    .unwrap_or_else(|| track.id.clone());
-                rsx! {
-                    button {
-                        r#type: "button",
-                        role: "menuitem",
-                        class: "{MENU_ITEM_CLASS} text-destructive cursor-pointer",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            downloads_store::retry_download(&id);
-                            menu_open.set(false);
-                        },
-                        icons::RotateCwIcon { class: "w-4 h-4 shrink-0".to_string() }
-                        span { "Retry download" }
                     }
                 }
             }

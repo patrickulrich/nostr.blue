@@ -16,8 +16,9 @@ use crate::components::icons::{
     SpinnerIcon, TrashIcon,
 };
 use crate::components::{
-    AsciiDocContent, BookPickerModal, BookSelection, CitationPickerModal, CitationSelection, Modal,
-    ModalSize, WikilinksList,
+    AsciiDocContent, BookPickerModal, BookSelection, CitationPickerModal, CitationSelection,
+    ImageInsertData, ImageUploadDialog, MarkdownEditor, MentionSelection, Modal, ModalSize,
+    NostrMentionDialog, WikilinksList,
 };
 use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::stores::content::draft_store;
@@ -26,7 +27,6 @@ use crate::stores::wiki_store::{self, WikiPublishParams};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip54::{normalize_wiki_dtag, KIND_WIKI_ARTICLE};
 use crate::utils::parsing::asciidoc::{detect_content_format_for_event, ContentFormat};
-use dioxus::events::{KeyboardData, MouseData};
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +170,18 @@ fn format_to_key(fmt: ContentFormat) -> &'static str {
     }
 }
 
+fn format_wiki_book_insertion(markup: &str) -> String {
+    let trimmed = markup.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
+        trimmed.to_string()
+    } else {
+        format!("[[{trimmed}]]")
+    }
+}
+
 /// Wiki page studio composer (Create, Edit `?edit=<naddr>`, Fork `?fork=<naddr>`, or Seed `?topic=<slug>`).
 #[component]
 pub fn WikiNew(
@@ -217,15 +229,54 @@ pub fn WikiNew(
 
     let mut show_citation_picker = use_signal(|| false);
     let mut show_book_picker = use_signal(|| false);
-    let mut selection_range = use_signal(|| None::<(usize, usize)>);
-    let selection_sync_guard = use_stale_guard();
+    let mut show_inline_image_upload = use_signal(|| false);
+    let mut show_mention_dialog = use_signal(|| false);
     let mut inline_trigger_prefix = use_signal(String::new);
+    let mut last_seen_content = use_signal(String::new);
     let hydrate_guard = use_stale_guard();
+    let mut active_scope = use_signal(|| draft_scope.clone());
+    let mut last_route_props = use_signal(|| (edit.clone(), fork.clone(), topic.clone()));
     let mut last_session = use_signal(|| WikiComposerSession {
         pubkey: auth_store::AUTH_STATE.peek().pubkey.clone(),
         has_signer: *nostr_client::HAS_SIGNER.peek(),
         session_gen: auth_store::session_generation(),
     });
+
+    // Reset form & hydration state if route props (`?edit=`, `?fork=`, `?topic=`) change in place.
+    use_effect(use_reactive((&edit, &fork, &topic), move |(e_opt, f_opt, t_opt)| {
+        let next_props = (e_opt, f_opt, t_opt);
+        if *last_route_props.peek() == next_props {
+            return;
+        }
+        let next_is_editing = next_props.0.as_ref().is_some_and(|e| !e.trim().is_empty());
+        let next_is_forking = !next_is_editing
+            && next_props.1.as_ref().is_some_and(|f| !f.trim().is_empty());
+        let next_scope = next_props
+            .0
+            .as_deref()
+            .or(next_props.1.as_deref())
+            .or(next_props.2.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("new")
+            .to_string();
+        last_route_props.set(next_props);
+        active_scope.set(next_scope);
+        hydrate_guard.bump();
+        pending_local_draft.set(None);
+        remote_baseline_hash.set(None);
+        active_cloud_draft_id.set(None);
+        draft_badge.set(None);
+        error.set(None);
+        title.set(String::new());
+        identifier.set(String::new());
+        summary.set(String::new());
+        content.set(String::new());
+        topics.set(Vec::new());
+        selected_format.set(ContentFormat::Djot);
+        fork_source.set(None);
+        auto_identifier.set(!next_is_editing && !next_is_forking);
+        hydrated.set(false);
+    }));
 
     // Reset all decrypted NIP-37 drafts, local draft prompts, and editor fields on
     // logout, signer detach, or in-place account switch so Account A's drafts never
@@ -247,6 +298,10 @@ pub fn WikiNew(
             cloud_drafts.set(Vec::new());
             loading_cloud_drafts.set(false);
             show_cloud_drafts.set(false);
+            show_inline_image_upload.set(false);
+            show_mention_dialog.set(false);
+            inline_trigger_prefix.set(String::new());
+            last_seen_content.set(String::new());
             active_cloud_draft_id.set(None);
             pending_local_draft.set(None);
             remote_baseline_hash.set(None);
@@ -259,7 +314,11 @@ pub fn WikiNew(
             topics.set(Vec::new());
             selected_format.set(ContentFormat::Djot);
             fork_source.set(None);
-            auto_identifier.set(!is_editing && !is_forking);
+            let (ref cur_edit, ref cur_fork, _) = *last_route_props.peek();
+            let cur_editing = cur_edit.as_ref().is_some_and(|e| !e.trim().is_empty());
+            let cur_forking = !cur_editing
+                && cur_fork.as_ref().is_some_and(|f| !f.trim().is_empty());
+            auto_identifier.set(!cur_editing && !cur_forking);
             hydrated.set(false);
         }
     });
@@ -319,165 +378,166 @@ pub fn WikiNew(
     });
 
     // Hydrate from `?edit=`, `?fork=`, `?topic=`, or crash-safe local draft.
-    let edit_for_eff = edit.clone();
-    let fork_for_eff = fork.clone();
-    let topic_for_eff = topic.clone();
-    let scope_for_restore = draft_scope.clone();
-    use_effect(move || {
-        let current_acc = wiki_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
-        if *hydrated.read() {
-            return;
-        }
-        let target_naddr = edit_for_eff
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| (s.to_string(), false))
-            .or_else(|| {
-                fork_for_eff
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| (s.to_string(), true))
-            });
-
-        if let Some((addr, as_fork)) = target_naddr {
-            if !*nostr_client::CLIENT_INITIALIZED.read() {
+    let client_init = *nostr_client::CLIENT_INITIALIZED.read();
+    use_effect(use_reactive(
+        (&edit, &fork, &topic, &client_init),
+        move |(edit_for_eff, fork_for_eff, topic_for_eff, init)| {
+            let current_acc = wiki_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
+            if *hydrated.read() {
                 return;
             }
-            let session_gen = auth_store::session_generation();
-            let token = hydrate_guard.bump();
-            let acc = current_acc;
-            let scope = scope_for_restore.clone();
-            spawn(async move {
-                // Read any crash-saved local draft BEFORE hydration finishes so autosave
-                // can never clobber it with initial/remote state.
-                let saved_local = WIKI_DRAFT_STORE.read(&[&acc, &scope]);
-                match wiki_store::fetch_wiki_page_by_naddr(&addr).await {
-                    Ok(Some(page)) => {
-                        if hydrate_guard.is_stale(token) || !auth_store::session_current(session_gen) {
-                            return;
-                        }
-                        let remote_title = page.article.title.clone();
-                        let remote_id = page.article.identifier.clone();
-                        let remote_summary = page.article.summary.clone().unwrap_or_default();
-                        let remote_content = page.event.content.clone();
-                        let remote_topics = page.article.topics.clone();
-                        // Auto-select existing document format so editing/forking never mixes syntax!
-                        let existing_fmt = detect_content_format_for_event(
-                            &page.event.content,
-                            Some(KIND_WIKI_ARTICLE),
-                            page.article.mime_type.as_ref().map(|m| m.standard.as_str()),
-                            Some(page.event.created_at.as_secs()),
-                        );
-                        let remote_fmt = match existing_fmt {
-                            ContentFormat::AsciiDoc => ContentFormat::AsciiDoc,
-                            ContentFormat::Djot | ContentFormat::Markdown => ContentFormat::Djot,
-                        };
-                        let remote_fp = WikiLocalDraft {
-                            title: remote_title.clone(),
-                            identifier: remote_id.clone(),
-                            summary: remote_summary.clone(),
-                            content: remote_content.clone(),
-                            topics: remote_topics.clone(),
-                            format: format_to_key(remote_fmt).to_string(),
-                            saved_at: 0,
-                        }
-                        .fingerprint();
-                        remote_baseline_hash.set(Some(remote_fp));
+            let scope_for_restore = active_scope.peek().clone();
+            let target_naddr = edit_for_eff
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| (s.to_string(), false))
+                .or_else(|| {
+                    fork_for_eff
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| (s.to_string(), true))
+                });
 
-                        auto_identifier.set(false);
-                        title.set(remote_title);
-                        identifier.set(remote_id);
-                        summary.set(remote_summary);
-                        content.set(remote_content);
-                        topics.set(remote_topics);
-                        selected_format.set(remote_fmt);
-                        if as_fork {
-                            fork_source.set(Some((
-                                page.a_tag.clone(),
-                                page.event.id.to_hex(),
-                                page.seen_on.first().cloned(),
-                            )));
-                        } else if let Some(ref fref) = page.article.fork_ref
-                            && let Some(ref addr) = fref.address
-                        {
-                            fork_source.set(Some((
-                                addr.clone(),
-                                fref.event_id.clone().unwrap_or_default(),
-                                fref.relay_hint.clone(),
-                            )));
-                        }
-                        if let Some(saved) = saved_local
-                            && (!saved.title.trim().is_empty() || !saved.content.trim().is_empty())
-                            && saved.fingerprint() != remote_fp
-                        {
-                            pending_local_draft.set(Some(saved));
-                        }
-                        hydrated.set(true);
-                    }
-                    Ok(None) => {
-                        if !hydrate_guard.is_stale(token) && auth_store::session_current(session_gen) {
-                            error.set(Some("Could not load source wiki page from relays.".to_string()));
-                            if let Some(saved) = saved_local {
-                                pending_local_draft.set(Some(saved));
-                            }
-                            hydrated.set(true);
-                        }
-                    }
-                    Err(e) => {
-                        if !hydrate_guard.is_stale(token) && auth_store::session_current(session_gen) {
-                            error.set(Some(format!("Failed to load wiki page: {e}")));
-                            if let Some(saved) = saved_local {
-                                pending_local_draft.set(Some(saved));
-                            }
-                            hydrated.set(true);
-                        }
-                    }
+            if let Some((addr, as_fork)) = target_naddr {
+                if !init {
+                    return;
                 }
-            });
-            return;
-        }
+                let session_gen = auth_store::session_generation();
+                let token = hydrate_guard.bump();
+                let acc = current_acc;
+                let scope = scope_for_restore;
+                spawn(async move {
+                    // Read any crash-saved local draft BEFORE hydration finishes so autosave
+                    // can never clobber it with initial/remote state.
+                    let saved_local = WIKI_DRAFT_STORE.read(&[&acc, &scope]);
+                    match wiki_store::fetch_wiki_page_by_naddr(&addr).await {
+                        Ok(Some(page)) => {
+                            if hydrate_guard.is_stale(token) || !auth_store::session_current(session_gen) {
+                                return;
+                            }
+                            let remote_title = page.article.title.clone();
+                            let remote_id = page.article.identifier.clone();
+                            let remote_summary = page.article.summary.clone().unwrap_or_default();
+                            let remote_content = page.event.content.clone();
+                            let remote_topics = page.article.topics.clone();
+                            // Auto-select existing document format so editing/forking never mixes syntax!
+                            let existing_fmt = detect_content_format_for_event(
+                                &page.event.content,
+                                Some(KIND_WIKI_ARTICLE),
+                                page.article.mime_type.as_ref().map(|m| m.standard.as_str()),
+                                Some(page.event.created_at.as_secs()),
+                            );
+                            let remote_fmt = match existing_fmt {
+                                ContentFormat::AsciiDoc => ContentFormat::AsciiDoc,
+                                ContentFormat::Djot | ContentFormat::Markdown => ContentFormat::Djot,
+                            };
+                            let remote_fp = WikiLocalDraft {
+                                title: remote_title.clone(),
+                                identifier: remote_id.clone(),
+                                summary: remote_summary.clone(),
+                                content: remote_content.clone(),
+                                topics: remote_topics.clone(),
+                                format: format_to_key(remote_fmt).to_string(),
+                                saved_at: 0,
+                            }
+                            .fingerprint();
+                            remote_baseline_hash.set(Some(remote_fp));
 
-        if let Some(ref seed_topic) = topic_for_eff
-            && !seed_topic.trim().is_empty()
-        {
-            let norm = normalize_wiki_dtag(seed_topic);
-            let pretty = norm
-                .split('-')
-                .map(|w| {
-                    let mut chars = w.chars();
-                    match chars.next() {
-                        None => String::new(),
-                        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                            auto_identifier.set(false);
+                            title.set(remote_title);
+                            identifier.set(remote_id);
+                            summary.set(remote_summary);
+                            content.set(remote_content);
+                            topics.set(remote_topics);
+                            selected_format.set(remote_fmt);
+                            if as_fork {
+                                fork_source.set(Some((
+                                    page.a_tag.clone(),
+                                    page.event.id.to_hex(),
+                                    page.seen_on.first().cloned(),
+                                )));
+                            } else if let Some(ref fref) = page.article.fork_ref
+                                && let Some(ref addr) = fref.address
+                            {
+                                fork_source.set(Some((
+                                    addr.clone(),
+                                    fref.event_id.clone().unwrap_or_default(),
+                                    fref.relay_hint.clone(),
+                                )));
+                            }
+                            if let Some(saved) = saved_local
+                                && (!saved.title.trim().is_empty() || !saved.content.trim().is_empty())
+                                && saved.fingerprint() != remote_fp
+                            {
+                                pending_local_draft.set(Some(saved));
+                            }
+                            hydrated.set(true);
+                        }
+                        Ok(None) => {
+                            if !hydrate_guard.is_stale(token) && auth_store::session_current(session_gen) {
+                                error.set(Some("Could not load source wiki page from relays.".to_string()));
+                                if let Some(saved) = saved_local {
+                                    pending_local_draft.set(Some(saved));
+                                }
+                                hydrated.set(true);
+                            }
+                        }
+                        Err(e) => {
+                            if !hydrate_guard.is_stale(token) && auth_store::session_current(session_gen) {
+                                error.set(Some(format!("Failed to load wiki page: {e}")));
+                                if let Some(saved) = saved_local {
+                                    pending_local_draft.set(Some(saved));
+                                }
+                                hydrated.set(true);
+                            }
+                        }
                     }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            auto_identifier.set(false);
-            title.set(pretty);
-            identifier.set(norm);
-        }
+                });
+                return;
+            }
 
-        if let Some(saved) = WIKI_DRAFT_STORE.read(&[&current_acc, &scope_for_restore]) {
-            if !saved.identifier.is_empty() {
+            if let Some(ref seed_topic) = topic_for_eff
+                && !seed_topic.trim().is_empty()
+            {
+                let norm = normalize_wiki_dtag(seed_topic);
+                let pretty = norm
+                    .split('-')
+                    .map(|w| {
+                        let mut chars = w.chars();
+                        match chars.next() {
+                            None => String::new(),
+                            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 auto_identifier.set(false);
-                identifier.set(saved.identifier);
+                title.set(pretty);
+                identifier.set(norm);
             }
-            if !saved.title.is_empty() {
-                title.set(saved.title);
+
+            if let Some(saved) = WIKI_DRAFT_STORE.read(&[&current_acc, &scope_for_restore]) {
+                if !saved.identifier.is_empty() {
+                    auto_identifier.set(false);
+                    identifier.set(saved.identifier);
+                }
+                if !saved.title.is_empty() {
+                    title.set(saved.title);
+                }
+                summary.set(saved.summary);
+                content.set(saved.content);
+                topics.set(saved.topics);
+                selected_format.set(format_from_key(&saved.format));
+                draft_badge.set(Some(ComposerDraftBadge::Saved("Local draft".to_string())));
             }
-            summary.set(saved.summary);
-            content.set(saved.content);
-            topics.set(saved.topics);
-            selected_format.set(format_from_key(&saved.format));
-            draft_badge.set(Some(ComposerDraftBadge::Saved("Local draft".to_string())));
-        }
-        hydrated.set(true);
-    });
+            hydrated.set(true);
+        },
+    ));
 
     // Crash-safe local autosave (strictly gated on completed hydration and no pending restore prompt).
-    let scope_for_save = draft_scope.clone();
     use_effect(move || {
         let current_acc = wiki_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
+        let scope_for_save = active_scope.read().clone();
         let is_hydrated = *hydrated.read();
         let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
@@ -527,62 +587,45 @@ pub fn WikiNew(
         }
     });
 
-    let handle_content_change = move |e: Event<FormData>| {
-        let value = e.value();
-        let value_len = value.len();
-        content.set(value.clone());
-        // Track end-of-input as fallback selection when click/keyup hasn't synced yet.
-        if selection_range.peek().is_none() {
-            selection_range.set(Some((value_len, value_len)));
+    // Detect inline `[[citation::` / `[[book::` triggers as the author types inside MarkdownEditor.
+    use_effect(move || {
+        let value = content.read().clone();
+        let prev = last_seen_content.peek().clone();
+        last_seen_content.set(value.clone());
+        if !*hydrated.peek() || value.len() <= prev.len() || value.len() - prev.len() > 2 {
+            return;
         }
-        // Fix double-colon triggers (`[[citation::` and `[[book::`) while tolerating single colon.
-        if value.ends_with("[[citation::") {
+        if value.ends_with("[[citation::") && !prev.ends_with("[[citation::") {
             inline_trigger_prefix.set("[[citation::".to_string());
             show_citation_picker.set(true);
-        } else if value.ends_with("[[citation:") {
+        } else if value.ends_with("[[citation:") && !prev.ends_with("[[citation:") {
             inline_trigger_prefix.set("[[citation:".to_string());
             show_citation_picker.set(true);
-        } else if value.ends_with("[[book::") {
+        } else if value.ends_with("[[book::") && !prev.ends_with("[[book::") {
             inline_trigger_prefix.set("[[book::".to_string());
             show_book_picker.set(true);
-        } else if value.ends_with("[[book:") {
+        } else if value.ends_with("[[book:") && !prev.ends_with("[[book:") {
             inline_trigger_prefix.set("[[book:".to_string());
             show_book_picker.set(true);
         }
-    };
-
-    let sync_cursor_now = move || {
-        let stamp = selection_sync_guard.bump();
-        spawn(async move {
-            let text = content.peek().clone();
-            if let Some(range) =
-                crate::platform::editor_dom::read_selection_range("wiki-content-editor", &text)
-                    .await
-                && !selection_sync_guard.is_stale(stamp)
-            {
-                selection_range.set(Some(range));
-            }
-        });
-    };
-
-    let sync_cursor_click = move |_: Event<MouseData>| {
-        sync_cursor_now();
-    };
-
-    let sync_cursor_keyup = move |_: Event<KeyboardData>| {
-        sync_cursor_now();
-    };
+    });
 
     let insert_at_cursor = move |text: &str| {
         let insert_text = text.to_string();
-        let fallback_range = *selection_range.peek();
+        if insert_text.is_empty() {
+            return;
+        }
         spawn(async move {
             let current = content.peek().clone();
-            let (raw_start, raw_end) =
-                match crate::platform::editor_dom::read_selection_range("wiki-content-editor", &current).await {
-                    Some(range) => range,
-                    None => fallback_range.unwrap_or((current.len(), current.len())),
-                };
+            let (raw_start, raw_end) = match crate::platform::editor_dom::read_selection_range(
+                "wiki-content-editor",
+                &current,
+            )
+            .await
+            {
+                Some(range) => range,
+                None => (current.len(), current.len()),
+            };
             let prefix = inline_trigger_prefix.peek().clone();
             let (adjusted_content, adjusted_start, adjusted_end) =
                 if !prefix.is_empty() && current.ends_with(&prefix) {
@@ -614,7 +657,6 @@ pub fn WikiNew(
             );
             let new_cursor = s + insert_text.len();
             content.set(new_content.clone());
-            selection_range.set(Some((new_cursor, new_cursor)));
             crate::platform::timer::sleep_ms(10).await;
             crate::platform::editor_dom::write_value_and_caret(
                 "wiki-content-editor",
@@ -629,7 +671,23 @@ pub fn WikiNew(
         insert_at_cursor(&selection.markup);
     };
     let handle_book_selected = move |selection: BookSelection| {
-        insert_at_cursor(&selection.markup);
+        let formatted = format_wiki_book_insertion(&selection.markup);
+        insert_at_cursor(&formatted);
+    };
+    let handle_mention_select = move |selection: MentionSelection| {
+        crate::components::markdown_editor::insert_at_cursor(
+            &mut content.clone(),
+            "wiki-content-editor",
+            &format!(" {} ", selection.uri),
+        );
+        show_mention_dialog.set(false);
+    };
+    let handle_inline_image_uploaded = move |data: ImageInsertData| {
+        crate::components::markdown_editor::insert_at_cursor(
+            &mut content.clone(),
+            "wiki-content-editor",
+            &data.to_markdown(),
+        );
     };
 
     // Save encrypted NIP-37 cloud draft (`kind 31234` targeting `kind 30818`).
@@ -712,20 +770,19 @@ pub fn WikiNew(
         });
     };
 
-    let scope_for_pub = draft_scope.clone();
     let handle_submit = use_callback(move |_: ()| {
-        if !*nostr_client::CLIENT_INITIALIZED.read() {
+        if !*nostr_client::CLIENT_INITIALIZED.peek() {
             error.set(Some("Client not initialized yet".to_string()));
             return;
         }
-        let title_val = title.read().trim().to_string();
-        let identifier_val = normalize_wiki_dtag(&identifier.read());
-        let summary_val = summary.read().trim().to_string();
-        let content_val = content.read().clone();
-        let topics_val = topics.read().clone();
-        let fmt = *selected_format.read();
-        let fork_val = fork_source.read().clone();
-        let publish_opts = options.read().to_publish_options();
+        let title_val = title.peek().trim().to_string();
+        let identifier_val = normalize_wiki_dtag(&identifier.peek());
+        let summary_val = summary.peek().trim().to_string();
+        let content_val = content.peek().clone();
+        let topics_val = topics.peek().clone();
+        let fmt = *selected_format.peek();
+        let fork_val = fork_source.peek().clone();
+        let publish_opts = options.peek().to_publish_options();
 
         if title_val.is_empty() {
             error.set(Some("Title is required".to_string()));
@@ -742,7 +799,7 @@ pub fn WikiNew(
 
         let acc = wiki_draft_account_key(auth_store::get_pubkey().as_deref());
         let session_gen = auth_store::session_generation();
-        let scope = scope_for_pub.clone();
+        let scope = active_scope.peek().clone();
         spawn(async move {
             saving.set(true);
             error.set(None);
@@ -898,7 +955,7 @@ pub fn WikiNew(
                                     r#type: "button",
                                     class: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
                                     onclick: move |_| {
-                                        if !draft_to_apply.identifier.is_empty() {
+                                        if !is_editing && !draft_to_apply.identifier.is_empty() {
                                             auto_identifier.set(false);
                                             identifier.set(draft_to_apply.identifier.clone());
                                         }
@@ -971,15 +1028,22 @@ pub fn WikiNew(
                         ComposerField {
                             label: "Topic Identifier (d-tag)".to_string(),
                             required: true,
-                            helper: Some("Normalized slug preserving digits & Unicode (e.g. nip-54).".to_string()),
+                            helper: Some(if is_editing {
+                                "Locked while editing so updates target the existing wiki coordinate.".to_string()
+                            } else {
+                                "Normalized slug preserving digits & Unicode (e.g. nip-54).".to_string()
+                            }),
                             input {
                                 r#type: "text",
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition",
+                                disabled: is_editing,
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 disabled:opacity-60 disabled:cursor-not-allowed transition",
                                 placeholder: "e.g., nip-54",
                                 value: "{identifier}",
                                 oninput: move |e| {
-                                    auto_identifier.set(false);
-                                    identifier.set(e.value());
+                                    if !is_editing {
+                                        auto_identifier.set(false);
+                                        identifier.set(e.value());
+                                    }
                                 },
                             }
                         }
@@ -1063,18 +1127,24 @@ pub fn WikiNew(
                         } else {
                             "AsciiDoc syntax: == Heading, *bold*, _italic_, [[Topic]] or [[Target|display]] wikilinks, [[citation::...]], [[book::...]].".to_string()
                         }),
-                        textarea {
-                            id: "wiki-content-editor",
-                            class: "w-full min-h-[380px] px-3.5 py-3 bg-background border border-border rounded-xl text-sm font-mono leading-relaxed focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-y transition",
-                            placeholder: if current_fmt == ContentFormat::Djot {
-                                "# Overview\n\nWrite your article in Djot. Link other pages with [Bitcoin][] or [Nostr protocol][nostr]..."
-                            } else {
-                                "== Overview\n\nWrite your article in AsciiDoc. Link other pages with [[Bitcoin]] or [[nostr|Nostr protocol]]..."
-                            },
-                            value: "{content}",
-                            oninput: handle_content_change,
-                            onclick: sync_cursor_click,
-                            onkeyup: sync_cursor_keyup,
+                        div { style: "height: 500px;",
+                            MarkdownEditor {
+                                content,
+                                min_height: 500,
+                                placeholder: if current_fmt == ContentFormat::Djot {
+                                    "# Overview\n\nWrite your article in Djot. Link other pages with [Bitcoin][] or [Nostr protocol][nostr]...".to_string()
+                                } else {
+                                    "== Overview\n\nWrite your article in AsciiDoc. Link other pages with [[Bitcoin]] or [[nostr|Nostr protocol]]...".to_string()
+                                },
+                                show_toolbar: true,
+                                textarea_id: Some("wiki-content-editor".to_string()),
+                                on_image_upload_request: move |_| {
+                                    show_inline_image_upload.set(true);
+                                },
+                                on_mention_request: move |_| {
+                                    show_mention_dialog.set(true);
+                                },
+                            }
                         }
                     }
 
@@ -1100,6 +1170,11 @@ pub fn WikiNew(
                     show: show_book_picker,
                     on_select: handle_book_selected,
                 }
+            }
+            NostrMentionDialog { open: show_mention_dialog, on_select: handle_mention_select }
+            ImageUploadDialog {
+                open: show_inline_image_upload,
+                on_insert: handle_inline_image_uploaded,
             }
 
             if *show_cloud_drafts.read() {
@@ -1169,13 +1244,16 @@ pub fn WikiNew(
                                                             pending_local_draft.set(None);
                                                             auto_identifier.set(false);
                                                             title.set(draft_load.title.clone());
-                                                            identifier.set(draft_load.identifier.clone());
+                                                            if !is_editing {
+                                                                identifier.set(draft_load.identifier.clone());
+                                                            }
                                                             summary.set(draft_load.summary.clone());
                                                             content.set(draft_load.content.clone());
                                                             topics.set(draft_load.topics.clone());
                                                             selected_format.set(draft_load.format);
                                                             active_cloud_draft_id.set(Some(draft_load.identifier.clone()));
                                                             draft_badge.set(Some(ComposerDraftBadge::Saved("Cloud draft loaded".to_string())));
+                                                            last_seen_content.set(draft_load.content.clone());
                                                             show_cloud_drafts.set(false);
                                                         },
                                                         "Load"

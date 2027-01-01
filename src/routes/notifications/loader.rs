@@ -105,6 +105,7 @@ pub(super) fn extract_actor_pubkey(notification: &NotificationType) -> Option<St
         }),
         NotificationType::Bolt12Zap(e) => nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(e)
             .ok()
+            .filter(|v| v.offer_crypto_bound)
             .and_then(|v| v.payer_pubkey),
         NotificationType::OnchainZap(e) => Some(e.pubkey.to_hex()),
         #[cfg(feature = "bch")]
@@ -222,7 +223,9 @@ pub(super) fn classify_notification(
         }
         Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
             let verified = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(event).ok()?;
-            if !verified.recipient_pubkey.eq_ignore_ascii_case(my_pubkey) {
+            if !verified.offer_crypto_bound
+                || !verified.recipient_pubkey.eq_ignore_ascii_case(my_pubkey)
+            {
                 return None;
             }
             if verified
@@ -231,6 +234,17 @@ pub(super) fn classify_notification(
                 .is_some_and(|p| p.eq_ignore_ascii_case(my_pubkey))
             {
                 return None;
+            }
+            // Mirror NIP-57 / BCH tip loading: retain the verified candidate and kick off
+            // async `kind:10058` offer resolution when not yet bound; visibility stays
+            // strictly fail-closed in `processed_feed`, `summary`, `grouping`, and `cards`.
+            if crate::stores::bolt12_store::check_recipient_offer_binding(
+                my_pubkey,
+                &verified.offer,
+            ) != crate::stores::bolt12_store::Bolt12OfferBinding::Bound
+                && crate::stores::bolt12_store::fresh_cached_bolt12_offers(my_pubkey).is_none()
+            {
+                crate::stores::bolt12_store::request_bolt12_offers_resolution(my_pubkey);
             }
             Some(NotificationType::Bolt12Zap(event.clone()))
         }

@@ -96,7 +96,7 @@ test('Places directory, OSM detail and directions share the same map engine', as
   await page.addInitScript(() => {
     Object.defineProperty(window, 'WebGL2RenderingContext', { value: undefined });
     localStorage.setItem(
-      'nostr_blue_places_location',
+      'nostr_blue_places_location:guest',
       JSON.stringify({
         lat: 41.01,
         lon: 24.28,
@@ -185,7 +185,7 @@ test('Signed OSM reviews and guides use the local relay and preserve their targe
 }) => {
   const { accounts } = await relay.fixtures();
   await relay.seed({ scenario: 'base' });
-  await bakery(page, accounts.alice.nsec);
+  await bakery(page, accounts.alice.nsec, accounts.alice.pubkey);
   await page.getByRole('button', { name: 'Write review' }).click();
   await page.getByRole('button', { name: 'Overall 4 stars' }).click();
   await page.getByRole('button', { name: 'service 5 stars' }).click();
@@ -227,7 +227,7 @@ test('Signed OSM reviews and guides use the local relay and preserve their targe
   expect(fatalErrors).toEqual([]);
 });
 
-async function bakery(page: Page, nsec: string) {
+async function bakery(page: Page, nsec: string, pubkey: string) {
   await page.addInitScript(() =>
     Object.defineProperty(window, 'WebGL2RenderingContext', { value: undefined }),
   );
@@ -246,9 +246,13 @@ async function bakery(page: Page, nsec: string) {
       },
     }),
   );
-  await page.addInitScript(() =>
+  await page.goto(e2ePath('/'));
+  await signInWithNsec(page, nsec);
+  // Seed the account-scoped Places location AFTER sign-in (Guest -> Account
+  // login resets guest-scoped location keys under W3-P1-11).
+  await page.evaluate((pk) => {
     localStorage.setItem(
-      'nostr_blue_places_location',
+      `nostr_blue_places_location:${pk.toLowerCase()}`,
       JSON.stringify({
         lat: 41.01,
         lon: 24.28,
@@ -256,10 +260,8 @@ async function bakery(page: Page, nsec: string) {
         city: 'Philippi',
         state: null,
       }),
-    ),
-  );
-  await page.goto(e2ePath('/'));
-  await signInWithNsec(page, nsec);
+    );
+  }, pubkey);
   const sidebar = page.getByRole('complementary', { name: 'Primary navigation' });
   const placesLink = sidebar.getByRole('link', { name: 'Places', exact: true });
   if (await placesLink.isVisible().catch(() => false)) {
@@ -333,7 +335,7 @@ test('BTCMap actions require opt-in and an invalid boost invoice never reaches a
     }
     return route.fulfill({ json: [] });
   });
-  await bakery(page, accounts.alice.nsec);
+  await bakery(page, accounts.alice.nsec, accounts.alice.pubkey);
   await page.getByRole('button', { name: 'Contribute to BTCMap' }).click();
   expect(signed).toBe(false);
   await page.getByRole('button', { name: 'Connect with Nostr' }).click();
@@ -412,7 +414,7 @@ test('Publishing an OSM place preserves coordinates, hours, owner identity and e
 }) => {
   const { accounts } = await relay.fixtures();
   await relay.seed({ scenario: 'base' });
-  await bakery(page, accounts.alice.nsec);
+  await bakery(page, accounts.alice.nsec, accounts.alice.pubkey);
   await page.getByPlaceholder('Ask a question or share a tip').fill('Try the rye bread');
   await page.getByRole('button', { name: 'Post tip', exact: true }).click();
   await expect.poll(async () => (await relay.events(1111)).length).toBe(1);
@@ -464,7 +466,7 @@ test('Search merges BTCMap and OpenStreetMap results only after submit', async (
   await page.addInitScript(() => {
     Object.defineProperty(window, 'WebGL2RenderingContext', { value: undefined });
     localStorage.setItem(
-      'nostr_blue_places_location',
+      'nostr_blue_places_location:guest',
       JSON.stringify({
         lat: 41.01,
         lon: 24.28,
@@ -556,7 +558,7 @@ test('A failed optional merchant submission preserves the signed Nostr place', a
     }
     return route.fulfill({ status: 404 });
   });
-  await bakery(page, accounts.alice.nsec);
+  await bakery(page, accounts.alice.nsec, accounts.alice.pubkey);
   await page.getByRole('button', { name: 'Claim / Publish' }).click();
   const editor = page.getByRole('dialog');
   await editor.getByRole('checkbox', { name: /Also submit/ }).check();

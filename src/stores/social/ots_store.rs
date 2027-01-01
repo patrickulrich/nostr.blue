@@ -37,7 +37,9 @@ use nostrblue_protocol::ots::{
 };
 use nostrblue_protocol::validation::is_public_media_url;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 const NETWORK_ERROR_COOLDOWN_SECS: u64 = 300;
@@ -51,7 +53,13 @@ const OTS_CALENDARS: &[&str] = &[
     "https://b.pool.opentimestamps.org/digest",
 ];
 
-static OTS_UPGRADE_POLLER_RUNNING: AtomicBool = AtomicBool::new(false);
+static OTS_UPGRADE_POLLER_NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+static OTS_UPGRADE_POLLER_RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes synchronous read-modify-write mutations of per-account pending
+/// OTS stamps so concurrent `stamp_event_with_ots`, `verify_ots_for_target`,
+/// and `poll_pending_ots_upgrades` calls never lose updates (`W3-P1-06`).
+static PENDING_STAMPS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// Locally persisted pending OpenTimestamps calendar submission awaiting Bitcoin confirmation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,24 +147,28 @@ fn pending_storage_key(pubkey_hex: &str) -> String {
 }
 
 fn active_pubkey_hex() -> Option<String> {
-    auth_store::get_pubkey()
-        .map(|pk| pk.trim().to_ascii_lowercase())
-        .filter(|pk| !pk.is_empty())
+    let pk = if dioxus::core::Runtime::try_current().is_some() {
+        auth_store::AUTH_STATE.peek().pubkey.clone()
+    } else {
+        auth_store::mirrored_pubkey()
+    };
+    pk.map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
 }
 
-fn load_pending_stamps(pubkey_hex: &str) -> Vec<PendingOtsStamp> {
+fn load_pending_stamps_unlocked(pubkey_hex: &str) -> Vec<PendingOtsStamp> {
     let key = pending_storage_key(pubkey_hex);
     let now = now_secs();
     let mut entries = storage::get::<Vec<PendingOtsStamp>>(&key).unwrap_or_default();
     let orig_len = entries.len();
     entries.retain(|s| now.saturating_sub(s.submitted_at) <= PENDING_OTS_TTL_SECS);
     if entries.len() != orig_len {
-        save_pending_stamps(pubkey_hex, &entries);
+        save_pending_stamps_unlocked(pubkey_hex, &entries);
     }
     entries
 }
 
-fn save_pending_stamps(pubkey_hex: &str, entries: &[PendingOtsStamp]) {
+fn save_pending_stamps_unlocked(pubkey_hex: &str, entries: &[PendingOtsStamp]) {
     let key = pending_storage_key(pubkey_hex);
     if entries.is_empty() {
         let _ = storage::delete(&key);
@@ -172,30 +184,86 @@ fn save_pending_stamps(pubkey_hex: &str, entries: &[PendingOtsStamp]) {
     }
 }
 
-fn upsert_pending_stamp(pubkey_hex: &str, stamp: PendingOtsStamp) {
-    let mut entries = load_pending_stamps(pubkey_hex);
-    entries.retain(|s| s.target_event_id != stamp.target_event_id);
-    entries.push(stamp);
-    save_pending_stamps(pubkey_hex, &entries);
+fn load_pending_stamps(pubkey_hex: &str) -> Vec<PendingOtsStamp> {
+    let _guard = PENDING_STAMPS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    load_pending_stamps_unlocked(pubkey_hex)
 }
 
-fn remove_pending_stamp_for_active_user(target_event_id_hex: &str) {
-    let Some(pk) = active_pubkey_hex() else {
-        return;
-    };
-    let mut entries = load_pending_stamps(&pk);
+fn upsert_pending_stamp(pubkey_hex: &str, stamp: PendingOtsStamp) {
+    let _guard = PENDING_STAMPS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut entries = load_pending_stamps_unlocked(pubkey_hex);
+    entries.retain(|s| s.target_event_id != stamp.target_event_id);
+    entries.push(stamp);
+    save_pending_stamps_unlocked(pubkey_hex, &entries);
+}
+
+fn remove_pending_stamp_for_owner(owner_pubkey_hex: &str, target_event_id_hex: &str) {
+    let _guard = PENDING_STAMPS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut entries = load_pending_stamps_unlocked(owner_pubkey_hex);
     let before = entries.len();
     entries.retain(|s| s.target_event_id != target_event_id_hex);
     if entries.len() != before {
-        save_pending_stamps(&pk, &entries);
+        save_pending_stamps_unlocked(owner_pubkey_hex, &entries);
     }
 }
 
-fn find_pending_stamp_for_active_user(target_event_id_hex: &str) -> Option<PendingOtsStamp> {
-    let pk = active_pubkey_hex()?;
-    load_pending_stamps(&pk)
+fn find_pending_stamp_for_owner(
+    owner_pubkey_hex: &str,
+    target_event_id_hex: &str,
+) -> Option<PendingOtsStamp> {
+    load_pending_stamps(owner_pubkey_hex)
         .into_iter()
         .find(|s| s.target_event_id == target_event_id_hex)
+}
+
+/// Merge the delta of a background upgrade poll into the latest persisted
+/// pending stamps for `owner_pubkey`:
+/// - Drops any `target_event_id` in `confirmed_ids`.
+/// - Advances `last_polled_at` on surviving polled entries whose `submitted_at`
+///   matches the polled snapshot (`polled_updates: event_id -> (submitted_at, last_polled_at)`).
+/// - Preserves any newly inserted stamps (or newer re-submissions) added
+///   concurrently while the poll was awaiting network I/O (`W3-P1-06`).
+fn merge_pending_stamp_poll_results(
+    current: Vec<PendingOtsStamp>,
+    confirmed_ids: &HashSet<String>,
+    polled_updates: &HashMap<String, (u64, u64)>,
+) -> Vec<PendingOtsStamp> {
+    let mut merged = Vec::with_capacity(current.len());
+    for mut entry in current {
+        if confirmed_ids.contains(&entry.target_event_id) {
+            continue;
+        }
+        if let Some(&(snapshot_submitted_at, new_last_polled_at)) =
+            polled_updates.get(&entry.target_event_id)
+            && entry.submitted_at == snapshot_submitted_at
+        {
+            entry.last_polled_at = entry.last_polled_at.max(new_last_polled_at);
+        }
+        merged.push(entry);
+    }
+    merged
+}
+
+fn apply_poll_pending_stamps_delta(
+    owner_pubkey_hex: &str,
+    confirmed_ids: &HashSet<String>,
+    polled_updates: &HashMap<String, (u64, u64)>,
+) {
+    if confirmed_ids.is_empty() && polled_updates.is_empty() {
+        return;
+    }
+    let _guard = PENDING_STAMPS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let current = load_pending_stamps_unlocked(owner_pubkey_hex);
+    let merged = merge_pending_stamp_poll_results(current, confirmed_ids, polled_updates);
+    save_pending_stamps_unlocked(owner_pubkey_hex, &merged);
 }
 
 fn default_relay_hint() -> Option<String> {
@@ -371,11 +439,14 @@ async fn try_upgrade_pending_stamp(
 async fn publish_confirmed_ots_for_stamp(
     stamp: &PendingOtsStamp,
     upgraded_ots: &[u8],
+    owner_pubkey_hex: &str,
     session_gen: u64,
 ) -> Result<(), String> {
     if !auth_store::session_current(session_gen) || !*nostr_client::HAS_SIGNER.peek() {
         return Err("Session changed before publishing confirmed OTS event".to_string());
     }
+    let expected_pubkey = nostr::key::PublicKey::from_hex(owner_pubkey_hex)
+        .map_err(|_| "Invalid active account pubkey".to_string())?;
     let event_id = EventId::from_hex(&stamp.target_event_id)
         .map_err(|_| "Invalid target event ID".to_string())?;
     let relay_hint = stamp.relay_hint.clone().or_else(default_relay_hint);
@@ -385,7 +456,14 @@ async fn publish_confirmed_ots_for_stamp(
         relay_hint.as_deref(),
         upgraded_ots,
     )?;
-    publish_queue::enqueue_builder(builder, QueueEventType::Other("ots".to_string())).await?;
+    publish_queue::enqueue_builder_for_session(
+        builder,
+        QueueEventType::Other("ots".to_string()),
+        Some(expected_pubkey),
+        session_gen,
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -394,31 +472,50 @@ async fn publish_confirmed_ots_for_stamp(
 ///
 /// Returns the number of newly confirmed and published `kind 1040` proofs.
 pub async fn poll_pending_ots_upgrades() -> usize {
+    let session_gen = auth_store::session_generation();
     if !*nostr_client::HAS_SIGNER.peek() {
         return 0;
     }
-    let Some(pubkey_hex) = active_pubkey_hex() else {
+    let Some(owner_pubkey) = active_pubkey_hex() else {
         return 0;
     };
-    let session_gen = auth_store::session_generation();
-    let stamps = load_pending_stamps(&pubkey_hex);
+    let stamps = load_pending_stamps(&owner_pubkey);
     if stamps.is_empty() {
         return 0;
     }
 
-    let mut remaining = Vec::with_capacity(stamps.len());
+    let mut confirmed_ids: HashSet<String> = HashSet::new();
+    let mut polled_updates: HashMap<String, (u64, u64)> = HashMap::new();
     let mut published = 0usize;
 
-    for mut stamp in stamps {
+    for stamp in stamps {
         if !auth_store::session_current(session_gen) {
-            return published;
+            break;
         }
         match try_upgrade_pending_stamp(&stamp).await {
             Ok(Some((upgraded_ots, verified))) => {
-                match publish_confirmed_ots_for_stamp(&stamp, &upgraded_ots, session_gen).await {
+                if !auth_store::session_current(session_gen) {
+                    break;
+                }
+                match publish_confirmed_ots_for_stamp(
+                    &stamp,
+                    &upgraded_ots,
+                    &owner_pubkey,
+                    session_gen,
+                )
+                .await
+                {
                     Ok(()) => {
                         published += 1;
-                        store_terminal_verdict(&stamp.target_event_id, verified);
+                        confirmed_ids.insert(stamp.target_event_id.clone());
+                        if auth_store::session_current(session_gen) {
+                            remove_pending_stamp_for_owner(&owner_pubkey, &stamp.target_event_id);
+                            store_terminal_verdict_for_session(
+                                &stamp.target_event_id,
+                                verified,
+                                session_gen,
+                            );
+                        }
                     }
                     Err(err) => {
                         log::warn!(
@@ -426,14 +523,18 @@ pub async fn poll_pending_ots_upgrades() -> usize {
                             stamp.target_event_id,
                             err
                         );
-                        stamp.last_polled_at = now_secs();
-                        remaining.push(stamp);
+                        polled_updates.insert(
+                            stamp.target_event_id.clone(),
+                            (stamp.submitted_at, now_secs()),
+                        );
                     }
                 }
             }
             Ok(None) => {
-                stamp.last_polled_at = now_secs();
-                remaining.push(stamp);
+                polled_updates.insert(
+                    stamp.target_event_id.clone(),
+                    (stamp.submitted_at, now_secs()),
+                );
             }
             Err(err) => {
                 log::debug!(
@@ -441,14 +542,16 @@ pub async fn poll_pending_ots_upgrades() -> usize {
                     stamp.target_event_id,
                     err
                 );
-                stamp.last_polled_at = now_secs();
-                remaining.push(stamp);
+                polled_updates.insert(
+                    stamp.target_event_id.clone(),
+                    (stamp.submitted_at, now_secs()),
+                );
             }
         }
     }
 
     if auth_store::session_current(session_gen) {
-        save_pending_stamps(&pubkey_hex, &remaining);
+        apply_poll_pending_stamps_delta(&owner_pubkey, &confirmed_ids, &polled_updates);
     }
     published
 }
@@ -456,20 +559,31 @@ pub async fn poll_pending_ots_upgrades() -> usize {
 /// Start the self-terminating background OTS calendar upgrade poller if not already running.
 /// Exits automatically once the active account has no remaining locally pending OTS stamps.
 pub fn ensure_upgrade_poller_started() {
-    if OTS_UPGRADE_POLLER_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    struct PollerRunningGuard(u64);
+    impl Drop for PollerRunningGuard {
+        fn drop(&mut self) {
+            let _ = OTS_UPGRADE_POLLER_RUNNING_GEN.compare_exchange(
+                self.0,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let mut my_gen = OTS_UPGRADE_POLLER_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if my_gen == 0 {
+        my_gen = OTS_UPGRADE_POLLER_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if OTS_UPGRADE_POLLER_RUNNING_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
     }
+    let guard = PollerRunningGuard(my_gen);
     crate::platform::spawn::spawn_forever_catch_unwind("ots_upgrade_poller", async move {
-        struct ResetFlag;
-        impl Drop for ResetFlag {
-            fn drop(&mut self) {
-                OTS_UPGRADE_POLLER_RUNNING.store(false, Ordering::Release);
-            }
-        }
-        let _guard = ResetFlag;
+        let _guard = guard;
 
         loop {
             crate::platform::timer::sleep(Duration::from_secs(OTS_POLL_INTERVAL_SECS)).await;
@@ -483,7 +597,9 @@ pub fn ensure_upgrade_poller_started() {
                 break;
             }
             let _ = poll_pending_ots_upgrades().await;
-            if load_pending_stamps(&pk).is_empty() {
+            if active_pubkey_hex().as_deref() != Some(pk.as_str())
+                || load_pending_stamps(&pk).is_empty()
+            {
                 break;
             }
         }
@@ -498,6 +614,8 @@ pub async fn verify_ots_for_target(
     target_event_id_hex: &str,
     force_refresh: bool,
 ) -> OtsVerdict {
+    let session_gen = auth_store::session_generation();
+    let owner_pubkey = active_pubkey_hex();
     let key = target_event_id_hex.trim().to_ascii_lowercase();
     let Ok(event_id) = EventId::from_hex(&key) else {
         return OtsVerdict::Invalid("Invalid event ID hex".to_string());
@@ -526,22 +644,29 @@ pub async fn verify_ots_for_target(
     let events = match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6)).await {
         Ok(evs) => evs,
         Err(e) => {
-            if let Some(pending_stamp) = find_pending_stamp_for_active_user(&key) {
+            if auth_store::session_current(session_gen)
+                && let Some(ref owner_pk) = owner_pubkey
+                && let Some(pending_stamp) = find_pending_stamp_for_owner(owner_pk, &key)
+            {
                 ensure_upgrade_poller_started();
                 let v = OtsVerdict::Pending {
                     calendars: pending_stamp.calendars,
                 };
-                store_terminal_verdict(&key, v.clone());
+                store_terminal_verdict_for_session(&key, v.clone(), session_gen);
                 return v;
             }
             let v = OtsVerdict::NetworkError {
                 message: format!("Relay fetch failed: {e}"),
                 checked_at: now_secs(),
             };
-            store_terminal_verdict(&key, v.clone());
+            store_terminal_verdict_for_session(&key, v.clone(), session_gen);
             return v;
         }
     };
+
+    if !auth_store::session_current(session_gen) {
+        return OtsVerdict::NotStamped;
+    }
 
     let records: Vec<_> = events.iter().filter_map(parse_nip03_ots_event).collect();
     let endpoint = settings_store::get_mempool_endpoint();
@@ -555,8 +680,16 @@ pub async fn verify_ots_for_target(
                 if !eval.bitcoin_commitments.is_empty() {
                     match verify_bitcoin_commitments(&eval.bitcoin_commitments, &endpoint).await {
                         Ok(verified) => {
-                            remove_pending_stamp_for_active_user(&key);
-                            store_terminal_verdict(&key, verified.clone());
+                            if auth_store::session_current(session_gen) {
+                                if let Some(ref owner_pk) = owner_pubkey {
+                                    remove_pending_stamp_for_owner(owner_pk, &key);
+                                }
+                                store_terminal_verdict_for_session(
+                                    &key,
+                                    verified.clone(),
+                                    session_gen,
+                                );
+                            }
                             return verified;
                         }
                         Err((inv, net)) => {
@@ -579,28 +712,46 @@ pub async fn verify_ots_for_target(
         }
     }
 
+    if !auth_store::session_current(session_gen) {
+        return OtsVerdict::NotStamped;
+    }
+
     // Check locally persisted pending stamp (and attempt upgrade when due or forced).
-    if let Some(mut local_pending) = find_pending_stamp_for_active_user(&key) {
+    if let Some(ref owner_pk) = owner_pubkey
+        && let Some(mut local_pending) = find_pending_stamp_for_owner(owner_pk, &key)
+    {
         let should_poll = force_refresh
             || now_secs().saturating_sub(local_pending.last_polled_at) >= OTS_POLL_INTERVAL_SECS;
         if should_poll && *nostr_client::HAS_SIGNER.peek() {
-            let session_gen = auth_store::session_generation();
-            if let Ok(Some((upgraded_ots, verified))) =
-                try_upgrade_pending_stamp(&local_pending).await
-                && publish_confirmed_ots_for_stamp(&local_pending, &upgraded_ots, session_gen)
-                    .await
-                    .is_ok()
+            let upgrade_res = try_upgrade_pending_stamp(&local_pending).await;
+            if !auth_store::session_current(session_gen) {
+                return OtsVerdict::NotStamped;
+            }
+            if let Ok(Some((upgraded_ots, verified))) = upgrade_res
+                && publish_confirmed_ots_for_stamp(
+                    &local_pending,
+                    &upgraded_ots,
+                    owner_pk,
+                    session_gen,
+                )
+                .await
+                .is_ok()
             {
-                remove_pending_stamp_for_active_user(&key);
-                store_terminal_verdict(&key, verified.clone());
+                if auth_store::session_current(session_gen) {
+                    remove_pending_stamp_for_owner(owner_pk, &key);
+                    store_terminal_verdict_for_session(&key, verified.clone(), session_gen);
+                }
                 return verified;
             }
-            if let Some(pk) = active_pubkey_hex() {
-                local_pending.last_polled_at = now_secs();
-                upsert_pending_stamp(&pk, local_pending.clone());
+            if !auth_store::session_current(session_gen) {
+                return OtsVerdict::NotStamped;
             }
+            local_pending.last_polled_at = now_secs();
+            upsert_pending_stamp(owner_pk, local_pending.clone());
         }
-        ensure_upgrade_poller_started();
+        if auth_store::session_current(session_gen) {
+            ensure_upgrade_poller_started();
+        }
         for cal in local_pending.calendars {
             if !best_pending.contains(&cal) {
                 best_pending.push(cal);
@@ -610,7 +761,7 @@ pub async fn verify_ots_for_target(
 
     if records.is_empty() && best_pending.is_empty() {
         let v = OtsVerdict::NotStamped;
-        store_terminal_verdict(&key, v.clone());
+        store_terminal_verdict_for_session(&key, v.clone(), session_gen);
         return v;
     }
 
@@ -626,7 +777,7 @@ pub async fn verify_ots_for_target(
     } else {
         OtsVerdict::Invalid(last_invalid.unwrap_or_else(|| "Unverifiable OTS proof".to_string()))
     };
-    store_terminal_verdict(&key, verdict.clone());
+    store_terminal_verdict_for_session(&key, verdict.clone(), session_gen);
     verdict
 }
 
@@ -654,23 +805,31 @@ pub async fn stamp_event_with_ots(
     target_event_id_hex: &str,
     target_kind: Option<u16>,
 ) -> Result<OtsVerdict, String> {
+    let session_gen = auth_store::session_generation();
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err("Sign in to timestamp an event with OpenTimestamps.".to_string());
     }
-    let Some(pubkey_hex) = active_pubkey_hex() else {
+    let Some(owner_pubkey) = active_pubkey_hex() else {
         return Err("Sign in to timestamp an event with OpenTimestamps.".to_string());
     };
+    let expected_pubkey = nostr::key::PublicKey::from_hex(&owner_pubkey)
+        .map_err(|_| "Invalid active account pubkey.".to_string())?;
     let key = target_event_id_hex.trim().to_ascii_lowercase();
     let event_id = EventId::from_hex(&key).map_err(|_| "Invalid event ID".to_string())?;
     let resolved_kind = resolve_target_kind(&event_id, target_kind).await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed before stamping event.".to_string());
+    }
     is_stampable_event_kind(resolved_kind)?;
     let digest = event_id.to_bytes();
-    let session_gen = auth_store::session_generation();
 
     let client = http_client().map_err(|e| format!("HTTP client error: {e}"))?;
     let mut calendar_bytes = None;
     let mut last_err = String::new();
     for url in OTS_CALENDARS {
+        if !auth_store::session_current(session_gen) {
+            return Err("Session changed while contacting OpenTimestamps calendars.".to_string());
+        }
         let req = client
             .post(*url)
             .header("Accept", "application/vnd.opentimestamps.v1")
@@ -689,6 +848,9 @@ pub async fn stamp_event_with_ots(
             Ok(resp) => last_err = format!("Calendar HTTP {}", resp.status()),
             Err(e) => last_err = format!("Calendar request failed: {e}"),
         }
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed before processing OTS calendar response.".to_string());
     }
     let ops = calendar_bytes
         .ok_or_else(|| format!("All OpenTimestamps calendars failed ({last_err})"))?;
@@ -710,11 +872,24 @@ pub async fn stamp_event_with_ots(
                 relay_hint.as_deref(),
                 &ots_file,
             )?;
-            publish_queue::enqueue_builder(builder, QueueEventType::Other("ots".to_string())).await?;
-            remove_pending_stamp_for_active_user(&key);
-            store_terminal_verdict(&key, verified.clone());
+            publish_queue::enqueue_builder_for_session(
+                builder,
+                QueueEventType::Other("ots".to_string()),
+                Some(expected_pubkey),
+                session_gen,
+                None,
+            )
+            .await?;
+            if auth_store::session_current(session_gen) {
+                remove_pending_stamp_for_owner(&owner_pubkey, &key);
+                store_terminal_verdict_for_session(&key, verified.clone(), session_gen);
+            }
             return Ok(verified);
         }
+    }
+
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed before saving pending OTS stamp.".to_string());
     }
 
     if eval.pending_commitments.is_empty() {
@@ -731,17 +906,20 @@ pub async fn stamp_event_with_ots(
         submitted_at: now,
         last_polled_at: now,
     };
-    upsert_pending_stamp(&pubkey_hex, pending_stamp);
+    upsert_pending_stamp(&owner_pubkey, pending_stamp);
     ensure_upgrade_poller_started();
 
     let verdict = OtsVerdict::Pending {
         calendars: eval.pending_calendars,
     };
-    store_terminal_verdict(&key, verdict.clone());
+    store_terminal_verdict_for_session(&key, verdict.clone(), session_gen);
     Ok(verdict)
 }
 
-fn store_terminal_verdict(key: &str, verdict: OtsVerdict) {
+fn store_terminal_verdict_for_session(key: &str, verdict: OtsVerdict, session_gen: u64) {
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         OTS_VERDICT_STORE
             .resolve()
@@ -844,5 +1022,92 @@ mod tests {
             let s = t.as_slice();
             s.len() >= 2 && s[0] == "k" && s[1] == "30023"
         }));
+    }
+
+    fn make_pending_stamp(id: &str, submitted_at: u64, last_polled_at: u64) -> PendingOtsStamp {
+        PendingOtsStamp {
+            target_event_id: id.to_string(),
+            target_kind: Some(1),
+            relay_hint: None,
+            pending_ots_b64: "AA==".to_string(),
+            calendars: vec!["https://a.pool.opentimestamps.org".to_string()],
+            submitted_at,
+            last_polled_at,
+        }
+    }
+
+    #[test]
+    fn merge_pending_stamp_poll_results_preserves_concurrent_inserts_and_drops_confirmed() {
+        let current = vec![
+            make_pending_stamp("ev_confirmed", 100, 100),
+            make_pending_stamp("ev_surviving", 100, 100),
+            // Concurrently replaced with a newer submission timestamp during poll:
+            make_pending_stamp("ev_resubmitted", 250, 250),
+            // Brand-new stamp added concurrently during the poll pass:
+            make_pending_stamp("ev_concurrent_new", 300, 300),
+        ];
+        let confirmed_ids = HashSet::from(["ev_confirmed".to_string()]);
+        let polled_updates = HashMap::from([
+            ("ev_surviving".to_string(), (100u64, 220u64)),
+            ("ev_resubmitted".to_string(), (100u64, 220u64)),
+        ]);
+
+        let merged = merge_pending_stamp_poll_results(current, &confirmed_ids, &polled_updates);
+        assert_eq!(merged.len(), 3);
+        assert!(
+            !merged.iter().any(|s| s.target_event_id == "ev_confirmed"),
+            "confirmed stamp must be removed"
+        );
+        let surviving = merged
+            .iter()
+            .find(|s| s.target_event_id == "ev_surviving")
+            .expect("surviving stamp kept");
+        assert_eq!(surviving.last_polled_at, 220);
+
+        let resubmitted = merged
+            .iter()
+            .find(|s| s.target_event_id == "ev_resubmitted")
+            .expect("newer resubmitted stamp kept");
+        assert_eq!(
+            resubmitted.last_polled_at, 250,
+            "stale poll update must not overwrite a newer resubmitted stamp"
+        );
+
+        let concurrent_new = merged
+            .iter()
+            .find(|s| s.target_event_id == "ev_concurrent_new")
+            .expect("concurrently added stamp must not be clobbered");
+        assert_eq!(concurrent_new.submitted_at, 300);
+    }
+
+    #[test]
+    fn store_terminal_verdict_for_session_rejects_stale_session_writes() {
+        let mut vdom = VirtualDom::new(|| rsx! {});
+        vdom.rebuild_in_place();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let current_gen = auth_store::session_generation();
+        let stale_gen = current_gen.wrapping_add(1);
+        let test_key = "ab".repeat(32);
+
+        OTS_VERDICT_STORE.resolve().remove_entry(&test_key);
+        store_terminal_verdict_for_session(
+            &test_key,
+            OtsVerdict::Pending {
+                calendars: vec!["https://a.pool.opentimestamps.org".to_string()],
+            },
+            stale_gen,
+        );
+        assert!(
+            OTS_VERDICT_STORE.resolve().peek_entry(&test_key).is_none(),
+            "stale session generation must never write verdicts into OTS_VERDICT_STORE"
+        );
+
+        store_terminal_verdict_for_session(&test_key, OtsVerdict::NotStamped, current_gen);
+        assert_eq!(
+            OTS_VERDICT_STORE.resolve().peek_entry(&test_key),
+            Some(OtsVerdict::NotStamped)
+        );
+        OTS_VERDICT_STORE.resolve().remove_entry(&test_key);
     }
 }

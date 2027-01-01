@@ -15,6 +15,7 @@ use crate::components::chat::{
 use crate::components::groups::system_message::GroupSystemMessage;
 use crate::components::icons::{EditIcon, PinIcon, TrashIcon};
 use crate::components::PollCard;
+use crate::hooks::compute_chat_tail_window;
 use crate::stores::auth_store;
 use crate::stores::profiles;
 use crate::stores::social::group_store::{
@@ -86,6 +87,9 @@ pub fn delete_route_for_message(
     }
 }
 
+const INITIAL_VISIBLE_GROUP_MESSAGES: usize = 80;
+const VISIBLE_GROUP_MESSAGES_STEP: usize = 80;
+
 #[component]
 pub fn GroupChatView(
     /// Chronological ascending messages (oldest first, newest last).
@@ -105,6 +109,7 @@ pub fn GroupChatView(
 ) -> Element {
     let toast = consume_toast();
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
+    let mut visible_msg_limit = use_signal(|| INITIAL_VISIBLE_GROUP_MESSAGES);
 
     let role_by_pk: HashMap<String, String> = admins
         .iter()
@@ -124,6 +129,15 @@ pub fn GroupChatView(
             .collect::<String>()
     );
     let room_key = format!("{relay_url}|{group_id}");
+    use_effect(use_reactive(&room_key, move |_| {
+        visible_msg_limit.set(INITIAL_VISIBLE_GROUP_MESSAGES);
+    }));
+
+    let (visible_range, hidden_earlier) =
+        compute_chat_tail_window(messages.len(), *visible_msg_limit.read());
+    let windowed_messages = &messages[visible_range.clone()];
+    let timeline_has_more = hidden_earlier > 0 || has_more;
+    let tail_key = messages.last().map(|m| m.id.clone());
 
     let relay_for_react = relay_url.clone();
     let gid_for_react = group_id.clone();
@@ -144,15 +158,30 @@ pub fn GroupChatView(
         ChatTimeline {
             container_id,
             room_key,
-            message_count: messages.len(),
+            message_count: windowed_messages.len(),
+            tail_key,
             loading,
-            has_more,
+            has_more: timeline_has_more,
             loading_more: pagination_loading,
-            on_load_older,
+            on_load_older: move |_: ()| {
+                if hidden_earlier > 0 {
+                    let next = visible_msg_limit
+                        .peek()
+                        .saturating_add(VISIBLE_GROUP_MESSAGES_STEP);
+                    visible_msg_limit.set(next);
+                } else {
+                    let next = visible_msg_limit
+                        .peek()
+                        .saturating_add(VISIBLE_GROUP_MESSAGES_STEP);
+                    visible_msg_limit.set(next);
+                    on_load_older.call(());
+                }
+            },
             empty_title: "No messages yet".to_string(),
             empty_subtitle: "Start the conversation in this group.".to_string(),
-            for (idx, msg) in messages.iter().enumerate() {
+            for (offset, msg) in windowed_messages.iter().enumerate() {
                 {
+                    let idx = visible_range.start + offset;
                     let cur_day = msg.created_at / 86_400;
                     let prev_day = idx
                         .checked_sub(1)
@@ -271,8 +300,8 @@ pub fn GroupChatView(
                                             if is_own && !is_poll {
                                                 button {
                                                     r#type: "button",
-                                                    title: "Edit message",
-                                                    aria_label: "Edit message",
+                                                    title: "Delete & repost message",
+                                                    aria_label: "Delete and repost message",
                                                     class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                                                     onclick: move |_| on_edit.call(msg_for_edit.clone()),
                                                     EditIcon { class: "w-3.5 h-3.5".to_string() }
@@ -340,12 +369,13 @@ pub fn GroupChatComposer(
     on_clear_reply: EventHandler<()>,
     on_clear_edit: EventHandler<()>,
     on_sent: EventHandler<GroupMessage>,
+    #[props(default)] on_deleted: Option<EventHandler<String>>,
 ) -> Element {
     let toast = consume_toast();
     let mut draft = use_signal(String::new);
     let mut sending = use_signal(|| false);
 
-    // Pre-fill draft when starting an edit
+    // Pre-fill draft when starting a delete & repost
     let edit_content_for_effect = editing.as_ref().map(|e| (e.id.clone(), e.content.clone()));
     use_effect(use_reactive(&edit_content_for_effect, move |edit_pair| {
         if let Some((_, content)) = edit_pair {
@@ -360,10 +390,12 @@ pub fn GroupChatComposer(
         let snippet: String = m.content.chars().take(90).collect();
         (name, snippet)
     });
-    let edit_banner = editing.as_ref().map(|_| "Editing your message".to_string());
+    let edit_banner = editing
+        .as_ref()
+        .map(|_| "Delete & repost message (deletes original and posts a new event)".to_string());
 
     let reply_id = reply_to.as_ref().map(|m| m.id.clone());
-    let edit_id = editing.as_ref().map(|m| m.id.clone());
+    let edit_pair = editing.as_ref().map(|m| (m.id.clone(), m.reply_to.clone()));
 
     let handle_send = use_callback(move |text: String| {
         if *sending.peek() {
@@ -372,13 +404,14 @@ pub fn GroupChatComposer(
         let r = relay_url.clone();
         let g = group_id.clone();
         let rep = reply_id.clone();
-        let ed = edit_id.clone();
+        let ed = edit_pair.clone();
+        let deleted_orig_id = ed.as_ref().map(|(id, _)| id.clone());
         let is_edit = ed.is_some();
         let toast_c = toast;
         sending.set(true);
         spawn(async move {
-            let result = if let Some(orig_id) = ed {
-                edit_group_message(&r, &g, &orig_id, &text).await
+            let result = if let Some((orig_id, orig_reply_to)) = ed {
+                edit_group_message(&r, &g, &orig_id, &text, orig_reply_to.as_deref()).await
             } else {
                 send_group_message(&r, &g, &text, rep.as_deref()).await
             };
@@ -388,6 +421,11 @@ pub fn GroupChatComposer(
                     draft.set(String::new());
                     on_clear_reply.call(());
                     on_clear_edit.call(());
+                    if let Some(orig_id) = deleted_orig_id
+                        && let Some(cb) = on_deleted
+                    {
+                        cb.call(orig_id);
+                    }
                     if let Some(mut parsed) =
                         crate::stores::social::group_store::parse_group_message(&ev)
                     {

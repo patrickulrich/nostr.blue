@@ -11,6 +11,7 @@ use crate::stores::ai_provider_store::{
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::{use_provider_state_sync, ProviderStateSync};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_core::prefs_types::Nip78LoadState;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -117,12 +118,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
             match outcome {
                 Ok(mut loaded_state) => {
                     let resolved = resolve_providers(&loaded_state);
-                    if !resolved
-                        .iter()
-                        .any(|provider| provider.id == loaded_state.selected_provider_id)
-                    {
-                        loaded_state.selected_provider_id = ppq_provider(None).id;
-                    }
+                    ai_provider_store::normalize_selected_provider_id(&mut loaded_state, &resolved);
                     provider_state_load.set(Some(Ok(loaded_state)));
                 }
                 Err(e) => {
@@ -247,7 +243,9 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                     next_state.custom_providers.retain(|item| item.id != provider_id_for_delete);
                                                     next_state.selected_model_by_provider.remove(&provider_id_for_delete);
                                                     if next_state.selected_provider_id == provider_id_for_delete {
-                                                        next_state.selected_provider_id = ppq_provider(None).id;
+                                                        next_state.selected_provider_id.clear();
+                                                        let remaining = resolve_providers(&next_state);
+                                                        ai_provider_store::normalize_selected_provider_id(&mut next_state, &remaining);
                                                     }
                                                     let should_reset_editor = editing_provider_id.peek().as_deref()
                                                         == Some(provider_id_for_delete.as_str());
@@ -537,7 +535,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                 model_name.set(String::new());
                                 save_error.set(None);
                             },
-                            "Cancel"
+                            {tr("common.cancel")}
                         }
                     }
                 }

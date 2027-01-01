@@ -386,9 +386,45 @@ window.hlsManager = window.hlsManager || {
                     };
         if (options && typeof options.authHeader === 'string' && options.authHeader.length > 0) {
             const authVal = options.authHeader;
-            hlsBaseConfig.xhrSetup = (xhr) => {
-                xhr.setRequestHeader('Authorization', authVal);
+            const allowOnionHttp = Boolean(options.allowOnionHttp);
+            const isAllowedAuthTransport = (parsedUrl) => {
+                if (!parsedUrl || parsedUrl.username || parsedUrl.password) return false;
+                if (parsedUrl.protocol === 'https:') {
+                    const host = (parsedUrl.hostname || '').replace(/\.$/, '').toLowerCase();
+                    if (host.endsWith('.onion') && !allowOnionHttp) return false;
+                    return true;
+                }
+                if (parsedUrl.protocol === 'http:' && allowOnionHttp) {
+                    const host = (parsedUrl.hostname || '').replace(/\.$/, '').toLowerCase();
+                    return host.length > 6 && host.endsWith('.onion');
+                }
+                return false;
             };
+            let streamOrigin = null;
+            try {
+                const originSource =
+                    typeof options.authOrigin === 'string' && options.authOrigin.length > 0
+                        ? options.authOrigin
+                        : streamUrl;
+                const parsedStream = new URL(originSource, window.location.href);
+                if (isAllowedAuthTransport(parsedStream)) {
+                    streamOrigin = parsedStream.origin;
+                }
+            } catch {
+                streamOrigin = null;
+            }
+            if (streamOrigin) {
+                hlsBaseConfig.xhrSetup = (xhr, url) => {
+                    try {
+                        const parsed = new URL(url, streamUrl);
+                        if (parsed.origin === streamOrigin && isAllowedAuthTransport(parsed)) {
+                            xhr.setRequestHeader('Authorization', authVal);
+                        }
+                    } catch {
+                        // Never attach Authorization to malformed or cross-origin URLs.
+                    }
+                };
+            }
         }
         const hls = new Hls(hlsBaseConfig);
         let recoveryAttempts = 0;

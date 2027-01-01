@@ -108,15 +108,68 @@ pub struct DedupedSyncReport {
     pub failed: Vec<(RelayUrl, String)>,
 }
 
-/// Reconcile a single `filter` against multiple target relays while querying
-/// `database().negentropy_items(filter)` **once** instead of once per relay.
+/// Filter local database events into NIP-77 negentropy items safe for upload.
 ///
-/// Deduplicates `targets`, skips relays without `can_read()`, and drives
-/// `Relay::sync(filter).items(items)` with bounded concurrency.
+/// `nostr-sdk 0.45.8`'s `upload_neg_events` sends events directly without checking
+/// NIP-70 `["-"]` protection, so callers running `SyncDirection::Up` or
+/// `SyncDirection::Both` MUST build `.items(items)` through this guard to ensure
+/// NIP-70 protected events and third-party events (when `author_guard` is `Some`)
+/// are never re-broadcast.
+pub fn filter_uploadable_negentropy_items(
+    events: impl IntoIterator<Item = nostr::event::Event>,
+    author_guard: Option<PublicKey>,
+) -> Vec<(EventId, Timestamp)> {
+    events
+        .into_iter()
+        .filter(|ev| !ev.is_protected() && author_guard.is_none_or(|pk| ev.pubkey == pk))
+        .map(|ev| (ev.id, ev.created_at))
+        .collect()
+}
+
+/// Reconcile a single `filter` against multiple target relays while querying
+/// the local database **once** instead of once per relay.
+///
+/// Defaults to [`nostr_sdk::relay::SyncDirection::Down`]. For bidirectional or
+/// upload reconciliation with NIP-70 and author guards, call
+/// [`sync_filter_with_relays_with_direction`].
 pub async fn sync_filter_with_relays_deduped(
     client: &Client,
     filter: Filter,
     targets: Vec<RelayUrl>,
+    sync_opts: nostr_sdk::relay::SyncOptions,
+    max_concurrency: usize,
+) -> std::result::Result<DedupedSyncReport, String> {
+    sync_filter_with_relays_with_direction(
+        client,
+        filter,
+        targets,
+        nostr_sdk::relay::SyncDirection::Down,
+        None,
+        sync_opts,
+        max_concurrency,
+    )
+    .await
+}
+
+/// Reconcile a single `filter` against multiple target relays with an explicit
+/// [`nostr_sdk::relay::SyncDirection`] and optional `upload_author_guard`.
+///
+/// Because `nostr-sdk 0.45.8` exposes no public getter on `SyncOptions::direction`
+/// and does not exclude NIP-70 `["-"]` protected events in `upload_neg_events`,
+/// `direction` is passed explicitly here:
+/// - `SyncDirection::Down`: queries `database().negentropy_items(filter)` once
+///   and requires `relay.capabilities().can_read()`.
+/// - `SyncDirection::Up` / `SyncDirection::Both`: queries `database().query(filter)`
+///   once, filters strictly via [`filter_uploadable_negentropy_items`] (`!ev.is_protected()`
+///   and `upload_author_guard`), and requires BOTH `can_read()` and `can_write()`
+///   (`READ|WRITE` or `GOSSIP`) so `READ`-only and `WRITE`-only relays never fail
+///   mid-reconciliation.
+pub async fn sync_filter_with_relays_with_direction(
+    client: &Client,
+    filter: Filter,
+    targets: Vec<RelayUrl>,
+    direction: nostr_sdk::relay::SyncDirection,
+    upload_author_guard: Option<PublicKey>,
     sync_opts: nostr_sdk::relay::SyncOptions,
     max_concurrency: usize,
 ) -> std::result::Result<DedupedSyncReport, String> {
@@ -127,17 +180,32 @@ pub async fn sync_filter_with_relays_deduped(
         return Ok(DedupedSyncReport::default());
     }
 
+    let sync_opts = sync_opts.direction(direction);
+    let needs_upload = matches!(
+        direction,
+        nostr_sdk::relay::SyncDirection::Up | nostr_sdk::relay::SyncDirection::Both
+    );
+
     let mut seen_targets: HashSet<RelayUrl> = HashSet::with_capacity(targets.len());
     let deduped_targets: Vec<RelayUrl> = targets
         .into_iter()
         .filter(|u| seen_targets.insert(u.clone()))
         .collect();
 
-    let items = client
-        .database()
-        .negentropy_items(filter.clone())
-        .await
-        .map_err(|e| format!("negentropy_items failed: {e}"))?;
+    let items: Vec<(EventId, Timestamp)> = if needs_upload {
+        let events = client
+            .database()
+            .query(filter.clone())
+            .await
+            .map_err(|e| format!("database query for NIP-77 upload failed: {e}"))?;
+        filter_uploadable_negentropy_items(events, upload_author_guard)
+    } else {
+        client
+            .database()
+            .negentropy_items(filter.clone())
+            .await
+            .map_err(|e| format!("negentropy_items failed: {e}"))?
+    };
 
     let mut pool_relays = client.relays().all().await;
     let mut resolved = Vec::with_capacity(deduped_targets.len());
@@ -145,10 +213,17 @@ pub async fn sync_filter_with_relays_deduped(
 
     for url in deduped_targets {
         if let Some(relay) = pool_relays.remove(&url) {
-            if !relay.capabilities().can_read() {
+            let caps = relay.capabilities();
+            if !caps.can_read() {
                 report
                     .failed
-                    .push((url, "relay does not have READ capability".to_string()));
+                    .push((url, "relay does not have READ/GOSSIP capability".to_string()));
+                continue;
+            }
+            if needs_upload && !caps.can_write() {
+                report
+                    .failed
+                    .push((url, "relay does not have WRITE/GOSSIP capability".to_string()));
                 continue;
             }
             resolved.push((url, relay));
@@ -169,6 +244,7 @@ pub async fn sync_filter_with_relays_deduped(
             let items = items.clone();
             let opts = sync_opts.clone();
             async move {
+                // Verified `nostr-sdk 0.45.8` `SyncEvents` API (`IntoFuture<Output = Result<SyncSummary, Error>>`).
                 let res = relay.sync(filter).items(items).opts(opts).await;
                 (url, res)
             }
@@ -190,11 +266,7 @@ pub async fn sync_filter_with_relays_deduped(
                 remote_ids.extend(summary.remote);
                 received_ids.extend(summary.received);
                 sent_ids.extend(summary.sent);
-                send_failures += summary
-                    .send_failures
-                    .values()
-                    .map(|events| events.len())
-                    .sum::<usize>();
+                send_failures += summary.send_failures.len();
             }
             Err(e) => {
                 report.failed.push((url, e.to_string()));
@@ -207,6 +279,86 @@ pub async fn sync_filter_with_relays_deduped(
     report.sent = sent_ids.len();
     report.send_failures = send_failures;
     Ok(report)
+}
+
+/// Upload pre-signed, verified, non-NIP-70 events directly to a single
+/// already-connected pool relay (used as the non-NIP-77 fallback for Relay Move
+/// and Local Relay Sync).
+///
+/// Enforces `!ev.is_protected()`, `ev.verify()`, optional `author_guard`, and
+/// `relay.capabilities().can_write()`. Returns `(accepted, failed, skipped_protected)`.
+pub async fn send_presigned_events_to_pool_relay(
+    client: &Client,
+    relay_url: &RelayUrl,
+    events: Vec<nostr::event::Event>,
+    author_guard: Option<PublicKey>,
+    ok_timeout: Duration,
+    max_concurrency: usize,
+) -> std::result::Result<(usize, usize, usize), String> {
+    use futures::stream::{self, StreamExt};
+
+    let relay = client
+        .relay(relay_url)
+        .await
+        .map_err(|e| format!("Relay lookup failed for {relay_url}: {e}"))?
+        .ok_or_else(|| format!("Relay {relay_url} is not in pool"))?;
+
+    if !relay.capabilities().can_write() {
+        return Err(format!("Relay {relay_url} does not allow writes"));
+    }
+    if !relay.status().is_connected() {
+        return Err(format!(
+            "Relay {relay_url} is not connected ({:?})",
+            relay.status()
+        ));
+    }
+
+    let mut eligible = Vec::with_capacity(events.len());
+    let mut skipped_protected = 0usize;
+    for ev in events {
+        if ev.is_protected() {
+            skipped_protected += 1;
+            continue;
+        }
+        if let Some(pk) = author_guard
+            && ev.pubkey != pk
+        {
+            continue;
+        }
+        if ev.verify().is_err() {
+            continue;
+        }
+        eligible.push(ev);
+    }
+
+    let concurrency = max_concurrency.max(1);
+    let outcomes: Vec<bool> = stream::iter(eligible)
+        .map(|ev| {
+            let relay = relay.clone();
+            async move {
+                #[allow(clippy::disallowed_methods)]
+                let res = relay
+                    .send_event(&ev)
+                    .wait_for_ok(true)
+                    .ok_timeout(ok_timeout)
+                    .authentication_timeout(ok_timeout)
+                    .await;
+                match res {
+                    Ok(out) => out.status().is_ack(),
+                    Err(err) => {
+                        let lower = err.to_string().to_ascii_lowercase();
+                        lower.contains("duplicate:") || lower.contains("already have")
+                    }
+                }
+            }
+        })
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+
+    let accepted = outcomes.iter().filter(|ok| **ok).count();
+    let failed = outcomes.len().saturating_sub(accepted);
+    Ok((accepted, failed, skipped_protected))
 }
 
 /// Per-relay provenance for a NIP-77 negentropy reconciliation pass.
@@ -225,7 +377,7 @@ pub struct RelaySyncProvenance {
 
 /// Reconcile a single `filter` against multiple target relays while querying
 /// `database().negentropy_items(filter)` **once**, returning exact per-relay
-/// [`RelaySyncProvenance`] via `Relay::sync().with_outcomes()`.
+/// [`RelaySyncProvenance`] via `Relay::sync(filter).items(items).opts(opts).await`.
 pub async fn sync_filter_with_relays_provenance(
     client: &Client,
     filter: Filter,
@@ -1222,4 +1374,53 @@ pub async fn fetch_private_outbox_events_verified(
     }
     crate::stores::event_cache::warm_events_from_db(&validated);
     Ok(validated)
+}
+
+#[cfg(test)]
+mod upload_guard_tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn filter_uploadable_negentropy_items_excludes_nip70_and_foreign_authors() {
+        let user = Keys::generate();
+        let other = Keys::generate();
+
+        let normal_user = EventBuilder::new(Kind::TextNote, "public user note")
+            .custom_created_at(Timestamp::from(1_700_000_001))
+            .finalize(&user)
+            .unwrap();
+        let protected_user = EventBuilder::new(Kind::TextNote, "nip70 protected user note")
+            .tag(Tag::protected())
+            .custom_created_at(Timestamp::from(1_700_000_002))
+            .finalize(&user)
+            .unwrap();
+        let normal_other = EventBuilder::new(Kind::TextNote, "third party note")
+            .custom_created_at(Timestamp::from(1_700_000_003))
+            .finalize(&other)
+            .unwrap();
+
+        assert!(protected_user.is_protected());
+        assert!(!normal_user.is_protected());
+
+        let items = filter_uploadable_negentropy_items(
+            vec![
+                normal_user.clone(),
+                protected_user.clone(),
+                normal_other.clone(),
+            ],
+            Some(user.public_key()),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0], (normal_user.id, normal_user.created_at));
+
+        // Without an author guard, NIP-70 protected events are still strictly excluded.
+        let unguarded = filter_uploadable_negentropy_items(
+            vec![normal_user.clone(), protected_user, normal_other.clone()],
+            None,
+        );
+        assert_eq!(unguarded.len(), 2);
+        assert!(unguarded.iter().any(|(id, _)| *id == normal_user.id));
+        assert!(unguarded.iter().any(|(id, _)| *id == normal_other.id));
+    }
 }

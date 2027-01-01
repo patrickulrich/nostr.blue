@@ -445,14 +445,25 @@ pub fn is_deprioritized_media_host(url: &str) -> bool {
 
 /// Validate and normalize a public HTTP(S) media URL for playback or thumbnails.
 fn sanitize_playable_url(raw: &str) -> Option<String> {
-    let normalized = normalize_media_url(raw);
-    if normalized.is_empty() || is_dead_legacy_url(&normalized) {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
-    if crate::validation::validate_public_media_download_url(&normalized, false).is_ok() {
-        return Some(normalized);
+    let normalized = normalize_media_url(raw);
+    if normalized.is_empty()
+        || normalized.bytes().any(|b| b.is_ascii_control())
+        || !(normalized
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || normalized
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
+        || is_dead_legacy_url(&normalized)
+    {
+        return None;
     }
-    None
+    let parsed =
+        crate::validation::validate_public_media_download_url(&normalized, false).ok()?;
+    Some(parsed.as_str().to_string())
 }
 
 /// Check whether a MIME string carries no real media-type information.
@@ -780,15 +791,23 @@ pub fn select_video_tracks_for_bandwidth(
             .cmp(&score_a)
             .then_with(|| match max_preferred_height {
                 Some(cap) => {
-                    let h_a = a.dimensions.map(|(w, h)| w.min(h));
-                    let h_b = b.dimensions.map(|(w, h)| w.min(h));
+                    let h_a = a
+                        .dimensions
+                        .and_then(|(w, h)| (w > 0 && h > 0).then(|| w.min(h)));
+                    let h_b = b
+                        .dimensions
+                        .and_then(|(w, h)| (w > 0 && h > 0).then(|| w.min(h)));
                     let fits_a = h_a.is_some_and(|h| h <= cap);
                     let fits_b = h_b.is_some_and(|h| h <= cap);
                     fits_b.cmp(&fits_a).then_with(|| {
                         if fits_a && fits_b {
                             b.pixel_count().cmp(&a.pixel_count())
                         } else {
-                            a.pixel_count().cmp(&b.pixel_count())
+                            let non_fit_key = |v: &VideoVariant| {
+                                let px = v.pixel_count();
+                                if px < 0 { i64::MAX } else { px }
+                            };
+                            non_fit_key(a).cmp(&non_fit_key(b))
                         }
                     })
                 }
@@ -801,10 +820,10 @@ pub fn select_video_tracks_for_bandwidth(
 
     // Backfill presentation metadata from siblings without overriding declared fields.
     // Deliberately take `dimensions` ONLY from playable video entries (never from a 16:9 poster).
-    if chosen.dimensions.is_none() {
+    if chosen.dimensions.is_none_or(|(w, h)| w == 0 || h == 0) {
         chosen.dimensions = playable
             .iter()
-            .find_map(|(_, v)| v.dimensions);
+            .find_map(|(_, v)| v.dimensions.filter(|&(w, h)| w > 0 && h > 0));
     }
     if chosen.duration_secs.is_none() {
         chosen.duration_secs = playable
@@ -884,6 +903,15 @@ fn extract_url_from_content(content: &str) -> Option<String> {
     None
 }
 
+fn is_bcp47_like(token: &str) -> bool {
+    let len = token.len();
+    (2..=35).contains(&len)
+        && token.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Parse NIP-71 `text-track` tags into directly loadable WebVTT tracks and pending
 /// addressable kind-39307 subtitle coordinates.
 pub fn parse_caption_tracks(event: &Event) -> ResolvedCaptionTracks {
@@ -900,37 +928,48 @@ pub fn parse_caption_tracks(event: &Event) -> ResolvedCaptionTracks {
         let Some(raw_ref) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let slot2 = slice.get(2).map(|s| s.trim()).unwrap_or("");
-        let slot3 = slice.get(3).map(|s| s.trim()).unwrap_or("");
-        let slot4 = slice.get(4).map(|s| s.trim()).unwrap_or("");
 
-        // Support BOTH canonical NIP-71 `["text-track", url_or_coord, type, lang]`
-        // and the 5-element relay-hint form `["text-track", url_or_coord, relay_hint_or_empty, type, lang]`.
-        let has_relay_slot =
-            slot2.is_empty() || slot2.starts_with("wss://") || slot2.starts_with("ws://");
-        let (relay_hint, raw_type, raw_lang) = if has_relay_slot {
-            let hint = (!slot2.is_empty()).then(|| slot2.to_string());
-            (hint, slot3, slot4)
-        } else {
-            (None, slot2, slot3)
-        };
+        // Classify optional trailing slots semantically so canonical 4-element
+        // `["text-track", url, type, lang]`, 5-element relay-hint forms,
+        // 3-element `["text-track", url, "en"]`, empty-slot `["text-track", url, "", "en"]`,
+        // and MIME-annotated `["text-track", url, "text/vtt", "en"]` all parse accurately.
+        let mut relay_hint: Option<String> = None;
+        let mut mime_type: Option<String> = None;
+        let mut track_kind: Option<String> = None;
+        let mut language: Option<String> = None;
 
-        let track_type = if raw_type.is_empty() {
-            "captions".to_string()
-        } else {
-            raw_type.to_ascii_lowercase()
-        };
-        // Skip chapters/metadata/descriptions tracks from caption rendering.
+        for raw_slot in slice.iter().skip(2) {
+            let slot = raw_slot.trim();
+            if slot.is_empty() {
+                continue;
+            }
+            let lower = slot.to_ascii_lowercase();
+            if lower.starts_with("wss://") || lower.starts_with("ws://") {
+                relay_hint.get_or_insert_with(|| slot.to_string());
+            } else if lower.starts_with("text/") {
+                mime_type.get_or_insert(lower);
+            } else if matches!(
+                lower.as_str(),
+                "captions" | "subtitles" | "chapters" | "descriptions" | "metadata"
+            ) {
+                track_kind.get_or_insert(lower);
+            } else if is_bcp47_like(slot) {
+                language.get_or_insert_with(|| slot.to_string());
+            }
+        }
+
+        let track_type = track_kind.unwrap_or_else(|| "captions".to_string());
+        // Reject explicitly non-caption tracks (`chapters`, `descriptions`, `metadata`).
         if !matches!(track_type.as_str(), "captions" | "subtitles") {
             continue;
         }
-        let language = (!raw_lang.is_empty()).then(|| raw_lang.to_string());
+        let resolved_mime = mime_type.unwrap_or_else(|| DEFAULT_CAPTION_MIME.to_string());
 
         if let Some(safe_url) = sanitize_playable_url(raw_ref) {
             if seen_urls.insert(safe_url.clone()) {
                 direct.push(CaptionTrack {
                     url: safe_url,
-                    mime_type: DEFAULT_CAPTION_MIME.to_string(),
+                    mime_type: resolved_mime,
                     language,
                     kind: track_type,
                     inline_content: None,
@@ -1602,44 +1641,120 @@ pub fn is_legacy_stretched_square_frame(
     matches!((decoded_w, decoded_h), (1280, 720) | (854, 480))
 }
 
-/// Parse a WebVTT subtitle document into chronologically ordered plain-text cues,
-/// stripping HTML/VTT cue tags (`<i>`, `<c.color>`, timestamps) so custom
-/// subtitle overlays render safely without `innerHTML`.
+fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().trim_start_matches('\u{FEFF}');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(',') && !trimmed.contains('.') {
+        let mut parts = trimmed.split(',');
+        let head = parts.next()?;
+        let frac = parts.next()?;
+        if parts.next().is_none()
+            && !frac.is_empty()
+            && frac.bytes().all(|b| b.is_ascii_digit())
+        {
+            let normalized = format!("{head}.{frac}");
+            return parse_segment_timestamp(&normalized);
+        }
+        return None;
+    }
+    parse_segment_timestamp(trimmed)
+}
+
+fn parse_cue_timing_line(line: &str) -> Option<(f64, f64)> {
+    let (start_raw, rest) = line.split_once("-->")?;
+    let end_token = rest.split_whitespace().next()?;
+    let start_secs = parse_vtt_timestamp(start_raw.trim())?;
+    let end_secs = parse_vtt_timestamp(end_token.trim())?;
+    (end_secs > start_secs).then_some((start_secs, end_secs))
+}
+
+fn is_non_cue_block_header(line: &str) -> bool {
+    for prefix in ["WEBVTT", "NOTE", "STYLE", "REGION"] {
+        if let Some(rest) = line.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with([' ', '\t']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a WebVTT (or SRT) subtitle document into chronologically ordered plain-text cues,
+/// skipping `WEBVTT`/`NOTE`/`STYLE`/`REGION` blocks and stripping well-formed cue tags
+/// (`<i>`, `<c.color>`, timestamps) so custom subtitle overlays render safely without `innerHTML`.
 pub fn parse_webvtt_cues(raw: &str) -> Vec<VttCue> {
     let mut cues = Vec::new();
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut idx = 0usize;
 
     while idx < lines.len() {
-        let line = lines[idx].trim();
-        if let Some((start_raw, rest)) = line.split_once("-->") {
-            let end_token = rest.split_whitespace().next().unwrap_or("");
-            if let (Some(start_secs), Some(end_secs)) = (
-                parse_segment_timestamp(start_raw.trim()),
-                parse_segment_timestamp(end_token.trim()),
-            ) && end_secs > start_secs
-            {
-                idx += 1;
-                let mut text_lines = Vec::new();
-                while idx < lines.len() && !lines[idx].trim().is_empty() {
-                    let cleaned = strip_vtt_markup(lines[idx].trim());
-                    if !cleaned.is_empty() {
-                        text_lines.push(cleaned);
-                    }
-                    idx += 1;
-                }
-                if !text_lines.is_empty() {
-                    cues.push(VttCue {
-                        start_secs,
-                        end_secs,
-                        text: text_lines.join("\n"),
-                    });
-                }
-                continue;
-            }
+        while idx < lines.len() && lines[idx].trim().is_empty() {
+            idx += 1;
         }
-        idx += 1;
+        if idx >= lines.len() {
+            break;
+        }
+
+        let first_line = lines[idx].trim();
+        if is_non_cue_block_header(first_line) {
+            idx += 1;
+            while idx < lines.len() && !lines[idx].trim().is_empty() {
+                idx += 1;
+            }
+            continue;
+        }
+
+        let timing = if let Some(t) = parse_cue_timing_line(first_line) {
+            idx += 1;
+            Some(t)
+        } else if idx + 1 < lines.len()
+            && let Some(t) = parse_cue_timing_line(lines[idx + 1].trim())
+        {
+            idx += 2;
+            Some(t)
+        } else {
+            None
+        };
+
+        let Some((start_secs, end_secs)) = timing else {
+            idx += 1;
+            continue;
+        };
+
+        let mut text_lines = Vec::new();
+        while idx < lines.len() {
+            let trimmed = lines[idx].trim();
+            if trimmed.is_empty() {
+                idx += 1;
+                break;
+            }
+            // Break cue text early when the next cue omits the separating blank line.
+            if parse_cue_timing_line(trimmed).is_some() {
+                break;
+            }
+            if idx + 1 < lines.len()
+                && trimmed.bytes().all(|b| b.is_ascii_digit())
+                && parse_cue_timing_line(lines[idx + 1].trim()).is_some()
+            {
+                break;
+            }
+            let cleaned = strip_vtt_markup(trimmed);
+            if !cleaned.is_empty() {
+                text_lines.push(cleaned);
+            }
+            idx += 1;
+        }
+        if !text_lines.is_empty() {
+            cues.push(VttCue {
+                start_secs,
+                end_secs,
+                text: text_lines.join("\n"),
+            });
+        }
     }
 
     cues.sort_compact_by(|a, b| {
@@ -1650,23 +1765,71 @@ pub fn parse_webvtt_cues(raw: &str) -> Vec<VttCue> {
     cues
 }
 
-fn strip_vtt_markup(input: &str) -> String {
+fn decode_vtt_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        if let Some(tail) = after_amp.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&nbsp;") {
+            out.push(' ');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&#39;") {
+            out.push('\'');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&lrm;") {
+            out.push('\u{200E}');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&rlm;") {
+            out.push('\u{200F}');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after_amp[1..];
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .trim()
-        .to_string()
+    out.push_str(rest);
+    out
+}
+
+fn strip_vtt_markup(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(lt_idx) = rest.find('<') {
+        out.push_str(&rest[..lt_idx]);
+        let after_lt = &rest[lt_idx + 1..];
+        let starts_tag = after_lt
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'/' || b.is_ascii_digit());
+        if starts_tag
+            && let Some(gt_idx) = after_lt.find('>')
+            && !after_lt[..gt_idx].contains('<')
+        {
+            rest = &after_lt[gt_idx + 1..];
+        } else {
+            // Preserve literal unmatched `<` (e.g. `"2 < 3"`).
+            out.push('<');
+            rest = after_lt;
+        }
+    }
+    out.push_str(rest);
+    decode_vtt_entities(&out).trim().to_string()
 }
 
 /// Extract the primary playable video URL from an event for deduplication.
@@ -2558,5 +2721,170 @@ mod tests {
         assert!((cues[0].start_secs - 0.5).abs() < 0.001);
         assert_eq!(cues[1].text, "Hello & welcome");
         assert!((cues[1].end_secs - 5.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn sanitize_playable_url_rejects_single_slash_and_control_chars_and_canonicalizes() {
+        assert_eq!(
+            sanitize_playable_url("  https://cdn.example.com/video.mp4  "),
+            Some("https://cdn.example.com/video.mp4".to_string())
+        );
+        for bad in [
+            "https:/cdn.example.com/video.mp4",
+            "http:/cdn.example.com/video.mp4",
+            "https:\\cdn.example.com/video.mp4",
+            "ht\ttps://cdn.example.com/video.mp4",
+            "https://cdn.example\r\n.com/video.mp4",
+            "https://cdn.example.com/video.mp4\n",
+            "https://127.0.0.1/video.mp4",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(sanitize_playable_url(bad), None, "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn bandwidth_tier_ranks_known_oversized_ahead_of_unknown_and_ignores_zero_dims() {
+        let variants = vec![
+            VideoVariant {
+                url: "https://cdn.example.com/unknown.mp4".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                dimensions: None,
+                ..Default::default()
+            },
+            VideoVariant {
+                url: "https://cdn.example.com/zero.mp4".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                dimensions: Some((0, 0)),
+                ..Default::default()
+            },
+            VideoVariant {
+                url: "https://cdn.example.com/1080.mp4".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                dimensions: Some((1080, 1920)),
+                ..Default::default()
+            },
+            VideoVariant {
+                url: "https://cdn.example.com/720.mp4".to_string(),
+                mime_type: Some("video/mp4".to_string()),
+                dimensions: Some((720, 1280)),
+                ..Default::default()
+            },
+        ];
+
+        // Under Low (cap 480p), none fit <= 480p: smallest known oversized (720p) must win,
+        // followed by 1080p, while unknown (`None`) and zero (`0x0`) rank last.
+        let (chosen, ladder) = select_video_tracks_for_bandwidth(
+            variants,
+            PlaybackPreference::ShortLoop,
+            Some(BandwidthTier::Low),
+        );
+        assert_eq!(chosen.unwrap().url, "https://cdn.example.com/720.mp4");
+        let urls: Vec<&str> = ladder.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/720.mp4",
+                "https://cdn.example.com/1080.mp4",
+                "https://cdn.example.com/unknown.mp4",
+                "https://cdn.example.com/zero.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_webvtt_cues_handles_bom_blocks_missing_blanks_srt_commas_lt_and_entities() {
+        let vtt = concat!(
+            "\u{FEFF}WEBVTT - Demo\n",
+            "Kind: captions\n",
+            "\n",
+            "NOTE\n",
+            "This note mentions 00:00:00.100 --> 00:00:00.500 and must be ignored\n",
+            "\n",
+            "STYLE\n",
+            "::cue { color: yellow; }\n",
+            "\n",
+            "REGION\n",
+            "id:r1\n",
+            "width:40%\n",
+            "\n",
+            "1\n",
+            "00:00:01,500 --> 00:00:03,250\n",
+            "2 < 3 and &amp;lt;stay-escaped&amp;gt; &quot;hi&#39;s&quot;&nbsp;&lrm;ok&rlm;\n",
+            "00:00:03.500 --> 00:00:05.000\n",
+            "<v.loud Alice><i>Direct</i> next cue without blank line</v>\n",
+        );
+
+        let cues = parse_webvtt_cues(vtt);
+        assert_eq!(cues.len(), 2);
+        assert!((cues[0].start_secs - 1.5).abs() < 0.001);
+        assert!((cues[0].end_secs - 3.25).abs() < 0.001);
+        assert_eq!(
+            cues[0].text,
+            "2 < 3 and &lt;stay-escaped&gt; \"hi's\" \u{200E}ok\u{200F}"
+        );
+        assert!((cues[1].start_secs - 3.5).abs() < 0.001);
+        assert!((cues[1].end_secs - 5.0).abs() < 0.001);
+        assert_eq!(cues[1].text, "Direct next cue without blank line");
+
+        // Headerless BOM-prefixed cue still parses cleanly.
+        let headerless = "\u{FEFF}00:00:00.000 --> 00:00:01.000\n1 < 2 > 0\n";
+        let cues2 = parse_webvtt_cues(headerless);
+        assert_eq!(cues2.len(), 1);
+        assert_eq!(cues2[0].text, "1 < 2 > 0");
+    }
+
+    #[test]
+    fn parse_caption_tracks_accepts_3elem_empty_relay_mime_and_rejects_non_captions() {
+        let ev = build_event(
+            VIDEO_VERTICAL,
+            "",
+            vec![
+                Tag::custom("text-track", ["https://cdn.example.com/a.vtt", "en"]),
+                Tag::custom("text-track", ["https://cdn.example.com/b.vtt", "", "fr"]),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/c.vtt", "text/vtt", "de-DE"],
+                ),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/d.srt", "text/srt", "subtitles", "es"],
+                ),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/chap.vtt", "chapters", "en"],
+                ),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/desc.vtt", "", "descriptions", "en"],
+                ),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/meta.vtt", "metadata", "en"],
+                ),
+            ],
+            1700000000,
+        );
+
+        let tracks = parse_caption_tracks(&ev);
+        assert_eq!(tracks.direct.len(), 4);
+        assert_eq!(tracks.direct[0].url, "https://cdn.example.com/a.vtt");
+        assert_eq!(tracks.direct[0].kind, "captions");
+        assert_eq!(tracks.direct[0].language.as_deref(), Some("en"));
+        assert_eq!(tracks.direct[0].mime_type, "text/vtt");
+
+        assert_eq!(tracks.direct[1].url, "https://cdn.example.com/b.vtt");
+        assert_eq!(tracks.direct[1].kind, "captions");
+        assert_eq!(tracks.direct[1].language.as_deref(), Some("fr"));
+
+        assert_eq!(tracks.direct[2].url, "https://cdn.example.com/c.vtt");
+        assert_eq!(tracks.direct[2].kind, "captions");
+        assert_eq!(tracks.direct[2].mime_type, "text/vtt");
+        assert_eq!(tracks.direct[2].language.as_deref(), Some("de-DE"));
+
+        assert_eq!(tracks.direct[3].url, "https://cdn.example.com/d.srt");
+        assert_eq!(tracks.direct[3].kind, "subtitles");
+        assert_eq!(tracks.direct[3].mime_type, "text/srt");
+        assert_eq!(tracks.direct[3].language.as_deref(), Some("es"));
     }
 }

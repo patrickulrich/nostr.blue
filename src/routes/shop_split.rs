@@ -45,6 +45,26 @@ fn ensure_shop_chunk_initialized() {
             nostrblue_shop::stores::shop_store::clear_caches();
             nostrblue_shop::stores::shop_store::reset_orders_loaded_flag();
         });
+        // Re-scope `SHOP_DB` across guest->login and account-switch transitions (`P0-19`).
+        lifecycle::register_login_start_sync_hook(|| {
+            nostrblue_shop::stores::shop_store::reset_shop_for_account_transition();
+            if dioxus::core::Runtime::try_current().is_some() {
+                crate::platform::spawn::spawn_forever_catch_unwind("shop_account_reinit", async {
+                    if let Err(e) = nostrblue_shop::stores::shop_store::init_shop_store().await {
+                        log::warn!("Failed to reinitialize shop store on login: {e}");
+                    }
+                });
+            }
+        });
+        lifecycle::register_login_post_relays_hook(|_generation| {
+            Box::pin(async {
+                if let Err(e) =
+                    nostrblue_shop::stores::shop_store::ensure_shop_db_for_current_account().await
+                {
+                    log::warn!("Failed to ensure shop DB after relays applied: {e}");
+                }
+            })
+        });
         // Use a detached runtime-lifetime task (never scope-bound `spawn`) so
         // unmounting the first transient shop component cannot cancel DB init.
         // Strict startup order:

@@ -1,31 +1,96 @@
 use crate::components::chat::format_chat_day_label;
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowLeftIcon, CheckIcon, FileIcon, LockIcon, PenSquareIcon, RefreshIcon,
-    SearchIcon, SendIcon, SpinnerIcon, XIcon,
+    AlertTriangleIcon, ArrowLeftIcon, CheckIcon, ClockIcon, FileIcon, LockIcon, PenSquareIcon,
+    PhoneCallIcon, RefreshIcon, SearchIcon, SendIcon, SpinnerIcon, TrashIcon, UsersIcon, VideoIcon,
+    XIcon,
 };
 use crate::components::modal::ModalSize;
-use crate::components::{Modal, UserAvatar, WotAuthorCue};
+use crate::components::{
+    Modal, Nip05Badge, Sheet, SheetContent, SheetSide, UserAvatar, WotAuthorCue,
+};
 use crate::hooks::use_profile_typeahead::{use_profile_typeahead, TypeaheadOptions};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::PickedFile;
+use crate::routes::Route;
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, dms, profiles};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use nostr::prelude::PublicKey;
+use nostr::prelude::{EventId, PublicKey};
+use nostrblue_core::stores::call_store::{self, CallDirection, CallOutcome};
+use nostrblue_core::stores::ui::settings_store;
+use nostrblue_protocol::nips::nip_ac::CallType;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::HashMap;
+use std::time::Duration;
+
+fn format_call_duration(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins >= 60 {
+        let hrs = mins / 60;
+        let rem_mins = mins % 60;
+        format!("{hrs}:{rem_mins:02}:{rem:02}")
+    } else {
+        format!("{mins}:{rem:02}")
+    }
+}
 
 #[component]
 pub(super) fn DmDeliveryModal(
+    #[props(default = None)] rumor_id: Option<EventId>,
     record: dms::DmDeliveryRecord,
+    on_retry: EventHandler<()>,
     on_close: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+    let per_recipient: Vec<dms::RecipientDeliveryInfo> = rumor_id
+        .as_ref()
+        .map(dms::get_recipient_delivery_statuses)
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| {
+            record
+                .conversation_key
+                .split(',')
+                .map(str::trim)
+                .filter(|pk| !pk.is_empty() && !pk.eq_ignore_ascii_case(&my_pk))
+                .map(|pk| {
+                    let lower = pk.to_ascii_lowercase();
+                    let unreachable_key = format!("unreachable-{lower}");
+                    let status = if record.recipient_wrap_outcomes.get(&unreachable_key) == Some(&false) {
+                        dms::RecipientDeliveryStatus::NoInboxRelays
+                    } else {
+                        match &record.status {
+                            dms::DmDeliveryStatus::Sent { .. } => dms::RecipientDeliveryStatus::Delivered,
+                            dms::DmDeliveryStatus::Failed(err) => {
+                                dms::RecipientDeliveryStatus::Failed(err.clone())
+                            }
+                            dms::DmDeliveryStatus::Sending | dms::DmDeliveryStatus::Partial { .. } => {
+                                dms::RecipientDeliveryStatus::Sending
+                            }
+                        }
+                    };
+                    dms::RecipientDeliveryInfo {
+                        pubkey_hex: lower,
+                        status,
+                        relays: record.relays.clone(),
+                        wrap_event_id: None,
+                    }
+                })
+                .collect()
+        });
+    let can_retry = matches!(
+        record.status,
+        dms::DmDeliveryStatus::Failed(_) | dms::DmDeliveryStatus::Partial { .. }
+    );
     rsx! {
         Modal {
             open,
             title: Some("Encrypted Delivery Details".to_string()),
             size: Some(ModalSize::Md),
             on_close: move |_| on_close.call(()),
-            div { class: "p-4 space-y-3",
+            div { class: "p-4 space-y-3.5",
                 p { class: "text-xs text-muted-foreground",
                     match &record.status {
                         dms::DmDeliveryStatus::Sending => "Status: Sending gift wraps to inbox relays…".to_string(),
@@ -38,10 +103,75 @@ pub(super) fn DmDeliveryModal(
                         dms::DmDeliveryStatus::Failed(err) => format!("Status: Failed — {err}"),
                     }
                 }
+                if !per_recipient.is_empty() {
+                    div { class: "space-y-1.5",
+                        p { class: "text-xs font-semibold text-foreground",
+                            "Per-Recipient Delivery ({per_recipient.len()})"
+                        }
+                        div { class: "space-y-1.5 max-h-48 overflow-y-auto scrollbar-styled",
+                            for item in per_recipient.iter() {
+                                {
+                                    let prof = profiles::get_cached_profile_tracked(&item.pubkey_hex);
+                                    let name = prof
+                                        .as_ref()
+                                        .map(|p| p.get_display_name())
+                                        .unwrap_or_else(|| format_npub_short(&item.pubkey_hex));
+                                    let pic = prof.as_ref().and_then(|p| p.picture.clone());
+                                    rsx! {
+                                        div {
+                                            key: "rcpt-{item.pubkey_hex}",
+                                            class: "p-2.5 rounded-xl border border-border/70 bg-muted/30 flex items-start justify-between gap-2 text-xs",
+                                            div { class: "flex items-center gap-2 min-w-0",
+                                                UserAvatar {
+                                                    picture: pic,
+                                                    name: name.clone(),
+                                                    class: "w-7 h-7 rounded-full shrink-0".to_string(),
+                                                    author_pubkey: Some(item.pubkey_hex.clone()),
+                                                }
+                                                div { class: "min-w-0",
+                                                    p { class: "font-medium text-foreground truncate", "{name}" }
+                                                    if let dms::RecipientDeliveryStatus::Failed(ref err) = item.status {
+                                                        p { class: "text-[11px] text-destructive break-words", "{err}" }
+                                                    } else if !item.relays.is_empty() {
+                                                        p { class: "text-[11px] text-muted-foreground",
+                                                            "{item.relays.len()} inbox relay(s)"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            match &item.status {
+                                                dms::RecipientDeliveryStatus::Delivered => rsx! {
+                                                    span { class: "px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold shrink-0",
+                                                        "Delivered"
+                                                    }
+                                                },
+                                                dms::RecipientDeliveryStatus::NoInboxRelays => rsx! {
+                                                    span { class: "px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold shrink-0",
+                                                        "No kind:10050 relays"
+                                                    }
+                                                },
+                                                dms::RecipientDeliveryStatus::Failed(_) => rsx! {
+                                                    span { class: "px-2 py-0.5 rounded-full bg-destructive/15 text-destructive text-[10px] font-semibold shrink-0",
+                                                        "Failed"
+                                                    }
+                                                },
+                                                dms::RecipientDeliveryStatus::Sending => rsx! {
+                                                    span { class: "px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-semibold shrink-0",
+                                                        "Sending…"
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if !record.accepted_relays.is_empty() {
                     div { class: "space-y-1",
                         p { class: "text-xs font-semibold text-foreground", "Confirmed Relays (OK)" }
-                        ul { class: "text-xs text-emerald-600 dark:text-emerald-400 space-y-1 max-h-32 overflow-y-auto scrollbar-styled",
+                        ul { class: "text-xs text-emerald-600 dark:text-emerald-400 space-y-1 max-h-28 overflow-y-auto scrollbar-styled",
                             for r in record.accepted_relays.iter() {
                                 li { key: "{r}", class: "flex items-center gap-1.5 truncate",
                                     CheckIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
@@ -56,9 +186,437 @@ pub(super) fn DmDeliveryModal(
                     if record.relays.is_empty() {
                         p { class: "text-xs text-muted-foreground", "None" }
                     } else {
-                        ul { class: "text-xs text-muted-foreground space-y-1 max-h-40 overflow-y-auto scrollbar-styled font-mono",
+                        ul { class: "text-xs text-muted-foreground space-y-1 max-h-32 overflow-y-auto scrollbar-styled font-mono",
                             for r in record.relays.iter() {
                                 li { key: "{r}", class: "truncate", "{r}" }
+                            }
+                        }
+                    }
+                }
+                div { class: "flex items-center justify-end gap-2 pt-1",
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-1.5 rounded-full border border-border text-xs font-medium hover:bg-accent cursor-pointer",
+                        onclick: move |_| on_close.call(()),
+                        "{tr(\"common.close\")}"
+                    }
+                    if can_retry {
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 cursor-pointer",
+                            onclick: move |_| {
+                                on_retry.call(());
+                                on_close.call(());
+                            },
+                            RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Retry Delivery"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Group Participant Sheet (`Sheet` from `crates/ui`) for multi-participant NIP-17 DM rooms.
+/// Displays every participant with avatar, NIP-05 badge, WoT badge, and live `kind:10050`
+/// inbox relay readiness.
+#[component]
+pub(super) fn GroupParticipantsSheet(
+    participants: Vec<String>,
+    subject: Option<String>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let my_pk = auth_store::get_pubkey().unwrap_or_default().to_ascii_lowercase();
+    let mut all_members = participants.clone();
+    if !my_pk.is_empty() && !all_members.iter().any(|p| p.eq_ignore_ascii_case(&my_pk)) {
+        all_members.insert(0, my_pk.clone());
+    }
+    let mut readiness = use_signal(HashMap::<String, Option<Vec<String>>>::new);
+    let mut checking = use_signal(|| true);
+    let guard = use_stale_guard();
+
+    let members_for_fetch = all_members.clone();
+    use_effect(use_reactive(&members_for_fetch, move |pks| {
+        let stamp = guard.bump();
+        checking.set(true);
+        spawn(async move {
+            let map = dms::fetch_participants_inbox_readiness(&pks).await;
+            if !guard.is_stale(stamp) {
+                readiness.set(map);
+                checking.set(false);
+            }
+        });
+    }));
+
+    let readiness_snap = readiness.read().clone();
+    let is_checking = *checking.read();
+    let members_for_refresh = all_members.clone();
+
+    rsx! {
+        Sheet {
+            open: true,
+            on_open_change: move |next: bool| {
+                if !next {
+                    on_close.call(());
+                }
+            },
+            SheetContent {
+                side: SheetSide::Right,
+                class: "p-0 flex flex-col bg-background border-l border-border w-full max-w-sm".to_string(),
+                aria_label: "Group participants",
+                div { class: "px-4 py-3.5 border-b border-border flex items-center justify-between gap-2 shrink-0",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        UsersIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
+                        div { class: "min-w-0",
+                            h3 { class: "text-sm font-bold text-foreground truncate",
+                                if let Some(ref subj) = subject {
+                                    "{subj}"
+                                } else {
+                                    "Group Participants"
+                                }
+                            }
+                            p { class: "text-[11px] text-muted-foreground",
+                                "{all_members.len()} NIP-17 participant(s)"
+                            }
+                        }
+                    }
+                    div { class: "flex items-center gap-1 shrink-0",
+                        button {
+                            r#type: "button",
+                            aria_label: "Re-check inbox relays",
+                            title: "Re-check kind:10050 inbox relays",
+                            disabled: is_checking,
+                            class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                let stamp = guard.bump();
+                                let pks = members_for_refresh.clone();
+                                checking.set(true);
+                                spawn(async move {
+                                    let map = dms::fetch_participants_inbox_readiness(&pks).await;
+                                    if !guard.is_stale(stamp) {
+                                        readiness.set(map);
+                                        checking.set(false);
+                                    }
+                                });
+                            },
+                            RefreshIcon {
+                                class: if is_checking {
+                                    "w-4 h-4 animate-spin".to_string()
+                                } else {
+                                    "w-4 h-4".to_string()
+                                },
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "Close participants",
+                            class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                            onclick: move |_| on_close.call(()),
+                            XIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                }
+                div { class: "flex-1 overflow-y-auto scrollbar-styled p-3 space-y-2",
+                    for pk in all_members.iter() {
+                        {
+                            let pk_lower = pk.to_ascii_lowercase();
+                            let is_me = !my_pk.is_empty() && pk_lower == my_pk;
+                            let prof = profiles::get_cached_profile_tracked(&pk_lower);
+                            let name = prof
+                                .as_ref()
+                                .map(|p| p.get_display_name())
+                                .unwrap_or_else(|| format_npub_short(&pk_lower));
+                            let pic = prof.as_ref().and_then(|p| p.picture.clone());
+                            let nip05 = prof.as_ref().and_then(|p| p.nip05.clone());
+                            let relay_state = readiness_snap.get(&pk_lower).cloned();
+                            rsx! {
+                                div {
+                                    key: "gp-{pk_lower}",
+                                    class: "p-3 rounded-xl border border-border/70 bg-card flex items-start gap-2.5",
+                                    UserAvatar {
+                                        picture: pic,
+                                        name: name.clone(),
+                                        class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                                        author_pubkey: Some(pk_lower.clone()),
+                                    }
+                                    div { class: "flex-1 min-w-0 space-y-1",
+                                        div { class: "flex items-center gap-1.5 min-w-0",
+                                            Link {
+                                                to: Route::AddressViewer {
+                                                    address: crate::utils::nips::nip19_urls::profile_route_id(&pk_lower),
+                                                },
+                                                class: "text-xs font-semibold text-foreground hover:underline truncate",
+                                                "{name}"
+                                            }
+                                            if is_me {
+                                                span { class: "px-1.5 py-0.5 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-semibold shrink-0",
+                                                    "You"
+                                                }
+                                            } else {
+                                                WotAuthorCue { author_pubkey: pk_lower.clone() }
+                                            }
+                                        }
+                                        if let Some(ref n05) = nip05 {
+                                            div { class: "text-[11px] text-muted-foreground truncate",
+                                                Nip05Badge {
+                                                    pubkey: pk_lower.clone(),
+                                                    nip05: n05.clone(),
+                                                    show_address: true,
+                                                }
+                                            }
+                                        } else {
+                                            p { class: "text-[11px] font-mono text-muted-foreground truncate",
+                                                "{format_npub_short(&pk_lower)}"
+                                            }
+                                        }
+                                        div { class: "pt-0.5",
+                                            match relay_state {
+                                                None if is_checking => rsx! {
+                                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-medium",
+                                                        "Checking kind:10050…"
+                                                    }
+                                                },
+                                                Some(Some(ref urls)) if !urls.is_empty() => rsx! {
+                                                    span {
+                                                        class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold",
+                                                        title: "{urls.join(\", \")}",
+                                                        CheckIcon { class: "w-3 h-3".to_string() }
+                                                        "{urls.len()} inbox relay(s)"
+                                                    }
+                                                },
+                                                Some(Some(_)) => rsx! {
+                                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold",
+                                                        AlertTriangleIcon { class: "w-3 h-3".to_string() }
+                                                        "No kind:10050 relays"
+                                                    }
+                                                },
+                                                _ => rsx! {
+                                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-medium",
+                                                        "Relay lookup unavailable"
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compact per-account NIP-AC Call History drawer (`Sheet` from `crates/ui`).
+#[component]
+pub(super) fn CallHistorySheet(on_close: EventHandler<()>) -> Element {
+    let toast = consume_toast();
+    let _phase = call_store::ACTIVE_CALL.read().phase;
+    let mut refresh_tick = use_signal(|| 0u32);
+    let _tick = *refresh_tick.read();
+    let entries = call_store::get_call_history();
+    let call_in_progress = *nostrblue_core::lifecycle::CALL_OVERLAY_ACTIVE.read();
+
+    rsx! {
+        Sheet {
+            open: true,
+            on_open_change: move |next: bool| {
+                if !next {
+                    on_close.call(());
+                }
+            },
+            SheetContent {
+                side: SheetSide::Right,
+                class: "p-0 flex flex-col bg-background border-l border-border w-full max-w-sm".to_string(),
+                aria_label: "{tr(\"dms.call_history\")}",
+                div { class: "px-4 py-3.5 border-b border-border flex items-center justify-between gap-2 shrink-0",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        PhoneCallIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
+                        div { class: "min-w-0",
+                            h3 { class: "text-sm font-bold text-foreground truncate", "{tr(\"dms.call_history\")}" }
+                            p { class: "text-[11px] text-muted-foreground",
+                                "{entries.len()} recent call(s)"
+                            }
+                        }
+                    }
+                    div { class: "flex items-center gap-1 shrink-0",
+                        if !entries.is_empty() {
+                            button {
+                                r#type: "button",
+                                aria_label: "Clear call history",
+                                title: "Clear call history",
+                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-border hover:bg-destructive/10 hover:text-destructive text-[11px] font-medium text-muted-foreground transition cursor-pointer",
+                                onclick: move |_| {
+                                    call_store::clear_call_history();
+                                    let next = refresh_tick.peek().wrapping_add(1);
+                                    refresh_tick.set(next);
+                                },
+                                TrashIcon { class: "w-3 h-3".to_string() }
+                                "Clear"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "{tr(\"common.close\")}",
+                            class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                            onclick: move |_| on_close.call(()),
+                            XIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                }
+                div { class: "flex-1 overflow-y-auto scrollbar-styled p-3 space-y-2",
+                    if entries.is_empty() {
+                        div { class: "py-12 text-center space-y-2 px-4",
+                            PhoneCallIcon { class: "w-8 h-8 mx-auto text-muted-foreground/50".to_string() }
+                            p { class: "text-sm font-semibold text-foreground", "No calls yet" }
+                            p { class: "text-xs text-muted-foreground",
+                                "Completed, missed, and declined NIP-AC voice & video calls appear here."
+                            }
+                        }
+                    } else {
+                        for entry in entries.iter() {
+                            {
+                                let prof = profiles::get_cached_profile_tracked(&entry.peer_pubkey);
+                                let name = prof
+                                    .as_ref()
+                                    .map(|p| p.get_display_name())
+                                    .unwrap_or_else(|| format_npub_short(&entry.peer_pubkey));
+                                let pic = prof.as_ref().and_then(|p| p.picture.clone());
+                                let dir_lbl = match entry.direction {
+                                    CallDirection::Incoming => "Incoming",
+                                    CallDirection::Outgoing => "Outgoing",
+                                };
+                                let media_lbl = match entry.call_type {
+                                    CallType::Voice => "Voice",
+                                    CallType::Video => "Video",
+                                };
+                                let (outcome_lbl, outcome_cls) = match entry.outcome {
+                                    CallOutcome::Answered => (
+                                        "Answered",
+                                        "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+                                    ),
+                                    CallOutcome::Missed => (
+                                        "Missed",
+                                        "bg-destructive/15 text-destructive",
+                                    ),
+                                    CallOutcome::Rejected => (
+                                        "Rejected",
+                                        "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                                    ),
+                                    CallOutcome::Ended => (
+                                        "Ended",
+                                        "bg-muted text-muted-foreground",
+                                    ),
+                                };
+                                let target_peers = if entry.peer_pubkeys.is_empty() {
+                                    vec![entry.peer_pubkey.clone()]
+                                } else {
+                                    entry.peer_pubkeys.clone()
+                                };
+                                let target_voice = target_peers.clone();
+                                let target_video = target_peers;
+                                let toast_v = toast;
+                                let toast_vid = toast;
+                                rsx! {
+                                    div {
+                                        key: "ch-{entry.call_id}-{entry.started_at}",
+                                        class: "p-3 rounded-xl border border-border/70 bg-card flex items-center justify-between gap-2.5",
+                                        div { class: "flex items-center gap-2.5 min-w-0 flex-1",
+                                            UserAvatar {
+                                                picture: pic,
+                                                name: name.clone(),
+                                                class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                                                author_pubkey: Some(entry.peer_pubkey.clone()),
+                                            }
+                                            div { class: "min-w-0 flex-1 space-y-0.5",
+                                                div { class: "flex items-center gap-1.5 min-w-0",
+                                                    p { class: "text-xs font-semibold text-foreground truncate", "{name}" }
+                                                    if entry.peer_pubkeys.len() > 1 {
+                                                        span { class: "text-[10px] text-muted-foreground shrink-0",
+                                                            "+{entry.peer_pubkeys.len() - 1}"
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground",
+                                                    span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-semibold {outcome_cls}",
+                                                        "{outcome_lbl}"
+                                                    }
+                                                    span { "{dir_lbl} {media_lbl}" }
+                                                    if entry.duration_secs > 0 {
+                                                        span { "· {format_call_duration(entry.duration_secs)}" }
+                                                    }
+                                                }
+                                                p { class: "text-[10px] text-muted-foreground",
+                                                    "{format_chat_day_label(entry.started_at)}"
+                                                }
+                                            }
+                                        }
+                                        div { class: "flex items-center gap-1 shrink-0",
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Voice call back",
+                                                title: "Voice call",
+                                                disabled: call_in_progress,
+                                                class: "p-2 rounded-full border border-border/70 bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-40 cursor-pointer",
+                                                onclick: move |_| {
+                                                    let t = toast_v;
+                                                    if !settings_store::SETTINGS.peek().calls.calls_enabled {
+                                                        t.info(
+                                                            "WebRTC calls are off".to_string(),
+                                                            ToastOptions::new()
+                                                                .description("Enable Audio & Video Calls in Settings → Messages (/settings/messages).")
+                                                                .duration(Duration::from_secs(4)),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let peers = target_voice.clone();
+                                                    on_close.call(());
+                                                    spawn(async move {
+                                                        if let Err(err) = call_store::start_call(peers, CallType::Voice).await {
+                                                            t.error(
+                                                                "Could not start call".to_string(),
+                                                                ToastOptions::new().description(err).duration(Duration::from_secs(4)),
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                                PhoneCallIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Video call back",
+                                                title: "Video call",
+                                                disabled: call_in_progress,
+                                                class: "p-2 rounded-full border border-border/70 bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-40 cursor-pointer",
+                                                onclick: move |_| {
+                                                    let t = toast_vid;
+                                                    if !settings_store::SETTINGS.peek().calls.calls_enabled {
+                                                        t.info(
+                                                            "WebRTC calls are off".to_string(),
+                                                            ToastOptions::new()
+                                                                .description("Enable Audio & Video Calls in Settings → Messages (/settings/messages).")
+                                                                .duration(Duration::from_secs(4)),
+                                                        );
+                                                        return;
+                                                    }
+                                                    let peers = target_video.clone();
+                                                    on_close.call(());
+                                                    spawn(async move {
+                                                        if let Err(err) = call_store::start_call(peers, CallType::Video).await {
+                                                            t.error(
+                                                                "Could not start call".to_string(),
+                                                                ToastOptions::new().description(err).duration(Duration::from_secs(4)),
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                                VideoIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -131,7 +689,7 @@ pub(super) fn DmHistoryStatusModal(
                         r#type: "button",
                         class: "px-3.5 py-1.5 rounded-full border border-border text-xs font-medium hover:bg-accent cursor-pointer",
                         onclick: move |_| on_close.call(()),
-                        "Close"
+                        "{tr(\"common.close\")}"
                     }
                     button {
                         r#type: "button",
@@ -162,6 +720,9 @@ pub(super) fn NewDMComposer(
     let mut subject_input = use_signal(String::new);
     let mut message_input = use_signal(move || initial_text.unwrap_or_default());
     let mut staged_files = use_signal(move || initial_files);
+    let mut expiration_secs = use_signal(|| Option::<u64>::None);
+    let mut cw_enabled = use_signal(|| false);
+    let mut cw_reason = use_signal(String::new);
     let mut sending = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
 
@@ -179,7 +740,7 @@ pub(super) fn NewDMComposer(
         selected_peers.write().push(lower.clone());
         inbox_status.write().insert(lower.clone(), None);
         spawn(async move {
-            let missing = dms::check_recipients_missing_inbox_relays(&lower).await;
+            let missing = dms::recipients_missing_dm_relays(&lower).await;
             let ready = !missing.iter().any(|m| m.eq_ignore_ascii_case(&lower));
             inbox_status.write().insert(lower, Some(ready));
         });
@@ -227,6 +788,8 @@ pub(super) fn NewDMComposer(
         let files_to_send = staged_files.peek().clone();
         let subject = subject_input.peek().trim().to_string();
         let subject_opt = (!subject.is_empty()).then_some(subject);
+        let active_ttl = *expiration_secs.peek();
+        let active_cw = (*cw_enabled.peek()).then(|| cw_reason.peek().clone());
         if peers.is_empty() || (content.trim().is_empty() && files_to_send.is_empty()) {
             error.set(Some(
                 "Choose at least one recipient and enter a message or attachment.".to_string(),
@@ -246,13 +809,15 @@ pub(super) fn NewDMComposer(
         error.set(None);
         spawn(async move {
             for file in files_to_send {
-                match dms::send_dm_media(
+                match dms::send_dm_media_with_options(
                     canonical_key.clone(),
                     file.bytes,
                     file.name.clone(),
                     file.mime_type,
                     None,
                     subject_opt.clone(),
+                    active_ttl,
+                    active_cw.clone(),
                 )
                 .await
                 {
@@ -270,8 +835,15 @@ pub(super) fn NewDMComposer(
                 }
             }
             if !content.trim().is_empty() {
-                match dms::send_dm_with_options(canonical_key.clone(), content, None, subject_opt)
-                    .await
+                match dms::send_dm_full_with_cw(
+                    canonical_key.clone(),
+                    content,
+                    None,
+                    subject_opt,
+                    active_ttl,
+                    active_cw,
+                )
+                .await
                 {
                     Ok(_) => on_send.call(canonical_key),
                     Err(e) => {
@@ -285,6 +857,16 @@ pub(super) fn NewDMComposer(
         });
     };
 
+    let missing_inbox_selected: Vec<String> = {
+        let status_map = inbox_status.read();
+        peers_now
+            .iter()
+            .filter(|pk| status_map.get(*pk).copied().flatten() == Some(false))
+            .cloned()
+            .collect()
+    };
+    let current_ttl = *expiration_secs.read();
+    let is_cw_enabled = *cw_enabled.read();
     let has_staged_files = !staged_files.read().is_empty();
     let can_send = !*sending.read()
         && (!peers_now.is_empty() || !query.read().trim().is_empty())
@@ -305,7 +887,7 @@ pub(super) fn NewDMComposer(
                 }
                 div {
                     h2 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground",
-                        "New Direct Message"
+                        "{tr(\"dms.new_message\")}"
                     }
                     p { class: "text-xs text-muted-foreground",
                         "Search people by name, NIP-05, or paste npub/hex — add multiple recipients for a NIP-17 group DM."
@@ -440,6 +1022,19 @@ pub(super) fn NewDMComposer(
                 }
             }
 
+            if !missing_inbox_selected.is_empty() {
+                div { class: "p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs flex items-start gap-2",
+                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                    p {
+                        if missing_inbox_selected.len() == 1 {
+                            "Selected recipient has not published NIP-17 inbox relays (kind 10050) and may not receive this encrypted DM."
+                        } else {
+                            "{missing_inbox_selected.len()} selected recipients have not published NIP-17 inbox relays (kind 10050) and may not receive this encrypted DM."
+                        }
+                    }
+                }
+            }
+
             if is_multi_recipient {
                 div { class: "space-y-1.5",
                     label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground",
@@ -502,6 +1097,75 @@ pub(super) fn NewDMComposer(
                 }
             }
 
+            // Disappearing message TTL (NIP-40) & Content Warning (NIP-36) options
+            div { class: "space-y-2.5",
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    div { class: "flex flex-wrap items-center gap-1.5",
+                        span { class: "inline-flex items-center gap-1 text-xs font-semibold text-muted-foreground mr-1",
+                            ClockIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Disappearing:"
+                        }
+                        for (opt, label) in [
+                            (None, "Off"),
+                            (Some(3600u64), "1h"),
+                            (Some(86400u64), "24h"),
+                            (Some(604800u64), "7d"),
+                        ] {
+                            button {
+                                key: "newdm-ttl-{label}",
+                                r#type: "button",
+                                class: if current_ttl == opt {
+                                    "px-2.5 py-1 rounded-full bg-blue-500/15 border border-blue-500/40 text-blue-600 dark:text-blue-400 text-[11px] font-semibold transition cursor-pointer"
+                                } else {
+                                    "px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-muted-foreground text-[11px] font-medium transition cursor-pointer"
+                                },
+                                onclick: move |_| expiration_secs.set(opt),
+                                "{label}"
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: if is_cw_enabled {
+                            "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-amber-500/50 bg-amber-500/12 text-amber-700 dark:text-amber-300 text-[11px] font-semibold transition cursor-pointer"
+                        } else {
+                            "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground text-[11px] font-medium transition cursor-pointer"
+                        },
+                        onclick: move |_| {
+                            let next = !*cw_enabled.peek();
+                            cw_enabled.set(next);
+                            if !next {
+                                cw_reason.set(String::new());
+                            }
+                        },
+                        AlertTriangleIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Content Warning"
+                    }
+                }
+                if is_cw_enabled {
+                    div { class: "px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-center gap-2",
+                        AlertTriangleIcon { class: "w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0".to_string() }
+                        input {
+                            r#type: "text",
+                            class: "flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden",
+                            placeholder: "Content warning reason (optional)…",
+                            value: "{cw_reason}",
+                            oninput: move |e| cw_reason.set(e.value()),
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "Remove content warning",
+                            class: "p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
+                            onclick: move |_| {
+                                cw_enabled.set(false);
+                                cw_reason.set(String::new());
+                            },
+                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
+                    }
+                }
+            }
+
             div { class: "space-y-1.5",
                 label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground",
                     if has_staged_files { "Message (optional)" } else { "Message" }
@@ -509,7 +1173,7 @@ pub(super) fn NewDMComposer(
                 textarea {
                     class: "w-full px-3.5 py-2.5 text-sm rounded-2xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 resize-none scrollbar-minimal",
                     rows: "5",
-                    placeholder: "Write an encrypted message…",
+                    placeholder: "{tr(\"dms.type_message\")}",
                     value: "{message_input}",
                     oninput: move |evt| message_input.set(evt.value()),
                 }
@@ -520,7 +1184,7 @@ pub(super) fn NewDMComposer(
                     r#type: "button",
                     class: "px-4 py-2 rounded-full border border-border hover:bg-accent text-xs sm:text-sm font-medium transition cursor-pointer",
                     onclick: move |_| on_cancel.call(()),
-                    "Cancel"
+                    "{tr(\"common.cancel\")}"
                 }
                 button {
                     r#type: "button",
@@ -532,7 +1196,7 @@ pub(super) fn NewDMComposer(
                         span { "Sending…" }
                     } else {
                         SendIcon { class: "w-4 h-4".to_string() }
-                        span { "Send Encrypted" }
+                        span { "{tr(\"dms.send\")}" }
                     }
                 }
             }

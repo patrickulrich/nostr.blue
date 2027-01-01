@@ -987,7 +987,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
             note: "Legacy HTTP file storage; superseded by Blossom (BUD-01 / NIP-B7).",
         },
         impl_notes: Some(
-            "Cross-platform (Web, Desktop, Android) NIP-96 uploader with `/.well-known/nostr/nip96.json` discovery, user-configurable servers, and async `processing_url` polling alongside Blossom.",
+            "Web-only `nostr.build` GIF upload option (`nip96_store`) with NIP-98 auth and response SHA-256 verification; Desktop and Android return an unsupported stub, and `/.well-known/nostr/nip96.json` discovery and async `processing_url` polling are not implemented. General cross-platform media uploads use Blossom (BUD-01 / NIP-B7).",
         ),
     },
     nip_entry("98", "HTTP Auth", Some("27235"), Some("nip_98.md")),

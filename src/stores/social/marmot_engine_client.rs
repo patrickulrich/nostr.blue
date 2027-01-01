@@ -69,6 +69,186 @@ pub(crate) fn decode_hot_messages_fail_closed(
     }
 }
 
+/// Extract any `StoragePartitionOp`s carried in a [`MarmotWorkerResponse`] so
+/// Web `imp::call` can commit them atomically under the same engine + Web Lock
+/// as `ReloadPartitions` and `call_raw` (`W2-P1-09`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn extract_response_partition_ops(
+    resp: &MarmotWorkerResponse,
+) -> &[StoragePartitionOp] {
+    match resp {
+        MarmotWorkerResponse::Init(r) => &r.partition_ops,
+        MarmotWorkerResponse::Mutation(r) => &r.partition_ops,
+        MarmotWorkerResponse::KeyPackages { partition_ops, .. }
+        | MarmotWorkerResponse::PreparedCreateGroupExternalTree { partition_ops, .. }
+        | MarmotWorkerResponse::FinalizedExternalInvite { partition_ops, .. }
+        | MarmotWorkerResponse::RejoinOfferCreated { partition_ops, .. }
+        | MarmotWorkerResponse::StagedAddMember { partition_ops, .. }
+        | MarmotWorkerResponse::ConvergenceDelay { partition_ops, .. }
+        | MarmotWorkerResponse::PairingStep { partition_ops, .. }
+        | MarmotWorkerResponse::OutstandingSentWelcomes { partition_ops, .. }
+        | MarmotWorkerResponse::PreparedReinitPhase2ExternalTree { partition_ops, .. }
+        | MarmotWorkerResponse::ReinitPhase2CommitOutcome { partition_ops, .. } => partition_ops,
+        MarmotWorkerResponse::GroupMutation(r) => &r.partition_ops,
+        MarmotWorkerResponse::DeclinePendingInvite(r) => match r.as_ref() {
+            nostrblue_protocol::marmot_types::MarmotDeclinePendingResult::StagedLeave {
+                staged,
+                ..
+            } => &staged.partition_ops,
+            _ => &[],
+        },
+        MarmotWorkerResponse::EncryptedApp(r) => &r.partition_ops,
+        MarmotWorkerResponse::StagedCommit(r) => &r.partition_ops,
+        MarmotWorkerResponse::ProcessedEvent(r) => &r.partition_ops,
+        MarmotWorkerResponse::InboxIngest(r) => &r.partition_ops,
+        MarmotWorkerResponse::Convergence(r) => &r.partition_ops,
+        MarmotWorkerResponse::MaintenancePlan(r) => &r.partition_ops,
+        MarmotWorkerResponse::DeviceLink(r) => &r.partition_ops,
+        MarmotWorkerResponse::ReinitPhase2(r) => &r.partition_ops,
+        MarmotWorkerResponse::Ok
+        | MarmotWorkerResponse::Bool { .. }
+        | MarmotWorkerResponse::KeyPackageHealth(_)
+        | MarmotWorkerResponse::InspectedPeerKeyPackages(_)
+        | MarmotWorkerResponse::RewrappedWelcome { .. }
+        | MarmotWorkerResponse::EpochPin(_)
+        | MarmotWorkerResponse::CandidateMediaSecrets { .. }
+        | MarmotWorkerResponse::StoredRejoinWelcome { .. }
+        | MarmotWorkerResponse::OwnedKeyPackageSlots { .. }
+        | MarmotWorkerResponse::GroupSyncCursors { .. }
+        | MarmotWorkerResponse::PreparedGroupAvatar(_)
+        | MarmotWorkerResponse::DecryptedGroupAvatar { .. }
+        | MarmotWorkerResponse::Diagnostics(_)
+        | MarmotWorkerResponse::ReinitReadiness(_)
+        | MarmotWorkerResponse::RejoinRatchetTreeFetch { .. }
+        | MarmotWorkerResponse::PeerPqKeyAlerts { .. }
+        | MarmotWorkerResponse::LinkedDevices { .. }
+        | MarmotWorkerResponse::ReinitPhase2ExternalTreeMeasure { .. }
+        | MarmotWorkerResponse::WelcomeTrustedBlossomEndpoints { .. }
+        | MarmotWorkerResponse::Mip05ServerConfigValidated { .. }
+        | MarmotWorkerResponse::PushV2GroupPolicy { .. }
+        | MarmotWorkerResponse::PushV2EncryptedToken { .. }
+        | MarmotWorkerResponse::PushV2TriggerGiftWraps { .. } => &[],
+    }
+}
+
+/// Whether `req` is stateless or part of initial session bootstrap (does not
+/// require an already-hydrated `MdkAccountSession` in the worker).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn is_stateless_or_bootstrap_request(req: &MarmotWorkerRequest) -> bool {
+    matches!(
+        req,
+        MarmotWorkerRequest::Init { .. }
+            | MarmotWorkerRequest::SupplySignedProofs { .. }
+            | MarmotWorkerRequest::InspectPeerKeyPackages { .. }
+            | MarmotWorkerRequest::PrepareGroupAvatar { .. }
+            | MarmotWorkerRequest::AcknowledgePendingApplicationEvents { .. }
+            | MarmotWorkerRequest::ValidateMip05ServerConfig { .. }
+            | MarmotWorkerRequest::PushV2EncryptToken { .. }
+            | MarmotWorkerRequest::PushV2BuildTriggerGiftWraps { .. }
+    )
+}
+
+/// Whether cross-tab `ReloadPartitions` is safe to execute right before `req`.
+/// Excludes multi-step staged flows (including PQ ReInit Phase 2 external-tree
+/// `Prepare`/`Commit`/`Abort`, founding external-tree create, commit publish
+/// settlement, pairing, and stateless calls).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn allows_cross_tab_reload(req: &MarmotWorkerRequest) -> bool {
+    !matches!(
+        req,
+        MarmotWorkerRequest::Init { .. }
+            | MarmotWorkerRequest::SupplySignedProofs { .. }
+            | MarmotWorkerRequest::ReloadPartitions { .. }
+            | MarmotWorkerRequest::PrepareCreateGroupExternalTree { .. }
+            | MarmotWorkerRequest::CommitCreateGroupExternalTree { .. }
+            | MarmotWorkerRequest::AbortCreateGroupExternalTree { .. }
+            | MarmotWorkerRequest::PrepareReinitPhase2ExternalTree { .. }
+            | MarmotWorkerRequest::CommitReinitPhase2ExternalTree { .. }
+            | MarmotWorkerRequest::AbortReinitPhase2ExternalTree { .. }
+            | MarmotWorkerRequest::AttachRatchetTreeLocatorsAndFinalizeInvite { .. }
+            | MarmotWorkerRequest::ConfirmPublished { .. }
+            | MarmotWorkerRequest::PublishFailed { .. }
+            | MarmotWorkerRequest::RecordCommitUnknown { .. }
+            | MarmotWorkerRequest::PairingStartNewDevice { .. }
+            | MarmotWorkerRequest::PairingHandleMessage { .. }
+            | MarmotWorkerRequest::PairingAnswerExistingDevice { .. }
+            | MarmotWorkerRequest::PairingConfirmSas { .. }
+            | MarmotWorkerRequest::PairingCancel
+            | MarmotWorkerRequest::PairingLinkDeviceCommit { .. }
+            | MarmotWorkerRequest::RestoreDirtyPartitionOps { .. }
+            | MarmotWorkerRequest::AcknowledgePendingApplicationEvents { .. }
+            | MarmotWorkerRequest::MarkSiblingWelcomeDelivered { .. }
+            | MarmotWorkerRequest::MarkSiblingWelcomeSendFailed { .. }
+            | MarmotWorkerRequest::BindSealedWelcome { .. }
+            | MarmotWorkerRequest::MarkOutboundWelcomeDelivered { .. }
+            | MarmotWorkerRequest::ValidateMip05ServerConfig { .. }
+            | MarmotWorkerRequest::PushV2EncryptToken { .. }
+            | MarmotWorkerRequest::PushV2BuildTriggerGiftWraps { .. }
+    )
+}
+
+/// Merge an incoming decrypted message into a persisted list while refusing to
+/// overwrite an already-scrubbed expired tombstone (`W2-P1-14`).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn merge_incoming_message_preserving_tombstone(
+    list: &mut Vec<DecryptedMarmotMessage>,
+    msg: DecryptedMarmotMessage,
+) {
+    if let Some(existing) = list.iter_mut().find(|m| m.event_id == msg.event_id) {
+        if existing.is_content_scrubbed() && !msg.is_content_scrubbed() {
+            return;
+        }
+        *existing = msg;
+    } else {
+        list.push(msg);
+    }
+}
+
+/// Scrub expired messages (`expires_at <= now_secs`) in-place into durable
+/// `content_scrubbed` tombstones and cascade-scrub edit (`1009`) / reaction
+/// (`7`) modifier edges referencing those expired IDs (`W2-P1-14`).
+/// Returns `true` if any entry mutated.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn scrub_message_list_in_place(
+    list: &mut [DecryptedMarmotMessage],
+    now_secs: u64,
+) -> bool {
+    use nostrblue_protocol::marmot_types::{KIND_INNER_EDIT, KIND_INNER_REACTION};
+    use std::collections::HashSet;
+
+    let mut changed = false;
+    let mut expired_ids: HashSet<String> = HashSet::new();
+    for msg in list.iter_mut() {
+        if msg.expires_at.is_some_and(|exp| exp <= now_secs) {
+            expired_ids.insert(msg.event_id.to_ascii_lowercase());
+            if !msg.is_content_scrubbed() {
+                msg.scrub_expired_in_place();
+                changed = true;
+            }
+        } else if msg.is_content_scrubbed() {
+            expired_ids.insert(msg.event_id.to_ascii_lowercase());
+        }
+    }
+    if !expired_ids.is_empty() {
+        for msg in list.iter_mut() {
+            if msg.is_content_scrubbed() {
+                continue;
+            }
+            if matches!(msg.kind, KIND_INNER_EDIT | KIND_INNER_REACTION)
+                && msg.tags.iter().any(|t| {
+                    t.first().map(String::as_str) == Some("e")
+                        && t.get(1)
+                            .is_some_and(|id| expired_ids.contains(&id.to_ascii_lowercase()))
+                })
+            {
+                msg.scrub_expired_in_place();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     #[cfg(feature = "native")]
@@ -425,7 +605,7 @@ mod imp {
 
     pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
         let _commit_guard = commit_lock().lock().await;
-        let pk = pubkey_hex.to_ascii_lowercase();
+        let pk_for_blocking = pubkey_hex.to_ascii_lowercase();
         tokio::task::spawn_blocking(move || {
             // Keep `holder_lock()` held across SQLite close, file deletion, and
             // DEK deletion so no concurrent native load/commit can re-create the
@@ -437,18 +617,18 @@ mod imp {
             if guard
                 .session
                 .as_ref()
-                .is_some_and(|s| s.identity_pubkey_hex().eq_ignore_ascii_case(&pk))
+                .is_some_and(|s| s.identity_pubkey_hex().eq_ignore_ascii_case(&pk_for_blocking))
             {
                 guard.session = None;
             }
             if guard
                 .store
                 .as_ref()
-                .is_some_and(|(stored_pk, _)| stored_pk.eq_ignore_ascii_case(&pk))
+                .is_some_and(|(stored_pk, _)| stored_pk.eq_ignore_ascii_case(&pk_for_blocking))
             {
                 guard.store = None;
             }
-            let db_path = db_file_path(&pk);
+            let db_path = db_file_path(&pk_for_blocking);
             let mut wal_os = db_path.as_os_str().to_os_string();
             wal_os.push("-wal");
             let mut shm_os = db_path.as_os_str().to_os_string();
@@ -462,14 +642,27 @@ mod imp {
                     let _ = std::fs::remove_file(&path);
                 }
             }
-            let _ = secure_storage::delete_secret(&db_key_secret_name(&pk));
-            let _ = secure_storage::delete_secret(&format!("marmot_kp_ref_{pk}"));
-            let _ = secure_storage::delete_secret(&format!("marmot_inbox_watermark_{pk}"));
+            let _ = secure_storage::delete_secret(&db_key_secret_name(&pk_for_blocking));
+            let _ = secure_storage::delete_secret(&format!("marmot_kp_ref_{pk_for_blocking}"));
+            let _ =
+                secure_storage::delete_secret(&format!("marmot_inbox_watermark_{pk_for_blocking}"));
+            // P2-40: Also delete outbound Welcome retry queues, archived legacy v2
+            // state, and legacy pre-MDK blobs atomically inside `spawn_blocking`.
+            for extra_blob in [
+                format!("marmot_outbound_welcomes_{pk_for_blocking}"),
+                format!("marmot_legacy_v2_state_{pk_for_blocking}"),
+                format!("marmot_mls_state_{pk_for_blocking}"),
+                format!("marmot_mls_state_v2_{pk_for_blocking}"),
+                format!("marmot_mls_messages_{pk_for_blocking}"),
+            ] {
+                let _ = secure_storage::delete_secret(&extra_blob);
+            }
             drop(guard);
-            Ok(())
+            Ok::<(), String>(())
         })
         .await
-        .map_err(|e| format!("Marmot native purge task panicked: {e}"))?
+        .map_err(|e| format!("Marmot native purge task panicked: {e}"))??;
+        Ok(())
     }
 
     pub async fn call(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {
@@ -504,6 +697,7 @@ mod imp {
     const MARMOT_WORKER_SCRIPT_PATH: &str = "/marmot-worker.js";
     const MARMOT_WORKER_TIMEOUT_SECS: u64 = 60;
     const BROADCAST_CHANNEL_NAME: &str = "nostrblue-marmot-v1";
+    const FATAL_WASM_TRAP_PREFIX: &str = "MARMOT_WASM_FATAL_TRAP:";
     /// Maximum newest messages kept in the hot per-group IndexedDB blob before
     /// rolling older history into immutable archive chunks (`marmot_mls_msgarch_*`).
     const WEB_HOT_TAIL_CAP: usize = 500;
@@ -519,6 +713,63 @@ mod imp {
 
     fn web_msg_lock() -> &'static tokio::sync::Mutex<()> {
         WEB_MSG_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// RAII cross-tab Web Lock guard (`navigator.locks.request`) that resolves
+    /// its holding Promise on drop so early `?` returns or cancelled futures
+    /// never leak a browser lock (`W2-P1-09`).
+    struct WebLockGuard {
+        release: Option<Function>,
+    }
+
+    impl Drop for WebLockGuard {
+        fn drop(&mut self) {
+            if let Some(resolve) = self.release.take() {
+                let _ = resolve.call0(&JsValue::UNDEFINED);
+            }
+        }
+    }
+
+    async fn acquire_web_lock(pubkey_hex: &str) -> Option<WebLockGuard> {
+        let global = js_sys::global();
+        let nav = Reflect::get(&global, &JsValue::from_str("navigator")).ok()?;
+        let locks = Reflect::get(&nav, &JsValue::from_str("locks")).ok()?;
+        if locks.is_null() || locks.is_undefined() {
+            return None;
+        }
+        let req_fn_val = Reflect::get(&locks, &JsValue::from_str("request")).ok()?;
+        let req_fn = req_fn_val.dyn_ref::<Function>()?;
+
+        let (acquired_tx, acquired_rx) = oneshot::channel::<Option<Function>>();
+        let tx_cell = std::rc::Rc::new(RefCell::new(Some(acquired_tx)));
+        let cb_js = Closure::once_into_js(move |_lock: JsValue| -> JsValue {
+            let tx_cell = tx_cell.clone();
+            let hold_promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                let sent = tx_cell
+                    .borrow_mut()
+                    .take()
+                    .and_then(|tx| tx.send(Some(resolve.clone())).ok());
+                if sent.is_none() {
+                    let _ = resolve.call0(&JsValue::UNDEFINED);
+                }
+            });
+            hold_promise.into()
+        });
+
+        let lock_name = format!("nostrblue-marmot-{}", pubkey_hex.to_ascii_lowercase());
+        if req_fn
+            .call2(&locks, &JsValue::from_str(&lock_name), &cb_js)
+            .is_err()
+        {
+            return None;
+        }
+        acquired_rx
+            .await
+            .ok()
+            .flatten()
+            .map(|resolve| WebLockGuard {
+                release: Some(resolve),
+            })
     }
 
     struct WorkerState {
@@ -542,11 +793,23 @@ mod imp {
         static TAB_DIRTY_EPOCH: RefCell<u64> = const { RefCell::new(0) };
         static BROADCAST: RefCell<Option<BroadcastState>> = const { RefCell::new(None) };
         static LAST_COMMITTED_SEQ: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+        static LOCAL_PARTITION_REV: Cell<u64> = const { Cell::new(0) };
         static WEB_PURGE_GEN: Cell<u64> = const { Cell::new(0) };
     }
 
     fn partition_prefix(pubkey_hex: &str) -> String {
         format!("marmot_mdk_v1_{}_", pubkey_hex.to_ascii_lowercase())
+    }
+
+    fn partition_rev_key(pubkey_hex: &str) -> String {
+        format!("{}rev", partition_prefix(pubkey_hex))
+    }
+
+    async fn read_persisted_partition_rev(pubkey_hex: &str) -> u64 {
+        match secure_storage::lookup_blob(&partition_rev_key(pubkey_hex)).await {
+            secure_storage::BlobLookup::Found(s) => s.trim().parse::<u64>().unwrap_or(0),
+            _ => 0,
+        }
     }
 
     fn account_partition_key(pubkey_hex: &str) -> String {
@@ -683,6 +946,7 @@ mod imp {
         WORKER_READY.with(|r| *r.borrow_mut() = false);
         TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
         LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
+        LOCAL_PARTITION_REV.with(|r| r.set(0));
         crate::stores::social::marmot_store::mark_engine_unloaded();
         let drained: Vec<oneshot::Sender<Result<String, String>>> = WORKER.with(|c| {
             let mut slot = c.borrow_mut();
@@ -721,6 +985,10 @@ mod imp {
                     .ok()
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let fatal = Reflect::get(&data, &JsValue::from_str("fatal"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let result_str = Reflect::get(&data, &JsValue::from_str("result"))
                     .ok()
                     .and_then(|v| v.as_string());
@@ -733,11 +1001,21 @@ mod imp {
                             .as_mut()
                             .and_then(|st| st.pending.remove(&req_id))
                     });
+                    let err_msg = error_str.unwrap_or_else(|| "Marmot MLS worker error".into());
+                    if !ok && fatal {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Err(format!("{FATAL_WASM_TRAP_PREFIX}{err_msg}")));
+                        }
+                        terminate_and_reset_worker(&format!(
+                            "Marmot MLS worker hit fatal WASM trap: {err_msg}"
+                        ));
+                        return;
+                    }
                     if let Some(tx) = tx {
                         let res = if ok {
                             Ok(result_str.unwrap_or_default())
                         } else {
-                            Err(error_str.unwrap_or_else(|| "Marmot MLS worker error".into()))
+                            Err(err_msg)
                         };
                         let _ = tx.send(res);
                     }
@@ -786,12 +1064,16 @@ mod imp {
     async fn load_partitions_only(pubkey_hex: &str) -> Result<LoadedMarmotPartitions, String> {
         let prefix = partition_prefix(pubkey_hex);
         let acct_key = account_partition_key(pubkey_hex);
+        let rev_key = partition_rev_key(pubkey_hex);
         let group_prefix = format!("{prefix}group_");
         let anchors_prefix = format!("{prefix}anchors_");
         let keys = secure_storage::list_blob_keys_with_prefix(&prefix).await?;
 
         let mut loaded = LoadedMarmotPartitions::default();
         for key in keys {
+            if key == rev_key {
+                continue;
+            }
             match secure_storage::lookup_blob(&key).await {
                 secure_storage::BlobLookup::Found(val) if !val.is_empty() => {
                     if key == acct_key {
@@ -837,6 +1119,8 @@ mod imp {
             );
         }
         LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
+        let rev = read_persisted_partition_rev(pubkey_hex).await;
+        LOCAL_PARTITION_REV.with(|r| r.set(rev));
         let loaded = load_partitions_only(pubkey_hex).await?;
         let msg_prefix = group_messages_prefix(pubkey_hex);
         let per_group_keys = secure_storage::list_blob_keys_with_prefix(&msg_prefix)
@@ -1067,6 +1351,12 @@ mod imp {
         if owned_puts.is_empty() && owned_deletes.is_empty() {
             return Ok(());
         }
+        let persisted_rev = read_persisted_partition_rev(pubkey_hex).await;
+        let next_rev = LOCAL_PARTITION_REV
+            .with(|r| r.get())
+            .max(persisted_rev)
+            .saturating_add(1);
+        owned_puts.push((partition_rev_key(pubkey_hex), next_rev.to_string()));
         let put_refs: Vec<(&str, &str)> = owned_puts
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1091,6 +1381,7 @@ mod imp {
         if crate::stores::auth_store::session_current(session_gen)
             && WEB_PURGE_GEN.with(|g| g.get()) == purge_gen
         {
+            LOCAL_PARTITION_REV.with(|r| r.set(next_rev));
             LAST_COMMITTED_SEQ.with(|m| {
                 let mut map = m.borrow_mut();
                 for (pkey, seq) in seq_advances {
@@ -1115,6 +1406,7 @@ mod imp {
         let session_gen = crate::stores::auth_store::session_generation();
         let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
         let _commit_guard = web_commit_lock().lock().await;
+        let _web_lock = acquire_web_lock(pubkey_hex).await;
         commit_partition_ops_locked(pubkey_hex, ops, session_gen, purge_gen).await
     }
 
@@ -1187,11 +1479,7 @@ mod imp {
                 }
             };
             for msg in incoming {
-                if let Some(existing) = list.iter_mut().find(|m| m.event_id == msg.event_id) {
-                    *existing = msg;
-                } else {
-                    list.push(msg);
-                }
+                super::merge_incoming_message_preserving_tombstone(&mut list, msg);
             }
             list.sort_by(|a, b| {
                 a.created_at
@@ -1311,17 +1599,11 @@ mod imp {
                     secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
                         let mut list =
                             super::decode_hot_messages_fail_closed(Ok(Some(json.as_str())), &key)?;
-                        let before = list.len();
-                        list.retain(|m| !m.expires_at.is_some_and(|exp| exp <= now));
-                        if list.len() != before {
-                            if list.is_empty() {
-                                owned_deletes.push(key);
-                            } else {
-                                let updated = serde_json::to_string(&list).map_err(|e| {
-                                    format!("Failed encoding pruned message history: {e}")
-                                })?;
-                                owned_puts.push((key, updated));
-                            }
+                        if super::scrub_message_list_in_place(&mut list, now) {
+                            let updated = serde_json::to_string(&list).map_err(|e| {
+                                format!("Failed encoding scrubbed Marmot message history: {e}")
+                            })?;
+                            owned_puts.push((key, updated));
                         }
                     }
                     secure_storage::BlobLookup::Found(_)
@@ -1388,8 +1670,10 @@ mod imp {
         }
         for extra in [
             messages_blob_key(&pk),
+            partition_rev_key(&pk),
             format!("marmot_mls_state_{pk}"),
             format!("marmot_mls_state_v2_{pk}"),
+            format!("marmot_legacy_v2_state_{pk}"),
             format!("marmot_outbound_welcomes_{pk}"),
         ] {
             if !keys_to_delete.contains(&extra) {
@@ -1467,114 +1751,156 @@ mod imp {
 
         // Transparently re-hydrate MDK state if the Web Worker crashed or timed
         // out mid-session before dispatching any stateful request.
-        let is_stateless_or_bootstrap = matches!(
-            req,
-            MarmotWorkerRequest::Init { .. }
-                | MarmotWorkerRequest::SupplySignedProofs { .. }
-                | MarmotWorkerRequest::InspectPeerKeyPackages { .. }
-                | MarmotWorkerRequest::PrepareGroupAvatar { .. }
-                | MarmotWorkerRequest::AcknowledgePendingApplicationEvents { .. }
-        );
+        let is_stateless_or_bootstrap = super::is_stateless_or_bootstrap_request(&req);
         if !is_stateless_or_bootstrap && !WORKER_READY.with(|r| *r.borrow()) {
             Box::pin(crate::stores::social::marmot_store::ensure_initialized_async()).await?;
         }
 
-        // Cross-tab dirty-partition sync: if another tab wrote to IndexedDB,
-        // reload partitions into the worker before mutating, EXCEPT when the
-        // current request continues an in-flight staged MLS, pairing, or
-        // settlement operation (leaving `TAB_DIRTY_RELOAD` set so reload runs
-        // at the next safe boundary).
-        let allow_reload = !matches!(
+        // Pure stateless worker requests (e.g. MIP-05 KEM trial-seal validation
+        // from `/settings/notifications`, peer KP inspection, avatar prep) do not
+        // touch account partitions and can transparently retry once on WASM trap.
+        let is_pure_stateless = matches!(
             req,
-            MarmotWorkerRequest::Init { .. }
-                | MarmotWorkerRequest::SupplySignedProofs { .. }
-                | MarmotWorkerRequest::ReloadPartitions { .. }
-                | MarmotWorkerRequest::CommitCreateGroupExternalTree { .. }
-                | MarmotWorkerRequest::AbortCreateGroupExternalTree { .. }
-                | MarmotWorkerRequest::AttachRatchetTreeLocatorsAndFinalizeInvite { .. }
-                | MarmotWorkerRequest::ConfirmPublished { .. }
-                | MarmotWorkerRequest::PublishFailed { .. }
-                | MarmotWorkerRequest::RecordCommitUnknown { .. }
-                | MarmotWorkerRequest::PairingStartNewDevice { .. }
-                | MarmotWorkerRequest::PairingHandleMessage { .. }
-                | MarmotWorkerRequest::PairingAnswerExistingDevice { .. }
-                | MarmotWorkerRequest::PairingConfirmSas { .. }
-                | MarmotWorkerRequest::PairingCancel
-                | MarmotWorkerRequest::PairingLinkDeviceCommit { .. }
-                | MarmotWorkerRequest::RestoreDirtyPartitionOps { .. }
-                | MarmotWorkerRequest::AcknowledgePendingApplicationEvents { .. }
-                | MarmotWorkerRequest::MarkSiblingWelcomeDelivered { .. }
-                | MarmotWorkerRequest::MarkSiblingWelcomeSendFailed { .. }
-                | MarmotWorkerRequest::BindSealedWelcome { .. }
-                | MarmotWorkerRequest::MarkOutboundWelcomeDelivered { .. }
+            MarmotWorkerRequest::InspectPeerKeyPackages { .. }
+                | MarmotWorkerRequest::PrepareGroupAvatar { .. }
+                | MarmotWorkerRequest::ValidateMip05ServerConfig { .. }
+                | MarmotWorkerRequest::PushV2EncryptToken { .. }
+                | MarmotWorkerRequest::PushV2BuildTriggerGiftWraps { .. }
         );
-        let needs_reload = allow_reload && TAB_DIRTY_RELOAD.with(|d| *d.borrow());
-        if needs_reload
-            && let Some(pk) = LOADED_WORKER_PUBKEY.with(|c| c.borrow().clone())
-        {
-            let session_gen = crate::stores::auth_store::session_generation();
-            let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
-            // Serialize cross-tab `ReloadPartitions` under `web_commit_lock()`
-            // and reset `LAST_COMMITTED_SEQ` before committing reloaded ops so
-            // monotonic post-reload partition writes are never dropped (`P0-16`).
-            let reloaded_init = {
-                let _commit_guard = web_commit_lock().lock().await;
-                if !crate::stores::auth_store::session_current(session_gen)
-                    || WEB_PURGE_GEN.with(|g| g.get()) != purge_gen
-                {
-                    return Err(
-                        "Cross-tab Marmot ReloadPartitions aborted: account session changed"
-                            .to_string(),
-                    );
+        if is_pure_stateless {
+            let retry_req = req.clone();
+            match call_raw(req).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) if err.starts_with(FATAL_WASM_TRAP_PREFIX) => {
+                    return call_raw(retry_req).await.map_err(|e| {
+                        e.trim_start_matches(FATAL_WASM_TRAP_PREFIX).to_string()
+                    });
                 }
-                let dirty_epoch_before = TAB_DIRTY_EPOCH.with(|e| *e.borrow());
-                let loaded = load_partitions_only(&pk)
-                    .await
-                    .map_err(|e| format!("Cross-tab Marmot partition load failed: {e}"))?;
-                let reload_resp = call_raw(MarmotWorkerRequest::ReloadPartitions {
-                    loaded,
-                    now_secs: crate::platform::timestamp::now_secs(),
-                })
-                .await
-                .map_err(|e| format!("Cross-tab Marmot ReloadPartitions failed: {e}"))?;
-                match reload_resp {
-                    MarmotWorkerResponse::Init(init) => {
-                        WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
-                        if !init.ready {
-                            return Err(
-                                "Cross-tab Marmot ReloadPartitions requires account identity proofs"
-                                    .to_string(),
-                            );
-                        }
-                        if TAB_DIRTY_EPOCH.with(|e| *e.borrow()) == dirty_epoch_before {
-                            TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
-                        }
-                        LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
-                        commit_partition_ops_locked(&pk, &init.partition_ops, session_gen, purge_gen)
-                            .await?;
-                        *init
-                    }
-                    other => {
-                        return Err(format!(
-                            "Unexpected Marmot ReloadPartitions response: {other:?}"
-                        ));
-                    }
-                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // W2-P1-09: Serialize `ReloadPartitions` + `call_raw` + partition
+        // persistence atomically under BOTH `web_commit_lock()` and cross-tab
+        // Web Lock (`navigator.locks.request`) with monotonic revision checking,
+        // so stale IndexedDB partitions can NEVER overwrite uncommitted worker
+        // MLS ratchet state.
+        let allow_reload = super::allows_cross_tab_reload(&req);
+        let session_gen = crate::stores::auth_store::session_generation();
+        let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
+        let active_pk = track_init_pubkey
+            .clone()
+            .or_else(|| LOADED_WORKER_PUBKEY.with(|c| c.borrow().clone()));
+
+        let mut reloaded_after_lock: Option<(String, nostrblue_protocol::marmot_types::MarmotInitResult)> =
+            None;
+        let call_outcome: Result<MarmotWorkerResponse, String> = {
+            let _commit_guard = web_commit_lock().lock().await;
+            let _web_lock = match active_pk.as_deref() {
+                Some(pk) => acquire_web_lock(pk).await,
+                None => None,
             };
+
+            if allow_reload
+                && let Some(pk) = LOADED_WORKER_PUBKEY.with(|c| c.borrow().clone())
+            {
+                let persisted_rev = read_persisted_partition_rev(&pk).await;
+                let local_rev = LOCAL_PARTITION_REV.with(|r| r.get());
+                let needs_reload =
+                    TAB_DIRTY_RELOAD.with(|d| *d.borrow()) || persisted_rev > local_rev;
+                if needs_reload {
+                    if !crate::stores::auth_store::session_current(session_gen)
+                        || WEB_PURGE_GEN.with(|g| g.get()) != purge_gen
+                    {
+                        return Err(
+                            "Cross-tab Marmot ReloadPartitions aborted: account session changed"
+                                .to_string(),
+                        );
+                    }
+                    let dirty_epoch_before = TAB_DIRTY_EPOCH.with(|e| *e.borrow());
+                    let loaded = load_partitions_only(&pk)
+                        .await
+                        .map_err(|e| format!("Cross-tab Marmot partition load failed: {e}"))?;
+                    let reload_resp = call_raw(MarmotWorkerRequest::ReloadPartitions {
+                        loaded,
+                        now_secs: crate::platform::timestamp::now_secs(),
+                    })
+                    .await
+                    .map_err(|e| format!("Cross-tab Marmot ReloadPartitions failed: {e}"))?;
+                    match reload_resp {
+                        MarmotWorkerResponse::Init(init) => {
+                            WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
+                            if !init.ready {
+                                return Err(
+                                    "Cross-tab Marmot ReloadPartitions requires account identity proofs"
+                                        .to_string(),
+                                );
+                            }
+                            if TAB_DIRTY_EPOCH.with(|e| *e.borrow()) == dirty_epoch_before {
+                                TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
+                            }
+                            LOCAL_PARTITION_REV.with(|r| r.set(persisted_rev));
+                            LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
+                            commit_partition_ops_locked(
+                                &pk,
+                                &init.partition_ops,
+                                session_gen,
+                                purge_gen,
+                            )
+                            .await?;
+                            reloaded_after_lock = Some((pk, *init));
+                        }
+                        other => {
+                            return Err(format!(
+                                "Unexpected Marmot ReloadPartitions response: {other:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            match call_raw(req).await {
+                Ok(resp) => {
+                    if let MarmotWorkerResponse::Init(ref init) = resp {
+                        if let Some(pk) = track_init_pubkey {
+                            LOADED_WORKER_PUBKEY.with(|c| *c.borrow_mut() = Some(pk));
+                        }
+                        WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
+                    }
+                    let ops = super::extract_response_partition_ops(&resp);
+                    if !ops.is_empty()
+                        && let Some(pk) = LOADED_WORKER_PUBKEY.with(|c| c.borrow().clone())
+                    {
+                        commit_partition_ops_locked(&pk, ops, session_gen, purge_gen).await?;
+                    }
+                    Ok(resp)
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        if let Some((pk, reloaded_init)) = reloaded_after_lock {
             Box::pin(
                 crate::stores::social::marmot_store::apply_reloaded_init_result(&pk, reloaded_init),
             )
             .await;
         }
 
-        let resp = call_raw(req).await?;
-        if let MarmotWorkerResponse::Init(ref init) = resp {
-            if let Some(pk) = track_init_pubkey {
-                LOADED_WORKER_PUBKEY.with(|c| *c.borrow_mut() = Some(pk));
+        // W2-P1-10: On fatal WASM trap, transparently respawn & rehydrate the
+        // worker from IndexedDB after releasing locks so subsequent actions work.
+        match call_outcome {
+            Ok(resp) => Ok(resp),
+            Err(err) if err.starts_with(FATAL_WASM_TRAP_PREFIX) => {
+                if !is_stateless_or_bootstrap {
+                    let _ = Box::pin(
+                        crate::stores::social::marmot_store::ensure_initialized_async(),
+                    )
+                    .await;
+                }
+                Err(err.trim_start_matches(FATAL_WASM_TRAP_PREFIX).to_string())
             }
-            WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
+            Err(err) => Err(err),
         }
-        Ok(resp)
     }
 }
 
@@ -1717,5 +2043,102 @@ mod tests {
             decode_hot_messages_fail_closed(Ok(Some("{not valid json")), "g1").is_err(),
             "corrupt JSON blob MUST fail closed instead of wiping hot history"
         );
+    }
+
+    #[test]
+    fn reinit_phase2_external_tree_rpcs_are_excluded_from_cross_tab_reload() {
+        assert!(!allows_cross_tab_reload(
+            &MarmotWorkerRequest::PrepareReinitPhase2ExternalTree {
+                old_group_id_hex: "aa".repeat(32),
+                blossom_endpoints: vec![],
+                now_secs: 1,
+            }
+        ));
+        assert!(!allows_cross_tab_reload(
+            &MarmotWorkerRequest::CommitReinitPhase2ExternalTree {
+                blob_sha256_hex: "bb".repeat(32),
+                uploaded_locators: vec![],
+                now_secs: 1,
+            }
+        ));
+        assert!(!allows_cross_tab_reload(
+            &MarmotWorkerRequest::AbortReinitPhase2ExternalTree {
+                blob_sha256_hex: "bb".repeat(32),
+                reason: "upload_failed".into(),
+            }
+        ));
+        assert!(is_stateless_or_bootstrap_request(
+            &MarmotWorkerRequest::ValidateMip05ServerConfig {
+                server_pubkey_hex: "11".repeat(32),
+                server_kem_pk_hex: "22".repeat(1_216),
+                server_key_id_hex: String::new(),
+                relay_hint: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn scrub_message_list_in_place_creates_tombstone_cascades_modifiers_and_blocks_resurrection() {
+        use nostrblue_protocol::marmot_types::{
+            KIND_INNER_CHAT_RUMOR, KIND_INNER_EDIT, KIND_INNER_REACTION,
+        };
+        let make = |id: &str, kind: u16, content: &str, tags: Vec<Vec<String>>, exp: Option<u64>| {
+            DecryptedMarmotMessage {
+                event_id: id.to_string(),
+                outer_event_id: format!("outer-{id}"),
+                mls_group_id_hex: "aa".repeat(32),
+                nostr_group_id_hex: "bb".repeat(32),
+                sender_pubkey_hex: "cc".repeat(32),
+                kind,
+                tags,
+                content: content.to_string(),
+                created_at: 1_000,
+                epoch: 1,
+                expires_at: exp,
+                retention_seconds: exp.map(|_| 60).unwrap_or(0),
+                moderation_grant: None,
+                invalidated: false,
+                origin_commit_id: None,
+                media_secret_hex: Some("dd".repeat(32)),
+            }
+        };
+        let original = make(
+            "ev-exp",
+            KIND_INNER_CHAT_RUMOR,
+            "secret disappearing text",
+            vec![vec!["imeta".into(), "x deadbeef".into()]],
+            Some(1_060),
+        );
+        let edit_edge = make(
+            "ev-edit",
+            KIND_INNER_EDIT,
+            "edited secret",
+            vec![vec!["e".into(), "ev-exp".into()]],
+            None,
+        );
+        let rxn_edge = make(
+            "ev-rxn",
+            KIND_INNER_REACTION,
+            ":party:",
+            vec![vec!["e".into(), "ev-exp".into()]],
+            None,
+        );
+        let live_msg = make("ev-live", KIND_INNER_CHAT_RUMOR, "still alive", vec![], Some(5_000));
+        let mut list = vec![original.clone(), edit_edge, rxn_edge, live_msg];
+
+        assert!(scrub_message_list_in_place(&mut list, 1_060));
+        assert!(list[0].is_content_scrubbed());
+        assert!(list[0].content.is_empty());
+        assert!(list[0].tags.is_empty());
+        assert!(list[0].media_secret_hex.is_none());
+        assert!(list[1].is_content_scrubbed(), "edit edge must be cascade-scrubbed");
+        assert!(list[2].is_content_scrubbed(), "reaction edge must be cascade-scrubbed");
+        assert!(!list[3].is_content_scrubbed());
+        assert_eq!(list[3].content, "still alive");
+
+        // Replay / relay backfill must NEVER resurrect a scrubbed tombstone.
+        merge_incoming_message_preserving_tombstone(&mut list, original);
+        assert!(list[0].is_content_scrubbed());
+        assert!(list[0].content.is_empty());
     }
 }

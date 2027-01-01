@@ -114,25 +114,31 @@ fn classify_unwrapped_gift_wrap(
     // deletions are honored (subject to strict author verification on apply).
     if unwrapped.rumor.kind == Kind::EventDeletion {
         let mut target_ids: Vec<EventId> = Vec::new();
-        for tag in unwrapped.rumor.tags.iter() {
-            if tag.kind() == "e"
-                && let Some(hex) = tag.content()
-                && let Ok(id) = EventId::from_hex(hex.trim())
-                && !target_ids.contains(&id)
-            {
+        for id in unwrapped.rumor.tags.event_ids() {
+            if !target_ids.contains(&id) {
                 target_ids.push(id);
             }
         }
         if target_ids.is_empty() {
             return ClassifiedGiftWrap::RoutedElsewhere;
         }
-        let (convo_key, participants) = match classify_nip17_conversation(
-            &unwrapped.rumor,
-            unwrapped.sender,
-            our_pubkey,
-        ) {
-            Some((ck, parts, _)) => (Some(ck), parts),
-            None => (None, Vec::new()),
+        // W2-P1-16: Only classify a conversation key when the deletion rumor
+        // carries at least one valid `p` tag. A `p`-tagless self `kind:5`
+        // deletion must yield `convo_key = None` so `apply_dm_deletion_tombstones`
+        // scans all loaded conversations instead of misrouting to Note-to-Self.
+        let has_valid_p_tag = unwrapped.rumor.tags.iter().any(|t| {
+            t.kind() == "p"
+                && t.content()
+                    .and_then(|raw| PublicKey::parse(raw).ok())
+                    .is_some()
+        });
+        let (convo_key, participants) = if has_valid_p_tag {
+            match classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, our_pubkey) {
+                Some((ck, parts, _)) => (Some(ck), parts),
+                None => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
         };
         return ClassifiedGiftWrap::Deletion {
             convo_key,
@@ -334,12 +340,26 @@ pub async fn handle_live_dm_event(
                 nostrblue_protocol::messaging_types::ChatNotificationMode::All => true,
                 nostrblue_protocol::messaging_types::ChatNotificationMode::MentionsOnly => {
                     // Direct 1:1 DMs are inherently addressed to the user; multi-party
-                    // group DMs notify under MentionsOnly only if our pubkey is tagged.
-                    let is_group = CONVERSATIONS
-                        .resolve()
-                        .peek_entry(&partner)
-                        .is_some_and(|c| c.is_group());
-                    !is_group
+                    // NIP-17 group DMs always `p`-tag every member, so `MentionsOnly`
+                    // inspects explicit `nostr:npub1…`/`nprofile1…`/`@handle` mentions
+                    // or direct replies to one of our own messages (`Phase 0.2`).
+                    let convo_opt = CONVERSATIONS.resolve().peek_entry(&partner);
+                    let is_group = convo_opt.as_ref().is_some_and(|c| c.is_group());
+                    if !is_group {
+                        true
+                    } else {
+                        let convo_msgs = convo_opt
+                            .as_ref()
+                            .map(|c| c.messages.as_slice())
+                            .unwrap_or(&[]);
+                        let own_handles = own_mention_handles_for(&our_hex);
+                        rumor_explicitly_mentions_us(
+                            &upserted_msg,
+                            convo_msgs,
+                            &our_hex,
+                            &own_handles,
+                        )
+                    }
                 }
                 nostrblue_protocol::messaging_types::ChatNotificationMode::Muted => false,
             };
@@ -389,10 +409,12 @@ pub fn upsert_decrypted_body(
     msg: ConversationMessage,
     body: DecryptedMessageBody,
 ) {
-    if CONVERSATIONS
-        .resolve()
-        .peek_entry(&partner)
-        .is_some_and(|c| c.is_rumor_deleted_by(&msg.id(), &msg.sender()))
+    if msg.is_expired()
+        || is_orphan_rumor_deleted_by(&msg.id(), &msg.sender())
+        || CONVERSATIONS
+            .resolve()
+            .peek_entry(&partner)
+            .is_some_and(|c| c.is_rumor_deleted_by(&msg.id(), &msg.sender()))
     {
         return;
     }
@@ -1687,7 +1709,7 @@ mod upsert_tests {
     /// Run `f` with a Dioxus runtime and inside a scope: `GlobalSignal`
     /// access needs the runtime, and the tracked `Store` write inside
     /// `upsert_message` needs a current scope to subscribe.
-    fn with_root_scope(f: impl FnOnce()) {
+    pub(super) fn with_root_scope(f: impl FnOnce()) {
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
         let runtime = vdom.runtime();
         let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
@@ -2302,5 +2324,289 @@ mod inbox_and_id_tests {
         let fire_re = agg_re.iter().find(|r| r.emoji == "🔥").unwrap();
         assert_eq!(fire_re.count, 2);
         assert_eq!(fire_re.my_reaction_id, Some(r_fire_new));
+    }
+
+    #[test]
+    fn w2_p1_16_p_tagless_self_deletion_and_no_ghost_request_rows() {
+        use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Tag};
+        use nostr::key::Keys;
+
+        let _dm_lock = super::DM_STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        upsert_tests::with_root_scope(|| {
+            clear_caches();
+            let me = Keys::generate();
+            let alice = Keys::generate();
+            let stranger = Keys::generate();
+            let me_hex = me.public_key().to_hex();
+            let alice_hex = alice.public_key().to_hex();
+            let stranger_hex = stranger.public_key().to_hex();
+            auth_store::AUTH_STATE.write().pubkey = Some(me_hex.clone());
+
+            // 1. Seed a real 1:1 conversation with Alice containing our message.
+            let our_rumor = build_nip17_rumor(
+                me.public_key(),
+                &[alice.public_key()],
+                "hello alice".to_string(),
+                None,
+                None,
+            );
+            let our_msg_id = our_rumor.id.unwrap();
+            let wrap_stub = EventBuilder::new(Kind::GiftWrap, "w")
+                .finalize(&Keys::generate())
+                .unwrap();
+            upsert_message_with_meta(
+                ConversationMessage::Nip17 {
+                    gift_wrap: wrap_stub.clone(),
+                    rumor: our_rumor,
+                    sender: me.public_key(),
+                },
+                alice_hex.clone(),
+                vec![alice_hex.clone()],
+                None,
+            );
+
+            // 2. A `p`-tagless self `kind:5` deletion MUST classify `convo_key = None`
+            //    (NOT Note-to-Self) and delete `our_msg_id` from Alice's conversation!
+            let mut p_tagless_del = EventBuilder::new(Kind::EventDeletion, "")
+                .tag(Tag::event(our_msg_id))
+                .finalize_unsigned(me.public_key());
+            p_tagless_del.ensure_id();
+            let raw_del = crate::stores::signer::UnwrappedGiftWithRaw {
+                unwrapped: nostr::nips::nip59::UnwrappedGift {
+                    sender: me.public_key(),
+                    rumor: p_tagless_del,
+                },
+                seal_json: String::new(),
+                rumor_json: String::new(),
+            };
+            match classify_unwrapped_gift_wrap(wrap_stub.clone(), raw_del, &me_hex) {
+                ClassifiedGiftWrap::Deletion {
+                    convo_key,
+                    participants,
+                    deleter,
+                    target_ids,
+                } => {
+                    assert!(
+                        convo_key.is_none(),
+                        "p-tagless self kind:5 must NOT misroute to Note-to-Self"
+                    );
+                    assert_eq!(target_ids, vec![our_msg_id]);
+                    apply_dm_deletion_tombstones(convo_key, participants, deleter, &target_ids);
+                }
+                _ => panic!("expected ClassifiedGiftWrap::Deletion"),
+            }
+            let alice_convo = CONVERSATIONS.resolve().peek_entry(&alice_hex).unwrap();
+            assert!(
+                alice_convo.messages.is_empty(),
+                "p-tagless self deletion must remove referenced message from peer thread"
+            );
+
+            // 3. Unsolicited `kind:5` & `kind:7` wraps from a stranger MUST NOT
+            //    fabricate ghost Conversation rows in `CONVERSATIONS`, while still
+            //    tombstoning the target ID if it arrives later.
+            let orphan_target = EventId::from_byte_array([0x42; 32]);
+            apply_dm_deletion_tombstones(
+                Some(stranger_hex.clone()),
+                vec![stranger_hex.clone()],
+                stranger.public_key(),
+                &[orphan_target],
+            );
+            upsert_dm_reaction(
+                stranger_hex.clone(),
+                vec![stranger_hex.clone()],
+                EventId::from_byte_array([0x43; 32]),
+                DmReaction {
+                    rumor_id: EventId::from_byte_array([0x44; 32]),
+                    sender: stranger.public_key(),
+                    emoji: "🔥".to_string(),
+                    emoji_url: None,
+                    created_at: 100,
+                },
+            );
+            assert!(
+                CONVERSATIONS.resolve().peek_entry(&stranger_hex).is_none(),
+                "unsolicited kind:5 / kind:7 must never create ghost Message Request rows"
+            );
+            assert!(
+                is_orphan_rumor_deleted_by(&orphan_target, &stranger.public_key()),
+                "orphan deletion tombstone must still be tracked for out-of-order arrivals"
+            );
+
+            clear_caches();
+            auth_store::AUTH_STATE.write().pubkey = None;
+        });
+    }
+
+    #[test]
+    fn phase_0_2_group_dm_mentions_only_detects_npub_handle_and_reply() {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::key::Keys;
+        use nostr::nips::nip19::ToBech32;
+
+        let me = Keys::generate();
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let me_hex = me.public_key().to_hex();
+        let me_npub = me.public_key().to_bech32().unwrap();
+        let wrap_stub = EventBuilder::new(Kind::GiftWrap, "w")
+            .finalize(&Keys::generate())
+            .unwrap();
+
+        let my_rumor = build_nip17_rumor(
+            me.public_key(),
+            &[alice.public_key(), bob.public_key()],
+            "hi everyone".to_string(),
+            None,
+            None,
+        );
+        let my_msg_id = my_rumor.id.unwrap();
+        let my_msg = ConversationMessage::Nip17 {
+            gift_wrap: wrap_stub.clone(),
+            rumor: my_rumor,
+            sender: me.public_key(),
+        };
+
+        let plain_group_rumor = build_nip17_rumor(
+            alice.public_key(),
+            &[me.public_key(), bob.public_key()],
+            "just chatting with bob".to_string(),
+            None,
+            None,
+        );
+        let plain_msg = ConversationMessage::Nip17 {
+            gift_wrap: wrap_stub.clone(),
+            rumor: plain_group_rumor,
+            sender: alice.public_key(),
+        };
+
+        let npub_mention_rumor = build_nip17_rumor(
+            alice.public_key(),
+            &[me.public_key(), bob.public_key()],
+            format!("hey nostr:{me_npub} check this"),
+            None,
+            None,
+        );
+        let npub_msg = ConversationMessage::Nip17 {
+            gift_wrap: wrap_stub.clone(),
+            rumor: npub_mention_rumor,
+            sender: alice.public_key(),
+        };
+
+        let handle_mention_rumor = build_nip17_rumor(
+            alice.public_key(),
+            &[me.public_key(), bob.public_key()],
+            "ping @patrick about tomorrow".to_string(),
+            None,
+            None,
+        );
+        let handle_msg = ConversationMessage::Nip17 {
+            gift_wrap: wrap_stub.clone(),
+            rumor: handle_mention_rumor,
+            sender: alice.public_key(),
+        };
+
+        let reply_rumor = build_nip17_rumor(
+            bob.public_key(),
+            &[me.public_key(), alice.public_key()],
+            "sounds good!".to_string(),
+            Some(my_msg_id),
+            None,
+        );
+        let reply_msg = ConversationMessage::Nip17 {
+            gift_wrap: wrap_stub,
+            rumor: reply_rumor,
+            sender: bob.public_key(),
+        };
+
+        let convo_msgs = vec![my_msg, plain_msg.clone()];
+        let handles = vec!["patrick".to_string()];
+
+        assert!(
+            !rumor_explicitly_mentions_us(&plain_msg, &convo_msgs, &me_hex, &handles),
+            "ordinary group DM with p-tags must NOT count as explicit mention"
+        );
+        assert!(
+            rumor_explicitly_mentions_us(&npub_msg, &convo_msgs, &me_hex, &handles),
+            "nostr:npub1 mention must match"
+        );
+        assert!(
+            rumor_explicitly_mentions_us(&handle_msg, &convo_msgs, &me_hex, &handles),
+            "@handle mention must match"
+        );
+        assert!(
+            rumor_explicitly_mentions_us(&reply_msg, &convo_msgs, &me_hex, &handles),
+            "direct reply e-tag targeting our own message must match"
+        );
+    }
+
+    #[test]
+    fn w2_p1_14_dm_sweep_expired_messages_prunes_conversations_and_decrypted_cache() {
+        use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Tag};
+        use nostr::key::Keys;
+
+        let _dm_lock = super::DM_STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        upsert_tests::with_root_scope(|| {
+            clear_caches();
+            let me = Keys::generate();
+            let alice = Keys::generate();
+            let me_hex = me.public_key().to_hex();
+            let alice_hex = alice.public_key().to_hex();
+            auth_store::AUTH_STATE.write().pubkey = Some(me_hex);
+
+            let wrap_stub = EventBuilder::new(Kind::GiftWrap, "w")
+                .finalize(&Keys::generate())
+                .unwrap();
+
+            let mut expired_rumor = EventBuilder::new(Kind::PrivateDirectMessage, "burn after reading")
+                .tag(Tag::public_key(me.public_key()))
+                .tag(Tag::expiration(Timestamp::from(1)))
+                .finalize_unsigned(alice.public_key());
+            expired_rumor.ensure_id();
+            let expired_msg = ConversationMessage::Nip17 {
+                gift_wrap: wrap_stub.clone(),
+                rumor: expired_rumor,
+                sender: alice.public_key(),
+            };
+            let live_rumor = build_nip17_rumor(
+                alice.public_key(),
+                &[me.public_key()],
+                "still alive".to_string(),
+                None,
+                None,
+            );
+            let live_msg = ConversationMessage::Nip17 {
+                gift_wrap: wrap_stub,
+                rumor: live_rumor,
+                sender: alice.public_key(),
+            };
+
+            let mut convo = Conversation::new_for_key(alice_hex.clone(), vec![alice_hex.clone()], None);
+            convo.messages.push(expired_msg.clone());
+            convo.messages.push(live_msg.clone());
+            CONVERSATIONS.resolve().insert_entry(alice_hex.clone(), convo);
+            DECRYPTED_BY_PARTNER.resolve().insert_entry(
+                alice_hex.clone(),
+                vec![
+                    (expired_msg, DecryptedMessageBody::Plaintext("burn after reading".into())),
+                    (live_msg.clone(), DecryptedMessageBody::Plaintext("still alive".into())),
+                ],
+            );
+
+            let swept = sweep_expired_messages();
+            assert!(swept >= 1, "sweep_expired_messages must remove expired NIP-40 rumor");
+            let after_convo = CONVERSATIONS.resolve().peek_entry(&alice_hex).unwrap();
+            assert_eq!(after_convo.messages.len(), 1);
+            assert_eq!(after_convo.messages[0].id(), live_msg.id());
+            let after_dec = DECRYPTED_BY_PARTNER.resolve().peek_entry(&alice_hex).unwrap();
+            assert_eq!(after_dec.len(), 1);
+            assert_eq!(after_dec[0].0.id(), live_msg.id());
+
+            clear_caches();
+            auth_store::AUTH_STATE.write().pubkey = None;
+        });
     }
 }

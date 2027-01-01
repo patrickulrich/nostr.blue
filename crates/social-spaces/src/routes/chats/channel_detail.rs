@@ -26,6 +26,7 @@ use crate::stores::social::channel_store::{
 };
 use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
@@ -275,16 +276,37 @@ pub fn ChatWorkspace(
                     }
                 }
 
-                if has_signer {
-                    channel_store::fetch_channel_moderation_lists().await;
-                }
-
                 if !request_guard.is_stale(stamp) {
                     loading.set(false);
                 }
             });
         },
     ));
+
+    // Hydrate NIP-28 client-side moderation lists (`kind:43`/`kind:44`) whenever
+    // the client and signer are ready (including post-mount login transitions).
+    use_effect(use_reactive(
+        (&client_ready, &has_signer),
+        move |(ready, signed_in)| {
+            if !ready || !signed_in {
+                return;
+            }
+            spawn(async move {
+                channel_store::fetch_channel_moderation_lists().await;
+            });
+        },
+    ));
+
+    let loaded_ch = if client_ready {
+        channel_info.read().clone()
+    } else {
+        None
+    };
+    let creator_pk = loaded_ch
+        .as_ref()
+        .map(|c| c.pubkey.clone())
+        .unwrap_or_default();
+    let creator_meta = use_author_metadata(creator_pk.clone());
 
     if !client_ready {
         return rsx! { ClientInitializing {} };
@@ -293,7 +315,6 @@ pub fn ChatWorkspace(
     let decoded = decode_channel_id(&channel_id).ok();
     let hex_channel_id = decoded.as_ref().map(|(eid, _)| eid.to_hex());
 
-    let loaded_ch = channel_info.read().clone();
     let info = loaded_ch
         .as_ref()
         .map(get_channel_effective_info_tracked)
@@ -317,11 +338,6 @@ pub fn ChatWorkspace(
         .filter(|u| is_valid_http_url(u))
         .cloned();
 
-    let creator_pk = loaded_ch
-        .as_ref()
-        .map(|c| c.pubkey.clone())
-        .unwrap_or_default();
-    let creator_meta = use_author_metadata(creator_pk.clone());
     let creator_name = creator_meta
         .read()
         .as_ref()
@@ -741,7 +757,7 @@ fn EditChannelMetadataModal(
                         r#type: "button",
                         class: "px-4 py-2 rounded-xl border border-border text-xs font-medium hover:bg-accent transition cursor-pointer",
                         onclick: move |_| on_close.call(()),
-                        "Cancel"
+                        {tr("common.cancel")}
                     }
                     button {
                         r#type: "button",

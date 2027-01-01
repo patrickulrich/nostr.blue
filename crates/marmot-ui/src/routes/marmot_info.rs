@@ -4,16 +4,18 @@
 use dioxus::prelude::*;
 use nostr::prelude::PublicKey;
 use nostrblue_core::hooks::{
-    FileSpec, calculate_multi_hash, use_file_picker, use_mute_block_cache, use_stale_guard,
-    use_unsaved_changes,
+    FileSpec, TypeaheadOptions, calculate_multi_hash, use_file_picker, use_mute_block_cache,
+    use_profile_typeahead, use_stale_guard, use_unsaved_changes,
 };
-use nostrblue_core::lifecycle::{MARMOT_GROUPS, MARMOT_PEER_PQ_ALERTS, marmot_ui_port};
+use nostrblue_core::lifecycle::{
+    MARMOT_GROUPS, MARMOT_PEER_PQ_ALERTS, MarmotPeerKpStatus, PeerKpAvailability, marmot_ui_port,
+};
 use nostrblue_core::route_paths;
 use nostrblue_core::stores::{auth_store, nostr_client, profiles, relay};
 use nostrblue_icons::{
-    AlertTriangleIcon, ArrowLeftIcon, BellIcon, ClockIcon, CodeBracketIcon, CrownIcon, KeyIcon,
-    LogOutIcon, PinIcon, PlusIcon, RotateCwIcon, ShieldIcon, SpinnerIcon, TrashIcon, UploadIcon,
-    UsersIcon,
+    AlertTriangleIcon, ArrowLeftIcon, BellIcon, CheckIcon, ClockIcon, CodeBracketIcon, CrownIcon,
+    KeyIcon, LogOutIcon, PinIcon, PlusIcon, RotateCwIcon, SearchIcon, ShieldIcon, SpinnerIcon,
+    TrashIcon, UploadIcon, UsersIcon, XIcon,
 };
 use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_protocol::marmot_types::{
@@ -121,6 +123,20 @@ pub fn MarmotInfo(group_id: String) -> Element {
     let unsaved = use_unsaved_changes(form_hash);
 
     let mut invite_input = use_signal(String::new);
+    let mut invite_input_focused = use_signal(|| false);
+    type InviteCandidateState = (String, Option<Result<MarmotPeerKpStatus, String>>);
+    let mut invite_candidate: Signal<Option<InviteCandidateState>> = use_signal(|| None);
+    let invite_kp_guard = use_stale_guard();
+    let empty_invite_participants: Signal<Vec<PublicKey>> = use_signal(Vec::new);
+    let invite_typeahead = use_profile_typeahead(
+        invite_input,
+        invite_input_focused,
+        empty_invite_participants,
+        TypeaheadOptions {
+            limit: 6,
+            ..Default::default()
+        },
+    );
     let mut busy = use_signal(|| false);
 
     // Disappearing timer sheet state (with shortening consequence confirmation)
@@ -615,45 +631,249 @@ pub fn MarmotInfo(group_id: String) -> Element {
                         }
                     }
                     if is_admin && !is_disbanded {
-                        div { class: "flex items-center gap-2",
-                            input {
-                                r#type: "text",
-                                value: "{invite_input}",
-                                placeholder: "Add member npub1… or hex",
-                                class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground",
-                                oninput: move |e| invite_input.set(e.value()),
-                            }
-                            button {
-                                r#type: "button",
-                                disabled: *busy.read() || invite_input.read().trim().is_empty(),
-                                class: "inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold disabled:opacity-50 cursor-pointer",
-                                onclick: {
-                                    let gid_add = gid.clone();
-                                    move |_| {
-                                        let raw = invite_input.peek().trim().to_string();
-                                        let Ok(pk) = PublicKey::parse(&raw) else {
-                                            toast.error("Invalid pubkey".to_string(), ToastOptions::new());
-                                            return;
-                                        };
-                                        let gid = gid_add.clone();
-                                        let toast = toast;
-                                        busy.set(true);
-                                        spawn(async move {
-                                            if let Some(port) = marmot_ui_port() {
-                                                match port.add_members(gid, vec![pk.to_hex()]).await {
-                                                    Ok(_) => {
-                                                        invite_input.set(String::new());
-                                                        toast.success("Member invited".to_string(), ToastOptions::new());
+                        {
+                            let members_for_picker = group.members.clone();
+                            let members_for_check = group.members.clone();
+                            let select_invite_peer = move |hex_raw: String| {
+                                let hex = hex_raw.trim().to_ascii_lowercase();
+                                if members_for_check.iter().any(|m| m.eq_ignore_ascii_case(&hex)) {
+                                    toast.info(
+                                        "User is already a member of this group".to_string(),
+                                        ToastOptions::new(),
+                                    );
+                                    invite_input.set(String::new());
+                                    return;
+                                }
+                                invite_input.set(String::new());
+                                invite_input_focused.set(false);
+                                invite_candidate.set(Some((hex.clone(), None)));
+                                let stamp = invite_kp_guard.bump();
+                                spawn(async move {
+                                    let Some(port) = marmot_ui_port() else {
+                                        return;
+                                    };
+                                    let res = port.fetch_peer_kp_status(hex.clone()).await;
+                                    if !invite_kp_guard.is_stale(stamp) {
+                                        invite_candidate.set(Some((hex, Some(res))));
+                                    }
+                                });
+                            };
+                            let ta_results = invite_typeahead.results();
+                            let show_ta = *invite_input_focused.read()
+                                && !invite_input.read().trim().is_empty()
+                                && !ta_results.is_empty();
+                            let candidate_snap = invite_candidate.read().clone();
+                            let group_requires_pq = group.is_post_quantum;
+                            let gid_add = gid.clone();
+                            rsx! {
+                                div { class: "space-y-2 relative",
+                                    div { class: "flex items-center gap-2",
+                                        div { class: "relative flex-1",
+                                            SearchIcon { class: "w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                                            input {
+                                                r#type: "text",
+                                                value: "{invite_input}",
+                                                placeholder: "Search contacts or paste npub1… / hex",
+                                                class: "w-full pl-8 pr-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                                onfocus: move |_| invite_input_focused.set(true),
+                                                oninput: move |e| invite_input.set(e.value()),
+                                                onkeydown: {
+                                                    let mut pick_enter = select_invite_peer.clone();
+                                                    move |e: KeyboardEvent| {
+                                                        if e.key() == Key::Enter {
+                                                            e.prevent_default();
+                                                            let raw = invite_input.peek().trim().to_string();
+                                                            if let Ok(pk) = PublicKey::parse(&raw) {
+                                                                pick_enter(pk.to_hex());
+                                                            }
+                                                        }
                                                     }
-                                                    Err(e) => toast.error(format!("Invite failed: {e}"), ToastOptions::new()),
+                                                },
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            disabled: *busy.read() || invite_input.read().trim().is_empty(),
+                                            class: "inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground disabled:opacity-50 cursor-pointer shrink-0",
+                                            onclick: {
+                                                let mut pick_btn = select_invite_peer.clone();
+                                                move |_| {
+                                                    let raw = invite_input.peek().trim().to_string();
+                                                    if let Ok(pk) = PublicKey::parse(&raw) {
+                                                        pick_btn(pk.to_hex());
+                                                    } else {
+                                                        toast.error(
+                                                            "Pick a contact from search or paste a valid npub1… / 64-char hex pubkey".to_string(),
+                                                            ToastOptions::new(),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                            SearchIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Check KP"
+                                        }
+                                    }
+
+                                    if show_ta {
+                                        div { class: "rounded-xl border border-border bg-card shadow-lg divide-y divide-border/50 max-h-56 overflow-y-auto scrollbar-styled",
+                                            for hit in ta_results.iter() {
+                                                {
+                                                    let hit_hex = hit.pubkey.to_hex();
+                                                    let already_member = members_for_picker
+                                                        .iter()
+                                                        .any(|m| m.eq_ignore_ascii_case(&hit_hex));
+                                                    let hit_name = hit.get_display_name();
+                                                    let hit_pic = hit.picture.clone();
+                                                    let hit_nip05 = hit.nip05.clone();
+                                                    let mut pick_hit = select_invite_peer.clone();
+                                                    rsx! {
+                                                        button {
+                                                            key: "info-ta-{hit_hex}",
+                                                            r#type: "button",
+                                                            disabled: already_member,
+                                                            class: "w-full px-3 py-2 flex items-center gap-2.5 text-left hover:bg-accent transition cursor-pointer disabled:opacity-50 disabled:cursor-default",
+                                                            onclick: move |_| pick_hit(hit_hex.clone()),
+                                                            UserAvatar {
+                                                                picture: hit_pic,
+                                                                name: hit_name.clone(),
+                                                                class: "w-7 h-7 rounded-full shrink-0".to_string(),
+                                                                author_pubkey: Some(hit.pubkey.to_hex()),
+                                                            }
+                                                            div { class: "flex-1 min-w-0",
+                                                                p { class: "text-xs font-semibold text-foreground truncate", "{hit_name}" }
+                                                                if let Some(ref n05) = hit_nip05 {
+                                                                    p { class: "text-[11px] text-muted-foreground truncate", "{n05}" }
+                                                                } else {
+                                                                    p { class: "text-[11px] font-mono text-muted-foreground truncate", "{truncate_pubkey(&hit.pubkey.to_hex())}" }
+                                                                }
+                                                            }
+                                                            if already_member {
+                                                                span { class: "text-[10px] text-muted-foreground shrink-0", "Member" }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
-                                            busy.set(false);
-                                        });
+                                        }
                                     }
-                                },
-                                PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                "Invite"
+
+                                    if let Some((cand_pk, cand_status)) = candidate_snap {
+                                        {
+                                            let prof = profiles::get_cached_profile_tracked(&cand_pk);
+                                            let cand_name = prof
+                                                .as_ref()
+                                                .map(|p| p.get_display_name())
+                                                .unwrap_or_else(|| truncate_pubkey(&cand_pk));
+                                            let cand_pic = prof.as_ref().and_then(|p| p.picture.clone());
+                                            let kp_compatible = match &cand_status {
+                                                Some(Ok(st)) => {
+                                                    st.valid_count > 0
+                                                        && st.availability == PeerKpAvailability::Ready
+                                                        && (!group_requires_pq || st.has_post_quantum)
+                                                }
+                                                _ => false,
+                                            };
+                                            let cand_pk_inv = cand_pk.clone();
+                                            let gid_inv = gid_add.clone();
+                                            rsx! {
+                                                div { class: "p-3 rounded-xl border border-border bg-background flex items-center justify-between gap-2.5",
+                                                    div { class: "flex items-center gap-2.5 min-w-0 flex-1",
+                                                        UserAvatar {
+                                                            picture: cand_pic,
+                                                            name: cand_name.clone(),
+                                                            class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                                            author_pubkey: Some(cand_pk.clone()),
+                                                        }
+                                                        div { class: "min-w-0 flex-1 space-y-0.5",
+                                                            p { class: "text-xs font-semibold text-foreground truncate", "{cand_name}" }
+                                                            match &cand_status {
+                                                                None => rsx! {
+                                                                    p { class: "inline-flex items-center gap-1 text-[11px] text-muted-foreground",
+                                                                        SpinnerIcon { class: "w-3 h-3 animate-spin".to_string() }
+                                                                        "Checking Marmot KeyPackages…"
+                                                                    }
+                                                                },
+                                                                Some(Ok(st)) if st.valid_count > 0 && st.availability == PeerKpAvailability::Ready => {
+                                                                    if group_requires_pq && !st.has_post_quantum {
+                                                                        rsx! {
+                                                                            p { class: "inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300",
+                                                                                AlertTriangleIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                                                                "Classical KeyPackage only — this PQ 0x0020 group requires PQ KeyPackages"
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        rsx! {
+                                                                            p { class: "inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium",
+                                                                                CheckIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                                                                if st.has_post_quantum {
+                                                                                    "PQ + Classical KeyPackages ready ({st.device_count} device(s))"
+                                                                                } else {
+                                                                                    "Classical KeyPackage ready ({st.device_count} device(s))"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Some(Ok(st)) => rsx! {
+                                                                    p { class: "inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300",
+                                                                        AlertTriangleIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                                                        match st.availability {
+                                                                            PeerKpAvailability::NotFound => "No Marmot KeyPackages published yet",
+                                                                            PeerKpAvailability::ObsoleteOnly => "Only legacy/obsolete KeyPackages found",
+                                                                            PeerKpAvailability::Incompatible => "Incompatible KeyPackages found",
+                                                                            PeerKpAvailability::LookupIncomplete => "Relay lookup incomplete — retry",
+                                                                            PeerKpAvailability::Ready => "KeyPackage unavailable",
+                                                                        }
+                                                                    }
+                                                                },
+                                                                Some(Err(err)) => rsx! {
+                                                                    p { class: "text-[11px] text-destructive break-words", "KP check failed: {err}" }
+                                                                },
+                                                            }
+                                                        }
+                                                    }
+                                                    div { class: "flex items-center gap-1.5 shrink-0",
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *busy.read() || !kp_compatible,
+                                                            class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let gid = gid_inv.clone();
+                                                                let pk = cand_pk_inv.clone();
+                                                                let toast = toast;
+                                                                busy.set(true);
+                                                                spawn(async move {
+                                                                    if let Some(port) = marmot_ui_port() {
+                                                                        match port.add_members(gid, vec![pk]).await {
+                                                                            Ok(_) => {
+                                                                                invite_candidate.set(None);
+                                                                                toast.success("Member invited".to_string(), ToastOptions::new());
+                                                                            }
+                                                                            Err(e) => toast.error(format!("Invite failed: {e}"), ToastOptions::new()),
+                                                                        }
+                                                                    }
+                                                                    busy.set(false);
+                                                                });
+                                                            },
+                                                            PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                                                            "Invite"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            aria_label: "Clear candidate",
+                                                            class: "p-1.5 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer",
+                                                            onclick: move |_| {
+                                                                invite_kp_guard.bump();
+                                                                invite_candidate.set(None);
+                                                            },
+                                                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

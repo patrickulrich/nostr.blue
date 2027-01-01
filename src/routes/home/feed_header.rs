@@ -713,7 +713,7 @@ pub(super) fn HomeFeedHeader(
                                             aria_label: "Edit custom feed",
                                             onclick: move |_| on_edit.call(def_for_edit.clone()),
                                             EditIcon { class: "w-3.5 h-3.5 text-muted-foreground".to_string() }
-                                            span { class: "hidden sm:inline", "Edit feed" }
+                                            span { class: "hidden sm:inline", "{tr(\"common.edit\")}" }
                                         }
                                     }
                                 }
@@ -734,7 +734,7 @@ pub(super) fn HomeFeedHeader(
                                     },
                                     FilterIcon { class: "w-5 h-5".to_string() }
                                     if filter_badge_count > 0 {
-                                        span { class: "absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center",
+                                        span { class: "absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center",
                                             "+{filter_badge_count}"
                                         }
                                     }

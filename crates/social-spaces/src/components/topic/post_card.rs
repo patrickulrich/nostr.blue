@@ -254,14 +254,14 @@ pub fn TopicPostCard(
 }
 
 fn extract_first_link(content: &str) -> Option<String> {
-    let lower = content.to_lowercase();
+    let lower = content.to_ascii_lowercase();
     let start = lower.find("http://").or_else(|| lower.find("https://"))?;
-    let rest = &content[start..];
+    let rest = content.get(start..)?;
     let end = rest
         .find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"')
         .unwrap_or(rest.len());
     let url = rest[..end].trim_end_matches([')', ']', '.']).to_string();
-    let url_lower = url.to_lowercase();
+    let url_lower = url.to_ascii_lowercase();
     if url_lower.contains("youtube.com")
         || url_lower.contains("youtu.be")
         || url_lower.contains("spotify.com")
@@ -275,4 +275,19 @@ fn extract_first_link(content: &str) -> Option<String> {
         return None;
     }
     Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_first_link;
+
+    #[test]
+    fn extract_first_link_handles_multibyte_case_expanding_unicode() {
+        // U+0130 ('İ') expands from 2 bytes to 3 bytes under Unicode to_lowercase().
+        let text = "İstanbul https://example.com/post";
+        assert_eq!(
+            extract_first_link(text).as_deref(),
+            Some("https://example.com/post")
+        );
+    }
 }

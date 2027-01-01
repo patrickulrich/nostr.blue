@@ -13,7 +13,11 @@ use nostrblue_services_api::weather::types::{
 use nostrblue_services_api::weather::units::{format_temperature_brief, TemperatureUnit};
 use nostrblue_services_api::weather::{fetch_all_weather, WeatherData};
 
-const WEATHER_CACHE_KEY_PREFIX: &str = "nostr_blue_weather_data_";
+/// Shared storage namespace wiped on logout (`account_reset` deletes by this prefix).
+const WEATHER_CACHE_STORAGE_NAMESPACE: &str = "nostr_blue_weather_data_";
+/// Schema-versioned cache key prefix (`v2`: Open-Meteo `wind_speed_unit=ms` wind values).
+/// Keeps the `nostr_blue_weather_data_` prefix so logout prefix-deletion wipes both v1 & v2.
+const WEATHER_CACHE_KEY_PREFIX: &str = "nostr_blue_weather_data_v2_";
 const WEATHER_CACHE_TTL_SECS: u64 = 3600;
 
 /// Fine-grained reactive store of fetched weather payloads keyed by location ID.
@@ -41,9 +45,14 @@ pub(crate) fn should_apply_current_fetch(
 
 /// Invalidate any in-flight current-location fetch so its late completion
 /// cannot overwrite loading or error state after switching cities or logging out.
-/// Uses a runtime-free atomic counter so it is always safe outside a Dioxus runtime.
+/// Uses a runtime-free atomic counter so it is always safe outside a Dioxus runtime,
+/// and clears `WEATHER_LOADING` when inside a Dioxus runtime so invalidated fetches
+/// never leave the loading indicator stuck `true`.
 pub fn invalidate_in_flight_fetches() {
     WEATHER_FETCH_GEN.fetch_add(1, Ordering::SeqCst);
+    if dioxus::core::Runtime::try_current().is_some() {
+        *WEATHER_LOADING.write() = false;
+    }
 }
 
 /// Current monotonic weather fetch generation (runtime-free atomic).
@@ -55,6 +64,8 @@ pub(crate) fn current_fetch_gen() -> u64 {
 pub fn evict_weather_cache_for_location(id: &str) {
     let key = format!("{WEATHER_CACHE_KEY_PREFIX}{id}");
     let _ = storage::delete(&key);
+    let legacy_key = format!("{WEATHER_CACHE_STORAGE_NAMESPACE}{id}");
+    let _ = storage::delete(&legacy_key);
     if dioxus::core::Runtime::try_current().is_some() {
         WEATHER_DATA.resolve().entries().write().remove(id);
     }
@@ -64,7 +75,7 @@ pub fn evict_weather_cache_for_location(id: &str) {
 /// and invalidate any in-flight weather fetches (used on logout / account switch).
 pub fn clear_all_cached_weather() {
     invalidate_in_flight_fetches();
-    let _ = storage::delete_by_prefix(WEATHER_CACHE_KEY_PREFIX);
+    let _ = storage::delete_by_prefix(WEATHER_CACHE_STORAGE_NAMESPACE);
     if dioxus::core::Runtime::try_current().is_some() {
         WEATHER_DATA.resolve().entries().write().clear();
         *WEATHER_ERROR.write() = None;
@@ -124,7 +135,8 @@ pub async fn fetch_weather_for_current_location() -> Result<(), String> {
                 current_fetch_gen(),
                 &target_id,
                 location_store::get_selected_id().as_deref(),
-            ) {
+            ) || current_fetch_gen() == fetch_gen
+            {
                 *WEATHER_LOADING.write() = false;
             }
             Ok(())
@@ -137,6 +149,8 @@ pub async fn fetch_weather_for_current_location() -> Result<(), String> {
                 location_store::get_selected_id().as_deref(),
             ) {
                 *WEATHER_ERROR.write() = Some(e.clone());
+                *WEATHER_LOADING.write() = false;
+            } else if current_fetch_gen() == fetch_gen {
                 *WEATHER_LOADING.write() = false;
             }
             Err(e)
@@ -559,5 +573,17 @@ mod tests {
             "gps",
             Some("gps"),
         ));
+    }
+
+    #[test]
+    fn invalidate_in_flight_fetches_resets_loading_inside_runtime_and_preserves_cache_prefix() {
+        assert!(WEATHER_CACHE_KEY_PREFIX.starts_with(WEATHER_CACHE_STORAGE_NAMESPACE));
+        assert_ne!(WEATHER_CACHE_KEY_PREFIX, WEATHER_CACHE_STORAGE_NAMESPACE);
+
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        *WEATHER_LOADING.write() = true;
+        invalidate_in_flight_fetches();
+        assert!(!*WEATHER_LOADING.peek());
     }
 }

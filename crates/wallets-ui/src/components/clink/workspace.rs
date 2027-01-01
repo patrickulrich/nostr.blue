@@ -10,8 +10,10 @@ use crate::components::icons::{
     AlertTriangleIcon, BoltIcon, CheckCircleIcon, PlusIcon, SendIcon, ShieldIcon, TrashIcon,
 };
 use crate::components::wallet_shared::{
-    format_btc_fiat_reactive, truncate_middle, PreSendReviewDetails, PreSendReviewModal,
+    format_btc_fiat_reactive, is_lnurl_or_lightning_address, resolve_lnurl_or_lud16_invoice,
+    truncate_middle, AmountAsset, PreSendReviewDetails, PreSendReviewModal, WalletAmountInput,
 };
+use nostrblue_ui::use_stale_guard;
 use crate::components::{ConfirmModal, CopyButton};
 use crate::stores::clink_store::{
     self, ClinkDebitEntry, ClinkDebitPayOutcome, ClinkDebitsStoreStoreExt, CLINK_DEBITS,
@@ -61,8 +63,11 @@ pub fn ClinkDebitWorkspace(
     let mut offer_sheet_recipient = use_signal(|| Option::<String>::None);
     let mut remove_target_id = use_signal(|| Option::<String>::None);
 
-    // Quick pay form (accepts either BOLT11 invoice or `noffer1…`)
+    // Quick pay form (accepts BOLT11 invoice, `noffer1…`, Lightning Address, or LNURL)
     let mut pay_input = use_signal(String::new);
+    let lnurl_amount_sats = use_signal(|| Option::<u64>::None);
+    let mut resolving_lnurl = use_signal(|| false);
+    let lnurl_resolve_guard = use_stale_guard();
     let mut pay_error = use_signal(|| Option::<String>::None);
     let mut pay_success = use_signal(|| Option::<String>::None);
     let mut ambiguous_warning = use_signal(|| Option::<String>::None);
@@ -260,8 +265,8 @@ pub fn ClinkDebitWorkspace(
 
                 textarea {
                     rows: "3",
-                    aria_label: "CLINK offer or BOLT11 invoice",
-                    placeholder: "noffer1… or lnbc1…",
+                    aria_label: "CLINK offer, BOLT11 invoice, Lightning Address, or LNURL",
+                    placeholder: "noffer1…, lnbc1…, user@domain, or lnurl1…",
                     value: "{pay_input}",
                     class: "w-full rounded-xl border border-border bg-background p-3 text-xs font-mono text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary/40",
                     oninput: move |evt| {
@@ -269,6 +274,14 @@ pub fn ClinkDebitWorkspace(
                         pay_error.set(None);
                         pay_success.set(None);
                     },
+                }
+
+                if is_lnurl_or_lightning_address(&pay_input.read()) {
+                    WalletAmountInput {
+                        asset: AmountAsset::BtcSats,
+                        amount_native: lnurl_amount_sats,
+                        label: "Amount to Send (Lightning Address / LNURL)".to_string(),
+                    }
                 }
 
                 if let Some(ref warn) = *ambiguous_warning.read() {
@@ -301,9 +314,15 @@ pub fn ClinkDebitWorkspace(
 
                 button {
                     r#type: "button",
-                    disabled: pay_input.read().trim().is_empty() || *paying.read() || ambiguous_warning.read().is_some(),
+                    disabled: pay_input.read().trim().is_empty()
+                        || *paying.read()
+                        || *resolving_lnurl.read()
+                        || ambiguous_warning.read().is_some(),
                     class: "inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                     onclick: move |_| {
+                        if *resolving_lnurl.peek() || *paying.peek() {
+                            return;
+                        }
                         let raw = pay_input.peek().trim().to_string();
                         pay_error.set(None);
                         pay_success.set(None);
@@ -319,13 +338,67 @@ pub fn ClinkDebitWorkspace(
                             return;
                         }
                         if !*nostr_client::HAS_SIGNER.peek() {
-                            pay_error.set(Some("Sign in with a Nostr signer to pay BOLT11 invoices via CLINK Debit.".to_string()));
+                            pay_error.set(Some("Sign in with a Nostr signer to pay Lightning invoices via CLINK Debit.".to_string()));
                             return;
                         }
                         let Some(active) = clink_store::active_debit_entry() else {
-                            pay_error.set(Some("Connect a CLINK Debit wallet first to pay BOLT11 invoices directly.".to_string()));
+                            pay_error.set(Some("Connect a CLINK Debit wallet first to pay Lightning invoices directly.".to_string()));
                             return;
                         };
+                        if is_lnurl_or_lightning_address(&raw) {
+                            let Some(sats) = (*lnurl_amount_sats.peek()).filter(|&s| s > 0) else {
+                                pay_error.set(Some(
+                                    "Enter a positive satoshi amount for this Lightning Address or LNURL.".to_string(),
+                                ));
+                                return;
+                            };
+                            resolving_lnurl.set(true);
+                            let stamp = lnurl_resolve_guard.bump();
+                            let active_alias = active.alias.clone();
+                            spawn(async move {
+                                match resolve_lnurl_or_lud16_invoice(&raw, sats).await {
+                                    Ok(bolt11) => {
+                                        if lnurl_resolve_guard.is_stale(stamp) {
+                                            return;
+                                        }
+                                        match validate_manual_bolt11_invoice(&bolt11) {
+                                            Ok((cleaned, inv_sats)) if inv_sats == sats => {
+                                                pending_bolt11.set(Some((cleaned, inv_sats)));
+                                                review_details.set(Some(PreSendReviewDetails {
+                                                    title: "Confirm CLINK Debit Payment".to_string(),
+                                                    recipient_label: raw,
+                                                    recipient_pubkey: None,
+                                                    rail_label: format!("CLINK Debit · {}", active_alias),
+                                                    amount_display: format_sats_exact(inv_sats),
+                                                    fiat_display: format_btc_fiat_reactive(inv_sats),
+                                                    fee_display: Some("Routed by CLINK wallet".to_string()),
+                                                    total_display: format_sats_exact(inv_sats),
+                                                    memo: None,
+                                                    warnings: vec![],
+                                                    confirm_label: format!("Pay {}", format_sats_exact(inv_sats)),
+                                                }));
+                                                review_open.set(true);
+                                            }
+                                            Ok(_) => {
+                                                pay_error.set(Some(
+                                                    "LNURL endpoint returned an invoice whose amount does not match your requested satoshis.".to_string(),
+                                                ));
+                                            }
+                                            Err(e) => pay_error.set(Some(e)),
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if !lnurl_resolve_guard.is_stale(stamp) {
+                                            pay_error.set(Some(e));
+                                        }
+                                    }
+                                }
+                                if !lnurl_resolve_guard.is_stale(stamp) {
+                                    resolving_lnurl.set(false);
+                                }
+                            });
+                            return;
+                        }
                         match validate_manual_bolt11_invoice(&raw) {
                             Ok((cleaned, sats)) => {
                                 pending_bolt11.set(Some((cleaned.clone(), sats)));
@@ -348,7 +421,11 @@ pub fn ClinkDebitWorkspace(
                         }
                     },
                     SendIcon { class: "w-3.5 h-3.5".to_string() }
-                    "Continue"
+                    if *resolving_lnurl.read() {
+                        "Resolving LNURL…"
+                    } else {
+                        "Continue"
+                    }
                 }
             }
 

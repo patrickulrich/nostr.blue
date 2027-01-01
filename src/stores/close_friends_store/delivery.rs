@@ -24,7 +24,7 @@ use nostrblue_protocol::close_friends::{
     EncryptedPreviewBuild,
 };
 use nostrblue_protocol::event::parse_dimensions;
-use nostrblue_protocol::media_strip::strip_media_metadata;
+use nostrblue_protocol::media_strip::strip_media_metadata_strict;
 use nostrblue_protocol::nip17_media::encrypt_nip17_file;
 use nostrblue_protocol::nip68::{PhotoPost, KIND_PICTURE};
 use nostrblue_protocol::stories::{StoryText, STORY_WINDOW_SECS};
@@ -128,8 +128,8 @@ async fn encrypt_and_upload_media(
         return Err("Media file is empty".to_string());
     }
 
-    // 1. Strip identifying EXIF/XMP/IPTC/MP4 metadata locally.
-    let stripped = strip_media_metadata(&payload.bytes, safe_mime);
+    // 1. Strip identifying EXIF/XMP/IPTC/MP4 metadata locally (fail-closed).
+    let stripped = strip_media_metadata_strict(&payload.bytes, safe_mime, false)?;
 
     // 2. Compute dim / blurhash / thumbhash from stripped plaintext before encryption.
     let (dim_str, blurhash, thumbhash) =
@@ -150,7 +150,8 @@ async fn encrypt_and_upload_media(
 
     // Optional encrypted cover frame for video stories (magic-byte dispatch handles JPEG/PNG/WebP).
     let preview_uploaded = if let Some(ref preview_raw) = payload.preview_bytes {
-        let preview_stripped = strip_media_metadata(preview_raw, "application/octet-stream");
+        let preview_stripped =
+            strip_media_metadata_strict(preview_raw, "application/octet-stream", false)?;
         let preview_enc = encrypt_nip17_file(&preview_stripped)?;
         verify_strict_12byte_nonce(&preview_enc.decryption_nonce_hex)?;
         let preview_url =

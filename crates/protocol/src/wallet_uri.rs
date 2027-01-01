@@ -13,8 +13,8 @@ use crate::nips::clink::{ClinkPointer, ClinkPointerParser};
 use crate::nips::scruple_multisig_qr::MultisigQrKind;
 use crate::nips::scruple_uri::{parse_scruple_qr_input, ParsedScrupleInput, ParsedScrupleQrInput};
 use crate::nips::spark_uri::{
-    classify_spark_input, is_valid_lightning_address, strip_lightning_uri_prefix,
-    validate_spark_bech32m, ParsedSparkInput,
+    classify_spark_input, is_valid_bolt11_invoice, is_valid_lightning_address, is_valid_lnurl,
+    strip_lightning_uri_prefix, validate_spark_bech32m, ParsedSparkInput,
 };
 
 /// Parsed Cashu eCash input (bearer token, payment request, or animated UR frame).
@@ -170,15 +170,18 @@ fn percent_decode_rfc3986(raw: &str) -> String {
 
 /// Parse a BIP-21 / BIP-321 `bitcoin:` URI into its structured components.
 ///
-/// Strips any `#fragment` before query parsing, preserves literal `+` inside
-/// BOLT12 continuation strings (`lno=`/`b12=`/`lightning=lno1...`), rejects
-/// duplicate or malformed `amount=` parameters, and rejects unknown mandatory
-/// `req-*` parameters per BIP-21/BIP-321.
+/// Rejects `#fragment` smuggling, preserves literal `+` inside BOLT12
+/// continuation strings (`lno=`/`b12=`/`lightning=lno1...`), unconditionally
+/// decodes and validates `lno=`/`b12=`/`lightning=` payloads for Bitcoin mainnet,
+/// rejects `amount=0`, duplicate query parameters (`amount`, `lightning`, `lno`,
+/// `b12`, `sp`, `label`, `message`), and unknown mandatory `req-*` parameters.
 pub fn parse_bip321_uri(raw: &str) -> Option<Bip321Uri> {
     let trimmed = raw.trim();
     let rest = strip_prefix_ci(trimmed, "bitcoin:")?;
     let rest = rest.strip_prefix("//").unwrap_or(rest);
-    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
+    if rest.contains('#') {
+        return None;
+    }
     let (addr_part, query_part) = match rest.split_once('?') {
         Some((a, q)) => (a.trim(), Some(q)),
         None => (rest.trim(), None),
@@ -195,10 +198,15 @@ pub fn parse_bip321_uri(raw: &str) -> Option<Bip321Uri> {
     let mut amount_sats = None;
     let mut saw_amount = false;
     let mut lightning = None;
+    let mut saw_lightning = false;
     let mut bolt12_offer = None;
+    let mut saw_bolt12 = false;
     let mut sp_address = None;
+    let mut saw_sp = false;
     let mut label = None;
+    let mut saw_label = false;
     let mut message = None;
+    let mut saw_message = false;
 
     if let Some(q) = query_part {
         for pair in q.split('&') {
@@ -224,36 +232,69 @@ pub fn parse_bip321_uri(raw: &str) -> Option<Bip321Uri> {
                     let val_str = percent_decode_rfc3986(raw_v);
                     let val = val_str.trim();
                     let parsed_sats = parse_btc_decimal_to_sats(val)?;
+                    if parsed_sats == 0 {
+                        return None;
+                    }
                     amount_sats = Some(parsed_sats);
                 }
                 "lightning" => {
+                    if saw_lightning {
+                        return None;
+                    }
+                    saw_lightning = true;
                     // Preserve literal `+` for BOLT12 continuation strings passed via `lightning=lno1...`.
                     let val_str = percent_decode_rfc3986(raw_v);
                     let val = strip_lightning_uri_prefix(val_str.trim());
                     if val.is_empty() {
-                        continue;
+                        return None;
                     }
                     if val.to_ascii_lowercase().starts_with("lno1") {
-                        bolt12_offer = Some(val.to_string());
-                    } else {
+                        if saw_bolt12 {
+                            return None;
+                        }
+                        saw_bolt12 = true;
+                        let canonical =
+                            crate::nips::bolt12::canonicalize_mainnet_bolt12_offer(val).ok()?;
+                        bolt12_offer = Some(canonical);
+                    } else if is_valid_bolt11_invoice(val, false)
+                        || is_valid_lnurl(val)
+                        || is_valid_lightning_address(val)
+                    {
                         lightning = Some(val.to_string());
+                    } else {
+                        return None;
                     }
                 }
                 "lno" | "b12" => {
+                    if saw_bolt12 {
+                        return None;
+                    }
+                    saw_bolt12 = true;
                     // Preserve literal `+` (BOLT12 line-continuation marker) via RFC-3986 decoding.
                     let val_str = percent_decode_rfc3986(raw_v);
                     let val = val_str.trim();
-                    if !val.is_empty() {
-                        bolt12_offer = Some(val.to_string());
+                    if val.is_empty() {
+                        return None;
                     }
+                    let canonical =
+                        crate::nips::bolt12::canonicalize_mainnet_bolt12_offer(val).ok()?;
+                    bolt12_offer = Some(canonical);
                 }
                 "sp" => {
+                    if saw_sp {
+                        return None;
+                    }
+                    saw_sp = true;
                     let val_str = percent_decode_rfc3986(raw_v);
                     let parsed_sp =
                         crate::nips::nip_bc::parse_silent_payment_address(val_str.trim()).ok()?;
                     sp_address = Some(parsed_sp.canonical);
                 }
                 "label" => {
+                    if saw_label {
+                        return None;
+                    }
+                    saw_label = true;
                     let val: String = form_urlencoded::parse(format!("v={raw_v}").as_bytes())
                         .next()
                         .map(|(_, v)| v.into_owned())
@@ -264,6 +305,10 @@ pub fn parse_bip321_uri(raw: &str) -> Option<Bip321Uri> {
                     }
                 }
                 "message" => {
+                    if saw_message {
+                        return None;
+                    }
+                    saw_message = true;
                     let val: String = form_urlencoded::parse(format!("v={raw_v}").as_bytes())
                         .next()
                         .map(|(_, v)| v.into_owned())
@@ -284,13 +329,14 @@ pub fn parse_bip321_uri(raw: &str) -> Option<Bip321Uri> {
         return None;
     }
 
-    // When a decodable BOLT12 offer is paired with a BIP-321 `amount=`, enforce
-    // NIP-B1 / BIP-321 amount consistency (rejects 0, fiat conflicts, or fixed-amount mismatches).
-    if let (Some(offer), Some(sats)) = (bolt12_offer.as_deref(), amount_sats)
-        && let Ok(summary) = crate::nips::bolt12::decode_bolt12_offer(offer)
-    {
-        let amount_msat = sats.checked_mul(1_000)?;
-        crate::nips::bolt12::resolve_bip321_bolt12_amount(Some(amount_msat), &summary).ok()?;
+    // Unconditionally decode mainnet BOLT12 offer and enforce NIP-B1 / BIP-321
+    // amount consistency (rejects 0, fiat conflicts, or fixed-amount mismatches).
+    if let Some(offer) = bolt12_offer.as_deref() {
+        let summary = crate::nips::bolt12::decode_mainnet_bolt12_offer(offer).ok()?;
+        if let Some(sats) = amount_sats {
+            let amount_msat = sats.checked_mul(1_000)?;
+            crate::nips::bolt12::resolve_bip321_bolt12_amount(Some(amount_msat), &summary).ok()?;
+        }
     }
 
     Some(Bip321Uri {
@@ -461,24 +507,11 @@ pub fn classify_universal_input(raw: &str) -> Result<UniversalWalletInput, Strin
     let ln = strip_lightning_uri_prefix(trimmed);
     let ln_lower = ln.to_ascii_lowercase();
     if ln_lower.starts_with("lno1") {
-        if let Ok(canonical) = crate::nips::bolt12::canonicalize_bolt12_offer(ln) {
-            return Ok(UniversalWalletInput::Lightning(
-                ParsedLightningInput::Bolt12Offer { offer: canonical },
-            ));
-        }
-        // Preserve syntactic `lno1…` recognition for test/external offers while rejecting invalid syntax.
-        if ln.len() > 8
-            && ln
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b.is_ascii_whitespace())
-        {
-            return Ok(UniversalWalletInput::Lightning(
-                ParsedLightningInput::Bolt12Offer {
-                    offer: ln.to_string(),
-                },
-            ));
-        }
-        return Err("Invalid BOLT12 offer string".to_string());
+        let canonical = crate::nips::bolt12::canonicalize_mainnet_bolt12_offer(ln)
+            .map_err(|e| format!("Invalid mainnet BOLT12 offer: {e}"))?;
+        return Ok(UniversalWalletInput::Lightning(
+            ParsedLightningInput::Bolt12Offer { offer: canonical },
+        ));
     }
     if let Ok(spark_parsed) = classify_spark_input(trimmed) {
         match spark_parsed {
@@ -597,14 +630,23 @@ mod tests {
         ));
     }
 
+    fn sample_bolt11(hrp: &str) -> String {
+        bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp).unwrap(), &[0x22u8; 75]).unwrap()
+    }
+
     #[test]
     fn classifies_bip321_unified_vs_plain_onchain_and_lightning() {
-        let unified = "bitcoin:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh?amount=0.00021&lightning=lnbc210u1pexample&label=Coffee";
-        match classify_universal_input(unified).unwrap() {
+        const AMOUNTLESS_OFFER: &str =
+            "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg";
+        let valid_b11 = sample_bolt11("lnbc210u");
+        let unified = format!(
+            "bitcoin:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh?amount=0.00021&lightning={valid_b11}&label=Coffee"
+        );
+        match classify_universal_input(&unified).unwrap() {
             UniversalWalletInput::BitcoinUnified(u) => {
                 assert_eq!(u.onchain_address.as_deref(), Some("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"));
                 assert_eq!(u.amount_sats, Some(21_000));
-                assert_eq!(u.lightning.as_deref(), Some("lnbc210u1pexample"));
+                assert_eq!(u.lightning.as_deref(), Some(valid_b11.as_str()));
                 assert_eq!(u.label.as_deref(), Some("Coffee"));
             }
             other => panic!("expected BitcoinUnified, got {other:?}"),
@@ -620,14 +662,17 @@ mod tests {
             classify_universal_input("satoshi@example.com").unwrap(),
             UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress { .. })
         ));
+        let valid_b11_short = sample_bolt11("lnbc10u");
         assert!(matches!(
-            classify_universal_input("lightning:lnbc10u1pexample").unwrap(),
+            classify_universal_input(&format!("lightning:{valid_b11_short}")).unwrap(),
             UniversalWalletInput::Lightning(ParsedLightningInput::Bolt11 { .. })
         ));
         assert!(matches!(
-            classify_universal_input("lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrcgqgn3qzsyvnmxcplhqumn8ghj7un9d3shjtnwdaehgu3wvfskueq4r292t").unwrap(),
+            classify_universal_input(AMOUNTLESS_OFFER).unwrap(),
             UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer { .. })
         ));
+        // Malformed bare `lno1…` MUST be rejected (no unvalidated syntax fallback!).
+        assert!(classify_universal_input("lno1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq").is_err());
     }
 
     #[test]
@@ -707,11 +752,16 @@ mod tests {
             );
         }
 
-        // Fragment stripping preserves amount_sats; duplicate/invalid amount and req-* fail closed.
-        let with_frag =
-            parse_bip321_uri("bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.01#note")
-                .expect("fragment stripped");
-        assert_eq!(with_frag.amount_sats, Some(1_000_000));
+        // `#fragment`, zero/duplicate/invalid amount, duplicate params, malformed `lno=`/`lightning=`,
+        // and unknown `req-*` ALL fail closed.
+        assert!(parse_bip321_uri(
+            "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.01#note"
+        )
+        .is_none());
+        assert!(parse_bip321_uri(
+            "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0"
+        )
+        .is_none());
         assert!(parse_bip321_uri(
             "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.01&amount=0.02"
         )
@@ -725,15 +775,54 @@ mod tests {
         )
         .is_none());
 
-        // Literal `+` in BOLT12 continuation strings survives, plus `b12=` and `lightning=lno1...`.
-        let cont = parse_bip321_uri("bitcoin:?lno=lno1abc+def").expect("lno continuation");
-        assert_eq!(cont.bolt12_offer.as_deref(), Some("lno1abc+def"));
-        let b12 = parse_bip321_uri("bitcoin:?b12=lno1xyz+123").expect("b12 alias");
-        assert_eq!(b12.bolt12_offer.as_deref(), Some("lno1xyz+123"));
+        // Literal `+` in real mainnet BOLT12 continuation strings survives and canonicalizes cleanly;
+        // malformed `lno=` / `b12=` / `lightning=` fail closed even when `amount=` is absent!
+        const AMOUNTLESS_OFFER: &str =
+            "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg";
+        let split_lno = format!("{}+{}", &AMOUNTLESS_OFFER[..20], &AMOUNTLESS_OFFER[20..]);
+        let cont = parse_bip321_uri(&format!("bitcoin:?lno={split_lno}")).expect("lno continuation");
+        assert_eq!(cont.bolt12_offer.as_deref(), Some(AMOUNTLESS_OFFER));
+        let b12 = parse_bip321_uri(&format!("bitcoin:?b12={split_lno}")).expect("b12 alias");
+        assert_eq!(b12.bolt12_offer.as_deref(), Some(AMOUNTLESS_OFFER));
         let ln_lno =
-            parse_bip321_uri("bitcoin:?lightning=lno1pqpzwyq2+p32x").expect("lightning=lno1");
-        assert_eq!(ln_lno.bolt12_offer.as_deref(), Some("lno1pqpzwyq2+p32x"));
+            parse_bip321_uri(&format!("bitcoin:?lightning={split_lno}")).expect("lightning=lno1");
+        assert_eq!(ln_lno.bolt12_offer.as_deref(), Some(AMOUNTLESS_OFFER));
         assert_eq!(ln_lno.lightning, None);
+
+        // Malformed lno=, b12=, lightning=, testnet BOLT11, and duplicate params MUST fail closed.
+        assert!(parse_bip321_uri("bitcoin:?lno=lno1abc+def").is_none());
+        assert!(parse_bip321_uri("bitcoin:?b12=lno1xyz+123").is_none());
+        assert!(parse_bip321_uri("bitcoin:?lightning=not_a_bolt11").is_none());
+        let testnet_b11 = sample_bolt11("lntb100n");
+        assert!(parse_bip321_uri(&format!("bitcoin:?lightning={testnet_b11}")).is_none());
+        let mainnet_b11 = sample_bolt11("lnbc100n");
+        assert!(parse_bip321_uri(&format!(
+            "bitcoin:?lightning={mainnet_b11}&lightning={mainnet_b11}"
+        ))
+        .is_none());
+        assert!(parse_bip321_uri(&format!(
+            "bitcoin:?lno={AMOUNTLESS_OFFER}&b12={AMOUNTLESS_OFFER}"
+        ))
+        .is_none());
+        assert!(parse_bip321_uri(&format!(
+            "bitcoin:?lightning={AMOUNTLESS_OFFER}&lno={AMOUNTLESS_OFFER}"
+        ))
+        .is_none());
+        const BIP352_SP: &str =
+            "sp1qqgste7k9hx0qftg6qmwlkqtwuy6cycyavzmzj85c6qdfhjdpdjtdgqjuexzk6murw56suy3e0rd2cgqvycxttddwsvgxe2usfpxumr70xc9pkqwv";
+        assert!(parse_bip321_uri(&format!("bitcoin:?sp={BIP352_SP}&sp={BIP352_SP}")).is_none());
+        assert!(parse_bip321_uri(
+            "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?label=A&label=B"
+        )
+        .is_none());
+        assert!(parse_bip321_uri(
+            "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?message=A&message=B"
+        )
+        .is_none());
+        // Private-IP Lightning Address in `lightning=` or bare input MUST be rejected.
+        assert!(parse_bip321_uri("bitcoin:?lightning=alice@127.0.0.1").is_none());
+        assert!(classify_universal_input("alice@127.0.0.1").is_err());
+        assert!(classify_universal_input("alice@169.254.169.254").is_err());
     }
 
     #[test]

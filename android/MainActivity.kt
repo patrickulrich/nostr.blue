@@ -156,13 +156,13 @@ class MainActivity : WryActivity() {
     }
 
     private fun injectThemeToWebView(webView: WebView, isDark: Boolean) {
-        val cls = if (isDark) "dark" else ""
+        val darkJs = if (isDark) "true" else "false"
         val scheme = if (isDark) "dark" else "light"
         val js = """
             (function() {
               var root = document.documentElement;
               if (!root) return;
-              root.setAttribute('class', '$cls');
+              root.classList.toggle('dark', $darkJs);
               root.style.colorScheme = '$scheme';
             })();
         """.trimIndent()
@@ -695,6 +695,9 @@ class MainActivity : WryActivity() {
         synchronized(lock) {
             instance = this
         }
+        if (secureScreenEnabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         BiometricLockHelper.setActiveActivity(this)
         val isLaunchFromHistory =
             ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
@@ -807,6 +810,24 @@ class MainActivity : WryActivity() {
         }
         when (action) {
             CallForegroundService.ACTION_ACCEPT_CALL -> {
+                val privacyLocked = try {
+                    BiometricLockHelper.isLockedForNotificationRedaction(applicationContext)
+                } catch (_: Throwable) {
+                    true
+                }
+                if (privacyLocked) {
+                    // P0-25: Never auto-accept a call while Privacy Lock is active; open
+                    // the locked app to `/dms` so the user unlocks before answering.
+                    Log.i(TAG, "Blocked ACTION_ACCEPT_CALL while Privacy Lock is engaged")
+                    CallForegroundService.stopRingtoneOnly()
+                    synchronized(lock) {
+                        pendingNotificationRoute = "/dms"
+                    }
+                    try {
+                        notifyNotificationRoute("/dms")
+                    } catch (_: UnsatisfiedLinkError) {}
+                    return
+                }
                 CallForegroundService.stopRingtoneOnly()
                 dispatchNativeCallAction("accept", callId)
             }
@@ -891,7 +912,7 @@ class MainActivity : WryActivity() {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } catch (_: Exception) {}
         TextToSpeechBridge.shutdown()
-        BiometricLockHelper.setActiveActivity(null)
+        BiometricLockHelper.clearActiveActivity(this)
         synchronized(lock) {
             if (instance === this) {
                 instance = null
@@ -1322,25 +1343,35 @@ class MainActivity : WryActivity() {
         private const val REQUEST_NIP44_ENCRYPT = "nip44_encrypt"
         private const val REQUEST_NIP44_DECRYPT = "nip44_decrypt"
 
-        // NIP-55 permissions requested up front for first-party publish flows.
-        // Includes NIP-59 seal (13), NIP-62 vanish (62), Marmot MLS proofs/key
-        // packages (443/450/490/10051/30443), NIP-51 lists
-        // (10001/03/04/06/07/12, 10086..10089), NIP-42 AUTH (22242),
-        // Blossom auth (24242), and NIP-98 HTTP auth (27235).
+        // NIP-55 permissions requested up front for first-party publish flows
+        // shared across both FOSS (`mobile`) and Google Play (`playstore`) flavors.
+        // Includes NIP-7D threads (11), NIP-59 seal (13), NIP-62 vanish (62),
+        // Marmot MLS proofs/key packages (443/450/490/10051/30443), NIP-88 poll
+        // votes (1018), NIP-03 OTS (1040), push control (3079..3083), NIP-29
+        // moderation/group lists (9000..9010, 9021..9022, 10009), NIP-B1 BOLT12
+        // zaps (9736..9737, 10058), NIP-39 identities (10011), NIP-54 wiki lists
+        // (10101..10102), NIP-51 lists (10001/03/04/06/07/12, 10086..10089),
+        // NIP-42 AUTH (22242), Blossom auth (24242), NIP-AC inner call signaling
+        // (25050..25055), and NIP-98 HTTP auth (27235).
         private val NIP55_EVENT_KINDS = intArrayOf(
-            0, 1, 3, 5, 6, 7, 8, 13, 14, 16, 17, 20,
+            0, 1, 3, 5, 6, 7, 8, 11, 13, 14, 16, 17, 20,
             30, 31, 32, 33, 52, 54, 62, 443, 450, 490, 818,
-            1063, 1068, 1111, 1222, 1244, 1301, 1311,
+            1018, 1040, 1063, 1068, 1111, 1222, 1244, 1301, 1311,
             1617, 1618, 1619, 1620, 1621, 1622,
             1984, 1985, 1987,
+            3079, 3080, 3081, 3082, 3083,
             4312, 4550, 4551, 4552, 4553, 4554,
             5300, 6969, 7001,
-            7374, 7375, 7376, 9321,
-            9734, 9802, 9805, 9806, 9807,
-            10000, 10001, 10002, 10003, 10004, 10006, 10007, 10008, 10012, 10013, 10019,
+            9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010,
+            9021, 9022,
+            9734, 9736, 9737, 9802, 9805, 9806, 9807,
+            10000, 10001, 10002, 10003, 10004, 10006, 10007, 10008, 10009,
+            10011, 10012, 10013,
             10030, 10050, 10051, 10054, 10058, 10063, 10073, 10086, 10087, 10088, 10089,
-            10112, 10133, 10154, 10312, 10333,
-            22242, 24242, 27235,
+            10101, 10102, 10112, 10133, 10154, 10312, 10333,
+            22242, 24242,
+            25050, 25051, 25052, 25053, 25054, 25055,
+            27235,
             30000, 30001, 30003, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
             30042, 30044, 30045, 30054, 30067, 30078,
             30311, 30312, 30313,
@@ -1348,11 +1379,24 @@ class MainActivity : WryActivity() {
             30817, 30818, 30819,
             31234, 31237, 31555,
             31922, 31923, 31924, 31925, 31926, 31927,
-            33169, 34139, 34550, 34551, 34552, 34553, 34554, 36787, 38383, 39067, 39701
+            33169, 34139, 34550, 34551, 34552, 34553, 34554, 36787, 39067, 39701
+        )
+
+        // FOSS-only (`com.nostr.blue.foss`) wallet/payment/P2P NIP-55 kinds excluded
+        // from Google Play (`com.nostr.blue`) to preserve variant isolation:
+        // Cashu NIP-60/61 (7374..7376, 9321, 10019), NIP-BC on-chain zap (8333),
+        // Scruple/BCH tips (9322..9323), CLINK Debit RPC (21002), and Mostro (38383).
+        private val NIP55_FOSS_EVENT_KINDS = intArrayOf(
+            7374, 7375, 7376, 8333, 9321, 9322, 9323, 10019, 21002, 38383
         )
 
         private val NIP55_PERMISSIONS: String by lazy {
-            val signPermissions = NIP55_EVENT_KINDS.joinToString(",") {
+            val effectiveKinds = if (isFossFlavor()) {
+                (NIP55_EVENT_KINDS + NIP55_FOSS_EVENT_KINDS).sortedArray()
+            } else {
+                NIP55_EVENT_KINDS
+            }
+            val signPermissions = effectiveKinds.joinToString(",") {
                 """{"type":"sign_event","kind":$it}"""
             }
             val cryptoPermissions = listOf(
@@ -1588,7 +1632,27 @@ class MainActivity : WryActivity() {
                 }
 
                 val allowedSchemes = if (isFossFlavor()) {
-                    setOf("https", "http", "mailto", "nostr", "bitcoin", "bitcoincash", "lightning", "cashu", "payto", "scruple", "scash", "scruple-ecash", "spark")
+                    setOf(
+                        "https",
+                        "http",
+                        "mailto",
+                        "nostr",
+                        "bitcoin",
+                        "bitcoincash",
+                        "lightning",
+                        "cashu",
+                        "payto",
+                        "scruple",
+                        "scash",
+                        "scruple-ecash",
+                        "spark",
+                        "monero",
+                        "ethereum",
+                        "litecoin",
+                        "zcash",
+                        "nano",
+                        "solana"
+                    )
                 } else {
                     setOf("https", "http", "mailto", "nostr")
                 }
@@ -3765,11 +3829,22 @@ class MainActivity : WryActivity() {
                 .build()
         }
 
+        @Volatile
+        private var activeProxySpec: String? = null
+
+        @JvmStatic
+        fun getActiveProxySpec(): String? = activeProxySpec
+
         @JvmStatic
         fun setOkHttpProxy(spec: String?) {
+            val cleaned = spec?.trim()?.takeIf { it.isNotEmpty() }
+            activeProxySpec = cleaned
             val client = buildDriveHttpClientForSpec(spec)
             driveHttpClient = client
             AutoMediaBridge.setHttpClient(client)
+            synchronized(lock) { instance }?.let { act ->
+                NotificationCatchUpWorker.saveActiveProxySpec(act.applicationContext, cleaned)
+            }
         }
 
         private fun buildWebViewProxyConfig(ruleUrl: String): ProxyConfig =
@@ -4203,6 +4278,211 @@ class MainActivity : WryActivity() {
             }
         }
 
+        @Volatile
+        private var secureScreenEnabled: Boolean = false
+
+        private val pendingNotificationSignalVersion =
+            java.util.concurrent.atomic.AtomicLong(0L)
+
+        internal fun notifyPendingNotificationAction() {
+            pendingNotificationSignalVersion.incrementAndGet()
+        }
+
+        @JvmStatic
+        fun getPendingNotificationSignalVersion(): Long =
+            pendingNotificationSignalVersion.get()
+
+        @JvmStatic
+        fun setSecureScreen(enabled: Boolean) {
+            secureScreenEnabled = enabled
+            val activity = synchronized(lock) { instance } ?: return
+            activity.runOnUiThread {
+                try {
+                    if (enabled) {
+                        activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setSecureScreen($enabled) failed: ${e.message}")
+                }
+            }
+        }
+
+        private fun loadFlavorPushBridgeClass(context: Context, className: String): Class<*>? {
+            return try {
+                Class.forName(className, false, context.applicationContext.classLoader)
+            } catch (_: Throwable) {
+                try {
+                    Class.forName(className, false, MainActivity::class.java.classLoader)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
+
+        @JvmStatic
+        fun registerPushTransport(context: Context): String {
+            val appCtx = context.applicationContext
+            return try {
+                if (isFossFlavor()) {
+                    val cls = loadFlavorPushBridgeClass(appCtx, "dev.dioxus.main.UnifiedPushBridge")
+                        ?: return ""
+                    cls.getMethod("registerDefaultDistributor", Context::class.java)
+                        .invoke(null, appCtx)
+                    (cls.getMethod("getStoredEndpoint", Context::class.java)
+                        .invoke(null, appCtx) as? String)?.trim().orEmpty()
+                } else {
+                    val cls = loadFlavorPushBridgeClass(appCtx, "dev.dioxus.main.FcmPushBridge")
+                        ?: return ""
+                    cls.getMethod("enableRegistration", Context::class.java)
+                        .invoke(null, appCtx)
+                    val stored = (cls.getMethod("getStoredToken", Context::class.java)
+                        .invoke(null, appCtx) as? String)?.trim().orEmpty()
+                    if (stored.isNotEmpty()) {
+                        return stored
+                    }
+                    if (Looper.myLooper() != Looper.getMainLooper()) {
+                        val latch = CountDownLatch(1)
+                        var fetchedToken: String? = null
+                        val cb: (String?) -> Unit = { tok ->
+                            fetchedToken = tok
+                            latch.countDown()
+                        }
+                        try {
+                            cls.getMethod(
+                                "fetchCurrentTokenSafe",
+                                Context::class.java,
+                                Function1::class.java
+                            ).invoke(null, appCtx, cb)
+                            latch.await(1500L, TimeUnit.MILLISECONDS)
+                        } catch (_: Throwable) {
+                        }
+                        val fresh = fetchedToken?.trim().orEmpty()
+                        if (fresh.isNotEmpty()) {
+                            return fresh
+                        }
+                    }
+                    (cls.getMethod("getStoredToken", Context::class.java)
+                        .invoke(null, appCtx) as? String)?.trim().orEmpty()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "registerPushTransport failed: ${e.message}")
+                ""
+            }
+        }
+
+        @JvmStatic
+        fun getStoredPushEndpoint(context: Context): String {
+            val appCtx = context.applicationContext
+            return try {
+                if (isFossFlavor()) {
+                    val cls = loadFlavorPushBridgeClass(appCtx, "dev.dioxus.main.UnifiedPushBridge")
+                        ?: return ""
+                    (cls.getMethod("getStoredEndpoint", Context::class.java)
+                        .invoke(null, appCtx) as? String)?.trim().orEmpty()
+                } else {
+                    val cls = loadFlavorPushBridgeClass(appCtx, "dev.dioxus.main.FcmPushBridge")
+                        ?: return ""
+                    (cls.getMethod("getStoredToken", Context::class.java)
+                        .invoke(null, appCtx) as? String)?.trim().orEmpty()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "getStoredPushEndpoint failed: ${e.message}")
+                ""
+            }
+        }
+
+        @JvmStatic
+        fun unregisterPushTransport(context: Context) {
+            val appCtx = context.applicationContext
+            try {
+                if (isFossFlavor()) {
+                    val cls = loadFlavorPushBridgeClass(appCtx, "dev.dioxus.main.UnifiedPushBridge")
+                        ?: return
+                    cls.getMethod("unregisterDistributor", Context::class.java)
+                        .invoke(null, appCtx)
+                } else {
+                    val cls = loadFlavorPushBridgeClass(appCtx, "dev.dioxus.main.FcmPushBridge")
+                        ?: return
+                    cls.getMethod("disableAndRollbackSafe", Context::class.java)
+                        .invoke(null, appCtx)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "unregisterPushTransport failed: ${e.message}")
+            }
+        }
+
+        @JvmStatic
+        fun schedulePushCatchUp(context: Context, enabled: Boolean) {
+            try {
+                if (enabled) {
+                    NotificationCatchUpWorker.schedulePeriodic(context)
+                } else {
+                    NotificationCatchUpWorker.cancelPeriodic(context)
+                    NotificationCatchUpWorker.cancelImmediate(context)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "schedulePushCatchUp($enabled) failed: ${e.message}")
+            }
+        }
+
+        @JvmStatic
+        fun drainPendingPushWakesJson(context: Context): String =
+            NotificationCatchUpWorker.drainPendingWakesJson(context)
+
+        @JvmStatic
+        fun drainPendingNotificationActionsJson(context: Context): String =
+            NotificationActionReceiver.drainPendingActionsJson(context)
+
+        @JvmStatic
+        fun notifyQuickReplyResult(
+            context: Context,
+            actionId: String,
+            conversationKey: String,
+            success: Boolean,
+            errorMessage: String?
+        ) {
+            try {
+                NotificationActionReceiver.updateQuickReplyStatus(
+                    context = context,
+                    actionId = actionId,
+                    conversationKey = conversationKey,
+                    success = success,
+                    errorMessage = errorMessage
+                )
+            } catch (e: Throwable) {
+                Log.w(TAG, "notifyQuickReplyResult failed: ${e.message}")
+            }
+        }
+
+        @JvmStatic
+        fun postConversationNotification(
+            context: Context,
+            notificationId: Int,
+            isMarmotGroup: Boolean,
+            conversationId: String,
+            eventId: String?,
+            senderName: String,
+            previewText: String,
+            deepLinkRoute: String?
+        ) {
+            try {
+                NotificationRelayService.postConversationNotification(
+                    context = context,
+                    notificationId = notificationId,
+                    isMarmotGroup = isMarmotGroup,
+                    conversationId = conversationId,
+                    eventId = eventId?.takeIf { it.isNotBlank() },
+                    senderName = senderName,
+                    previewText = previewText,
+                    deepLinkRoute = deepLinkRoute?.takeIf { it.isNotBlank() }
+                )
+            } catch (e: Throwable) {
+                Log.w(TAG, "postConversationNotification failed: ${e.message}")
+            }
+        }
+
         @JvmStatic
         fun showLocalNotification(
             context: Context,
@@ -4225,17 +4505,38 @@ class MainActivity : WryActivity() {
                 val isPrivateChatPath = path.startsWith("/dms") || path.startsWith("/marmot")
                 val safeTitle = if (lockedRedacted && isPrivateChatPath) "Encrypted message" else title
                 val safeBody = if (lockedRedacted && isPrivateChatPath) "Unlock nostr.blue to view" else body
-                val notif = androidx.core.app.NotificationCompat.Builder(
+                val channelId = when {
+                    path.startsWith("/marmot") -> NotificationRelayService.CHANNEL_MARMOT
+                    tag == "nostr-dm" || path.startsWith("/dms") -> NotificationRelayService.CHANNEL_DMS
+                    tag == "nostr-reply" || tag == "nostr-mention" -> NotificationRelayService.CHANNEL_REPLIES
+                    tag == "nostr-zap" -> NotificationRelayService.CHANNEL_ZAPS
+                    tag == "nostr-reaction" || tag == "nostr-repost" -> NotificationRelayService.CHANNEL_SOCIAL
+                    else -> NotificationRelayService.ALERT_CHANNEL_ID
+                }
+                val builder = androidx.core.app.NotificationCompat.Builder(
                     context,
-                    NotificationRelayService.ALERT_CHANNEL_ID
+                    channelId
                 )
                     .setContentTitle(safeTitle)
                     .setContentText(safeBody)
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
                     .setAutoCancel(true)
                     .setContentIntent(pi)
-                    .build()
-                nm.notify(tag, tag.hashCode(), notif)
+                if (isPrivateChatPath || lockedRedacted) {
+                    val publicVersion = androidx.core.app.NotificationCompat.Builder(
+                        context,
+                        channelId
+                    )
+                        .setContentTitle("nostr.blue")
+                        .setContentText("New activity")
+                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setAutoCancel(true)
+                        .build()
+                    builder
+                        .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PRIVATE)
+                        .setPublicVersion(publicVersion)
+                }
+                nm.notify(tag, tag.hashCode(), builder.build())
             } catch (e: Exception) {
                 Log.w(TAG, "showLocalNotification failed", e)
             }
@@ -4244,13 +4545,7 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun startNotificationRelayService(context: Context) {
             try {
-                val intent = Intent(context, NotificationRelayService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
-                notificationRelayServiceActive = true
+                notificationRelayServiceActive = NotificationRelayService.startServiceSafe(context)
             } catch (e: Exception) {
                 Log.w(TAG, "startNotificationRelayService failed", e)
             }
@@ -4260,6 +4555,7 @@ class MainActivity : WryActivity() {
         fun stopNotificationRelayService(context: Context) {
             try {
                 notificationRelayServiceActive = false
+                NotificationRelayService.setBackgroundSyncEnabled(context, false)
                 context.stopService(Intent(context, NotificationRelayService::class.java))
             } catch (e: Exception) {
                 Log.w(TAG, "stopNotificationRelayService failed", e)

@@ -186,14 +186,13 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
     let handle_seed_confirm = move |_| {
         show_seed_dialog.set(false);
         spawn(async move {
-            let default_auth = "https://moq-auth.nostrnests.com".to_string();
-            let default_relay = "https://moq.nostrnests.com:4443".to_string();
-            let tags = crate::utils::nips::nip53::build_nests_servers_tags(&[
-                crate::utils::nips::nip53::NestsServer {
-                    relay_url: default_relay,
-                    auth_url: default_auth,
-                },
-            ]);
+            let seeded = crate::utils::nips::nip53::NestsServer {
+                relay_url: "https://moq.nostrnests.com:4443".to_string(),
+                auth_url: "https://moq-auth.nostrnests.com".to_string(),
+            };
+            let tags = crate::utils::nips::nip53::build_nests_servers_tags(std::slice::from_ref(
+                &seeded,
+            ));
             let builder = EventBuilder::new(Kind::Custom(10112), "").tags(tags);
             if let Ok(event) =
                 crate::stores::publish_queue::signing::sign_event_builder(builder).await
@@ -207,6 +206,8 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
                     std::collections::HashMap::new(),
                 )
                 .await;
+                user_servers.set(vec![seeded]);
+                selected_server_idx.set(0);
             }
         });
     };
@@ -430,7 +431,15 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
                 }
                 (tags, room_relays)
             };
-            let builder = EventBuilder::new(Kind::Custom(30312), "").tags(tags);
+            let mut builder = EventBuilder::new(Kind::Custom(30312), "").tags(tags);
+            if let Some(ref ms) = existing_ms {
+                builder = builder.custom_created_at(
+                    nostrblue_protocol::event::next_monotonic_created_at(
+                        ms.created_at,
+                        crate::platform::timestamp::now_secs(),
+                    ),
+                );
+            }
             match crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
                 builder,
                 crate::stores::publish_queue::types::QueueEventType::Other("nest".to_string()),
@@ -491,7 +500,13 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
             };
             spawn(async move {
                 let tags = rebuild_meeting_space_tags(&ms, RoomStatus::Closed);
-                let builder = EventBuilder::new(Kind::Custom(30312), "").tags(tags);
+                let ts = nostrblue_protocol::event::next_monotonic_created_at(
+                    ms.created_at,
+                    crate::platform::timestamp::now_secs(),
+                );
+                let builder = EventBuilder::new(Kind::Custom(30312), "")
+                    .tags(tags)
+                    .custom_created_at(ts);
                 match crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
                     builder,
                     crate::stores::publish_queue::types::QueueEventType::Other("nest".to_string()),

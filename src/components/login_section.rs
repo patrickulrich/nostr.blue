@@ -161,6 +161,7 @@ fn GoogleSignInCard(
     let mut import_nsec = use_signal(|| ZeroizeString(String::new()));
     let mut backup_passphrase = use_signal(|| ZeroizeString(String::new()));
     let mut recovery_ack = use_signal(|| false);
+    let mut legacy_restore_ack = use_signal(|| false);
     let mut nsec_revealed = use_signal(|| false);
     let mut save_error = use_signal(|| Option::<String>::None);
     let reveal_guard = crate::hooks::use_stale_guard();
@@ -181,6 +182,7 @@ fn GoogleSignInCard(
         import_nsec.set(ZeroizeString(String::new()));
         backup_passphrase.set(ZeroizeString(String::new()));
         recovery_ack.set(false);
+        legacy_restore_ack.set(false);
         nsec_revealed.set(false);
         save_error.set(None);
         auth_store::reset_google_backup_state();
@@ -621,6 +623,60 @@ fn GoogleSignInCard(
                                 onclick: reset,
                                 "Cancel"
                             }
+                        }
+                    }
+                },
+
+                GoogleBackupState::ConfirmLegacyRestore {
+                    derived_npub,
+                    had_nwc_uri,
+                    ..
+                } => rsx! {
+                    div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-lg space-y-2",
+                        p { class: "text-xs font-semibold text-destructive",
+                            "Unauthenticated Legacy Backup (V1) Detected"
+                        }
+                        p { class: "text-xs text-muted-foreground",
+                            "This backup predates passphrase encryption. Your passphrase was NOT verified against this file, and anyone with access to your Google Drive could have modified it. Only proceed if you recognize this account and immediately re-encrypt it in Settings → Cloud Backup."
+                        }
+                        div { class: "p-2 bg-background border border-border rounded-md",
+                            p { class: "text-[11px] text-muted-foreground", "Derived public key (npub):" }
+                            p { class: "text-[11px] font-mono text-foreground break-all", "{derived_npub}" }
+                        }
+                        if had_nwc_uri {
+                            p { class: "text-xs text-destructive",
+                                "A wallet connection (NWC) URI was found in this legacy backup and has been stripped — it will NOT be imported automatically."
+                            }
+                        }
+                    }
+                    label { class: "flex items-center gap-2 cursor-pointer",
+                        input {
+                            r#type: "checkbox",
+                            checked: *legacy_restore_ack.read(),
+                            onchange: move |evt| legacy_restore_ack.set(evt.checked()),
+                        }
+                        span { class: "text-xs text-muted-foreground",
+                            "I understand this legacy backup is not passphrase-protected and want to restore this account"
+                        }
+                    }
+                    div { class: "flex gap-2",
+                        button {
+                            r#type: "button",
+                            class: "flex-1 px-4 py-2 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
+                            disabled: !*legacy_restore_ack.read(),
+                            onclick: move |_| {
+                                legacy_restore_ack.set(false);
+                                spawn(async move {
+                                    auth_store::confirm_legacy_google_restore().await;
+                                });
+                            },
+                            "Restore Legacy Backup"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm transition",
+                            onclick: reset,
+                            "Cancel"
                         }
                     }
                 },

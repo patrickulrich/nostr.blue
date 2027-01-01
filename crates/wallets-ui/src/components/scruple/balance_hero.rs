@@ -15,6 +15,7 @@ use crate::components::icons::{
 use crate::stores::scruple::{
     self, ScrupleDisplayUnit, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET,
 };
+use crate::stores::ui::i18n::tr;
 
 #[component]
 pub fn ScrupleBalanceHero(
@@ -188,14 +189,14 @@ pub fn ScrupleBalanceHero(
                         class: "flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
                         onclick: move |_| on_prefill.call(ScruplePrefillAction::OpenSpendingSend),
                         SendIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
-                        span { "Send" }
+                        span { {tr("wallets.send")} }
                     }
                     button {
                         r#type: "button",
                         class: "flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs font-semibold transition cursor-pointer",
                         onclick: move |_| on_prefill.call(ScruplePrefillAction::OpenSpendingReceive),
                         DownloadIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
-                        span { "Receive" }
+                        span { {tr("wallets.receive")} }
                     }
                     button {
                         r#type: "button",

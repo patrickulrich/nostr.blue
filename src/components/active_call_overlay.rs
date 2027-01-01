@@ -19,7 +19,7 @@ use crate::routes::Route;
 use crate::stores::profiles;
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use nostrblue_core::stores::call_store::{self, ActiveCallState, CallPhase};
+use nostrblue_core::stores::call_store::{self, ActiveCallState, CallPeerState, CallPhase};
 use nostrblue_platform::timestamp::now_secs;
 use nostrblue_platform::webrtc::{self, MediaDeviceSummary};
 use nostrblue_protocol::nips::nip_ac::CallType;
@@ -96,30 +96,6 @@ fn call_title_and_primary(state: &ActiveCallState) -> (String, Option<(String, O
     (title, primary)
 }
 
-fn phase_status_text(state: &ActiveCallState, now: u64) -> String {
-    match state.phase {
-        CallPhase::Idle => String::new(),
-        CallPhase::IncomingCall => match state.call_type {
-            Some(CallType::Video) => "Incoming video call…".to_string(),
-            _ => "Incoming voice call…".to_string(),
-        },
-        CallPhase::Offering => "Calling…".to_string(),
-        CallPhase::Connecting => "Connecting…".to_string(),
-        CallPhase::Connected => {
-            let anchor = state
-                .connected_at_secs
-                .or(state.started_at_secs)
-                .unwrap_or(now);
-            format_call_duration(now.saturating_sub(anchor))
-        }
-        CallPhase::Ended => state
-            .end_reason
-            .clone()
-            .filter(|r| !r.trim().is_empty())
-            .unwrap_or_else(|| "Call ended".to_string()),
-    }
-}
-
 fn quality_badge_style(quality: &str) -> (&'static str, &'static str, &'static str) {
     match quality.trim().to_ascii_lowercase().as_str() {
         "good" => (
@@ -163,54 +139,21 @@ fn audio_route_label(route: &str) -> &'static str {
     }
 }
 
-/// Global WebRTC NIP-AC call overlay (expanded modal + minimized floating pill).
+/// Leaf status/elapsed-duration label that owns its own 1-second timer while
+/// `Connected` so periodic clock ticks never re-render `<video>` tiles.
 #[component]
-pub fn ActiveCallOverlay() -> Element {
-    let toast = consume_toast();
-    let state = call_store::ACTIVE_CALL.read().clone();
-
+fn CallStatusText(
+    phase: CallPhase,
+    call_type: Option<CallType>,
+    started_at_secs: Option<u64>,
+    connected_at_secs: Option<u64>,
+    end_reason: Option<String>,
+    class: String,
+) -> Element {
     let mut now_tick_secs = use_signal(now_secs);
-    let mut show_device_picker = use_signal(|| false);
-    let mut devices = use_signal(Vec::<MediaDeviceSummary>::new);
-    let mut devices_loading = use_signal(|| false);
-    let mut devices_error = use_signal(|| Option::<String>::None);
-    #[cfg(feature = "mobile_platform")]
-    let mut audio_route = use_signal(|| "speaker".to_string());
-
-    let bridge_guard = use_stale_guard();
     let ticker_guard = use_stale_guard();
-    let attach_guard = use_stale_guard();
 
-    // 1. Poll platform WebRTC bridge events while any call session is active.
-    let is_active = state.phase != CallPhase::Idle;
-    use_effect(use_reactive(&is_active, move |active| {
-        let stamp = bridge_guard.bump();
-        if !active {
-            show_device_picker.set(false);
-            return;
-        }
-        spawn(async move {
-            loop {
-                if bridge_guard.is_stale(stamp) {
-                    break;
-                }
-                let events = webrtc::drain_bridge_events().await;
-                if bridge_guard.is_stale(stamp) {
-                    break;
-                }
-                for ev in events {
-                    call_store::handle_webrtc_bridge_event(ev).await;
-                    if bridge_guard.is_stale(stamp) {
-                        break;
-                    }
-                }
-                crate::platform::timer::sleep_ms(120).await;
-            }
-        });
-    }));
-
-    // 2. 1-second elapsed duration ticker while Connected.
-    let is_connected = state.phase == CallPhase::Connected;
+    let is_connected = phase == CallPhase::Connected;
     use_effect(use_reactive(&is_connected, move |connected| {
         let stamp = ticker_guard.bump();
         if !connected {
@@ -228,7 +171,130 @@ pub fn ActiveCallOverlay() -> Element {
         });
     }));
 
-    // 3. Re-attach local/remote media streams whenever peers, layout, or video state changes.
+    let text = match phase {
+        CallPhase::Idle => String::new(),
+        CallPhase::IncomingCall => match call_type {
+            Some(CallType::Video) => "Incoming video call…".to_string(),
+            _ => "Incoming voice call…".to_string(),
+        },
+        CallPhase::Offering => "Calling…".to_string(),
+        CallPhase::Connecting => "Connecting…".to_string(),
+        CallPhase::Connected => {
+            let now = *now_tick_secs.read();
+            let anchor = connected_at_secs.or(started_at_secs).unwrap_or(now);
+            format_call_duration(now.saturating_sub(anchor))
+        }
+        CallPhase::Ended => end_reason
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "Call ended".to_string()),
+    };
+
+    rsx! {
+        span { class: "{class}", "{text}" }
+    }
+}
+
+/// Isolated mic-mute toggle button subscribing only to `muted` so toggling
+/// microphone mute never re-renders `ActiveCallOverlay` or `<video>` elements.
+#[component]
+fn CallMuteButton(muted: Signal<bool>, compact: bool) -> Element {
+    let mut muted = muted;
+    let toast = consume_toast();
+    let is_muted = *muted.read();
+    let button_class = if compact {
+        if is_muted {
+            "w-9 h-9 rounded-full bg-destructive/15 text-destructive hover:bg-destructive/25 flex items-center justify-center transition cursor-pointer"
+        } else {
+            "w-9 h-9 rounded-full bg-muted text-foreground hover:bg-accent flex items-center justify-center transition cursor-pointer"
+        }
+    } else if is_muted {
+        "w-12 h-12 rounded-full bg-destructive/15 text-destructive border border-destructive/30 hover:bg-destructive/25 flex items-center justify-center transition cursor-pointer"
+    } else {
+        "w-12 h-12 rounded-full bg-muted text-foreground border border-border hover:bg-accent flex items-center justify-center transition cursor-pointer"
+    };
+    let icon_class = if compact { "w-4 h-4" } else { "w-5 h-5" };
+    let aria_label = if is_muted {
+        "Unmute microphone"
+    } else {
+        "Mute microphone"
+    };
+    let title = if compact {
+        if is_muted { "Unmute" } else { "Mute" }
+    } else {
+        aria_label
+    };
+
+    rsx! {
+        button {
+            r#type: "button",
+            aria_label: "{aria_label}",
+            title: "{title}",
+            class: "{button_class}",
+            onclick: move |_| {
+                let t = toast;
+                spawn(async move {
+                    match call_store::toggle_mute().await {
+                        Ok(next) => muted.set(next),
+                        Err(err) => {
+                            t.error(
+                                "Microphone error".to_string(),
+                                ToastOptions::new()
+                                    .description(err)
+                                    .duration(Duration::from_secs(3)),
+                            );
+                        }
+                    }
+                });
+            },
+            if is_muted {
+                MicrophoneOffIcon { class: icon_class.to_string() }
+            } else {
+                MicrophoneIcon { class: icon_class.to_string() }
+            }
+        }
+    }
+}
+
+/// Global WebRTC NIP-AC call overlay (expanded modal + minimized floating pill).
+#[component]
+pub fn ActiveCallOverlay() -> Element {
+    let toast = consume_toast();
+    let state = call_store::ACTIVE_CALL.read().clone();
+
+    // Isolated local mic-mute signal: NEVER `.read()` inside `ActiveCallOverlay` so
+    // mute toggles only re-render `CallMuteButton` and never blink `<video>` tiles.
+    let mut local_muted = use_signal(call_store::is_local_muted);
+    let mut show_device_picker = use_signal(|| false);
+    let mut devices = use_signal(Vec::<MediaDeviceSummary>::new);
+    let mut devices_loading = use_signal(|| false);
+    let mut devices_error = use_signal(|| Option::<String>::None);
+    #[cfg(feature = "mobile_platform")]
+    let mut audio_route = use_signal(|| "speaker".to_string());
+
+    let attach_guard = use_stale_guard();
+
+    // 1. Reset transient picker/mute UI state across call transitions.
+    //    (WebRTC bridge events are drained exclusively by `call_store`'s 50ms pump.)
+    let call_id_dep = state.call_id.clone();
+    let phase_dep = state.phase;
+    use_effect(use_reactive(
+        (&call_id_dep, &phase_dep),
+        move |(_cid, phase)| {
+            if phase == CallPhase::Idle {
+                show_device_picker.set(false);
+                if *local_muted.peek() {
+                    local_muted.set(false);
+                }
+            } else {
+                let live_muted = call_store::is_local_muted();
+                if *local_muted.peek() != live_muted {
+                    local_muted.set(live_muted);
+                }
+            }
+        },
+    ));
+
+    // 2. Re-attach local/remote media streams whenever peers, layout, or video state changes.
     let should_attach = matches!(
         state.phase,
         CallPhase::Offering | CallPhase::Connecting | CallPhase::Connected
@@ -277,9 +343,7 @@ pub fn ActiveCallOverlay() -> Element {
         return rsx! {};
     }
 
-    let now = *now_tick_secs.read();
     let (title, primary_peer) = call_title_and_primary(&state);
-    let status_text = phase_status_text(&state, now);
     let is_video_call = state.call_type == Some(CallType::Video);
     let has_any_video = is_video_call
         || state.is_video_enabled
@@ -288,11 +352,10 @@ pub fn ActiveCallOverlay() -> Element {
 
     // ── Minimized Floating Pill (survives route navigation) ─────────────────
     if state.is_minimized {
-        let toast_mute = toast;
         let toast_accept = toast;
         let toast_reject = toast;
         let is_incoming = state.phase == CallPhase::IncomingCall;
-        let is_muted = state.is_muted;
+        let is_ended = state.phase == CallPhase::Ended;
         let dot_class = match state.phase {
             CallPhase::Connected => "w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0",
             CallPhase::IncomingCall => "w-2 h-2 rounded-full bg-blue-500 animate-ping shrink-0",
@@ -347,7 +410,14 @@ pub fn ActiveCallOverlay() -> Element {
                             }
                         }
                         div { class: "flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums",
-                            span { class: "truncate", "{status_text}" }
+                            CallStatusText {
+                                phase: state.phase,
+                                call_type: state.call_type,
+                                started_at_secs: state.started_at_secs,
+                                connected_at_secs: state.connected_at_secs,
+                                end_reason: state.end_reason.clone(),
+                                class: "truncate".to_string(),
+                            }
                             if state.ice_transport_relay_only {
                                 span { class: "px-1.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold shrink-0",
                                     "TURN"
@@ -400,34 +470,19 @@ pub fn ActiveCallOverlay() -> Element {
                             },
                             PhoneOffIcon { class: "w-4 h-4".to_string() }
                         }
-                    } else {
+                    } else if is_ended {
                         button {
                             r#type: "button",
-                            aria_label: if is_muted { "Unmute microphone" } else { "Mute microphone" },
-                            title: if is_muted { "Unmute" } else { "Mute" },
-                            class: if is_muted {
-                                "w-9 h-9 rounded-full bg-destructive/15 text-destructive hover:bg-destructive/25 flex items-center justify-center transition cursor-pointer"
-                            } else {
-                                "w-9 h-9 rounded-full bg-muted text-foreground hover:bg-accent flex items-center justify-center transition cursor-pointer"
-                            },
-                            onclick: move |_| {
-                                let t = toast_mute;
-                                spawn(async move {
-                                    if let Err(err) = call_store::toggle_mute().await {
-                                        t.error(
-                                            "Microphone toggle failed".to_string(),
-                                            ToastOptions::new()
-                                                .description(err)
-                                                .duration(Duration::from_secs(3)),
-                                        );
-                                    }
-                                });
-                            },
-                            if is_muted {
-                                MicrophoneOffIcon { class: "w-4 h-4".to_string() }
-                            } else {
-                                MicrophoneIcon { class: "w-4 h-4".to_string() }
-                            }
+                            aria_label: "Dismiss call",
+                            title: "Dismiss",
+                            class: "w-9 h-9 rounded-full bg-muted text-foreground hover:bg-accent flex items-center justify-center transition cursor-pointer",
+                            onclick: move |_| call_store::dismiss_ended_call(),
+                            XIcon { class: "w-4 h-4".to_string() }
+                        }
+                    } else {
+                        CallMuteButton {
+                            muted: local_muted,
+                            compact: true,
                         }
                         button {
                             r#type: "button",
@@ -483,6 +538,12 @@ pub fn ActiveCallOverlay() -> Element {
         .filter(|d| d.kind == "audioinput")
         .cloned()
         .collect();
+    #[cfg(not(feature = "mobile_platform"))]
+    let audio_output_devices: Vec<MediaDeviceSummary> = device_list
+        .iter()
+        .filter(|d| d.kind == "audiooutput")
+        .cloned()
+        .collect();
     let video_devices: Vec<MediaDeviceSummary> = device_list
         .iter()
         .filter(|d| d.kind == "videoinput")
@@ -491,11 +552,12 @@ pub fn ActiveCallOverlay() -> Element {
 
     let toast_accept = toast;
     let toast_reject = toast;
-    let toast_mute = toast;
     let toast_video = toast;
     #[cfg(not(feature = "mobile_platform"))]
     let toast_screen = toast;
     let toast_audio_dev = toast;
+    #[cfg(not(feature = "mobile_platform"))]
+    let toast_audio_out_dev = toast;
     let toast_video_dev = toast;
 
     rsx! {
@@ -508,9 +570,7 @@ pub fn ActiveCallOverlay() -> Element {
             on_close: move |_| {
                 let phase = call_store::ACTIVE_CALL.peek().phase;
                 if phase == CallPhase::Ended {
-                    spawn(async move {
-                        call_store::hangup_call(None).await;
-                    });
+                    call_store::dismiss_ended_call();
                 } else {
                     call_store::set_minimized(true);
                 }
@@ -539,7 +599,14 @@ pub fn ActiveCallOverlay() -> Element {
                             }
                         }
                         div { class: "flex items-center gap-2 flex-wrap text-xs text-muted-foreground mt-0.5",
-                            span { class: "tabular-nums font-medium", "{status_text}" }
+                            CallStatusText {
+                                phase: state.phase,
+                                call_type: state.call_type,
+                                started_at_secs: state.started_at_secs,
+                                connected_at_secs: state.connected_at_secs,
+                                end_reason: state.end_reason.clone(),
+                                class: "tabular-nums font-medium".to_string(),
+                            }
                             if !is_incoming && !is_ended && !state.connection_quality.is_empty() {
                                 span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold {qual_pill}",
                                     span { class: "w-1.5 h-1.5 rounded-full {qual_dot}" }
@@ -597,11 +664,7 @@ pub fn ActiveCallOverlay() -> Element {
                             aria_label: "Dismiss call overlay",
                             title: "Close",
                             class: "p-2 rounded-xl text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
-                            onclick: move |_| {
-                                spawn(async move {
-                                    call_store::hangup_call(None).await;
-                                });
-                            },
+                            onclick: move |_| call_store::dismiss_ended_call(),
                             XIcon { class: "w-4 h-4".to_string() }
                         }
                     }
@@ -715,9 +778,21 @@ pub fn ActiveCallOverlay() -> Element {
             } else {
                 div { class: "p-4 sm:p-5 bg-background/60 flex-1 space-y-4 relative",
                     if has_any_video {
-                        {render_video_stage(&state)}
+                        CallVideoStage {
+                            peers: state.peers.clone(),
+                            is_video_enabled: state.is_video_enabled,
+                            is_screen_sharing: state.is_screen_sharing,
+                        }
                     } else {
-                        {render_audio_stage(&state, &title, &status_text)}
+                        CallAudioStage {
+                            peers: state.peers.clone(),
+                            phase: state.phase,
+                            call_type: state.call_type,
+                            title: title.clone(),
+                            started_at_secs: state.started_at_secs,
+                            connected_at_secs: state.connected_at_secs,
+                            end_reason: state.end_reason.clone(),
+                        }
                     }
 
                     // Device picker popover anchored above controls
@@ -796,6 +871,69 @@ pub fn ActiveCallOverlay() -> Element {
                                         }
                                     }
 
+                                    // Speakers (`audiooutput` via `setSinkId` on Web / Desktop when supported)
+                                    {
+                                        #[cfg(not(feature = "mobile_platform"))]
+                                        {
+                                            if !audio_output_devices.is_empty() {
+                                                rsx! {
+                                                    div { class: "space-y-1 pt-2 border-t border-border/60",
+                                                        div { class: "text-[11px] font-semibold uppercase tracking-wide text-muted-foreground",
+                                                            "Speakers"
+                                                        }
+                                                        for dev in &audio_output_devices {
+                                                            {
+                                                                let dev_id = dev.device_id.clone();
+                                                                let selected = state.selected_audio_output_device.as_deref() == Some(dev.device_id.as_str());
+                                                                let label = if dev.label.trim().is_empty() {
+                                                                    "Default speaker".to_string()
+                                                                } else {
+                                                                    dev.label.clone()
+                                                                };
+                                                                let t = toast_audio_out_dev;
+                                                                rsx! {
+                                                                    button {
+                                                                        key: "spk-{dev.device_id}",
+                                                                        r#type: "button",
+                                                                        class: if selected {
+                                                                            "w-full px-2.5 py-1.5 rounded-lg bg-primary/12 text-primary font-semibold flex items-center justify-between gap-2 text-left cursor-pointer"
+                                                                        } else {
+                                                                            "w-full px-2.5 py-1.5 rounded-lg hover:bg-accent text-foreground flex items-center justify-between gap-2 text-left cursor-pointer"
+                                                                        },
+                                                                        onclick: move |_| {
+                                                                            let id = dev_id.clone();
+                                                                            show_device_picker.set(false);
+                                                                            spawn(async move {
+                                                                                if let Err(err) = call_store::switch_audio_output_device(id).await {
+                                                                                    t.error(
+                                                                                        "Couldn't switch speaker".to_string(),
+                                                                                        ToastOptions::new()
+                                                                                            .description(err)
+                                                                                            .duration(Duration::from_secs(4)),
+                                                                                    );
+                                                                                }
+                                                                            });
+                                                                        },
+                                                                        span { class: "truncate", "{label}" }
+                                                                        if selected {
+                                                                            CheckIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                rsx! {}
+                                            }
+                                        }
+                                        #[cfg(feature = "mobile_platform")]
+                                        {
+                                            rsx! {}
+                                        }
+                                    }
+
                                     div { class: "space-y-1 pt-2 border-t border-border/60",
                                         div { class: "text-[11px] font-semibold uppercase tracking-wide text-muted-foreground",
                                             "Cameras"
@@ -857,42 +995,14 @@ pub fn ActiveCallOverlay() -> Element {
                             button {
                                 r#type: "button",
                                 class: "px-5 py-2.5 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
-                                onclick: move |_| {
-                                    spawn(async move {
-                                        call_store::hangup_call(None).await;
-                                    });
-                                },
+                                onclick: move |_| call_store::dismiss_ended_call(),
                                 "Dismiss"
                             }
                         } else {
-                            // Mute / Unmute Mic
-                            button {
-                                r#type: "button",
-                                aria_label: if state.is_muted { "Unmute microphone" } else { "Mute microphone" },
-                                title: if state.is_muted { "Unmute microphone" } else { "Mute microphone" },
-                                class: if state.is_muted {
-                                    "w-12 h-12 rounded-full bg-destructive/15 text-destructive border border-destructive/30 hover:bg-destructive/25 flex items-center justify-center transition cursor-pointer"
-                                } else {
-                                    "w-12 h-12 rounded-full bg-muted text-foreground border border-border hover:bg-accent flex items-center justify-center transition cursor-pointer"
-                                },
-                                onclick: move |_| {
-                                    let t = toast_mute;
-                                    spawn(async move {
-                                        if let Err(err) = call_store::toggle_mute().await {
-                                            t.error(
-                                                "Microphone error".to_string(),
-                                                ToastOptions::new()
-                                                    .description(err)
-                                                    .duration(Duration::from_secs(3)),
-                                            );
-                                        }
-                                    });
-                                },
-                                if state.is_muted {
-                                    MicrophoneOffIcon { class: "w-5 h-5".to_string() }
-                                } else {
-                                    MicrophoneIcon { class: "w-5 h-5".to_string() }
-                                }
+                            // Mute / Unmute Mic (isolated leaf component so toggling never blinks `<video>`)
+                            CallMuteButton {
+                                muted: local_muted,
+                                compact: false,
                             }
 
                             // Toggle Camera
@@ -1037,24 +1147,32 @@ pub fn ActiveCallOverlay() -> Element {
     }
 }
 
-fn render_video_stage(state: &ActiveCallState) -> Element {
-    let peer_count = state.peers.len();
+/// Dedicated memoized video tile stage: receives only structural media props
+/// (no local mic-mute flag, quality badge, or 1-second timer) so `<video>` tiles
+/// never re-render or blink on mute toggles or timer ticks.
+#[component]
+fn CallVideoStage(
+    peers: Vec<CallPeerState>,
+    is_video_enabled: bool,
+    is_screen_sharing: bool,
+) -> Element {
+    let peer_count = peers.len();
     let grid_class = match peer_count {
         0 | 1 => "grid-cols-1",
         2..=4 => "grid-cols-1 sm:grid-cols-2",
         _ => "grid-cols-2 sm:grid-cols-3",
     };
-    let local_active = state.is_video_enabled || state.is_screen_sharing;
+    let local_active = is_video_enabled || is_screen_sharing;
 
     rsx! {
         div { class: "relative rounded-2xl bg-muted/40 border border-border overflow-hidden min-h-[280px] sm:min-h-[380px] flex flex-col",
-            if state.peers.is_empty() {
+            if peers.is_empty() {
                 div { class: "flex-1 flex flex-col items-center justify-center p-8 text-center text-sm text-muted-foreground",
                     "Waiting for peer to join…"
                 }
             } else {
                 div { class: "grid {grid_class} gap-2 p-2 flex-1 min-h-[280px] sm:min-h-[380px]",
-                    for peer in &state.peers {
+                    for peer in &peers {
                         {
                             let (name, pic) = resolve_peer_identity(&peer.pubkey);
                             let el_id = remote_media_element_id(&peer.pubkey);
@@ -1091,12 +1209,11 @@ fn render_video_stage(state: &ActiveCallState) -> Element {
                                             }
                                         }
                                     }
+                                    // Remote mic-mute badges are omitted until standardized in NIP-AC
+                                    // signaling (browser `track.onmute` reflects RTP jitter, not sender mute).
                                     div { class: "absolute left-2 bottom-2 right-2 flex items-center justify-between gap-2 pointer-events-none",
                                         span { class: "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-background/80 backdrop-blur-xs border border-border/60 text-[11px] font-medium text-foreground truncate max-w-[75%]",
                                             span { class: "truncate", "{name}" }
-                                            if peer.is_muted {
-                                                MicrophoneOffIcon { class: "w-3 h-3 text-destructive shrink-0".to_string() }
-                                            }
                                         }
                                     }
                                 }
@@ -1121,15 +1238,24 @@ fn render_video_stage(state: &ActiveCallState) -> Element {
                     muted: true,
                 }
                 span { class: "absolute left-1.5 bottom-1 px-1.5 py-0.5 rounded-md bg-background/80 text-[10px] font-semibold text-foreground backdrop-blur-xs",
-                    if state.is_screen_sharing { "Screen" } else { "You" }
+                    if is_screen_sharing { "Screen" } else { "You" }
                 }
             }
         }
     }
 }
 
-fn render_audio_stage(state: &ActiveCallState, title: &str, status_text: &str) -> Element {
-    let connected = state.phase == CallPhase::Connected;
+#[component]
+fn CallAudioStage(
+    peers: Vec<CallPeerState>,
+    phase: CallPhase,
+    call_type: Option<CallType>,
+    title: String,
+    started_at_secs: Option<u64>,
+    connected_at_secs: Option<u64>,
+    end_reason: Option<String>,
+) -> Element {
+    let connected = phase == CallPhase::Connected;
     rsx! {
         div { class: "rounded-2xl bg-muted/35 border border-border/70 px-6 py-10 flex flex-col items-center justify-center text-center space-y-5 min-h-[260px]",
             // Keep media elements mounted so audio tracks play seamlessly and camera toggle attaches immediately.
@@ -1140,7 +1266,7 @@ fn render_audio_stage(state: &ActiveCallState, title: &str, status_text: &str) -
                     playsinline: true,
                     muted: true,
                 }
-                for peer in &state.peers {
+                for peer in &peers {
                     audio {
                         key: "aud-el-{peer.pubkey}",
                         id: "{remote_media_element_id(&peer.pubkey)}",
@@ -1149,8 +1275,8 @@ fn render_audio_stage(state: &ActiveCallState, title: &str, status_text: &str) -
                 }
             }
 
-            if state.peers.len() <= 1 {
-                if let Some(peer) = state.peers.first() {
+            if peers.len() <= 1 {
+                if let Some(peer) = peers.first() {
                     {
                         let (name, pic) = resolve_peer_identity(&peer.pubkey);
                         let ring_class = if connected {
@@ -1168,11 +1294,14 @@ fn render_audio_stage(state: &ActiveCallState, title: &str, status_text: &str) -
                                 }
                                 div { class: "space-y-1",
                                     h3 { class: "text-lg font-bold text-foreground", "{name}" }
-                                    p { class: "text-xs text-muted-foreground tabular-nums", "{status_text}" }
-                                    if peer.is_muted {
-                                        div { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[11px]",
-                                            MicrophoneOffIcon { class: "w-3 h-3".to_string() }
-                                            span { "Muted" }
+                                    p { class: "text-xs text-muted-foreground tabular-nums",
+                                        CallStatusText {
+                                            phase,
+                                            call_type,
+                                            started_at_secs,
+                                            connected_at_secs,
+                                            end_reason: end_reason.clone(),
+                                            class: String::new(),
                                         }
                                     }
                                 }
@@ -1182,17 +1311,35 @@ fn render_audio_stage(state: &ActiveCallState, title: &str, status_text: &str) -
                 } else {
                     div { class: "space-y-1",
                         h3 { class: "text-lg font-bold text-foreground", "{title}" }
-                        p { class: "text-xs text-muted-foreground tabular-nums", "{status_text}" }
+                        p { class: "text-xs text-muted-foreground tabular-nums",
+                            CallStatusText {
+                                phase,
+                                call_type,
+                                started_at_secs,
+                                connected_at_secs,
+                                end_reason: end_reason.clone(),
+                                class: String::new(),
+                            }
+                        }
                     }
                 }
             } else {
                 div { class: "w-full space-y-4",
                     div { class: "space-y-1",
                         h3 { class: "text-base font-bold text-foreground", "{title}" }
-                        p { class: "text-xs text-muted-foreground tabular-nums", "{status_text}" }
+                        p { class: "text-xs text-muted-foreground tabular-nums",
+                            CallStatusText {
+                                phase,
+                                call_type,
+                                started_at_secs,
+                                connected_at_secs,
+                                end_reason,
+                                class: String::new(),
+                            }
+                        }
                     }
                     div { class: "grid grid-cols-2 sm:grid-cols-3 gap-3",
-                        for peer in &state.peers {
+                        for peer in &peers {
                             {
                                 let (name, pic) = resolve_peer_identity(&peer.pubkey);
                                 rsx! {
@@ -1207,9 +1354,6 @@ fn render_audio_stage(state: &ActiveCallState, title: &str, status_text: &str) -
                                         }
                                         div { class: "flex items-center gap-1 text-xs font-medium text-foreground max-w-full",
                                             span { class: "truncate", "{name}" }
-                                            if peer.is_muted {
-                                                MicrophoneOffIcon { class: "w-3 h-3 text-destructive shrink-0".to_string() }
-                                            }
                                         }
                                         if !peer.connection_state.is_empty() {
                                             span { class: "text-[10px] text-muted-foreground capitalize",

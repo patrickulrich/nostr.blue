@@ -6,19 +6,23 @@
 //! synchronization stay completely off the main UI thread.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use bitcoin::consensus::encode as consensus_encode;
+use bitcoin::Transaction;
 use js_sys::{Function, Promise};
 use nostrblue_btc::{
-    build_rbf_bump, build_send_plan, build_sweep_plan, decode_psbt_any,
-    derive_nostr_taproot_script_pubkey, finalize_psbt, inspect_and_verify_psbt,
+    build_rbf_bump, build_send_plan, build_sweep_plan, combine_signed_psbt_with_expected,
+    decode_psbt_any, derive_nostr_taproot_script_pubkey, finalize_psbt, inspect_and_verify_psbt,
+    open_nipbc_vault_preserving_metadata, scan_and_sweep_legacy_mnemonic,
     sign_and_finalize_send_plan, sign_psbt, Bip84Chain, Bip84WalletKeys, BroadcastOutcome,
-    BtcError, BtcResult, BtcUtxo, BtcVaultState, EsploraClient, EsploraHttpTransport,
-    FeeRateEstimates, NipBcSignerMode, NipBcTaprootKey, NipBcTaprootWatchOnly,
-    OnchainZapVerification, PsbtVerifyPolicy, SendPlanPreview, SendRecipient, SignedBtcTx,
+    BtcError, BtcResult, BtcUtxo, BtcVaultState, EsploraClient, EsploraHttpTransport, EsploraTx,
+    FeeRateEstimates, LegacyMnemonicSweepResult, NipBcSignerMode, NipBcTaprootKey,
+    NipBcTaprootWatchOnly, OnchainZapVerification, PsbtVerifyPolicy, SendPlanPreview,
+    SendRecipient, SignedBtcTx, TxLookupStatus, UtxoDerivation, VerifiedOutputDerivation,
     WalletMode, DEFAULT_GAP_LIMIT,
 };
 use serde::{Deserialize, Serialize};
@@ -69,7 +73,6 @@ mod worker_time {
 const VAULT_DOMAIN_TAG: &str = "nostrblue-btc-vault-v1";
 
 struct HostCallbacks {
-    emit_event: Function,
     idb_load: Function,
     idb_save: Function,
     idb_delete: Function,
@@ -109,17 +112,6 @@ fn sanitize_key(key: &str) -> String {
             }
         })
         .collect()
-}
-
-fn emit_worker_event(event: &serde_json::Value) {
-    let Ok(json) = serde_json::to_string(event) else {
-        return;
-    };
-    HOST.with(|c| {
-        if let Some(h) = c.borrow().as_ref() {
-            let _ = h.emit_event.call1(&JsValue::NULL, &JsValue::from_str(&json));
-        }
-    });
 }
 
 async fn idb_load_blob(key: &str) -> BtcResult<Option<Vec<u8>>> {
@@ -257,6 +249,12 @@ async fn call_js_fetch(method: &str, url: &str, body: Option<&str>) -> BtcResult
     if parsed.ok {
         return Ok(parsed.text);
     }
+    if method == "GET" && parsed.status == 404 {
+        return Err(BtcError::NotFound(format!(
+            "GET {url} returned HTTP 404: {}",
+            parsed.text.trim()
+        )));
+    }
     if method == "POST" && parsed.status == 400 {
         return Err(BtcError::BroadcastRejected(parsed.text.trim().to_string()));
     }
@@ -319,6 +317,8 @@ pub enum BtcWorkerRequest {
         max_fee_sats: Option<u64>,
         #[serde(default)]
         max_fee_rate_sat_vb: Option<f64>,
+        #[serde(default)]
+        replaces_txid: Option<String>,
     },
     BuildUnsignedPsbt {
         wallet_mode: WalletMode,
@@ -331,6 +331,10 @@ pub enum BtcWorkerRequest {
         psbt_input: String,
         #[serde(default)]
         sign_locally: bool,
+        #[serde(default)]
+        expected_unsigned_psbt: Option<String>,
+        #[serde(default)]
+        replaces_txid: Option<String>,
         #[serde(default)]
         custom_esplora_url: Option<String>,
         #[serde(default)]
@@ -360,9 +364,30 @@ pub enum BtcWorkerRequest {
         #[serde(default)]
         change_index: Option<u32>,
         #[serde(default)]
+        uses_silent_payment: bool,
+        #[serde(default)]
         sign_and_broadcast: bool,
         #[serde(default)]
         custom_esplora_url: Option<String>,
+    },
+    ReleaseSpendLock {
+        txid: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        custom_esplora_url: Option<String>,
+    },
+    ScanAndSweepLegacyMnemonic {
+        mnemonic: String,
+        fee_rate_sat_vb: f64,
+        #[serde(default)]
+        execute: bool,
+        #[serde(default)]
+        gap_limit: Option<u32>,
+        #[serde(default)]
+        custom_esplora_url: Option<String>,
+        #[serde(default)]
+        max_fee_sats: Option<u64>,
     },
     SetUtxoFrozen {
         outpoint: String,
@@ -433,6 +458,10 @@ pub enum BtcWorkerResponse {
     ZapVerification {
         verification: OnchainZapVerification,
     },
+    LegacySweepResult {
+        result: Box<LegacyMnemonicSweepResult>,
+        snapshot: Box<WorkerStateSnapshot>,
+    },
     Wiped,
 }
 
@@ -497,7 +526,7 @@ fn make_policy(
 /// Register JS worker callbacks once upon module initialization.
 #[wasm_bindgen]
 pub fn btc_wasm_init(
-    emit_event: Function,
+    _emit_event: Function,
     idb_load: Function,
     idb_save: Function,
     idb_delete: Function,
@@ -507,7 +536,6 @@ pub fn btc_wasm_init(
     console_error_panic_hook::set_once();
     HOST.with(|c| {
         *c.borrow_mut() = Some(HostCallbacks {
-            emit_event,
             idb_load,
             idb_save,
             idb_delete,
@@ -529,6 +557,114 @@ pub async fn btc_wasm_call(request_json: String) -> Result<String, JsValue> {
 
     serde_json::to_string(&resp)
         .map_err(|e| JsValue::from_str(&format!("Failed serializing BTC worker response: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sign_and_broadcast_preview_locked(
+    guard: &mut WorkerBtcState,
+    preview: &SendPlanPreview,
+    custom_esplora_url: Option<String>,
+    max_fee_sats: Option<u64>,
+    max_fee_rate_sat_vb: Option<f64>,
+    replaces_txid: Option<&str>,
+    is_self: bool,
+) -> BtcResult<BtcWorkerResponse> {
+    let policy = make_policy(guard, max_fee_sats, max_fee_rate_sat_vb);
+    let signed = sign_and_finalize_send_plan(
+        preview,
+        guard.funding_keys.as_ref(),
+        guard
+            .nipbc_signer
+            .as_ref()
+            .and_then(NipBcSignerMode::as_local_key),
+        &policy,
+    )?;
+
+    let norm_replaced = replaces_txid
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let prev_replaced_lock = norm_replaced
+        .as_deref()
+        .and_then(|old| guard.vault.spend_locks.entries.get(old).cloned());
+
+    // Write-ahead spend lock BEFORE network broadcast!
+    let now = now_secs();
+    if let Some(ref old_txid) = norm_replaced {
+        guard.vault.spend_locks.replace_tx_lock(
+            old_txid,
+            &signed.txid,
+            signed.spent_outpoints.clone(),
+            now,
+        )?;
+    } else {
+        guard
+            .vault
+            .spend_locks
+            .lock_outpoints(&signed.txid, signed.spent_outpoints.clone(), now)?;
+    }
+    if let Some(chg_idx) = preview.change_index {
+        guard
+            .vault
+            .funding_address_book
+            .mark_used(Bip84Chain::Change, chg_idx);
+    }
+    persist_vault_if_configured(guard).await?;
+
+    let endpoint_override = custom_esplora_url.or_else(|| guard.vault.custom_esplora_url.clone());
+    let client = EsploraClient::new(WorkerFetchTransport, endpoint_override)?;
+
+    match client.broadcast_tx(&signed.raw_hex, &signed.txid).await {
+        Ok(outcome) => {
+            if matches!(outcome, BroadcastOutcome::Ambiguous { .. }) {
+                guard.vault.spend_locks.mark_ambiguous(&signed.txid);
+            } else if let Some(ref old_txid) = norm_replaced {
+                guard
+                    .vault
+                    .tx_history
+                    .retain(|h| !(h.txid.eq_ignore_ascii_case(old_txid) && !h.confirmed));
+            }
+            guard.vault.record_local_broadcast_history(
+                preview.wallet_mode,
+                &signed.txid,
+                preview.recipient_total_sats,
+                signed.fee_sats,
+                is_self,
+                now_secs(),
+            );
+            persist_vault_if_configured(guard).await?;
+            Ok(BtcWorkerResponse::BroadcastResult {
+                signed,
+                outcome,
+                snapshot: build_snapshot(guard),
+            })
+        }
+        Err(BtcError::BroadcastRejected(msg)) => {
+            // Definitive mempool rejection -> release new lock and restore replaced RBF lock if any!
+            guard.vault.spend_locks.release_tx(&signed.txid);
+            if let Some(prev) = prev_replaced_lock {
+                guard
+                    .vault
+                    .spend_locks
+                    .entries
+                    .insert(prev.txid.clone(), prev);
+            }
+            persist_vault_if_configured(guard).await?;
+            Err(BtcError::BroadcastRejected(msg))
+        }
+        Err(other) => {
+            guard.vault.spend_locks.mark_ambiguous(&signed.txid);
+            guard.vault.record_local_broadcast_history(
+                preview.wallet_mode,
+                &signed.txid,
+                preview.recipient_total_sats,
+                signed.fee_sats,
+                is_self,
+                now_secs(),
+            );
+            persist_vault_if_configured(guard).await?;
+            Err(other)
+        }
+    }
 }
 
 async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse> {
@@ -585,14 +721,19 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
             if guard.storage_key.is_none()
                 && let Some(sk) = storage_key
             {
-                let key_mat = Zeroizing::new(watch.internal_pubkey.serialize().to_vec());
-                if let Ok(Some(blob)) = idb_load_blob(&sk).await
-                    && let Ok(v) = BtcVaultState::open(key_mat.as_slice(), VAULT_DOMAIN_TAG, &blob)
-                {
-                    guard.vault = v;
+                let existing_blob = idb_load_blob(&sk).await.ok().flatten();
+                let pub_bytes = watch.internal_pubkey.serialize();
+                let outcome = open_nipbc_vault_preserving_metadata(
+                    &pub_bytes,
+                    None,
+                    VAULT_DOMAIN_TAG,
+                    existing_blob.as_deref(),
+                );
+                guard.vault = outcome.vault;
+                if outcome.can_persist_to_slot {
+                    guard.storage_key = Some(sk);
+                    guard.vault_key_material = Some(outcome.canonical_key_material);
                 }
-                guard.storage_key = Some(sk);
-                guard.vault_key_material = Some(key_mat);
             }
             guard.vault.nipbc_pubkey_hex = Some(watch.internal_pubkey_hex());
             guard.vault.nipbc_address = Some(watch.address().to_string());
@@ -619,14 +760,19 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
             if guard.storage_key.is_none()
                 && let Some(sk) = storage_key
             {
-                let key_mat = Zeroizing::new(key.internal_secret_bytes().to_vec());
-                if let Ok(Some(blob)) = idb_load_blob(&sk).await
-                    && let Ok(v) = BtcVaultState::open(key_mat.as_slice(), VAULT_DOMAIN_TAG, &blob)
-                {
-                    guard.vault = v;
+                let existing_blob = idb_load_blob(&sk).await.ok().flatten();
+                let pub_bytes = key.internal_pubkey().serialize();
+                let outcome = open_nipbc_vault_preserving_metadata(
+                    &pub_bytes,
+                    Some(key.internal_secret_bytes()),
+                    VAULT_DOMAIN_TAG,
+                    existing_blob.as_deref(),
+                );
+                guard.vault = outcome.vault;
+                if outcome.can_persist_to_slot {
+                    guard.storage_key = Some(sk);
+                    guard.vault_key_material = Some(outcome.canonical_key_material);
                 }
-                guard.storage_key = Some(sk);
-                guard.vault_key_material = Some(key_mat);
             }
             guard.vault.nipbc_pubkey_hex = Some(key.watch_only().internal_pubkey_hex());
             guard.vault.nipbc_address = Some(key.address().to_string());
@@ -649,64 +795,94 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
         } => {
             let cell = state_cell();
             let mut guard = cell.lock().await;
+            let state = &mut *guard;
             if custom_esplora_url.is_some() {
-                guard.vault.custom_esplora_url = custom_esplora_url;
+                state.vault.custom_esplora_url = custom_esplora_url;
             }
             let client = EsploraClient::new(
                 WorkerFetchTransport,
-                guard.vault.custom_esplora_url.clone(),
+                state.vault.custom_esplora_url.clone(),
             )?;
 
             let sync_funding = wallet_mode.is_none() || wallet_mode == Some(WalletMode::FundingKeySegwit);
             let sync_nipbc = wallet_mode.is_none() || wallet_mode == Some(WalletMode::NipBcTaproot);
+            let mut all_seen_txs: Vec<EsploraTx> = Vec::new();
 
-            if sync_funding && let Some(ref fk) = guard.funding_keys {
+            if sync_funding && let Some(ref fk) = state.funding_keys {
                 let disc = client
                     .discover_bip84_wallet(fk, gap_limit.unwrap_or(DEFAULT_GAP_LIMIT))
                     .await?;
-                guard.vault.funding_utxos = disc.utxos;
-                guard.vault.funding_address_book.next_receive_index = guard
+                state.vault.funding_utxos = disc.utxos;
+                state.vault.funding_address_book.next_receive_index = state
                     .vault
                     .funding_address_book
                     .next_receive_index
                     .max(disc.next_receive_index);
-                guard.vault.funding_address_book.next_change_index = guard
+                state.vault.funding_address_book.next_change_index = state
                     .vault
                     .funding_address_book
                     .next_change_index
                     .max(disc.next_change_index);
                 for pair in disc.used_indices {
-                    guard.vault.funding_address_book.used_address_indices.insert(pair);
+                    state.vault.funding_address_book.used_address_indices.insert(pair);
                 }
                 for pair in disc.spent_indices {
-                    guard.vault.funding_address_book.spent_address_indices.insert(pair);
+                    state.vault.funding_address_book.spent_address_indices.insert(pair);
                 }
-                if disc.tip_height > guard.vault.tip_height {
-                    guard.vault.tip_height = disc.tip_height;
+                if disc.tip_height > state.vault.tip_height {
+                    state.vault.tip_height = disc.tip_height;
                 }
+
+                let mut owned_scripts = HashSet::new();
+                for idx in 0..state
+                    .vault
+                    .funding_address_book
+                    .next_receive_index
+                    .max(1)
+                {
+                    if let Ok(d) = fk.derive_address(Bip84Chain::External, idx) {
+                        owned_scripts.insert(d.script_pubkey_hex.to_ascii_lowercase());
+                    }
+                }
+                for idx in 0..state.vault.funding_address_book.next_change_index.max(1) {
+                    if let Ok(d) = fk.derive_address(Bip84Chain::Change, idx) {
+                        owned_scripts.insert(d.script_pubkey_hex.to_ascii_lowercase());
+                    }
+                }
+                state.vault.merge_esplora_txs_into_history(
+                    &disc.txs,
+                    WalletMode::FundingKeySegwit,
+                    &owned_scripts,
+                );
+                all_seen_txs.extend(disc.txs);
             }
 
-            if sync_nipbc && let Some(ref signer) = guard.nipbc_signer {
-                let (utxos, _txs, tip) = client.scan_nipbc_address(signer.watch_only()).await?;
-                guard.vault.nipbc_utxos = utxos;
-                if tip > guard.vault.tip_height {
-                    guard.vault.tip_height = tip;
+            if sync_nipbc && let Some(ref signer) = state.nipbc_signer {
+                let watch = signer.watch_only();
+                let (utxos, txs, tip) = client.scan_nipbc_address(watch).await?;
+                state.vault.nipbc_utxos = utxos;
+                if tip > state.vault.tip_height {
+                    state.vault.tip_height = tip;
                 }
+                let mut owned_scripts = HashSet::new();
+                owned_scripts.insert(hex::encode(watch.script_pubkey().as_bytes()));
+                state.vault.merge_esplora_txs_into_history(
+                    &txs,
+                    WalletMode::NipBcTaproot,
+                    &owned_scripts,
+                );
+                all_seen_txs.extend(txs);
             }
+
+            let seen_refs: Vec<&EsploraTx> = all_seen_txs.iter().collect();
+            state.vault.reconcile_spend_locks(&seen_refs);
 
             let fee_estimates = client.fetch_fee_estimates().await.ok();
-            guard.vault.last_sync_secs = Some(now_secs());
-            guard.vault.apply_utxo_metadata();
-            persist_vault_if_configured(&guard).await?;
+            state.vault.last_sync_secs = Some(now_secs());
+            state.vault.apply_utxo_metadata();
+            persist_vault_if_configured(state).await?;
 
-            let snapshot = build_snapshot(&guard);
-            emit_worker_event(&serde_json::json!({
-                "type": "synced",
-                "tip_height": snapshot.vault.tip_height,
-                "funding_confirmed_sats": snapshot.funding_confirmed_sats,
-                "nipbc_confirmed_sats": snapshot.nipbc_confirmed_sats,
-            }));
-
+            let snapshot = build_snapshot(state);
             Ok(BtcWorkerResponse::State {
                 snapshot,
                 fee_estimates,
@@ -790,8 +966,22 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
             custom_esplora_url,
             max_fee_sats,
             max_fee_rate_sat_vb,
+            replaces_txid,
+        } => {
+            let cell = state_cell();
+            let mut guard = cell.lock().await;
+            sign_and_broadcast_preview_locked(
+                &mut guard,
+                &preview,
+                custom_esplora_url,
+                max_fee_sats,
+                max_fee_rate_sat_vb,
+                replaces_txid.as_deref(),
+                false,
+            )
+            .await
         }
-        | BtcWorkerRequest::ExecuteSweepNipbcToFunding {
+        BtcWorkerRequest::ExecuteSweepNipbcToFunding {
             preview,
             custom_esplora_url,
             max_fee_sats,
@@ -799,69 +989,35 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
         } => {
             let cell = state_cell();
             let mut guard = cell.lock().await;
-            let policy = make_policy(&guard, max_fee_sats, max_fee_rate_sat_vb);
-            let signed = sign_and_finalize_send_plan(
+            sign_and_broadcast_preview_locked(
+                &mut guard,
                 &preview,
-                guard.funding_keys.as_ref(),
-                guard
-                    .nipbc_signer
-                    .as_ref()
-                    .and_then(NipBcSignerMode::as_local_key),
-                &policy,
-            )?;
-
-            // Write-ahead spend lock BEFORE network broadcast!
-            let now = now_secs();
-            guard
-                .vault
-                .spend_locks
-                .lock_outpoints(&signed.txid, signed.spent_outpoints.clone(), now)?;
-            if let Some(chg_idx) = preview.change_index {
-                guard
-                    .vault
-                    .funding_address_book
-                    .mark_used(Bip84Chain::Change, chg_idx);
-            }
-            persist_vault_if_configured(&guard).await?;
-
-            let endpoint_override = custom_esplora_url.or_else(|| guard.vault.custom_esplora_url.clone());
-            let client = EsploraClient::new(WorkerFetchTransport, endpoint_override)?;
-
-            match client.broadcast_tx(&signed.raw_hex, &signed.txid).await {
-                Ok(outcome) => {
-                    if matches!(outcome, BroadcastOutcome::Ambiguous { .. }) {
-                        guard.vault.spend_locks.mark_ambiguous(&signed.txid);
-                    }
-                    persist_vault_if_configured(&guard).await?;
-                    Ok(BtcWorkerResponse::BroadcastResult {
-                        signed,
-                        outcome,
-                        snapshot: build_snapshot(&guard),
-                    })
-                }
-                Err(BtcError::BroadcastRejected(msg)) => {
-                    // Definitive mempool rejection -> safe to release write-ahead spend lock!
-                    guard.vault.spend_locks.release_tx(&signed.txid);
-                    persist_vault_if_configured(&guard).await?;
-                    Err(BtcError::BroadcastRejected(msg))
-                }
-                Err(other) => {
-                    guard.vault.spend_locks.mark_ambiguous(&signed.txid);
-                    persist_vault_if_configured(&guard).await?;
-                    Err(other)
-                }
-            }
+                custom_esplora_url,
+                max_fee_sats,
+                max_fee_rate_sat_vb,
+                None,
+                true,
+            )
+            .await
         }
         BtcWorkerRequest::FinalizeAndBroadcastPsbt {
             psbt_input,
             sign_locally,
+            expected_unsigned_psbt,
+            replaces_txid,
             custom_esplora_url,
             max_fee_sats,
             max_fee_rate_sat_vb,
         } => {
             let cell = state_cell();
             let mut guard = cell.lock().await;
-            let mut psbt = decode_psbt_any(&psbt_input)?;
+            let decoded = decode_psbt_any(&psbt_input)?;
+            let mut psbt = if let Some(ref expected_str) = expected_unsigned_psbt {
+                let expected = decode_psbt_any(expected_str)?;
+                combine_signed_psbt_with_expected(&decoded, &expected)?
+            } else {
+                decoded
+            };
             let policy = make_policy(&guard, max_fee_sats, max_fee_rate_sat_vb);
             let summary = if sign_locally {
                 sign_psbt(
@@ -882,6 +1038,16 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
                 )?
             };
 
+            let wallet_mode = if summary
+                .inputs
+                .iter()
+                .any(|i| matches!(i.verified_derivation, Some(UtxoDerivation::NipBcTaproot)))
+            {
+                WalletMode::NipBcTaproot
+            } else {
+                WalletMode::FundingKeySegwit
+            };
+
             let tx = finalize_psbt(&mut psbt)?;
             let txid = tx.compute_txid().to_string();
             let vbytes = tx.vsize().max(1);
@@ -892,10 +1058,40 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
                 .map(|i| format!("{}:{}", i.txid.to_ascii_lowercase(), i.vout))
                 .collect();
 
-            guard
-                .vault
-                .spend_locks
-                .lock_outpoints(&txid, spent_outpoints.clone(), now_secs())?;
+            let norm_replaced = replaces_txid
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let prev_replaced_lock = norm_replaced
+                .as_deref()
+                .and_then(|old| guard.vault.spend_locks.entries.get(old).cloned());
+
+            let now = now_secs();
+            if let Some(ref old_txid) = norm_replaced {
+                guard.vault.spend_locks.replace_tx_lock(
+                    old_txid,
+                    &txid,
+                    spent_outpoints.clone(),
+                    now,
+                )?;
+            } else {
+                guard
+                    .vault
+                    .spend_locks
+                    .lock_outpoints(&txid, spent_outpoints.clone(), now)?;
+            }
+            for out in &summary.outputs {
+                if let Some(VerifiedOutputDerivation::Bip84 {
+                    chain: Bip84Chain::Change,
+                    index,
+                }) = out.verified_derivation
+                {
+                    guard
+                        .vault
+                        .funding_address_book
+                        .mark_used(Bip84Chain::Change, index);
+                }
+            }
             persist_vault_if_configured(&guard).await?;
 
             let endpoint_override = custom_esplora_url.or_else(|| guard.vault.custom_esplora_url.clone());
@@ -912,7 +1108,20 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
                 Ok(outcome) => {
                     if matches!(outcome, BroadcastOutcome::Ambiguous { .. }) {
                         guard.vault.spend_locks.mark_ambiguous(&txid);
+                    } else if let Some(ref old_txid) = norm_replaced {
+                        guard.vault.tx_history.retain(|h| {
+                            !(h.txid.eq_ignore_ascii_case(old_txid) && !h.confirmed)
+                        });
                     }
+                    let is_self = summary.external_spend_sats == 0;
+                    guard.vault.record_local_broadcast_history(
+                        wallet_mode,
+                        &txid,
+                        summary.external_spend_sats,
+                        summary.fee_sats,
+                        is_self,
+                        now_secs(),
+                    );
                     persist_vault_if_configured(&guard).await?;
                     Ok(BtcWorkerResponse::BroadcastResult {
                         signed,
@@ -922,6 +1131,13 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
                 }
                 Err(BtcError::BroadcastRejected(msg)) => {
                     guard.vault.spend_locks.release_tx(&txid);
+                    if let Some(prev) = prev_replaced_lock {
+                        guard
+                            .vault
+                            .spend_locks
+                            .entries
+                            .insert(prev.txid.clone(), prev);
+                    }
                     persist_vault_if_configured(&guard).await?;
                     Err(BtcError::BroadcastRejected(msg))
                 }
@@ -969,15 +1185,22 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
             new_fee_rate_sat_vb,
             change_output_index,
             change_index,
+            uses_silent_payment,
             sign_and_broadcast,
             custom_esplora_url,
         } => {
             let cell = state_cell();
-            let guard = cell.lock().await;
+            let mut guard = cell.lock().await;
             let extra_utxos: Vec<BtcUtxo> = match wallet_mode {
-                WalletMode::FundingKeySegwit => guard.vault.funding_utxos.clone(),
-                WalletMode::NipBcTaproot => guard.vault.nipbc_utxos.clone(),
-            };
+                WalletMode::FundingKeySegwit => &guard.vault.funding_utxos,
+                WalletMode::NipBcTaproot => &guard.vault.nipbc_utxos,
+            }
+            .iter()
+            .filter(|u| !u.frozen && !guard.vault.spend_locks.is_locked(&u.outpoint_key()))
+            .cloned()
+            .collect();
+            let fallback_change_index = (wallet_mode == WalletMode::FundingKeySegwit)
+                .then(|| guard.vault.funding_address_book.peek_fresh_change_index());
             let preview = build_rbf_bump(
                 &original_tx_hex,
                 &original_inputs,
@@ -985,6 +1208,8 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
                 new_fee_rate_sat_vb,
                 change_output_index,
                 change_index,
+                fallback_change_index,
+                uses_silent_payment,
                 &extra_utxos,
                 guard.funding_keys.as_ref(),
                 guard.nipbc_signer.as_ref().map(NipBcSignerMode::watch_only),
@@ -994,23 +1219,140 @@ async fn dispatch_request(req: BtcWorkerRequest) -> BtcResult<BtcWorkerResponse>
                     preview: Box::new(preview),
                 });
             }
-            let policy = make_policy(&guard, None, None);
-            let signed = sign_and_finalize_send_plan(
+            let raw_orig = hex::decode(original_tx_hex.trim())
+                .map_err(|e| BtcError::InvalidTransaction(format!("invalid original tx hex: {e}")))?;
+            let orig_tx: Transaction = consensus_encode::deserialize(&raw_orig)
+                .map_err(|e| BtcError::InvalidTransaction(format!("invalid original tx: {e}")))?;
+            let orig_txid = orig_tx.compute_txid().to_string();
+            let max_fee = Some(preview.fee_sats);
+            sign_and_broadcast_preview_locked(
+                &mut guard,
                 &preview,
-                guard.funding_keys.as_ref(),
-                guard
-                    .nipbc_signer
-                    .as_ref()
-                    .and_then(NipBcSignerMode::as_local_key),
-                &policy,
-            )?;
-            let endpoint_override = custom_esplora_url.or_else(|| guard.vault.custom_esplora_url.clone());
+                custom_esplora_url,
+                max_fee,
+                None,
+                Some(&orig_txid),
+                false,
+            )
+            .await
+        }
+        BtcWorkerRequest::ReleaseSpendLock {
+            txid,
+            force,
+            custom_esplora_url,
+        } => {
+            let cell = state_cell();
+            let mut guard = cell.lock().await;
+            let norm_txid = txid.trim().to_ascii_lowercase();
+            let Some(entry) = guard.vault.spend_locks.entries.get(&norm_txid).cloned() else {
+                return Ok(BtcWorkerResponse::State {
+                    snapshot: build_snapshot(&guard),
+                    fee_estimates: None,
+                });
+            };
+            if !entry.ambiguous && !force {
+                return Err(BtcError::UtxoLocked(
+                    "Only ambiguous spend locks can be released manually; run Sync to reconcile normal pending transactions.".into(),
+                ));
+            }
+            let endpoint_override =
+                custom_esplora_url.or_else(|| guard.vault.custom_esplora_url.clone());
             let client = EsploraClient::new(WorkerFetchTransport, endpoint_override)?;
-            let outcome = client.broadcast_tx(&signed.raw_hex, &signed.txid).await?;
-            persist_vault_if_configured(&guard).await?;
-            Ok(BtcWorkerResponse::BroadcastResult {
-                signed,
-                outcome,
+            match client.check_tx_status(&norm_txid).await? {
+                TxLookupStatus::Confirmed { .. } => {
+                    guard.vault.spend_locks.release_tx(&norm_txid);
+                    persist_vault_if_configured(&guard).await?;
+                    Ok(BtcWorkerResponse::State {
+                        snapshot: build_snapshot(&guard),
+                        fee_estimates: None,
+                    })
+                }
+                TxLookupStatus::InMempool => {
+                    if let Some(lock_entry) = guard.vault.spend_locks.entries.get_mut(&norm_txid) {
+                        lock_entry.ambiguous = false;
+                    }
+                    persist_vault_if_configured(&guard).await?;
+                    Err(BtcError::UtxoLocked(
+                        "Transaction is currently in the Bitcoin mempool (unconfirmed). Ambiguous flag cleared, but inputs stay locked until confirmed.".into(),
+                    ))
+                }
+                TxLookupStatus::NotFound => {
+                    let live_outpoints: HashSet<String> = guard
+                        .vault
+                        .funding_utxos
+                        .iter()
+                        .chain(guard.vault.nipbc_utxos.iter())
+                        .map(BtcUtxo::outpoint_key)
+                        .collect();
+                    if !force
+                        && !entry
+                            .outpoints
+                            .iter()
+                            .all(|op| live_outpoints.contains(op))
+                    {
+                        return Err(BtcError::UtxoLocked(
+                            "Transaction returned HTTP 404 on Esplora, but not all locked UTXOs appear unspent in the current snapshot. Run Sync first to verify UTXO status.".into(),
+                        ));
+                    }
+                    guard.vault.spend_locks.release_tx(&norm_txid);
+                    guard.vault.tx_history.retain(|h| {
+                        !(h.txid.eq_ignore_ascii_case(&norm_txid) && !h.confirmed)
+                    });
+                    persist_vault_if_configured(&guard).await?;
+                    Ok(BtcWorkerResponse::State {
+                        snapshot: build_snapshot(&guard),
+                        fee_estimates: None,
+                    })
+                }
+            }
+        }
+        BtcWorkerRequest::ScanAndSweepLegacyMnemonic {
+            mnemonic,
+            fee_rate_sat_vb,
+            execute,
+            gap_limit,
+            custom_esplora_url,
+            max_fee_sats,
+        } => {
+            let cell = state_cell();
+            let mut guard = cell.lock().await;
+            let fk = guard.funding_keys.as_ref().ok_or_else(|| {
+                BtcError::InvalidArgument(
+                    "Active Funding Key BTC wallet must be initialized to receive a legacy sweep."
+                        .into(),
+                )
+            })?;
+            let dest_idx = guard.vault.funding_address_book.peek_fresh_receive_index();
+            let dest_addr = fk.derive_address(Bip84Chain::External, dest_idx)?.address;
+            let endpoint_override =
+                custom_esplora_url.or_else(|| guard.vault.custom_esplora_url.clone());
+            let client = EsploraClient::new(WorkerFetchTransport, endpoint_override)?;
+            let result = scan_and_sweep_legacy_mnemonic(
+                &client,
+                &mnemonic,
+                &dest_addr,
+                fee_rate_sat_vb,
+                gap_limit.unwrap_or(DEFAULT_GAP_LIMIT),
+                execute,
+                max_fee_sats,
+            )
+            .await?;
+            if execute && let Some(ref signed) = result.signed {
+                guard
+                    .vault
+                    .funding_address_book
+                    .mark_used(Bip84Chain::External, dest_idx);
+                guard.vault.record_local_incoming_history(
+                    WalletMode::FundingKeySegwit,
+                    &signed.txid,
+                    result.sweepable_sats,
+                    signed.fee_sats,
+                    now_secs(),
+                );
+                persist_vault_if_configured(&guard).await?;
+            }
+            Ok(BtcWorkerResponse::LegacySweepResult {
+                result: Box::new(result),
                 snapshot: build_snapshot(&guard),
             })
         }

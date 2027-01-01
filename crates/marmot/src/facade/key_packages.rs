@@ -1,5 +1,67 @@
 use super::*;
 
+/// Canonical periodic KeyPackage refresh minimum window after publication (`6 days`).
+pub const KEY_PACKAGE_REFRESH_MIN_SECS: u64 = 6 * 24 * 60 * 60;
+/// Canonical periodic KeyPackage refresh maximum window after publication (`7 days`).
+pub const KEY_PACKAGE_REFRESH_MAX_SECS: u64 = 7 * 24 * 60 * 60;
+/// Canonical lower bound for post-Welcome consumed KeyPackage replacement jitter (`5 s`).
+pub const KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MIN_SECS: u64 = 5;
+/// Canonical upper bound for post-Welcome consumed KeyPackage replacement jitter (`25 s`).
+pub const KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MAX_SECS: u64 = 25;
+/// Canonical maximum future clock-skew tolerance applied to KeyPackage timestamps (`+5 min`).
+pub const KEY_PACKAGE_MAX_FUTURE_SKEW_SECS: u64 = 5 * 60;
+
+/// Sample a uniform KeyPackage refresh delay in `[6 days, 7 days]`.
+pub fn sample_key_package_refresh_delay_secs(random_u64: u64) -> u64 {
+    let span = KEY_PACKAGE_REFRESH_MAX_SECS - KEY_PACKAGE_REFRESH_MIN_SECS;
+    KEY_PACKAGE_REFRESH_MIN_SECS.saturating_add(random_u64 % (span + 1))
+}
+
+/// Sample a uniform post-Welcome consumed-KeyPackage replacement jitter in `[5 s, 25 s]`.
+pub fn sample_consumed_replacement_jitter_secs(random_u64: u64) -> u64 {
+    let span = KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MAX_SECS
+        - KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MIN_SECS;
+    KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MIN_SECS.saturating_add(random_u64 % (span + 1))
+}
+
+/// Clamp a KeyPackage publication/lifecycle timestamp against future clock skew (`now + 5 min`).
+pub fn clamp_future_kp_timestamp(ts: u64, now_secs: u64) -> u64 {
+    if now_secs == 0 {
+        return ts;
+    }
+    ts.min(now_secs.saturating_add(KEY_PACKAGE_MAX_FUTURE_SKEW_SECS))
+}
+
+/// Compute the canonical periodic `refresh_at` deadline: `6..=7 days` after publication,
+/// clamped against future clock skew and capped at `not_after`.
+pub fn compute_key_package_refresh_at(
+    published_at: u64,
+    not_after: u64,
+    now_secs: u64,
+    random_u64: u64,
+) -> u64 {
+    let clamped_pub = clamp_future_kp_timestamp(published_at, now_secs);
+    let delay = sample_key_package_refresh_delay_secs(random_u64);
+    clamped_pub.saturating_add(delay).min(not_after)
+}
+
+/// Compute when replaced KeyPackage private material (`KeyPackage` + `welcome_wrap_key`)
+/// must be hard-deleted: `min(replaced_at + 24h, not_after)`.
+pub fn retained_material_delete_at(replaced_at: u64, not_after: u64) -> u64 {
+    replaced_at
+        .saturating_add(KEY_PACKAGE_REPLACEMENT_GRACE_SECS)
+        .min(not_after)
+}
+
+fn random_u64_for_kp_schedule() -> u64 {
+    let mut buf = [0u8; 8];
+    if getrandom::getrandom(&mut buf).is_ok() {
+        u64::from_le_bytes(buf)
+    } else {
+        0
+    }
+}
+
 impl MdkAccountSession {
     // -----------------------------------------------------------------------
     // KeyPackage formatting & generation (kind 30443 for [0x0020, 0x0001])
@@ -120,9 +182,10 @@ impl MdkAccountSession {
 
     /// Inspect durably owned KeyPackage validity + `MaintenanceStorage`
     /// `KeyPackageLifecycleState` so startup/post-Welcome can reuse/republish
-    /// valid packages and rotate only when expired, missing, consumed, or withdrawn.
+    /// valid packages and rotate when missing, expired, past the `6–7d` refresh
+    /// cadence, consumed, withdrawn, capability-changed, or predating a local
+    /// `forget_group_local`.
     pub fn check_own_key_package_health(&self, now_secs: u64) -> MarmotOwnedKeyPackageHealth {
-        const REFRESH_LEAD_SECS: u64 = 7 * 24 * 60 * 60;
         let owned_validity =
             durably_owned_key_packages_with_validity(&self.storage, ProtocolProfile::Current).ok();
         let owned_packages = self.list_owned_key_packages(now_secs);
@@ -144,6 +207,13 @@ impl MdkAccountSession {
             primary_kp_ref_hex.is_none() || secondary_kp_ref_hex.is_none();
 
         let check_now = now_secs.max(SystemWallClock.now().0);
+        let max_forget_cutoff = self
+            .storage
+            .max_group_local_reset_cutoff()
+            .ok()
+            .flatten()
+            .map(|t| t.0);
+
         for suite in OPERATED_CIPHERSUITE_IDS {
             if let Ok(Some(lifecycle)) = self.storage.key_package_lifecycle(suite) {
                 if suite == CIPHERSUITE_CLASSICAL_0X0001
@@ -151,20 +221,36 @@ impl MdkAccountSession {
                 {
                     primary_published_event_id_hex = Some(hex::encode(eid.as_slice()));
                 }
-                if let Some(ts) = lifecycle.authored_event_created_at {
+                let published_clamped = lifecycle
+                    .authored_event_created_at
+                    .map(|ts| clamp_future_kp_timestamp(ts.0, check_now));
+                if let Some(ts) = published_clamped {
                     last_published_at =
-                        Some(last_published_at.map_or(ts.0, |prev| prev.max(ts.0)));
+                        Some(last_published_at.map_or(ts, |prev| prev.max(ts)));
+                    // Post-`forget_group_local` immediate rotation trigger: any
+                    // KeyPackage published at or before a local group forget must rotate.
+                    if max_forget_cutoff.is_some_and(|cutoff| cutoff >= ts) {
+                        needs_rotation = true;
+                    }
                 }
                 if let Some(na) = lifecycle.current_not_after {
                     soonest_expiry_secs =
                         Some(soonest_expiry_secs.map_or(na.0, |prev| prev.min(na.0)));
-                    if check_now.saturating_add(REFRESH_LEAD_SECS) >= na.0 {
+                    if check_now >= na.0 {
                         needs_rotation = true;
                     }
                 }
-                if let Some(ref_at) = lifecycle.refresh_at
-                    && check_now >= ref_at.0
-                {
+                // Canonical 6–7d post-publication refresh cadence (also bounding
+                // legacy `refresh_at` values that were previously set to `not_after - 7d`).
+                let effective_refresh_at = match (lifecycle.refresh_at, published_clamped) {
+                    (Some(ref_at), Some(pub_ts)) => {
+                        Some(ref_at.0.min(pub_ts.saturating_add(KEY_PACKAGE_REFRESH_MAX_SECS)))
+                    }
+                    (Some(ref_at), None) => Some(ref_at.0),
+                    (None, Some(pub_ts)) => Some(pub_ts.saturating_add(KEY_PACKAGE_REFRESH_MAX_SECS)),
+                    (None, None) => None,
+                };
+                if effective_refresh_at.is_some_and(|due| check_now >= due) {
                     needs_rotation = true;
                 }
                 if lifecycle.slot_withdrawn_at.is_some() {
@@ -175,10 +261,23 @@ impl MdkAccountSession {
                 {
                     needs_rotation = true;
                 }
+                // Immediate rotation when advertised MLS capabilities / app components
+                // or device-tag capability changed since this KeyPackage was generated.
+                if let Some(ref current_kp) = lifecycle.current_key_package
+                    && let Ok(engine) = self.engine()
+                    && engine
+                        .key_package_advertises_current_capabilities_for_ciphersuite_id(
+                            current_kp, suite,
+                        )
+                        .ok()
+                        == Some(false)
+                {
+                    needs_rotation = true;
+                }
             }
         }
         if let Some(exp) = soonest_expiry_secs
-            && check_now.saturating_add(REFRESH_LEAD_SECS) >= exp
+            && check_now >= exp
         {
             needs_rotation = true;
         }
@@ -194,8 +293,68 @@ impl MdkAccountSession {
         }
     }
 
+    /// Mark all operated ciphersuites' KeyPackages as immediately due for rotation
+    /// (called after `forget_group_local` so the forgotten group's wrap-key material
+    /// is rotated promptly).
+    pub(super) fn mark_key_packages_due_for_immediate_rotation(&mut self, now_secs: u64) {
+        let clamped_now = clamp_future_kp_timestamp(now_secs, self.last_known_now_secs.max(now_secs));
+        for suite in OPERATED_CIPHERSUITE_IDS {
+            if let Ok(Some(mut state)) = self.storage.key_package_lifecycle(suite) {
+                state.refresh_at = Some(MdkTimestamp(clamped_now));
+                let _ = self.storage.put_key_package_lifecycle(suite, &state);
+            }
+        }
+    }
+
+    /// Hard-delete replaced KeyPackage private material (KeyPackage HPKE init key
+    /// and `welcome_wrap_key`) whose 24-hour grace (`min(replaced_at + 86_400, not_after)`)
+    /// has expired, calling MDK's `Engine::retire_key_package_lifecycle_material`.
+    pub(super) fn retire_expired_retained_key_packages(&mut self, now_secs: u64) -> usize {
+        let check_now = now_secs.max(SystemWallClock.now().0);
+        let mut retired_total = 0usize;
+        for suite in OPERATED_CIPHERSUITE_IDS {
+            let Ok(Some(mut state)) = self.storage.key_package_lifecycle(suite) else {
+                continue;
+            };
+            let count = self.prune_expired_retained_for_suite(suite, &mut state, check_now);
+            if count > 0 {
+                let _ = self.storage.put_key_package_lifecycle(suite, &state);
+                retired_total += count;
+            }
+        }
+        retired_total
+    }
+
+    fn prune_expired_retained_for_suite(
+        &mut self,
+        ciphersuite: u16,
+        state: &mut KeyPackageLifecycleState,
+        now_secs: u64,
+    ) -> usize {
+        let mut expired: Vec<(Option<Vec<u8>>, KeyPackage)> = Vec::new();
+        let mut kept = Vec::with_capacity(state.retained_private_material.len());
+        for entry in state.retained_private_material.drain(..) {
+            if entry.delete_at().0 <= now_secs {
+                expired.push((Some(entry.key_package_ref), entry.key_package));
+            } else {
+                kept.push(entry);
+            }
+        }
+        state.retained_private_material = kept;
+        if expired.is_empty() {
+            return 0;
+        }
+        let count = expired.len();
+        if let Ok(engine) = self.engine_mut() {
+            let _ = engine.retire_key_package_lifecycle_material(&expired, state, ciphersuite);
+        }
+        count
+    }
+
     /// Record relay-confirmed publication of one ciphersuite's `kind 30443`
-    /// KeyPackage in MDK `MaintenanceStorage` (`KeyPackageLifecycleState`).
+    /// KeyPackage in MDK `MaintenanceStorage` (`KeyPackageLifecycleState`),
+    /// scheduling canonical `6–7d` post-publish refresh and retaining the replaced
+    /// KeyPackage + `welcome_wrap_key` for `min(replaced_at + 24h, not_after)`.
     pub fn record_key_package_published(
         &mut self,
         ciphersuite: u16,
@@ -203,7 +362,6 @@ impl MdkAccountSession {
         kp_ref_hex: &str,
         published_at: u64,
     ) -> Result<Vec<StoragePartitionOp>, String> {
-        const REFRESH_LEAD_SECS: u64 = 7 * 24 * 60 * 60;
         let normalized_ref = kp_ref_hex.trim().to_ascii_lowercase();
         let ref_bytes = hex::decode(&normalized_ref)
             .map_err(|e| format!("invalid kp_ref_hex `{kp_ref_hex}`: {e}"))?;
@@ -214,6 +372,9 @@ impl MdkAccountSession {
         } else {
             derive_suite_slot_hex(&self.primary_kp_slot, ciphersuite)
         };
+
+        let now_cap = self.last_known_now_secs.max(SystemWallClock.now().0);
+        let clamped_published_at = clamp_future_kp_timestamp(published_at, now_cap);
 
         let owned = self
             .engine()?
@@ -234,21 +395,67 @@ impl MdkAccountSession {
             .ok()
             .flatten()
             .unwrap_or_else(|| KeyPackageLifecycleState::slot_only(slot_id.clone()));
+
+        // Retain the prior KeyPackage private material for its 24h replacement
+        // grace window so in-flight Welcomes decrypt cleanly before hard deletion.
+        let is_replacing_prev =
+            state.current_key_package_ref.as_deref() != Some(ref_bytes.as_slice());
+        if is_replacing_prev && let Some(prev_kp) = state.current_key_package.take() {
+            let prev_ref = state.current_key_package_ref.clone().unwrap_or_default();
+            let prev_not_after = state
+                .current_not_after
+                .unwrap_or(MdkTimestamp(clamped_published_at.saturating_add(KEY_PACKAGE_REPLACEMENT_GRACE_SECS)));
+            let was_consumed = !prev_ref.is_empty()
+                && state.last_consumed_key_package_ref.as_deref() == Some(prev_ref.as_slice());
+            if !state
+                .retained_private_material
+                .iter()
+                .any(|r| r.key_package_ref == prev_ref)
+            {
+                state
+                    .retained_private_material
+                    .push(RetainedKeyPackagePrivateMaterial {
+                        key_package: prev_kp,
+                        key_package_ref: prev_ref,
+                        not_after: prev_not_after,
+                        replaced_at: MdkTimestamp(clamped_published_at),
+                        consumed: was_consumed,
+                        authored_event_id: state.authored_event_id.clone(),
+                        awaiting_confirmed_replacement: false,
+                    });
+            }
+        }
+        // Any previously awaiting retained entry now has a confirmed replacement.
+        for retained in &mut state.retained_private_material {
+            if retained.awaiting_confirmed_replacement {
+                retained.awaiting_confirmed_replacement = false;
+                retained.replaced_at = MdkTimestamp(clamped_published_at);
+            }
+        }
+
         state.stable_slot_id = slot_id;
         state.phase = MaintenancePhase::Complete;
         state.current_key_package_ref = Some(ref_bytes);
         state.authored_event_id = Some(MessageId::new(event_id_bytes));
-        state.authored_event_created_at = Some(MdkTimestamp(published_at));
+        state.authored_event_created_at = Some(MdkTimestamp(clamped_published_at));
         state.slot_withdrawn_at = None;
         state.slot_withdrawal_pending_at = None;
         if let Some((kp, meta)) = matched {
+            let rand_seed = random_u64_for_kp_schedule();
+            let next_refresh = compute_key_package_refresh_at(
+                clamped_published_at,
+                meta.not_after,
+                now_cap,
+                rand_seed,
+            );
             state.current_key_package = Some(kp);
             state.current_not_before = Some(MdkTimestamp(meta.not_before));
             state.current_not_after = Some(MdkTimestamp(meta.not_after));
-            state.refresh_at = Some(MdkTimestamp(
-                meta.not_after.saturating_sub(REFRESH_LEAD_SECS),
-            ));
+            state.refresh_at = Some(MdkTimestamp(next_refresh));
         }
+
+        // Hard-delete any retained private KeyPackages whose 24h grace window elapsed.
+        self.prune_expired_retained_for_suite(ciphersuite, &mut state, clamped_published_at);
 
         self.storage
             .put_key_package_lifecycle(ciphersuite, &state)
@@ -648,4 +855,97 @@ impl MdkAccountSession {
         Ok((chosen_cs, kps))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_package_refresh_cadence_is_6_to_7_days_and_capped_at_not_after() {
+        let now = 1_750_000_000u64;
+        let not_after = now + 90 * 86_400;
+
+        // Every sampled delay must fall strictly within [6d, 7d].
+        for seed in [0u64, 1, 42, 86_400, 86_401, u64::MAX / 2, u64::MAX] {
+            let delay = sample_key_package_refresh_delay_secs(seed);
+            assert!(
+                (KEY_PACKAGE_REFRESH_MIN_SECS..=KEY_PACKAGE_REFRESH_MAX_SECS).contains(&delay),
+                "delay {delay} outside 6-7d bounds"
+            );
+            let refresh_at = compute_key_package_refresh_at(now, not_after, now, seed);
+            assert!(refresh_at >= now + 6 * 86_400);
+            assert!(refresh_at <= now + 7 * 86_400);
+            // Must NOT wait until not_after - 7d (83d out)!
+            assert!(refresh_at < not_after - 7 * 86_400);
+        }
+
+        // If not_after is sooner than 6d from publication, refresh_at caps at not_after.
+        let short_not_after = now + 3 * 86_400;
+        let capped = compute_key_package_refresh_at(now, short_not_after, now, 12345);
+        assert_eq!(capped, short_not_after);
+    }
+
+    #[test]
+    fn consumed_key_package_replacement_jitter_is_5_to_25_secs() {
+        let mut saw_min = false;
+        let mut saw_max = false;
+        for seed in 0..100u64 {
+            let jitter = sample_consumed_replacement_jitter_secs(seed);
+            assert!(
+                (KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MIN_SECS
+                    ..=KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MAX_SECS)
+                    .contains(&jitter),
+                "consumed KP jitter {jitter} outside 5..=25s"
+            );
+            if jitter == 5 {
+                saw_min = true;
+            }
+            if jitter == 25 {
+                saw_max = true;
+            }
+        }
+        assert!(saw_min && saw_max, "jitter range must cover full 5..=25s span");
+    }
+
+    #[test]
+    fn key_package_future_clock_skew_capped_at_5_minutes() {
+        let now = 1_750_000_000u64;
+        // Within +5 min tolerance: preserved.
+        assert_eq!(clamp_future_kp_timestamp(now + 120, now), now + 120);
+        assert_eq!(clamp_future_kp_timestamp(now + 300, now), now + 300);
+        // Beyond +5 min: clamped to now + 300.
+        assert_eq!(clamp_future_kp_timestamp(now + 99_999, now), now + 300);
+
+        // Future-skewed publication time cannot push refresh_at far into the future.
+        let not_after = now + 90 * 86_400;
+        let refresh = compute_key_package_refresh_at(now + 30 * 86_400, not_after, now, 0);
+        assert_eq!(refresh, now + KEY_PACKAGE_MAX_FUTURE_SKEW_SECS + KEY_PACKAGE_REFRESH_MIN_SECS);
+    }
+
+    #[test]
+    fn retained_private_material_grace_is_24h_min_not_after() {
+        let replaced_at = 1_750_000_000u64;
+        // Long-lived package: hard-deleted exactly 24h after replacement.
+        let delete_long = retained_material_delete_at(replaced_at, replaced_at + 30 * 86_400);
+        assert_eq!(delete_long, replaced_at + 86_400);
+
+        // Near-expiry package: hard-deleted at not_after if earlier than 24h.
+        let soon_expiry = replaced_at + 3_600;
+        let delete_soon = retained_material_delete_at(replaced_at, soon_expiry);
+        assert_eq!(delete_soon, soon_expiry);
+
+        // Matches MDK `RetainedKeyPackagePrivateMaterial::delete_at()` identically.
+        let kp = KeyPackage::new(vec![1, 2, 3]);
+        let retained = RetainedKeyPackagePrivateMaterial {
+            key_package: kp,
+            key_package_ref: vec![0xaa; 32],
+            not_after: MdkTimestamp(replaced_at + 30 * 86_400),
+            replaced_at: MdkTimestamp(replaced_at),
+            consumed: false,
+            authored_event_id: None,
+            awaiting_confirmed_replacement: false,
+        };
+        assert_eq!(retained.delete_at().0, delete_long);
+    }
 }

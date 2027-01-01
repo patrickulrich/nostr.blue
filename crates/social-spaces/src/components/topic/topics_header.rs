@@ -10,6 +10,7 @@ use crate::stores::topic_store::{
 };
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoardViewMode {
@@ -147,7 +148,7 @@ pub fn TopicsHeader(
                                         onclick: move |_| switcher_open.set(false),
                                         class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted hover:bg-accent font-medium",
                                         CompassIcon { class: "w-3 h-3 text-primary".to_string() }
-                                        "Discover"
+                                        {tr("spaces.discover")}
                                     }
                                 }
                                 if !subscribed.is_empty() {

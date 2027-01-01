@@ -9,6 +9,14 @@ use std::path::Path;
 
 /// Maximum unified diff size returned to UI (2 MiB) to prevent OOM on giant binary/generated diffs.
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum single blob size read into memory (10 MiB) to prevent OOM on giant blobs.
+pub const MAX_BLOB_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum total tree entries walked during directory or recursive path listing.
+pub const MAX_TREE_ENTRIES: usize = 50_000;
+/// Maximum directory nesting depth during recursive tree walks.
+pub const MAX_TREE_DEPTH: usize = 64;
+/// Maximum line count processed by `blame_file`.
+pub const MAX_BLAME_LINES: usize = 50_000;
 
 /// Normalize a repository-relative path by stripping leading/trailing slashes.
 fn clean_repo_path(path: &str) -> &str {
@@ -113,6 +121,11 @@ pub fn list_files(repo_path: &str, path: &str, git_ref: &str) -> Result<Vec<File
 
     let mut entries = Vec::new();
     for entry in subtree.iter() {
+        if entries.len() >= MAX_TREE_ENTRIES {
+            return Err(format!(
+                "Directory exceeds maximum entry limit ({MAX_TREE_ENTRIES})"
+            ));
+        }
         let name = entry.name().unwrap_or("").to_string();
         let entry_type = match entry.kind() {
             Some(git2::ObjectType::Tree) => "tree",
@@ -135,18 +148,49 @@ pub fn list_files(repo_path: &str, path: &str, git_ref: &str) -> Result<Vec<File
     Ok(entries)
 }
 
-/// Read a file's raw bytes from the repository (binary-safe).
+/// Read a file's raw bytes from the repository (binary-safe), enforcing a hard
+/// byte ceiling before copying blob contents into memory.
 pub fn read_file_bytes(repo_path: &str, filepath: &str, git_ref: &str) -> Result<Vec<u8>, String> {
+    read_file_bytes_with_limit(repo_path, filepath, git_ref, MAX_BLOB_BYTES)
+}
+
+fn read_file_bytes_with_limit(
+    repo_path: &str,
+    filepath: &str,
+    git_ref: &str,
+    max_blob_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let repo = Repository::open(repo_path).map_err(|e| e.to_string())?;
     let commit = resolve_commit(&repo, git_ref)?;
     let tree = commit.tree().map_err(|e| e.to_string())?;
     let clean = clean_repo_path(filepath);
     let entry = tree.get_path(Path::new(clean)).map_err(|e| e.to_string())?;
+    if entry.kind() == Some(git2::ObjectType::Tree) {
+        return Err(format!("Path '{clean}' is a tree (directory), not a blob"));
+    }
+    let (obj_size, obj_kind) = repo
+        .odb()
+        .and_then(|odb| odb.read_header(entry.id()))
+        .map_err(|e| e.to_string())?;
+    if obj_kind == git2::ObjectType::Tree {
+        return Err(format!("Path '{clean}' is a tree (directory), not a blob"));
+    }
+    if obj_size > max_blob_bytes {
+        return Err(format!(
+            "File '{clean}' exceeds maximum readable size ({obj_size} > {max_blob_bytes} bytes)"
+        ));
+    }
     let obj = entry.to_object(&repo).map_err(|e| e.to_string())?;
     if obj.kind() == Some(git2::ObjectType::Tree) {
         return Err(format!("Path '{clean}' is a tree (directory), not a blob"));
     }
     let blob = obj.peel_to_blob().map_err(|e| e.to_string())?;
+    if blob.size() > max_blob_bytes {
+        return Err(format!(
+            "File '{clean}' exceeds maximum readable size ({} > {max_blob_bytes} bytes)",
+            blob.size()
+        ));
+    }
     Ok(blob.content().to_vec())
 }
 
@@ -248,11 +292,26 @@ pub fn blame_file(
     filepath: &str,
     git_ref: &str,
 ) -> Result<Vec<BlameLineEntry>, String> {
+    blame_file_with_limit(repo_path, filepath, git_ref, MAX_BLAME_LINES)
+}
+
+fn blame_file_with_limit(
+    repo_path: &str,
+    filepath: &str,
+    git_ref: &str,
+    max_blame_lines: usize,
+) -> Result<Vec<BlameLineEntry>, String> {
     let repo = Repository::open(repo_path).map_err(|e| e.to_string())?;
     let commit = resolve_commit(&repo, git_ref)?;
     let clean = clean_repo_path(filepath);
     let content = read_file(repo_path, clean, git_ref)?;
     let lines: Vec<&str> = content.lines().collect();
+    if lines.len() > max_blame_lines {
+        return Err(format!(
+            "File '{clean}' exceeds maximum blame line limit ({} > {max_blame_lines})",
+            lines.len()
+        ));
+    }
 
     let mut opts = git2::BlameOptions::new();
     opts.newest_commit(commit.id());
@@ -306,21 +365,59 @@ pub fn blame_file(
     Ok(out)
 }
 
-/// List all file paths recursively (for fuzzy finder).
+/// List all file paths recursively (for fuzzy finder), bounded by entry count
+/// and nesting depth to defeat shared-subtree Git tree bombs.
 pub fn list_all_paths(repo_path: &str, git_ref: &str) -> Result<Vec<String>, String> {
+    list_all_paths_with_limits(repo_path, git_ref, MAX_TREE_ENTRIES, MAX_TREE_DEPTH)
+}
+
+fn list_all_paths_with_limits(
+    repo_path: &str,
+    git_ref: &str,
+    max_entries: usize,
+    max_depth: usize,
+) -> Result<Vec<String>, String> {
     let repo = Repository::open(repo_path).map_err(|e| e.to_string())?;
     let commit = resolve_commit(&repo, git_ref)?;
     let tree = commit.tree().map_err(|e| e.to_string())?;
 
     let mut paths = Vec::new();
-    tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
-        if entry.kind() == Some(git2::ObjectType::Blob) {
-            let name = entry.name().unwrap_or("");
-            paths.push(format!("{root}{name}"));
+    let mut visited_entries: usize = 0;
+    let mut limit_error: Option<String> = None;
+    let walk_res = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+        let depth = root.bytes().filter(|&b| b == b'/').count();
+        if depth > max_depth {
+            limit_error = Some(format!(
+                "Repository tree exceeds maximum directory depth ({max_depth})"
+            ));
+            return git2::TreeWalkResult::Abort;
+        }
+        visited_entries = visited_entries.saturating_add(1);
+        if visited_entries > max_entries {
+            limit_error = Some(format!(
+                "Repository tree exceeds maximum entry limit ({max_entries})"
+            ));
+            return git2::TreeWalkResult::Abort;
+        }
+        match entry.kind() {
+            Some(git2::ObjectType::Tree) if depth >= max_depth => {
+                limit_error = Some(format!(
+                    "Repository tree exceeds maximum directory depth ({max_depth})"
+                ));
+                return git2::TreeWalkResult::Abort;
+            }
+            Some(git2::ObjectType::Blob) => {
+                let name = entry.name().unwrap_or("");
+                paths.push(format!("{root}{name}"));
+            }
+            _ => {}
         }
         git2::TreeWalkResult::Ok
-    })
-    .map_err(|e| e.to_string())?;
+    });
+    if let Some(err) = limit_error {
+        return Err(err);
+    }
+    walk_res.map_err(|e| e.to_string())?;
     Ok(paths)
 }
 
@@ -339,4 +436,144 @@ pub fn diff_refs(repo_path: &str, base: &str, head: &str) -> Result<String, Stri
         .map_err(|e| e.to_string())?;
 
     format_diff_patch(&diff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempRepo {
+        dir: PathBuf,
+    }
+
+    impl TempRepo {
+        fn new() -> (Self, Repository) {
+            let dir = std::env::temp_dir().join(format!(
+                "nostrblue-git-native-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp repo dir");
+            let repo = Repository::init_bare(&dir).expect("init bare test repo");
+            (Self { dir }, repo)
+        }
+
+        fn path_str(&self) -> String {
+            self.dir.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn commit_tree(repo: &Repository, tree_oid: git2::Oid, msg: &str) -> git2::Oid {
+        let tree = repo.find_tree(tree_oid).expect("find tree");
+        let sig = git2::Signature::now("Test", "test@example.com").expect("signature");
+        repo.commit(Some("refs/heads/main"), &sig, &sig, msg, &tree, &[])
+            .expect("create commit")
+    }
+
+    #[test]
+    fn read_file_bytes_enforces_blob_size_cap_before_copy() {
+        assert_eq!(MAX_BLOB_BYTES, 10 * 1024 * 1024);
+        let (tmp, repo) = TempRepo::new();
+        let small_oid = repo.blob(b"hello world").expect("small blob");
+        let big_oid = repo.blob(&vec![b'x'; 256]).expect("big blob");
+        let mut tb = repo.treebuilder(None).expect("treebuilder");
+        tb.insert("small.txt", small_oid, 0o100644).unwrap();
+        tb.insert("big.bin", big_oid, 0o100644).unwrap();
+        let tree_oid = tb.write().unwrap();
+        commit_tree(&repo, tree_oid, "initial");
+        let path = tmp.path_str();
+
+        let small = read_file_bytes_with_limit(&path, "small.txt", "main", 64).unwrap();
+        assert_eq!(small, b"hello world");
+
+        let err = read_file_bytes_with_limit(&path, "big.bin", "main", 64).unwrap_err();
+        assert!(
+            err.contains("exceeds maximum readable size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn blame_file_enforces_line_limit() {
+        assert_eq!(MAX_BLAME_LINES, 50_000);
+        let (tmp, repo) = TempRepo::new();
+        let content = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blob_oid = repo.blob(content.as_bytes()).expect("blob");
+        let mut tb = repo.treebuilder(None).expect("treebuilder");
+        tb.insert("lines.txt", blob_oid, 0o100644).unwrap();
+        let tree_oid = tb.write().unwrap();
+        commit_tree(&repo, tree_oid, "add lines");
+        let path = tmp.path_str();
+
+        let ok = blame_file_with_limit(&path, "lines.txt", "main", 25).unwrap();
+        assert_eq!(ok.len(), 20);
+
+        let err = blame_file_with_limit(&path, "lines.txt", "main", 10).unwrap_err();
+        assert!(
+            err.contains("maximum blame line limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn list_all_paths_blocks_shared_subtree_tree_bomb_and_excessive_depth() {
+        assert_eq!(MAX_TREE_ENTRIES, 50_000);
+        assert_eq!(MAX_TREE_DEPTH, 64);
+
+        // 1. Shared-subtree DAG tree bomb (2^12 = 4,096 virtual leaf paths from 13 objects).
+        let (tmp_bomb, repo_bomb) = TempRepo::new();
+        let leaf = repo_bomb.blob(b"leaf").expect("leaf blob");
+        let mut current_tree = {
+            let mut tb = repo_bomb.treebuilder(None).unwrap();
+            tb.insert("f", leaf, 0o100644).unwrap();
+            tb.write().unwrap()
+        };
+        for _ in 0..12 {
+            let mut tb = repo_bomb.treebuilder(None).unwrap();
+            tb.insert("a", current_tree, 0o040000).unwrap();
+            tb.insert("b", current_tree, 0o040000).unwrap();
+            current_tree = tb.write().unwrap();
+        }
+        commit_tree(&repo_bomb, current_tree, "tree bomb");
+        let bomb_path = tmp_bomb.path_str();
+
+        let err = list_all_paths_with_limits(&bomb_path, "main", 100, 64).unwrap_err();
+        assert!(
+            err.contains("maximum entry limit"),
+            "tree bomb should hit entry limit: {err}"
+        );
+
+        // 2. Deeply nested single chain exceeding max_depth.
+        let (tmp_deep, repo_deep) = TempRepo::new();
+        let leaf = repo_deep.blob(b"deep").unwrap();
+        let mut deep_tree = {
+            let mut tb = repo_deep.treebuilder(None).unwrap();
+            tb.insert("file.txt", leaf, 0o100644).unwrap();
+            tb.write().unwrap()
+        };
+        for lvl in 0..5 {
+            let mut tb = repo_deep.treebuilder(None).unwrap();
+            tb.insert(format!("d{lvl}"), deep_tree, 0o040000).unwrap();
+            deep_tree = tb.write().unwrap();
+        }
+        commit_tree(&repo_deep, deep_tree, "deep tree");
+        let deep_path = tmp_deep.path_str();
+
+        let err = list_all_paths_with_limits(&deep_path, "main", 1_000, 3).unwrap_err();
+        assert!(
+            err.contains("maximum directory depth"),
+            "deep tree should hit depth limit: {err}"
+        );
+        let ok = list_all_paths_with_limits(&deep_path, "main", 1_000, 6).unwrap();
+        assert_eq!(ok, vec!["d4/d3/d2/d1/d0/file.txt".to_string()]);
+    }
 }

@@ -341,7 +341,18 @@ pub fn parse_address_param(raw: &str) -> Result<NsiteTarget, String> {
                 });
             }
             Nip19::Event(e) => {
-                let kind = e.kind.map(|k| k.as_u16()).unwrap_or(KIND_NSITE_VERSIONED);
+                let kind = match e.kind {
+                    Some(k) => {
+                        let raw = k.as_u16();
+                        if !is_versioned_kind(raw) {
+                            return Err(format!(
+                                "Kind {raw} is not a NIP-5A/5D versioned nsite or napplet"
+                            ));
+                        }
+                        raw
+                    }
+                    None => KIND_NSITE_VERSIONED,
+                };
                 let pubkey = e
                     .author
                     .map(|p| p.to_hex())
@@ -1249,5 +1260,37 @@ mod tests {
             .unwrap();
         let parsed_mismatch = parse_manifest_event(&ev_mismatch).expect("valid hex parses");
         assert!(!parsed_mismatch.verify_aggregate_hash());
+    }
+
+    #[test]
+    fn p3_02_parse_address_param_validates_nevent_versioned_kind() {
+        use nostr::event::EventId;
+
+        let ev_id = EventId::from_byte_array([0x44; 32]);
+
+        // 1. Omitted kind defaults to KIND_NSITE_VERSIONED (5128).
+        let nevent_default = Nip19Event::new(ev_id).to_bech32().unwrap();
+        let target_default = parse_address_param(&nevent_default).expect("default kind allowed");
+        assert_eq!(target_default.kind, KIND_NSITE_VERSIONED);
+
+        // 2. Explicit versioned site (5128) and versioned napplet (5129) succeed.
+        for valid_kind in [KIND_NSITE_VERSIONED, KIND_NAPPLET_VERSIONED] {
+            let mut ne = Nip19Event::new(ev_id);
+            ne.kind = Some(Kind::Custom(valid_kind));
+            let encoded = ne.to_bech32().unwrap();
+            let target = parse_address_param(&encoded).expect("versioned kind allowed");
+            assert_eq!(target.kind, valid_kind);
+        }
+
+        // 3. Arbitrary kinds (kind:1) and non-versioned replaceable/named site kinds (15128, 35128) fail closed.
+        for invalid_kind in [1u16, KIND_NSITE_ROOT, KIND_NSITE_NAMED, KIND_NAPPLET_ROOT, KIND_NAPPLET_NAMED] {
+            let mut ne = Nip19Event::new(ev_id);
+            ne.kind = Some(Kind::from(invalid_kind));
+            let encoded = ne.to_bech32().unwrap();
+            assert!(
+                parse_address_param(&encoded).is_err(),
+                "nevent with non-versioned kind {invalid_kind} must be rejected"
+            );
+        }
     }
 }

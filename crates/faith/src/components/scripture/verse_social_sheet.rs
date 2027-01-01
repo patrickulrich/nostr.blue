@@ -8,6 +8,7 @@ use crate::stores::faith_store::{self, PrivateHighlight};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip84::Highlight;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::HashSet;
 
@@ -86,9 +87,9 @@ pub fn VerseSocialSheet(
                 // Tabs
                 div { class: "flex gap-1.5 border-b border-border pb-2",
                     for (id, label, count) in [
-                        ("community", "Community", public_highlights.len()),
-                        ("following", "Following", following_highlights.len()),
-                        ("mine", "My Notes", my_total),
+                        ("community", "Community".to_string(), public_highlights.len()),
+                        ("following", "Following".to_string(), following_highlights.len()),
+                        ("mine", tr("faith.study_notes"), my_total),
                     ] {
                         button {
                             key: "{id}",

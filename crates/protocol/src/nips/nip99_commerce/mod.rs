@@ -13,6 +13,7 @@
 
 pub mod cart_lanes;
 pub mod collections;
+pub mod countries;
 pub mod deletions;
 pub mod event_markets;
 pub mod family;
@@ -22,6 +23,7 @@ pub mod shipping_policy;
 
 pub use cart_lanes::*;
 pub use collections::*;
+pub use countries::*;
 pub use deletions::*;
 pub use event_markets::*;
 pub use family::*;
@@ -458,6 +460,10 @@ pub fn geohash_search_cells(center_prefix: &str, precision: usize) -> Vec<String
 }
 
 /// Returns true if `item_geohash` falls inside `center_prefix` or any of its 8 neighbors.
+///
+/// Guards against overly coarse continent-wide (1–2 character) listing geohashes matching
+/// fine proximity filters (`~5 km` / `~20 km`): when the listing's geohash is shorter than
+/// the search cell, it must have at least `precision.saturating_sub(1).max(3)` characters.
 pub fn geohash_matches_with_neighbors(
     item_geohash: Option<&str>,
     center_prefix: &str,
@@ -469,10 +475,12 @@ pub fn geohash_matches_with_neighbors(
     if gh.is_empty() {
         return false;
     }
-    let cells = geohash_search_cells(center_prefix, precision);
-    cells
-        .iter()
-        .any(|cell| gh.starts_with(cell) || cell.starts_with(&gh))
+    let eff_precision = precision.clamp(1, 9);
+    let cells = geohash_search_cells(center_prefix, eff_precision);
+    let min_coarse_len = eff_precision.saturating_sub(1).max(3);
+    cells.iter().any(|cell| {
+        gh.starts_with(cell) || (gh.len() >= min_coarse_len && cell.starts_with(&gh))
+    })
 }
 
 /// Returns `true` if `s` is a 64-character ASCII hex string (Nostr event ID or pubkey).
@@ -482,12 +490,19 @@ pub fn is_valid_hex_64(s: &str) -> bool {
 }
 
 /// Shared coordinate parser `(kind, lowercase_64_hex_pubkey, d_tag)`.
+///
+/// Preserves exact NIP-01 `d`-tag case and internal colons while rejecting
+/// empty `d`-tags, leading `:`, and ASCII control characters (`<= 0x1f`, `0x7f`).
 pub fn parse_coord_parts(coord: &str) -> Option<(u16, String, String)> {
     let mut parts = coord.trim().splitn(3, ':');
     let kind: u16 = parts.next()?.parse().ok()?;
     let pubkey = parts.next()?.trim().to_ascii_lowercase();
     let d_tag = parts.next()?;
-    if !is_valid_hex_64(&pubkey) || d_tag.is_empty() {
+    if !is_valid_hex_64(&pubkey)
+        || d_tag.is_empty()
+        || d_tag.starts_with(':')
+        || d_tag.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
         return None;
     }
     Some((kind, pubkey, d_tag.to_string()))
@@ -549,6 +564,17 @@ mod tests {
         assert!(cells.len() >= 9);
         assert!(geohash_matches_with_neighbors(Some(&cells[1]), "9q8y", 4));
         assert!(!geohash_matches_with_neighbors(Some("u4pruyd"), "9q8y", 4));
+
+        // 3.14b: Precision 6 center supports true precision 5 (~5 km) filtering and blocks
+        // coarse 1–2 char continent-wide listing geohashes.
+        assert!(geohash_matches_with_neighbors(Some("9q8yyk8"), "9q8yyk", 5));
+        assert!(geohash_matches_with_neighbors(Some("9q8y"), "9q8yyk", 5));
+        assert!(!geohash_matches_with_neighbors(Some("9q8"), "9q8yyk", 5));
+        assert!(!geohash_matches_with_neighbors(Some("9q"), "9q8yyk", 5));
+        assert!(!geohash_matches_with_neighbors(Some("9"), "9q8yyk", 5));
+        assert!(!geohash_matches_with_neighbors(Some("9q"), "9q8yyk", 4));
+        assert!(geohash_matches_with_neighbors(Some("9q8"), "9q8yyk", 4));
+        assert!(!geohash_matches_with_neighbors(Some("9q"), "9q8yyk", 3));
     }
 
     #[test]
@@ -593,6 +619,18 @@ mod tests {
             parse_product_coordinate(&format!("30402:{}:Widget-1", pk.to_uppercase())),
             Some((pk.clone(), "Widget-1".to_string()))
         );
+        // P2-36: Mixed-case d-tags stay distinct; internal colons allowed; leading `:` and control chars rejected.
+        let c_upper = normalize_coordinate(&format!("30402:{}:WidgetA", pk.to_uppercase())).unwrap();
+        let c_lower = normalize_coordinate(&format!("30402:{pk}:widgeta")).unwrap();
+        assert_ne!(c_upper, c_lower);
+        assert_eq!(
+            normalize_coordinate(&format!("30402:{pk}:ns:WidgetA")),
+            Some(format!("30402:{pk}:ns:WidgetA"))
+        );
+        assert!(parse_coord_parts(&format!("30402:{pk}::leading")).is_none());
+        assert!(parse_coord_parts(&format!("30402:{pk}:bad\x00null")).is_none());
+        assert!(parse_coord_parts(&format!("30402:{pk}:bad\nline")).is_none());
+        assert!(parse_coord_parts(&format!("30402:{pk}:bad\x7fdel")).is_none());
         assert!(parse_product_coordinate("30402:nothex:widget").is_none());
         assert!(parse_product_coordinate(&format!("37515:{pk}:place")).is_none());
     }

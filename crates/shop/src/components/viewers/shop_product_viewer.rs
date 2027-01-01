@@ -43,6 +43,7 @@ use crate::utils::nip99::{
     parse_product, ListingStatus, Product, ProductReview, ProductType, ShippingOption,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use dioxus::router::Navigator;
 use nostr::prelude::{Event as NostrEvent, EventBuilder, Filter, Kind, SingleLetterTag, Tag};
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
@@ -453,7 +454,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                             span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive", "Sold" }
                                                         },
                                                         ListingStatus::OutOfStock => rsx! {
-                                                            span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive", "Out of Stock" }
+                                                            span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive", {tr("marketplace.out_of_stock")} }
                                                         },
                                                         ListingStatus::PreOrder => rsx! {
                                                             span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-primary/15 text-primary", "Pre-Order" }
@@ -474,7 +475,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                                     }
                                                                 } else if !concrete_variations.is_empty() {
                                                                     span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive",
-                                                                        "Out of Stock"
+                                                                        {tr("marketplace.out_of_stock")}
                                                                     }
                                                                 } else {
                                                                     span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-muted text-muted-foreground",
@@ -483,7 +484,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                                 }
                                                             } else if let Some(s) = prod.stock {
                                                                 span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 tabular-nums",
-                                                                    "{s} in stock"
+                                                                    "{s} · {tr(\"marketplace.in_stock\")}"
                                                                 }
                                                             }
                                                         },
@@ -628,7 +629,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                             if *added_to_cart.read() || in_cart_qty > 0 {
                                                                 "Add More ({in_cart_qty})"
                                                             } else {
-                                                                "Add to Cart"
+                                                                {tr("marketplace.add_to_cart")}
                                                             }
                                                         }
                                                         button {

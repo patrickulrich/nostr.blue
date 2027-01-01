@@ -359,6 +359,7 @@ pub fn register_all() {
             feature = "mostro",
             feature = "scruple",
             feature = "bch",
+            feature = "btc",
             feature = "spark"
         ))]
         nostrblue_shared_ui::register_terms_acceptance_modal_renderer(|props| {
@@ -571,6 +572,7 @@ pub fn register_all() {
             feature = "cashu",
             feature = "scruple",
             feature = "bch",
+            feature = "btc",
             feature = "spark"
         ))]
         {
@@ -606,6 +608,7 @@ pub fn register_all() {
                     open: props.open,
                     origin: props.origin,
                     invoice_id: props.invoice_id,
+                    expected_grains: props.expected_grains,
                     on_close: props.on_close,
                     on_settled: props.on_settled,
                 }
@@ -688,11 +691,12 @@ fn login_post_relays(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> 
             feature = "cashu",
             feature = "scruple",
             feature = "bch",
+            feature = "btc",
             feature = "spark",
             feature = "mostro"
         )))]
         let _ = generation;
-        #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+        #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
         if !crate::stores::auth_store::session_current(generation) {
             return;
         }
@@ -868,6 +872,7 @@ fn memory_trim(level: TrimLevel) {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             ))]
             nostrblue_core::stores::clink_store::trim_nip05_offer_cache(128);
@@ -884,6 +889,7 @@ fn memory_trim(level: TrimLevel) {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             ))]
             nostrblue_core::stores::clink_store::trim_nip05_offer_cache(0);
@@ -897,6 +903,9 @@ fn memory_trim(level: TrimLevel) {
 
 fn proxy_change() -> lifecycle::LocalBoxFuture<'static, ()> {
     Box::pin(async {
+        if crate::platform::http::is_full_proxy_active() {
+            crate::stores::call_store::disconnect_for_full_proxy_if_active().await;
+        }
         #[cfg(all(feature = "cashu", not(target_arch = "wasm32")))]
         if let Err(e) = crate::stores::cashu_cdk_bridge::reapply_proxy().await {
             log::warn!("Failed to apply updated proxy to Cashu wallet repository: {e}");
@@ -1382,12 +1391,15 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
     fn accept_welcome(
         &self,
         wrap_event_id: String,
-    ) -> lifecycle::LocalBoxFuture<
-        'static,
-        Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
-    > {
+        allow_untrusted_hosts: bool,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::MarmotAcceptWelcomeOutcome, String>>
+    {
         run_unmount_safe("marmot_ui_accept_welcome", async move {
-            crate::stores::social::marmot_store::accept_welcome(&wrap_event_id).await
+            crate::stores::social::marmot_store::accept_welcome_with_consent(
+                &wrap_event_id,
+                allow_untrusted_hosts,
+            )
+            .await
         })
     }
 
@@ -1416,9 +1428,25 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
     fn decline_pending_group_invitation(
         &self,
         group_id: String,
-    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        confirm_admin_step_down: bool,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::MarmotDeclineInviteOutcome, String>>
+    {
         run_unmount_safe("marmot_ui_decline_pending_group", async move {
-            crate::stores::social::marmot_store::decline_pending_group_invitation(&group_id).await
+            crate::stores::social::marmot_store::decline_pending_group_invitation_with_options(
+                &group_id,
+                confirm_admin_step_down,
+            )
+            .await
+        })
+    }
+
+    fn decline_pending_group_invitation_local(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_decline_pending_group_local", async move {
+            crate::stores::social::marmot_store::decline_pending_group_invitation_local(&group_id)
+                .await
         })
     }
 
@@ -1715,6 +1743,27 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
                 nostrblue_protocol::marmot_types::KIND_INNER_REACTION,
                 &emoji,
                 vec![vec!["e".to_string(), target_id]],
+            )
+            .await
+        })
+    }
+
+    fn send_group_custom_reaction(
+        &self,
+        group_id: String,
+        target_id: String,
+        shortcode: String,
+        emoji_url: String,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::DecryptedMarmotMessage, String>,
+    > {
+        run_unmount_safe("marmot_ui_send_custom_reaction", async move {
+            crate::stores::social::marmot_store::send_group_custom_reaction(
+                &group_id,
+                &target_id,
+                &shortcode,
+                &emoji_url,
             )
             .await
         })
@@ -2727,6 +2776,7 @@ impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
     feature = "cashu",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 fn truncate_clink_offer_middle(s: &str, head: usize, tail: usize) -> String {
@@ -2747,6 +2797,7 @@ fn truncate_clink_offer_middle(s: &str, head: usize, tail: usize) -> String {
     feature = "cashu",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 #[component]
@@ -3443,15 +3494,60 @@ impl lifecycle::MostroHostPort for RootMostroHostPort {
         token_str: &str,
         trade_secret_hex: &str,
         mint_url_hint: Option<String>,
+        expected_escrow: Option<&lifecycle::MostroCashuEscrowSpec>,
     ) -> Result<lifecycle::MostroCashuSignedBundle, String> {
         use nostrblue_protocol::cashu_types::{
-            decode_cashu_token_offline, sign_cashu_message_schnorr,
+            decode_cashu_token_offline, parse_nut10_p2pk_secret,
+            secret_key_hex_to_xonly_pubkey_hex, sign_cashu_message_schnorr,
+            validate_escrow_token_2of3_structure,
         };
 
         let decoded = decode_cashu_token_offline(token_str.trim())
             .map_err(|e| format!("Invalid Cashu escrow token: {e}"))?;
         if decoded.secrets.is_empty() {
             return Err("Cashu escrow token contains no proofs.".to_string());
+        }
+        let our_xonly = secret_key_hex_to_xonly_pubkey_hex(trade_secret_hex)?;
+        if let Some(spec) = expected_escrow {
+            validate_escrow_token_2of3_structure(
+                &decoded,
+                &spec.buyer_pk,
+                &spec.seller_pk,
+                &spec.node_pk,
+                spec.canonical_mint_url.as_deref(),
+                spec.expected_sats,
+                spec.min_locktime_secs,
+            )?;
+        }
+        // Always enforce NUT-11 2-of-3 P2PK invariants + signer membership at the signing boundary
+        // so this method can never act as an arbitrary BIP-340 Schnorr signing oracle.
+        let mut seen_secrets = std::collections::HashSet::with_capacity(decoded.secrets.len());
+        for (idx, secret) in decoded.secrets.iter().enumerate() {
+            if !seen_secrets.insert(secret.as_str()) {
+                return Err(format!(
+                    "Cashu escrow token contains a duplicate proof secret at index {idx}."
+                ));
+            }
+            let cond = parse_nut10_p2pk_secret(secret).map_err(|e| {
+                format!("Refusing to sign non-NUT-11 P2PK proof secret at index {idx}: {e}")
+            })?;
+            if cond.sig_all || cond.num_sigs != Some(2) {
+                return Err(format!(
+                    "Refusing to sign proof {idx}: expected 2-of-3 P2PK SIG_INPUTS."
+                ));
+            }
+            let mut key_set = std::collections::HashSet::with_capacity(3);
+            key_set.insert(cond.data_pubkey_hex[2..].to_string());
+            if let Some(ref extra) = cond.pubkeys_hex {
+                for pk in extra {
+                    key_set.insert(pk[2..].to_string());
+                }
+            }
+            if key_set.len() != 3 || !key_set.contains(&our_xonly) {
+                return Err(format!(
+                    "Refusing to sign proof {idx}: our trade pubkey is not part of a valid 3-key P2PK lock."
+                ));
+            }
         }
         let mut signatures = Vec::with_capacity(decoded.secrets.len());
         for secret in decoded.secrets {

@@ -1028,6 +1028,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                         to: Route::PodcastRssEpisodeDetail {
                             podcast_id: podcast_id.clone(),
                             episode_id: episode_id.clone(),
+                            t: None,
                         },
                         class: "font-medium text-sm truncate block hover:underline cursor-pointer",
                         onclick: move |e: dioxus::prelude::Event<MouseData>| e.stop_propagation(),
@@ -1078,6 +1079,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                     to: Route::PodcastRssEpisodeDetail {
                         podcast_id: podcast_id.clone(),
                         episode_id: episode_id.clone(),
+                        t: None,
                     },
                     class: if *is_playing.read() { "font-medium text-sm text-primary line-clamp-2 hover:underline cursor-pointer" } else { "font-medium text-sm line-clamp-2 hover:underline cursor-pointer" },
                     onclick: move |e: dioxus::prelude::Event<MouseData>| e.stop_propagation(),

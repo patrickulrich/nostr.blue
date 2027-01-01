@@ -652,9 +652,11 @@ impl Product {
     /// Fails closed (`Err`) when the matched reference carries `extra_cost_malformed == true`.
     pub fn shipping_extra_cost_for(&self, coordinate: &str) -> Result<Option<f64>, String> {
         let target = nostrblue_protocol::nip99_commerce::normalize_coordinate(coordinate)
-            .unwrap_or_else(|| coordinate.trim().to_ascii_lowercase());
+            .unwrap_or_else(|| coordinate.trim().to_string());
         for r in &self.shipping_option_refs {
-            if r.coordinate.eq_ignore_ascii_case(&target) {
+            let r_norm = nostrblue_protocol::nip99_commerce::normalize_coordinate(&r.coordinate)
+                .unwrap_or_else(|| r.coordinate.trim().to_string());
+            if r_norm == target {
                 if r.extra_cost_malformed {
                     return Err(format!(
                         "Malformed extra_cost on shipping_option reference '{}'",
@@ -683,10 +685,9 @@ impl Product {
     pub fn requires_shipping(&self) -> bool {
         self.format.is_physical()
     }
-    /// Check if this is a digital product with delivery content
+    /// Check if this is a digital product (fulfilled privately after purchase).
     pub fn has_digital_delivery(&self) -> bool {
         self.format == ProductFormat::Digital
-            && (self.download_url.is_some() || self.license_key.is_some())
     }
     /// Check if the listing is marked sold (NIP-99 `status` tag = "sold")
     pub fn is_sold(&self) -> bool {
@@ -1362,10 +1363,7 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         }
         let canonical = nostrblue_protocol::nip99_commerce::normalize_coordinate(trimmed)
             .unwrap_or_else(|| trimmed.to_string());
-        if !shipping_options
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&canonical))
-        {
+        if !shipping_options.iter().any(|existing| existing == &canonical) {
             shipping_options.push(canonical);
         }
     }
@@ -1386,7 +1384,7 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
     // picking an arbitrary tag (`CM-PROD-15`).
     let parent_product = if product_type == ProductType::Variation {
         let own_coord = nostrblue_protocol::nip99_commerce::normalize_coordinate(&coordinate)
-            .unwrap_or_else(|| coordinate.to_ascii_lowercase());
+            .unwrap_or_else(|| coordinate.trim().to_string());
         let mut distinct_parents: Vec<String> = Vec::new();
         for raw_a in tag_values(event, "a") {
             let trimmed = raw_a.trim();
@@ -2150,6 +2148,32 @@ mod tests {
             parse_product(&good_dl).unwrap().download_url.as_deref(),
             Some("https://files.example.com/book.pdf")
         );
+
+        // Digital products report `has_digital_delivery() == true` without public download/license tags.
+        let private_digital = build_product_event(
+            vec![
+                Tag::identifier("ebook-private"),
+                Tag::custom("title", ["Private Ebook"]),
+                Tag::custom("price", ["5000", "SATS"]),
+                Tag::custom("type", ["simple", "digital"]),
+            ],
+            "",
+        );
+        let parsed_private_digital = parse_product(&private_digital).unwrap();
+        assert!(parsed_private_digital.download_url.is_none());
+        assert!(parsed_private_digital.license_key.is_none());
+        assert!(parsed_private_digital.has_digital_delivery());
+
+        let physical_item = build_product_event(
+            vec![
+                Tag::identifier("mug-physical"),
+                Tag::custom("title", ["Mug"]),
+                Tag::custom("price", ["5000", "SATS"]),
+                Tag::custom("type", ["simple", "physical"]),
+            ],
+            "",
+        );
+        assert!(!parse_product(&physical_item).unwrap().has_digital_delivery());
 
         let order = ShopOrder {
             download_url: Some("data:text/html,hi".into()),

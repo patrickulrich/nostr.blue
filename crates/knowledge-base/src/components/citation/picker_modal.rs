@@ -10,11 +10,14 @@ use crate::components::icons::{SearchIcon, XIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::stores::citation_store::{load_citations_by_author, CachedCitation, USER_CITATIONS};
+use crate::stores::citation_store::{
+    fetch_citations_by_author, CachedCitation, CITATION_STORE_INITIALIZED, USER_CITATIONS,
+};
 use crate::stores::relay::USER_RELAYS_APPLIED;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nkbip03::{Citation, CitationStyle};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 /// Citation selection result.
 #[derive(Clone, Debug)]
@@ -59,11 +62,12 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
 
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let relays_ready = *USER_RELAYS_APPLIED.read();
+    let active_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
     let is_shown = *props.show.read();
 
     use_effect(use_reactive(
-        (&is_shown, &has_signer, &relays_ready),
-        move |(shown, signer_ready, user_relays_ready)| {
+        (&is_shown, &has_signer, &relays_ready, &active_pubkey),
+        move |(shown, signer_ready, user_relays_ready, pk_opt)| {
             if !shown {
                 load_guard.bump();
                 loading.set(false);
@@ -72,32 +76,51 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
                 search_query.set(String::new());
                 return;
             }
-            if !signer_ready || !user_relays_ready {
-                return;
-            }
-            let Some(pk) = auth_store::get_pubkey() else {
+            let Some(pk) = pk_opt.filter(|s| !s.trim().is_empty()) else {
+                load_guard.bump();
                 citations.set(Vec::new());
+                selected_citation.set(None);
                 loading.set(false);
                 return;
             };
-            let cached_group = USER_CITATIONS.peek().clone();
-            if cached_group.total_count() > 0 {
-                citations.set(cached_group.all());
+            if !signer_ready || !user_relays_ready {
+                citations.set(Vec::new());
+                selected_citation.set(None);
+                return;
             }
+            selected_citation.set(None);
+            let cached_group = if *CITATION_STORE_INITIALIZED.peek() {
+                USER_CITATIONS.peek().clone()
+            } else {
+                Default::default()
+            };
+            let cached_for_pk: Vec<CachedCitation> = cached_group
+                .all()
+                .into_iter()
+                .filter(|c| c.event.pubkey.to_hex().eq_ignore_ascii_case(&pk))
+                .collect();
+            let has_cached = !cached_for_pk.is_empty();
+            citations.set(cached_for_pk);
             let version = load_guard.bump();
-            loading.set(cached_group.total_count() == 0);
+            let session_gen = auth_store::session_generation();
+            loading.set(!has_cached);
             spawn(async move {
-                match load_citations_by_author(&pk, 150).await {
+                match fetch_citations_by_author(&pk, 150).await {
                     Ok(group) => {
-                        if !load_guard.is_stale(version) && *props.show.peek() {
+                        if !load_guard.is_stale(version)
+                            && auth_store::session_current(session_gen)
+                            && *props.show.peek()
+                        {
                             citations.set(group.all());
-                            *USER_CITATIONS.write() = group;
                             loading.set(false);
                         }
                     }
                     Err(e) => {
                         crate::utils::log_fetch_error("citations", e);
-                        if !load_guard.is_stale(version) && *props.show.peek() {
+                        if !load_guard.is_stale(version)
+                            && auth_store::session_current(session_gen)
+                            && *props.show.peek()
+                        {
                             loading.set(false);
                         }
                     }
@@ -151,9 +174,9 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
     };
 
     let handle_insert = move |_| {
-        if let Some(ref citation) = *selected_citation.read() {
+        if let Some(citation) = selected_citation.peek().clone() {
             let identifier = citation.identifier();
-            let style = *selected_style.read();
+            let style = *selected_style.peek();
             let markup = style.format_markup(&identifier);
             props.on_select.call(CitationSelection { markup });
             props.show.set(false);
@@ -192,7 +215,7 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
                             active_tab.set(PickerTab::MyCitations);
                             search_query.set(String::new());
                         },
-                        "My Citations"
+                        {tr("kb.my_citations")}
                     }
                     button {
                         r#type: "button",

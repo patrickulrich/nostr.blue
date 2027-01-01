@@ -307,6 +307,7 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
     if let Ok(db_events) = db_client.database().query(filter.clone()).await
         && let Some(event) = db_events.into_iter().max_by_key(|e| e.created_at)
     {
+        crate::stores::list_backup_guard::observe_inbound_event(&event, None);
         let servers = parse_server_tags(&event.tags);
         if !servers.is_empty() {
             if !auth_store::session_current(session_gen) {
@@ -352,6 +353,7 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
             if !auth_store::session_current(session_gen) {
                 return Ok(get_servers());
             }
+            crate::stores::list_backup_guard::observe_inbound_event(&event, None);
             let servers = parse_server_tags(&event.tags);
             if !servers.is_empty() {
                 set_servers(servers.clone());

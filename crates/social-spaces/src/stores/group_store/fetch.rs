@@ -26,6 +26,20 @@ fn select_newest_relay_event<'a>(
         .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
 }
 
+/// Select the newest verified relay-signed authority event (`kind:39001` admins
+/// or `kind:39002` members). Strictly fails closed (`None`) when `relay_pk`
+/// could not be verified via NIP-11 so arbitrary pubkeys can never forge
+/// admin or member privileges.
+pub(crate) fn select_verified_authority_event<'a>(
+    events: impl Iterator<Item = &'a NostrEvent>,
+    relay_pk: Option<PublicKey>,
+) -> Option<&'a NostrEvent> {
+    let expected = relay_pk?;
+    events
+        .filter(|e| e.pubkey == expected)
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+}
+
 /// Authorize a NIP-29 privileged moderation/membership event (`9000`/`9001`/`9005`):
 /// MUST be authored by the verified relay signing key (`self` / `pubkey`) OR a
 /// known group admin. Always fails closed when neither is known!
@@ -148,13 +162,15 @@ async fn fetch_group_full_opts(
         relay_pk,
     );
     let effective_pk = relay_pk.or_else(|| newest_meta.map(|m| m.pubkey));
-    let newest_admins = select_newest_relay_event(
+    // Fail closed on authority lists (`39001` admins / `39002` members): only
+    // accept events signed by the verified NIP-11 relay pubkey.
+    let newest_admins = select_verified_authority_event(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_ADMINS),
-        effective_pk,
+        relay_pk,
     );
-    let newest_members = select_newest_relay_event(
+    let newest_members = select_verified_authority_event(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_MEMBERS),
-        effective_pk,
+        relay_pk,
     );
     let newest_roles = select_newest_relay_event(
         events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_ROLES),
@@ -173,10 +189,14 @@ async fn fetch_group_full_opts(
     if let Some(admins_ev) = newest_admins {
         parsed_admins = parse_group_admins(admins_ev);
         cache_admins(relay_url, group_id, parsed_admins.clone());
+    } else if relay_pk.is_none() {
+        cache_admins(relay_url, group_id, Vec::new());
     }
     if let Some(members_ev) = newest_members {
         let members: HashSet<String> = parse_group_members(members_ev).into_iter().collect();
         cache_members(relay_url, group_id, members);
+    } else if relay_pk.is_none() {
+        cache_members(relay_url, group_id, HashSet::new());
     }
     if let Some(roles_ev) = newest_roles {
         cache_roles(relay_url, group_id, parse_group_roles(roles_ev));
@@ -252,14 +272,18 @@ pub async fn fetch_group_members(
 ) -> std::result::Result<HashSet<String>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {e}"))?;
-    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
-    let mut filter = Filter::new()
+    let Some(relay_pk) = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await else {
+        log::warn!(
+            "Refusing to trust unverified kind:39002 members list for {relay_url}'{group_id}: NIP-11 relay pubkey unavailable"
+        );
+        cache_members(relay_url, group_id, HashSet::new());
+        return Ok(HashSet::new());
+    };
+    let filter = Filter::new()
         .kind(Kind::Custom(KIND_GROUP_MEMBERS))
         .identifier(group_id)
-        .limit(if relay_pk.is_some() { 5 } else { 50 });
-    if let Some(pk) = relay_pk {
-        filter = filter.author(pk);
-    }
+        .author(relay_pk)
+        .limit(5);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -267,7 +291,7 @@ pub async fn fetch_group_members(
     )
     .await
     .map_err(|e| format!("Failed to fetch members: {e}"))?;
-    let members: HashSet<String> = select_newest_relay_event(events.iter(), relay_pk)
+    let members: HashSet<String> = select_verified_authority_event(events.iter(), Some(relay_pk))
         .map(|e| parse_group_members(e).into_iter().collect())
         .unwrap_or_default();
     cache_members(relay_url, group_id, members.clone());
@@ -280,14 +304,18 @@ pub async fn fetch_group_admins(
 ) -> std::result::Result<Vec<GroupAdmin>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {e}"))?;
-    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await;
-    let mut filter = Filter::new()
+    let Some(relay_pk) = crate::stores::relay::nip11_info::fetch_relay_signing_pubkey(relay_url).await else {
+        log::warn!(
+            "Refusing to trust unverified kind:39001 admins list for {relay_url}'{group_id}: NIP-11 relay pubkey unavailable"
+        );
+        cache_admins(relay_url, group_id, Vec::new());
+        return Ok(Vec::new());
+    };
+    let filter = Filter::new()
         .kind(Kind::Custom(KIND_GROUP_ADMINS))
         .identifier(group_id)
-        .limit(if relay_pk.is_some() { 5 } else { 50 });
-    if let Some(pk) = relay_pk {
-        filter = filter.author(pk);
-    }
+        .author(relay_pk)
+        .limit(5);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -295,7 +323,7 @@ pub async fn fetch_group_admins(
     )
     .await
     .map_err(|e| format!("Failed to fetch admins: {e}"))?;
-    let admins: Vec<GroupAdmin> = select_newest_relay_event(events.iter(), relay_pk)
+    let admins: Vec<GroupAdmin> = select_verified_authority_event(events.iter(), Some(relay_pk))
         .map(parse_group_admins)
         .unwrap_or_default();
     cache_admins(relay_url, group_id, admins.clone());
@@ -781,6 +809,37 @@ mod user_groups_list_tests {
             None,
             &HashSet::from([admin.public_key().to_hex()])
         ));
+    }
+
+    #[test]
+    fn verified_authority_event_fails_closed_without_nip11_relay_pubkey() {
+        let relay = Keys::generate();
+        let attacker = Keys::generate();
+        let attacker_admins = EventBuilder::new(Kind::Custom(KIND_GROUP_ADMINS), "")
+            .tag(Tag::parse(["d", "rust"]).unwrap())
+            .tag(Tag::parse(["p", &attacker.public_key().to_hex(), "admin"]).unwrap())
+            .finalize(&attacker)
+            .unwrap();
+        let relay_admins = EventBuilder::new(Kind::Custom(KIND_GROUP_ADMINS), "")
+            .tag(Tag::parse(["d", "rust"]).unwrap())
+            .tag(Tag::parse(["p", &relay.public_key().to_hex(), "admin"]).unwrap())
+            .finalize(&relay)
+            .unwrap();
+        let events = vec![attacker_admins.clone(), relay_admins.clone()];
+
+        // Without a NIP-11 verified relay pubkey, authority selection MUST fail closed.
+        assert!(select_verified_authority_event(events.iter(), None).is_none());
+
+        // With a verified relay pubkey, only events signed by that relay key are accepted.
+        let picked = select_verified_authority_event(events.iter(), Some(relay.public_key()));
+        assert_eq!(picked.map(|e| e.id), Some(relay_admins.id));
+        assert!(
+            select_verified_authority_event(
+                std::iter::once(&attacker_admins),
+                Some(relay.public_key())
+            )
+            .is_none()
+        );
     }
 
     #[test]

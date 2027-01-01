@@ -30,6 +30,11 @@ pub fn extract_content_urls(content: &str) -> Vec<String> {
 use crate::parsing::nostr_entities::{BARE_BECH32_PATTERN, NOSTR_URI_PATTERN};
 static HASHTAG_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"#(\w+)").expect("Failed to compile hashtag regex"));
+/// Maximum inline Cashu token length accepted by [`parse_content`] (`W2-P1-23`)
+/// so oversized zero-click note payloads cannot stall main-thread rendering.
+#[cfg(feature = "cashu")]
+const MAX_CASHU_TOKEN_MATCH_LEN: usize = 16 * 1024;
+
 #[cfg(feature = "cashu")]
 static CASHU_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"cashu[AB][A-Za-z0-9_=-]+").expect("Failed to compile cashu regex"));
@@ -39,6 +44,19 @@ static SCRUPLE_TOKEN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 static CLINK_OFFER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bnoffer1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}\b")
         .expect("Failed to compile CLINK offer regex")
+});
+/// Maximum inline BOLT11 / BOLT12 token length accepted by [`parse_content`]
+/// so oversized note payloads cannot stall main-thread parsing.
+const MAX_LIGHTNING_TOKEN_MATCH_LEN: usize = 4096;
+static BOLT11_INVOICE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:lightning:)?(lnbc(?:\d+[munp]?)?1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{117,})\b",
+    )
+    .expect("Failed to compile BOLT11 invoice regex")
+});
+static BOLT12_OFFER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:lightning:)?(lno1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,})\b")
+        .expect("Failed to compile BOLT12 offer regex")
 });
 static ISBN_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"isbn:[\dXx-]{10,17}").expect("Failed to compile ISBN regex"));
@@ -104,6 +122,8 @@ pub enum ContentToken {
     CashuToken(String),
     ScrupleToken(String),
     ClinkOffer(String),
+    Bolt11Invoice(String),
+    Bolt12Offer(String),
     Isbn(String),
     Doi(String),
     Isan(String),
@@ -358,8 +378,15 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
     #[cfg(feature = "cashu")]
     if content.contains("cashu") {
         for mat in CASHU_PATTERN.find_iter(content) {
-            let token_str = mat.as_str().to_string();
-            matches.push((mat.start(), mat.end(), ContentToken::CashuToken(token_str)));
+            let token_str = mat.as_str();
+            if token_str.len() > MAX_CASHU_TOKEN_MATCH_LEN {
+                continue;
+            }
+            matches.push((
+                mat.start(),
+                mat.end(),
+                ContentToken::CashuToken(token_str.to_string()),
+            ));
         }
     }
     if content.contains("scashA") {
@@ -376,6 +403,49 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
                     mat.start(),
                     mat.end(),
                     ContentToken::ClinkOffer(raw_offer.to_string()),
+                ));
+            }
+        }
+    }
+    if has_one && contains_ascii_icase(bytes, b"lnbc") {
+        for cap in BOLT11_INVOICE_PATTERN.captures_iter(content) {
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
+            let Some(inv_match) = cap.get(1) else {
+                continue;
+            };
+            let raw_invoice = inv_match.as_str();
+            if raw_invoice.len() > MAX_LIGHTNING_TOKEN_MATCH_LEN {
+                continue;
+            }
+            if crate::nips::spark_uri::is_valid_bolt11_invoice(raw_invoice, false) {
+                matches.push((
+                    full.start(),
+                    full.end(),
+                    ContentToken::Bolt11Invoice(raw_invoice.to_ascii_lowercase()),
+                ));
+            }
+        }
+    }
+    if has_one && contains_ascii_icase(bytes, b"lno1") {
+        for cap in BOLT12_OFFER_PATTERN.captures_iter(content) {
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
+            let Some(offer_match) = cap.get(1) else {
+                continue;
+            };
+            let raw_offer = offer_match.as_str();
+            if raw_offer.len() > MAX_LIGHTNING_TOKEN_MATCH_LEN {
+                continue;
+            }
+            if let Ok(canonical) = crate::nips::bolt12::canonicalize_mainnet_bolt12_offer(raw_offer)
+            {
+                matches.push((
+                    full.start(),
+                    full.end(),
+                    ContentToken::Bolt12Offer(canonical),
                 ));
             }
         }
@@ -1887,5 +1957,141 @@ mod tests {
         assert!(tokens.iter().any(|t| matches!(t, ContentToken::Geohash(g) if g == "u4pruydqqvj")));
         assert!(tokens.iter().any(|t| matches!(t, ContentToken::Isbn(i) if i == "978-0-13-110362-7")));
         assert!(tokens.iter().any(|t| matches!(t, ContentToken::Doi(d) if d == "10.1000/182")));
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn oversized_cashu_token_is_not_tokenized() {
+        let normal = format!("Here is a token: cashuB{}", "A".repeat(128));
+        let normal_tokens = parse_content(&normal, &[]);
+        assert!(normal_tokens
+            .iter()
+            .any(|t| matches!(t, ContentToken::CashuToken(_))));
+
+        let oversized = format!("Spam token: cashuB{}", "A".repeat(MAX_CASHU_TOKEN_MATCH_LEN + 1));
+        let oversized_tokens = parse_content(&oversized, &[]);
+        assert!(
+            !oversized_tokens
+                .iter()
+                .any(|t| matches!(t, ContentToken::CashuToken(_))),
+            "oversized Cashu token must remain plain text"
+        );
+    }
+
+    #[test]
+    fn parses_mainnet_bolt11_invoice_and_rejects_testnet_or_invalid() {
+        let mainnet_inv = bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse("lnbc2100n").unwrap(),
+            &[0x11u8; 75],
+        )
+        .unwrap();
+        let tokens = parse_content(&format!("Pay me {mainnet_inv} thanks!"), &[]);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| matches!(t, ContentToken::Bolt11Invoice(inv) if inv == &mainnet_inv)),
+            "expected Bolt11Invoice token, got {tokens:?}"
+        );
+
+        // `lightning:` prefix is absorbed cleanly into the token span.
+        let prefixed = parse_content(&format!("lightning:{}", mainnet_inv.to_ascii_uppercase()), &[]);
+        assert_eq!(prefixed, vec![ContentToken::Bolt11Invoice(mainnet_inv.clone())]);
+
+        // Inside an HTTPS URL, URL token takes precedence.
+        let url_note = format!("https://example.com/pay/{mainnet_inv}");
+        let url_tokens = parse_content(&url_note, &[]);
+        assert!(url_tokens.iter().any(|t| matches!(t, ContentToken::Link(_))));
+        assert!(
+            !url_tokens
+                .iter()
+                .any(|t| matches!(t, ContentToken::Bolt11Invoice(_))),
+            "invoice inside URL must stay Link"
+        );
+
+        // Testnet / regtest / corrupted checksum / truncated strings stay plain text.
+        let testnet_inv = bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse("lntb2100n").unwrap(),
+            &[0x11u8; 75],
+        )
+        .unwrap();
+        let regtest_inv = bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse("lnbcrt2100n").unwrap(),
+            &[0x11u8; 75],
+        )
+        .unwrap();
+        let mut tampered = mainnet_inv.clone();
+        let replacement = if tampered.ends_with('q') { 'p' } else { 'q' };
+        tampered.pop();
+        tampered.push(replacement);
+        for rejected in [
+            testnet_inv.as_str(),
+            regtest_inv.as_str(),
+            tampered.as_str(),
+            "lnbc1qqqqqqqqqqqqqqqqqqqq",
+            "not an invoice lnbc2100n",
+        ] {
+            let rej_tokens = parse_content(rejected, &[]);
+            assert!(
+                !rej_tokens
+                    .iter()
+                    .any(|t| matches!(t, ContentToken::Bolt11Invoice(_))),
+                "must reject {rejected}, got {rej_tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_mainnet_bolt12_offer_and_rejects_invalid_or_testnet() {
+        let fixed_offer =
+            "lno1pqpzwyq2p32x2um5ypmx2cm5dae8x93pqthvwfzadd7jejes8q9lhc4rvjxd022zv5l44g6qah82ru5rdpnpj";
+        let amountless_offer =
+            "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg";
+
+        let tokens = parse_content(&format!("Tip jar: {fixed_offer} or {amountless_offer}"), &[]);
+        let offers: Vec<&str> = tokens
+            .iter()
+            .filter_map(|t| match t {
+                ContentToken::Bolt12Offer(o) => Some(o.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offers, vec![fixed_offer, amountless_offer]);
+
+        // Uppercase + lightning: prefix normalizes to canonical lowercase lno1…
+        let prefixed = parse_content(
+            &format!("LIGHTNING:{}", amountless_offer.to_ascii_uppercase()),
+            &[],
+        );
+        assert_eq!(
+            prefixed,
+            vec![ContentToken::Bolt12Offer(amountless_offer.to_string())]
+        );
+
+        // Explicit non-mainnet BOLT12 offer (testnet chain hash) must be rejected.
+        let pk_g: [u8; 33] = [
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
+        let mut testnet_tlv = vec![2, 32];
+        testnet_tlv.extend_from_slice(&[0x43u8; 32]);
+        testnet_tlv.extend_from_slice(&[22, 33]);
+        testnet_tlv.extend_from_slice(&pk_g);
+        let testnet_offer =
+            crate::nips::bolt12::encode_bolt12_bech32_with_hrp("lno", &testnet_tlv);
+
+        for rejected in [
+            testnet_offer.as_str(),
+            "lno1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+            "lno1short",
+        ] {
+            let rej_tokens = parse_content(rejected, &[]);
+            assert!(
+                !rej_tokens
+                    .iter()
+                    .any(|t| matches!(t, ContentToken::Bolt12Offer(_))),
+                "must reject {rejected}, got {rej_tokens:?}"
+            );
+        }
     }
 }

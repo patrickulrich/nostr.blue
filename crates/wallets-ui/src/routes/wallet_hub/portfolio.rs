@@ -28,6 +28,7 @@ use crate::components::wallet_shared::{
     is_balance_hidden,
 };
 use crate::services::payments::btc_price;
+use crate::stores::ui::i18n::tr;
 use crate::stores::ui::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::wallet_balance_cache::{CachedWalletBalancesStoreExt, CACHED_WALLET_BALANCES};
 use crate::stores::{clink_store, nwc_store, onboarding};
@@ -190,13 +191,15 @@ pub fn PortfolioOverview(
     let (_bch_ready, bch_loading, bch_sats) = (false, false, 0u64);
 
     #[cfg(feature = "scruple")]
-    let (scruple_ready, scruple_loading, scruple_ecash, scruple_l1) = {
+    let (scruple_ready, scruple_loading, scruple_subseed_active, scruple_ecash, scruple_l1) = {
         use crate::stores::scruple::{ScrupleWalletStatus, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+        use nostrblue_protocol::scruple_types::ScrupleCompartmentRef;
         let st = SCRUPLE_WALLET.resolve();
         let status = st.status().read().clone();
         let ready = status == ScrupleWalletStatus::Ready;
         let loading = status == ScrupleWalletStatus::Loading;
-        let (ec, l1) = if ready {
+        let is_root = matches!(*st.active_compartment().read(), ScrupleCompartmentRef::Root);
+        let (ec, l1) = if ready && is_root {
             (
                 *st.ecash_balance_grains().read(),
                 *st.onchain_spendable_grains().read(),
@@ -207,10 +210,11 @@ pub fn PortfolioOverview(
                 cached.scruple_l1_grains().read().unwrap_or(0),
             )
         };
-        (ready, loading, ec, l1)
+        (ready, loading, ready && !is_root, ec, l1)
     };
     #[cfg(not(feature = "scruple"))]
-    let (scruple_ready, scruple_loading, scruple_ecash, scruple_l1) = (false, false, 0u64, 0u64);
+    let (scruple_ready, scruple_loading, _scruple_subseed_active, scruple_ecash, scruple_l1) =
+        (false, false, false, 0u64, 0u64);
     let total_scruple_grains = scruple_ecash.saturating_add(scruple_l1);
     let any_syncing =
         spark_loading || cashu_loading || btc_onchain_syncing || bch_loading || scruple_loading;
@@ -328,24 +332,27 @@ pub fn PortfolioOverview(
     #[cfg(feature = "scruple")]
     {
         use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+        use nostrblue_protocol::scruple_types::ScrupleCompartmentRef;
         let st = SCRUPLE_WALLET.resolve();
-        if !st.l1_dsproofs().read().is_empty() {
-            alerts.push(AttentionItem {
-                key: "scruple-dsproof".to_string(),
-                message: "Scruple L1 double-spend proof detected on an incoming transaction."
-                    .to_string(),
-                target_asset: WalletAssetTab::Scruple,
-                target_sub: None,
-            });
-        }
-        let unsent = st.unsent_tips().read().len();
-        if unsent > 0 {
-            alerts.push(AttentionItem {
-                key: "scruple-unsent".to_string(),
-                message: format!("{unsent} Scruple tip(s) waiting to finish delivery."),
-                target_asset: WalletAssetTab::Scruple,
-                target_sub: None,
-            });
+        if matches!(*st.active_compartment().read(), ScrupleCompartmentRef::Root) {
+            if !st.l1_dsproofs().read().is_empty() {
+                alerts.push(AttentionItem {
+                    key: "scruple-dsproof".to_string(),
+                    message: "Scruple L1 double-spend proof detected on an incoming transaction."
+                        .to_string(),
+                    target_asset: WalletAssetTab::Scruple,
+                    target_sub: None,
+                });
+            }
+            let unsent = st.unsent_tips().read().len();
+            if unsent > 0 {
+                alerts.push(AttentionItem {
+                    key: "scruple-unsent".to_string(),
+                    message: format!("{unsent} Scruple tip(s) waiting to finish delivery."),
+                    target_asset: WalletAssetTab::Scruple,
+                    target_sub: None,
+                });
+            }
         }
     }
 
@@ -356,7 +363,7 @@ pub fn PortfolioOverview(
                 div { class: "flex flex-wrap items-start justify-between gap-3",
                     div { class: "space-y-1.5 min-w-0",
                         div { class: "flex items-center gap-2 text-xs font-medium text-muted-foreground",
-                            span { "Total Portfolio (FX-priced)" }
+                            span { {tr("wallets.total_balance")} }
                             if any_syncing {
                                 span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/10 text-primary text-[10px] font-semibold",
                                     "Syncing…"
@@ -441,14 +448,14 @@ pub fn PortfolioOverview(
                         div {
                             class: "h-full bg-orange-500 transition-all",
                             style: "width: {btc_pct:.2}%",
-                            title: "Bitcoin {btc_pct:.0}%",
+                            title: format!("{} {:.0}%", tr("wallets.bitcoin"), btc_pct),
                         }
                     }
                     if bch_pct > 0.0 {
                         div {
                             class: "h-full bg-emerald-500 transition-all",
                             style: "width: {bch_pct:.2}%",
-                            title: "Bitcoin Cash {bch_pct:.0}%",
+                            title: format!("{} {:.0}%", tr("nav.bch_wallet"), bch_pct),
                         }
                     }
                 }
@@ -475,7 +482,7 @@ pub fn PortfolioOverview(
                                 "Remembers last currency"
                             } else {
                                 StarIcon { class: "w-3.5 h-3.5".to_string() }
-                                "Default: Overview"
+                                {format!("Default: {}", tr("wallets.overview"))}
                             }
                         }
 
@@ -501,7 +508,7 @@ pub fn PortfolioOverview(
                         class: "inline-flex items-center gap-1 px-3 py-1 rounded-full bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition cursor-pointer",
                         onclick: move |_| on_open_add_wallet.call(()),
                         PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                        "Add Wallet"
+                        {tr("wallets.add_wallet")}
                     }
                 }
             }
@@ -558,7 +565,7 @@ pub fn PortfolioOverview(
                                     BitcoinIcon { class: "w-5 h-5".to_string() }
                                 }
                                 div { class: "min-w-0",
-                                    div { class: "text-sm font-bold text-foreground", "Bitcoin (BTC)" }
+                                    div { class: "text-sm font-bold text-foreground", {format!("{} (BTC)", tr("wallets.bitcoin"))} }
                                     div { class: "text-xs text-muted-foreground",
                                         if cfg!(feature = "btc") {
                                             "On-Chain · Spark · Cashu · NWC · CLINK"
@@ -598,7 +605,7 @@ pub fn PortfolioOverview(
                                                     r#type: "button",
                                                     class: "w-full px-4 py-2 flex items-center justify-between hover:bg-accent/40 transition cursor-pointer",
                                                     onclick: move |_| on_select_asset.call((WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain))),
-                                                    span { class: "text-muted-foreground", "↳ On-Chain (SegWit + NIP-BC)" }
+                                                    span { class: "text-muted-foreground", {format!("↳ {} (SegWit + NIP-BC)", tr("wallets.onchain"))} }
                                                     span { class: "font-mono font-medium tabular-nums text-foreground",
                                                         if hide_balances {
                                                             "••••"
@@ -628,7 +635,7 @@ pub fn PortfolioOverview(
                                                     r#type: "button",
                                                     class: "w-full px-4 py-2 flex items-center justify-between hover:bg-accent/40 transition cursor-pointer",
                                                     onclick: move |_| on_select_asset.call((WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark))),
-                                                    span { class: "text-muted-foreground", "↳ Spark Lightning" }
+                                                    span { class: "text-muted-foreground", {format!("↳ {}", tr("nav.spark_wallet"))} }
                                                     span { class: "font-mono font-medium tabular-nums text-foreground",
                                                         if hide_balances {
                                                             "••••"
@@ -663,7 +670,7 @@ pub fn PortfolioOverview(
                                                     r#type: "button",
                                                     class: "w-full px-4 py-2 flex items-center justify-between gap-2 hover:bg-accent/40 transition cursor-pointer",
                                                     onclick: move |_| on_select_asset.call((WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu))),
-                                                    span { class: "text-muted-foreground shrink-0", "↳ Cashu eCash" }
+                                                    span { class: "text-muted-foreground shrink-0", {format!("↳ {} eCash", tr("nav.cashu"))} }
                                                     div { class: "flex flex-wrap items-center justify-end gap-1.5 font-mono font-medium tabular-nums text-foreground",
                                                         if hide_balances {
                                                             span { "••••" }
@@ -752,7 +759,7 @@ pub fn PortfolioOverview(
                                             BchIcon { class: "w-5 h-5".to_string() }
                                         }
                                         div { class: "min-w-0",
-                                            div { class: "text-sm font-bold text-foreground", "Bitcoin Cash (BCH)" }
+                                            div { class: "text-sm font-bold text-foreground", {format!("{} (BCH)", tr("nav.bch_wallet"))} }
                                             div { class: "text-xs text-muted-foreground",
                                                 if bch_loading {
                                                     "Syncing with Fulcrum…"
@@ -808,10 +815,12 @@ pub fn PortfolioOverview(
                                             ScrupleIcon { class: "w-5 h-5".to_string() }
                                         }
                                         div { class: "min-w-0",
-                                            div { class: "text-sm font-bold text-foreground", "Scruple (XSL)" }
+                                            div { class: "text-sm font-bold text-foreground", {format!("{} (XSL)", tr("nav.scruple_wallet"))} }
                                             div { class: "text-xs text-muted-foreground",
                                                 if scruple_loading {
                                                     "Syncing post-quantum wallet…"
+                                                } else if scruple_subseed_active {
+                                                    "Root balance (sub-seed active)"
                                                 } else if scruple_ready {
                                                     "Post-quantum eCash + L1"
                                                 } else {

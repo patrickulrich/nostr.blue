@@ -35,6 +35,53 @@ type StdResult<T, E> = std::result::Result<T, E>;
 
 const DIRECTORY_CACHE_SIZE: usize = 200;
 
+/// Fan-out budgets for recursive NKBIP-04 directory subtree resolution (`fetch_directory_subtree`).
+pub const MAX_TOTAL_DIRECTORIES: usize = 64;
+pub const MAX_FRONTIER_WIDTH: usize = 32;
+pub const MAX_DTAGS_PER_AUTHOR: usize = 32;
+
+/// Deduplicate and bound a BFS frontier against `visited`, `MAX_FRONTIER_WIDTH`, and
+/// the remaining total directory budget.
+pub(crate) fn cap_directory_frontier(
+    frontier: Vec<String>,
+    visited: &mut HashSet<String>,
+    remaining_dir_budget: usize,
+) -> Vec<String> {
+    let cap = MAX_FRONTIER_WIDTH.min(remaining_dir_budget);
+    let mut out = Vec::with_capacity(cap.min(frontier.len()));
+    for coord in frontier {
+        if out.len() >= cap {
+            break;
+        }
+        if visited.insert(coord.clone()) {
+            out.push(coord);
+        }
+    }
+    out
+}
+
+/// Group `30045:<pubkey>:<d>` coordinates by author with a per-author `d`-tag ceiling
+/// (`MAX_DTAGS_PER_AUTHOR`) to bound single-author relay filter fan-out.
+pub(crate) fn group_directory_coords_by_author(
+    coords: &[String],
+) -> HashMap<PublicKey, Vec<String>> {
+    let mut by_author: HashMap<PublicKey, Vec<String>> = HashMap::new();
+    for coord in coords {
+        let parts: Vec<&str> = coord.splitn(3, ':').collect();
+        if parts.len() == 3
+            && parts[0] == "30045"
+            && !parts[2].is_empty()
+            && let Ok(pk) = PublicKey::from_hex(parts[1])
+        {
+            let d_tags = by_author.entry(pk).or_default();
+            if d_tags.len() < MAX_DTAGS_PER_AUTHOR && !d_tags.iter().any(|d| d == parts[2]) {
+                d_tags.push(parts[2].to_string());
+            }
+        }
+    }
+    by_author
+}
+
 /// Directory cache keyed by canonical coordinate (`"30045:<pubkey>:<d>"`).
 pub static DIRECTORIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Directory>>> =
     std::sync::LazyLock::new(|| {
@@ -94,6 +141,7 @@ pub fn is_publication_in_bookshelf(publication_a_tag: &str) -> bool {
 /// - `true` when `content` is non-empty and decryption or parsing fails (preserving
 ///   `dir.raw_encrypted_content` verbatim so subsequent saves never destroy private members).
 pub async fn try_decrypt_directory_entries(dir: &mut Directory) -> bool {
+    let session_gen = auth_store::session_generation();
     let Some(ref ciphertext) = dir.raw_encrypted_content else {
         dir.decryption_failed = false;
         return false;
@@ -117,6 +165,11 @@ pub async fn try_decrypt_directory_entries(dir: &mut Directory) -> bool {
     let nostr_signer = signer.as_nostr_signer();
     match nostr_signer.nip44_decrypt(&my_pk, ciphertext).await {
         Ok(plaintext) => {
+            if !auth_store::session_current(session_gen) {
+                dir.entries.retain(|e| !e.is_private());
+                dir.decryption_failed = true;
+                return false;
+            }
             match parse_private_entries_json(&plaintext, &dir.coordinate, &dir.event_id) {
                 Ok(private_entries) => {
                     // Replace any previously merged private entries to avoid duplicates.
@@ -230,6 +283,9 @@ pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Dire
         .author(pubkey)
         .limit(100);
     let events = fetch_directory_events_with_kb(filter, &[]).await?;
+    if !auth_store::session_current(generation) {
+        return Ok(Vec::new());
+    }
     let mut latest_by_d: HashMap<String, NostrEvent> = HashMap::new();
     for ev in events {
         let Some(d) = ev.tags.identifier() else {
@@ -245,13 +301,15 @@ pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Dire
 
     let mut dirs = Vec::new();
     for ev in latest_by_d.into_values() {
+        if !auth_store::session_current(generation) {
+            return Ok(Vec::new());
+        }
         if let Ok(mut dir) = parse_directory(&ev) {
-            if auth_store::session_current(generation) {
-                try_decrypt_directory_entries(&mut dir).await;
+            try_decrypt_directory_entries(&mut dir).await;
+            if !auth_store::session_current(generation) {
+                return Ok(Vec::new());
             }
-            if auth_store::session_current(generation) {
-                cache_directory(dir.clone());
-            }
+            cache_directory(dir.clone());
             dirs.push(dir);
         }
     }
@@ -285,6 +343,7 @@ pub async fn fetch_directory_subtree(
     root: &Directory,
     max_depth: usize,
 ) -> (DirectoryTreeNode, HashMap<String, Directory>) {
+    let session_gen = auth_store::session_generation();
     let bounded_depth = max_depth.min(MAX_DIRECTORY_DEPTH);
     let mut map: HashMap<String, Directory> = HashMap::new();
     map.insert(root.coordinate.clone(), root.clone());
@@ -298,38 +357,46 @@ pub async fn fetch_directory_subtree(
     visited.insert(root.coordinate.clone());
 
     for _depth in 0..bounded_depth {
-        let next_coords: Vec<String> = frontier
-            .into_iter()
-            .filter(|c| visited.insert(c.clone()))
-            .collect();
+        if !auth_store::session_current(session_gen) || map.len() >= MAX_TOTAL_DIRECTORIES {
+            break;
+        }
+        let remaining_budget = MAX_TOTAL_DIRECTORIES.saturating_sub(map.len());
+        let next_coords = cap_directory_frontier(frontier, &mut visited, remaining_budget);
         if next_coords.is_empty() {
             break;
         }
-        // Group subdirectories by author for batched `.identifiers(...)` queries.
-        let mut by_author: HashMap<PublicKey, Vec<String>> = HashMap::new();
+        // Serve cached subdirectories first; group remaining uncached coords by author with fan-out caps.
+        let mut uncached_coords: Vec<String> = Vec::new();
         let mut next_frontier = Vec::new();
-        for coord in &next_coords {
-            if let Some(cached) = get_cached_directory(coord) {
+        for coord in next_coords {
+            if map.len() >= MAX_TOTAL_DIRECTORIES {
+                break;
+            }
+            if let Some(cached) = get_cached_directory(&coord) {
                 for sub in cached.subdirectory_coordinates() {
+                    if next_frontier.len() >= MAX_FRONTIER_WIDTH {
+                        break;
+                    }
                     next_frontier.push(sub.to_string());
                 }
                 map.insert(cached.coordinate.clone(), cached);
                 continue;
             }
-            let parts: Vec<&str> = coord.splitn(3, ':').collect();
-            if parts.len() == 3
-                && parts[0] == "30045"
-                && let Ok(pk) = PublicKey::from_hex(parts[1])
-            {
-                by_author.entry(pk).or_default().push(parts[2].to_string());
-            }
+            uncached_coords.push(coord);
         }
+        let by_author = group_directory_coords_by_author(&uncached_coords);
         for (pk, d_tags) in by_author {
+            if !auth_store::session_current(session_gen) || map.len() >= MAX_TOTAL_DIRECTORIES {
+                break;
+            }
             let filter = Filter::new()
                 .kind(Kind::Custom(KIND_DIRECTORY))
                 .author(pk)
                 .identifiers(d_tags);
             if let Ok(events) = fetch_directory_events_with_kb(filter, &[]).await {
+                if !auth_store::session_current(session_gen) {
+                    break;
+                }
                 let mut latest: HashMap<String, NostrEvent> = HashMap::new();
                 for ev in events {
                     if let Some(d) = ev.tags.identifier() {
@@ -342,9 +409,20 @@ pub async fn fetch_directory_subtree(
                     }
                 }
                 for ev in latest.into_values() {
+                    if !auth_store::session_current(session_gen)
+                        || map.len() >= MAX_TOTAL_DIRECTORIES
+                    {
+                        break;
+                    }
                     if let Ok(mut dir) = parse_directory(&ev) {
                         try_decrypt_directory_entries(&mut dir).await;
+                        if !auth_store::session_current(session_gen) {
+                            break;
+                        }
                         for sub in dir.subdirectory_coordinates() {
+                            if next_frontier.len() >= MAX_FRONTIER_WIDTH {
+                                break;
+                            }
                             next_frontier.push(sub.to_string());
                         }
                         cache_directory(dir.clone());
@@ -352,6 +430,9 @@ pub async fn fetch_directory_subtree(
                     }
                 }
             }
+        }
+        if !auth_store::session_current(session_gen) {
+            break;
         }
         frontier = next_frontier;
     }
@@ -385,7 +466,7 @@ pub async fn publish_directory(
 ) -> StdResult<Directory, String> {
     let generation = auth_store::session_generation();
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*nostr_client::HAS_SIGNER.read() {
+    if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
     let my_pk = nostr_client::get_cached_pubkey()?;
@@ -426,6 +507,9 @@ pub async fn publish_directory(
     } else {
         String::new()
     };
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed while encrypting directory.".to_string());
+    }
 
     let mut tags = build_directory_tags_exact(&effective_d, title, public_entries, Some(&self_coord));
     tags.push(Tag::custom(
@@ -437,9 +521,12 @@ pub async fn publish_directory(
     ));
 
     let builder = EventBuilder::new(Kind::Custom(KIND_DIRECTORY), content).tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
+    let event = crate::stores::publish_queue::enqueue_builder_for_session(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("directory".to_string()),
+        Some(my_pk),
+        generation,
+        None,
     )
     .await
     .map_err(|e| format!("Failed to publish directory: {e}"))?;
@@ -583,4 +670,40 @@ pub fn collect_bookshelf_publication_coords(
         }
     }
     coords
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_subtree_fanout_caps_frontier_width_total_budget_and_dtags_per_author() {
+        let pk = Keys::generate().public_key();
+        let pk_hex = pk.to_hex();
+        let oversized_frontier: Vec<String> = (0..100)
+            .map(|i| format!("{KIND_DIRECTORY}:{pk_hex}:dir-{i}"))
+            .collect();
+
+        // 1. Frontier width cap (`MAX_FRONTIER_WIDTH = 32`) applies even when budget is larger.
+        let mut visited = HashSet::new();
+        let capped = cap_directory_frontier(
+            oversized_frontier.clone(),
+            &mut visited,
+            MAX_TOTAL_DIRECTORIES,
+        );
+        assert_eq!(capped.len(), MAX_FRONTIER_WIDTH);
+
+        // 2. Remaining total directory budget further clamps frontier width.
+        let mut visited_small = HashSet::new();
+        let capped_budget = cap_directory_frontier(oversized_frontier.clone(), &mut visited_small, 5);
+        assert_eq!(capped_budget.len(), 5);
+
+        // 3. Per-author d-tag grouping deduplicates and enforces `MAX_DTAGS_PER_AUTHOR = 32`.
+        let mut dup_coords = oversized_frontier;
+        dup_coords.push(format!("{KIND_DIRECTORY}:{pk_hex}:dir-0"));
+        dup_coords.push(format!("30040:{pk_hex}:not-a-directory"));
+        let grouped = group_directory_coords_by_author(&dup_coords);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped.get(&pk).unwrap().len(), MAX_DTAGS_PER_AUTHOR);
+    }
 }

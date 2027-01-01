@@ -9,6 +9,7 @@ use crate::components::icons::{AlertTriangleIcon, ShieldIcon};
 use crate::components::modal::ModalSize;
 use crate::components::{Modal, UserAvatar, WotAuthorCue};
 use crate::stores::profiles;
+use crate::stores::ui::i18n::tr;
 
 /// Structured details rendered inside [`PreSendReviewModal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,7 +144,7 @@ pub fn PreSendReviewModal(
                         disabled: submitting,
                         class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-sm font-medium text-foreground transition cursor-pointer disabled:opacity-50",
                         onclick: move |_| on_close.call(()),
-                        "Cancel"
+                        {tr("common.cancel")}
                     }
                     button {
                         r#type: "button",

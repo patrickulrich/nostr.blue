@@ -48,12 +48,20 @@ cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --features wasm_split --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --no-default-features --features web --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
+cargo clippy -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris --all-targets -- -D warnings
+cargo clippy -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,direct_digital_payments,external_payment_uris --all-targets -- -D warnings
 cargo clippy --no-default-features --features mobile -- -D warnings
 cargo clippy --no-default-features --features playstore -- -D warnings
 
 echo "=== [3/4] Unit, integration & hygiene tests ==="
 cargo test --test source_hygiene
 cargo test --workspace
+cargo test -p nostrblue-scruple --features native-prover
+cargo test -p nostrblue-nests-audio --features native
+cargo test -p nostrblue-spark --features native
+cargo test -p nostrblue-cashu-engine --no-default-features --features native
+cargo test -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris
+cargo test -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,direct_digital_payments,external_payment_uris
 cargo test --no-default-features --features desktop
 cargo test --no-default-features --features web
 cargo test --no-default-features --features playstore

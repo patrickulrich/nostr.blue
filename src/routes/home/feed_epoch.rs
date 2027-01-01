@@ -165,6 +165,41 @@ pub(super) fn buffer_new_item(
     );
 }
 
+/// Deduplicate `preferred` followed by `fallback` while preserving input order
+/// (used for DVM-ranked feeds where chronological re-sorting would destroy DVM rank).
+pub(super) fn merge_items_preserving_order(
+    preferred: Vec<FeedItem>,
+    fallback: Vec<FeedItem>,
+) -> Vec<FeedItem> {
+    let mut seen = HashSet::with_capacity(preferred.len() + fallback.len());
+    let mut merged = Vec::with_capacity(preferred.len() + fallback.len());
+    for item in preferred {
+        if seen.insert(item.event().id) {
+            merged.push(item);
+        }
+    }
+    for item in fallback {
+        if seen.insert(item.event().id) {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+/// Merge `cached` and `network` respecting either DVM rank preservation or `sort_order`.
+fn merge_for_feed(
+    cached: Vec<FeedItem>,
+    network: Vec<FeedItem>,
+    sort_order: FeedSortOrder,
+    preserve_dvm_rank: bool,
+) -> Vec<FeedItem> {
+    if preserve_dvm_rank {
+        merge_items_preserving_order(network, cached)
+    } else {
+        feed_cache::merge_feed_items_ordered(cached, network, sort_order)
+    }
+}
+
 /// What a live event means for the feed on screen, under the feed's rules:
 /// a feed item goes to the banner ([`buffer_new_item`]); a NIP-18 repost
 /// that names only its original is hydrated to get there
@@ -177,7 +212,7 @@ pub(super) fn buffer_live_event(
     stale: StaleGuard,
     token: u64,
 ) {
-    if rules.replies == RepliesMode::Broadcast {
+    if rules.replies == RepliesMode::Broadcast || rules.is_open_broadcast {
         let pk = event.pubkey.to_hex();
         let trusted = nostr_client::is_following_cached(&pk)
             || crate::stores::social::wot_store::is_known_or_trusted(&pk);
@@ -234,6 +269,25 @@ fn buffer_pending_items(
         pending_posts.write().extend(fresh);
     }
     added
+}
+
+fn cache_store_snapshot_for_feed(
+    feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+    pending_posts: Signal<Vec<FeedItem>>,
+    buffered_older: Signal<Vec<FeedItem>>,
+    accumulated: Vec<FeedItem>,
+    sort_order: FeedSortOrder,
+    preserve_dvm_rank: bool,
+) -> Vec<FeedItem> {
+    if preserve_dvm_rank {
+        let with_buffer = merge_items_preserving_order(
+            rendered_feed_snapshot(feed_state),
+            buffered_older.peek().clone(),
+        );
+        let merged = merge_items_preserving_order(with_buffer, accumulated);
+        return merge_items_preserving_order(merged, pending_posts.peek().clone());
+    }
+    cache_store_snapshot(feed_state, pending_posts, buffered_older, accumulated, sort_order)
 }
 
 /// The full known feed state for the disk cache: rendered ∪ buffered_older ∪
@@ -431,7 +485,8 @@ pub(super) fn paint_cached_feed(
         );
     }
     let rendered_before = rendered_feed_snapshot(ctx.feed_state);
-    let cache_top = if epoch.buffer_new_items {
+    let preserve_dvm_rank = feed_type.preserves_dvm_rank();
+    let cache_top = if epoch.buffer_new_items && !preserve_dvm_rank {
         effective_cache_top(
             cached.items.first().map(|i| i.sort_timestamp().as_secs()),
             rendered_before
@@ -447,11 +502,17 @@ pub(super) fn paint_cached_feed(
             epoch.pubkey_changed,
             epoch.has_data,
         ) {
-            merge_and_cap_ordered(
-                cached.items.to_vec(),
-                rendered_before,
-                feed_type.sort_order(),
-            )
+            if preserve_dvm_rank {
+                let mut merged = merge_items_preserving_order(rendered_before, cached.items.to_vec());
+                merged.truncate(crate::feeds::list::DEFAULT_FEED_CAP);
+                merged
+            } else {
+                merge_and_cap_ordered(
+                    cached.items.to_vec(),
+                    rendered_before,
+                    feed_type.sort_order(),
+                )
+            }
         } else {
             cached.items.to_vec()
         };
@@ -491,7 +552,7 @@ fn spawn_repost_hydration_buffer(
                     crate::feeds::repost_hydration::record_hydration_failure(original_ref);
                     return;
                 }
-                if rules.replies == RepliesMode::Broadcast {
+                if rules.replies == RepliesMode::Broadcast || rules.is_open_broadcast {
                     let pk = original.pubkey.to_hex();
                     let trusted = nostr_client::is_following_cached(&pk)
                         || crate::stores::social::wot_store::is_known_or_trusted(&pk);
@@ -770,11 +831,18 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
     }
     match fetched {
         Ok(fetched) => {
-            let rest = park_newer(ctx, fetched.items);
-            let merged = feed_cache::merge_feed_items_ordered(
+            let preserve_dvm_rank =
+                current_feed_type.preserves_dvm_rank() && !fetched.fell_back;
+            let rest = if preserve_dvm_rank {
+                fetched.items
+            } else {
+                park_newer(ctx, fetched.items)
+            };
+            let merged = merge_for_feed(
                 fetched.streamed,
                 rest,
                 current_feed_type.sort_order(),
+                preserve_dvm_rank,
             );
             finalize_feed_network_phase(
                 current_feed_type,
@@ -835,6 +903,7 @@ async fn finalize_feed_network_phase(
     } else {
         current_feed_type.sort_order()
     };
+    let preserve_dvm_rank = !fell_back && current_feed_type.preserves_dvm_rank();
     let rendered_before = rendered_feed_snapshot(ctx.feed_state);
     let scrolled_past_top = current_scroll_y(ctx.scroll_y) > 120.0;
     let (rendered_final, overflow) = if scrolled_past_top && !rendered_before.is_empty() {
@@ -842,7 +911,11 @@ async fn finalize_feed_network_phase(
         // the user already started scrolling during Page 1. Route strictly
         // newer items to the pending banner and park older overflow in
         // `buffered_older`.
-        let rendered_top = rendered_before.first().map(|i| i.sort_timestamp().as_secs());
+        let rendered_top = if preserve_dvm_rank {
+            None
+        } else {
+            rendered_before.first().map(|i| i.sort_timestamp().as_secs())
+        };
         let (strictly_newer, older_or_equal) =
             crate::feeds::list::partition_by_cache_top(merged.clone(), rendered_top);
         if !strictly_newer.is_empty() {
@@ -856,10 +929,11 @@ async fn finalize_feed_network_phase(
             .collect();
         (rendered_before, unrendered_older)
     } else {
-        let all_sorted = feed_cache::merge_feed_items_ordered(
+        let all_sorted = merge_for_feed(
             rendered_before,
             merged.clone(),
             sort_order,
+            preserve_dvm_rank,
         );
         split_initial_visible_and_buffer(all_sorted, ctx.initial_visible_target, false)
     };
@@ -868,7 +942,7 @@ async fn finalize_feed_network_phase(
     let rendered_ids: HashSet<EventId> = rendered_final.iter().map(|i| i.event().id).collect();
     let existing_buffer = buffered_older_sig.peek().clone();
     let combined_buffer: Vec<FeedItem> =
-        feed_cache::merge_feed_items_ordered(existing_buffer, overflow, sort_order)
+        merge_for_feed(existing_buffer, overflow, sort_order, preserve_dvm_rank)
             .into_iter()
             .filter(|i| !rendered_ids.contains(&i.event().id))
             .collect();
@@ -886,10 +960,11 @@ async fn finalize_feed_network_phase(
     }
 
     let delta_ids: Vec<EventId> = rendered_final.iter().map(|i| i.event().id).collect();
-    let with_pending = feed_cache::merge_feed_items_ordered(
-        rendered_final.clone(),
+    let with_pending = merge_for_feed(
         ctx.pending_posts.peek().clone(),
+        rendered_final.clone(),
         sort_order,
+        preserve_dvm_rank,
     );
     // Paint immediately without blocking on profile metadata fetches — cards
     // already seed from `PROFILE_CACHE` and update O(1) via `PROFILE_REGISTRY`.
@@ -921,12 +996,13 @@ async fn finalize_feed_network_phase(
             if store_stale.is_stale(store_token) {
                 return;
             }
-            let snapshot = cache_store_snapshot(
+            let snapshot = cache_store_snapshot_for_feed(
                 store_fs,
                 store_pending,
                 store_buffered,
                 merged,
                 sort_order,
+                preserve_dvm_rank,
             );
             if let Err(e) = feed_cache::store_feed_items(&cache_key, &snapshot).await {
                 log::warn!("Failed to store feed to cache: {}", e);
@@ -935,11 +1011,70 @@ async fn finalize_feed_network_phase(
     }
     if !is_stale() {
         if ctx.interaction_stream_handle.peek().is_none() {
-            let items_for_counts = rendered_final.clone();
+            let is_engagement = sort_order == FeedSortOrder::Engagement;
+            // For Engagement feeds, hydrate the wider Page-1 candidate pool
+            // (`rendered_final ∪ buffered_older`) so high-engagement items that
+            // started in `buffered_older` promote into the visible top once counts land.
+            let items_for_counts = if is_engagement {
+                all_known.clone()
+            } else {
+                rendered_final.clone()
+            };
             let il = ctx.interactions_loaded;
             let ish = ctx.interaction_stream_handle;
+            let rerank_cb: Option<Rc<dyn Fn()>> = is_engagement.then(|| {
+                let fs = ctx.feed_state;
+                let bo = ctx.buffered_older;
+                let ft = ctx.feed_type;
+                let sy = ctx.scroll_y;
+                let visible_cap = ctx.initial_visible_target.max(INITIAL_FEED_TARGET);
+                let cb: Rc<dyn Fn()> = Rc::new(move || {
+                    let mut fs = fs;
+                    let mut bo = bo;
+                    if stale.is_stale(token) {
+                        return;
+                    }
+                    if ft.peek().sort_order() != FeedSortOrder::Engagement {
+                        return;
+                    }
+                    if current_scroll_y(sy) > 120.0 {
+                        return;
+                    }
+                    let current = match &*fs.peek() {
+                        DataState::Loaded(items) => items.to_vec(),
+                        _ => return,
+                    };
+                    if current.is_empty() {
+                        return;
+                    }
+                    let target_len = current.len().max(visible_cap);
+                    let buffered = bo.peek().clone();
+                    let combined = feed_cache::merge_feed_items_ordered(
+                        buffered,
+                        current.clone(),
+                        FeedSortOrder::Engagement,
+                    );
+                    let (next_visible, next_overflow) =
+                        split_initial_visible_and_buffer(combined, target_len, false);
+                    let order_changed = !visible_ids_match(&current, &next_visible);
+                    bo.set(next_overflow);
+                    if order_changed {
+                        fs.set(DataState::Loaded(Rc::new(next_visible)));
+                    }
+                });
+                cb
+            });
             spawn(async move {
-                fetch_and_stream_interactions(&items_for_counts, stale, token, il, ish).await
+                fetch_and_stream_interactions(
+                    &items_for_counts,
+                    stale,
+                    token,
+                    il,
+                    ish,
+                    is_engagement,
+                    rerank_cb,
+                )
+                .await
             });
         } else if !ctx.is_first_load {
             let mut flush_queue = ctx.pending_count_flush;

@@ -2,16 +2,14 @@
 # MIT OR Apache-2.0 — licenses unchanged, see LICENSE-MIT and LICENSE-APACHE.
 #
 # Local modification (nostr.blue): `initialize_android_context` and
-# `release_android_context` are idempotent. Upstream asserts
-# `previous.is_none()` on init, which aborts the process when Android
-# re-creates the Activity (new onCreate runs before the old onDestroy
-# releases the context) — e.g. theme changes, rotation, some memory
-# pressure paths. Dioxus upstream guards this with a `Once` (see
-# dioxus packages/desktop/src/mobile.rs); the Rust activity bindings used
-# here (tao 0.34 `WryActivity_create`) call it directly, so we make the
-# crate itself safe for re-entry: first initialization wins, release is
-# a no-op (the global holds only the JavaVM pointer + a Context pointer
-# that is a GlobalRef in practice kept for process lifetime).
+# `release_android_context` are idempotent and UAF-safe across Activity
+# destruction/recreation. Upstream asserts `previous.is_none()` on init, which
+# aborts the process when Android recreates the Activity (new onCreate runs
+# before the old onDestroy releases the context), and caching an unowned
+# Activity `GlobalRef` causes JNI UAF once `wry::MainPipe` frees Activity #1 on
+# `OnDestroy`. We promote `context.getApplicationContext()` once per `JavaVM`
+# to an independently owned process-lifetime `GlobalRef` and leave
+# `release_android_context` as a safe no-op.
 [package]
 edition = "2021"
 name = "ndk-context"
@@ -28,3 +26,6 @@ keywords = [
 ]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rust-windowing/android-ndk-rs"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"

@@ -282,25 +282,32 @@ fn sync_android_okhttp_proxy(proxy_url: Option<&str>, webview_bridge_url: Option
     use jni::objects::JValue;
     let spec = proxy_url.unwrap_or("").to_string();
     let bridge = webview_bridge_url.unwrap_or("").to_string();
-    let _ = crate::android_jni::with_attached_env(|env, context| {
+    if let Err(err) = crate::android_jni::with_attached_env(|env, context| {
         let class = crate::android_jni::main_activity_class(env, context)?;
-        let j_spec = env.new_string(&spec).map_err(|e| e.to_string())?;
+        let j_spec = env
+            .new_string(&spec)
+            .map_err(|e| crate::android_jni::jni_err(env, e))?;
         env.call_static_method(
             &class,
             "setOkHttpProxy",
             "(Ljava/lang/String;)V",
             &[JValue::Object(&j_spec)],
         )
-        .map_err(|e| e.to_string())?;
-        let j_bridge = env.new_string(&bridge).map_err(|e| e.to_string())?;
-        let _ = env.call_static_method(
+        .map_err(|e| crate::android_jni::jni_err(env, e))?;
+        let j_bridge = env
+            .new_string(&bridge)
+            .map_err(|e| crate::android_jni::jni_err(env, e))?;
+        env.call_static_method(
             &class,
             "setWebViewProxy",
             "(Ljava/lang/String;)V",
             &[JValue::Object(&j_bridge)],
-        );
+        )
+        .map_err(|e| crate::android_jni::jni_err(env, e))?;
         Ok(())
-    });
+    }) {
+        log::warn!("Android proxy JNI sync failed: {err}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

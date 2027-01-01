@@ -165,6 +165,7 @@ pub fn classify_events(events: Vec<Event>, rules: FeedRules) -> Vec<FeedItem> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicFeedRules {
     pub replies: RepliesMode,
+    pub is_open_broadcast: bool,
     pub content_types: HomeContentTypes,
     pub required_hashtags: Vec<String>,
     pub excluded_authors: HashSet<PublicKey>,
@@ -178,6 +179,7 @@ impl DynamicFeedRules {
     pub fn for_home(rules: FeedRules, content_types: HomeContentTypes) -> Self {
         Self {
             replies: rules.replies,
+            is_open_broadcast: rules.replies == RepliesMode::Broadcast,
             content_types,
             required_hashtags: Vec::new(),
             excluded_authors: HashSet::new(),
@@ -222,6 +224,7 @@ impl DynamicFeedRules {
         }
         Self {
             replies,
+            is_open_broadcast: def.is_open_broadcast(),
             content_types: def.content_types,
             required_hashtags,
             excluded_authors,
@@ -438,6 +441,18 @@ pub fn classify_events_dynamic(events: Vec<Event>, rules: &DynamicFeedRules) -> 
         .collect();
     crate::feeds::ordering::sort_feed_items(&mut items);
     items
+}
+
+/// Classify a batch of events under [`DynamicFeedRules`] while preserving input
+/// ordering (used for ranked sources such as NIP-90 DVMs).
+pub fn classify_events_dynamic_preserving_order(
+    events: Vec<Event>,
+    rules: &DynamicFeedRules,
+) -> Vec<FeedItem> {
+    events
+        .into_iter()
+        .filter_map(|event| classify_event_dynamic(&event, rules))
+        .collect()
 }
 
 #[cfg(test)]
@@ -712,5 +727,30 @@ mod tests {
         );
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].event().id, new_tag_ev.id);
+    }
+
+    #[test]
+    fn dynamic_rules_propagate_open_broadcast_flag_for_custom_feeds() {
+        let open_def = FeedDefinition {
+            id: "open".to_string(),
+            name: "Open".to_string(),
+            sources: vec![crate::feeds::definition::FeedSource::Global],
+            ..FeedDefinition::default()
+        };
+        let open_rules = DynamicFeedRules::from_definition(&open_def);
+        assert!(open_rules.is_open_broadcast);
+
+        let following_def = FeedDefinition {
+            id: "following".to_string(),
+            name: "Following".to_string(),
+            sources: vec![crate::feeds::definition::FeedSource::Following],
+            ..FeedDefinition::default()
+        };
+        let following_rules = DynamicFeedRules::from_definition(&following_def);
+        assert!(!following_rules.is_open_broadcast);
+
+        let home_broadcast =
+            DynamicFeedRules::for_home(FeedRules::BROADCAST, HomeContentTypes::default());
+        assert!(home_broadcast.is_open_broadcast);
     }
 }

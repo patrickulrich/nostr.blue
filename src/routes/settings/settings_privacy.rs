@@ -5,6 +5,7 @@ use crate::components::icons::{
     AlertTriangleIcon, CheckCircleIcon, EyeIcon, EyeOffIcon, LockIcon, PlusIcon, ShieldIcon,
     TrashIcon,
 };
+use crate::components::modal::{DialogDescription, DialogTitle, Modal, ModalSize};
 use crate::components::{
     SegmentedChoice, SettingsSectionCard, SettingsSegmentedRow, SettingsStatusPill,
     SettingsToggleRow, SettingsTone,
@@ -38,11 +39,143 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
     let mut show_inputs = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut status_msg = use_signal(|| None::<(bool, String)>);
+    let mut pending_config_change = use_signal(|| None::<privacy_lock::PrivacyLockConfig>);
+    let mut verify_secret = use_signal(ZeroizeString::default);
+    let mut verify_show_secret = use_signal(|| false);
+    let mut verify_busy = use_signal(|| false);
+    let mut verify_error = use_signal(|| None::<String>);
+    let mut toggle_remount = use_signal(|| 1u64);
 
     let mut clear_inputs = move || {
         current_secret.set(ZeroizeString::default());
         new_secret.set(ZeroizeString::default());
         confirm_secret.set(ZeroizeString::default());
+    };
+
+    use_drop(move || {
+        if let Ok(mut s) = current_secret.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = new_secret.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = confirm_secret.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = verify_secret.try_write() {
+            *s = ZeroizeString::default();
+        }
+    });
+
+    let mut commit_or_verify_config = move |next: privacy_lock::PrivacyLockConfig| {
+        let current = privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
+        if current == next {
+            return;
+        }
+        match privacy_lock::update_config(next.clone()) {
+            Ok(()) => {
+                status_msg.set(None);
+            }
+            Err(_) => {
+                verify_secret.set(ZeroizeString::default());
+                verify_show_secret.set(false);
+                verify_error.set(None);
+                pending_config_change.set(Some(next));
+            }
+        }
+    };
+
+    let mut cancel_pending_verify = move || {
+        verify_secret.set(ZeroizeString::default());
+        verify_show_secret.set(false);
+        verify_error.set(None);
+        pending_config_change.set(None);
+        let next_tick = toggle_remount.peek().wrapping_add(1);
+        toggle_remount.set(next_tick);
+    };
+
+    let mut submit_verify_pin = move || {
+        if *verify_busy.peek() {
+            return;
+        }
+        let candidate = verify_secret.peek().clone();
+        if candidate.is_empty() {
+            verify_error.set(Some("Enter your current PIN or passphrase.".to_string()));
+            return;
+        }
+        verify_busy.set(true);
+        verify_error.set(None);
+        spawn(async move {
+            let auth_res =
+                privacy_lock::authorize_privacy_settings_with_pin_async(candidate).await;
+            match auth_res {
+                Ok(()) => {
+                    let pending = pending_config_change.peek().clone();
+                    if let Some(next_cfg) = pending {
+                        match privacy_lock::update_config(next_cfg) {
+                            Ok(()) => {
+                                verify_secret.set(ZeroizeString::default());
+                                verify_show_secret.set(false);
+                                verify_error.set(None);
+                                pending_config_change.set(None);
+                                status_msg.set(Some((
+                                    true,
+                                    "Privacy Lock setting updated.".to_string(),
+                                )));
+                            }
+                            Err(e) => {
+                                verify_error.set(Some(e));
+                            }
+                        }
+                    } else {
+                        verify_secret.set(ZeroizeString::default());
+                        verify_error.set(None);
+                    }
+                }
+                Err(e) => {
+                    verify_secret.set(ZeroizeString::default());
+                    verify_error.set(Some(e));
+                }
+            }
+            verify_busy.set(false);
+        });
+    };
+
+    let submit_verify_biometrics = move |_| {
+        if *verify_busy.peek() {
+            return;
+        }
+        verify_busy.set(true);
+        verify_error.set(None);
+        spawn(async move {
+            let auth_res = privacy_lock::authorize_privacy_settings_with_biometric_async().await;
+            match auth_res {
+                Ok(()) => {
+                    let pending = pending_config_change.peek().clone();
+                    if let Some(next_cfg) = pending {
+                        match privacy_lock::update_config(next_cfg) {
+                            Ok(()) => {
+                                verify_secret.set(ZeroizeString::default());
+                                verify_show_secret.set(false);
+                                verify_error.set(None);
+                                pending_config_change.set(None);
+                                status_msg.set(Some((
+                                    true,
+                                    "Privacy Lock setting updated.".to_string(),
+                                )));
+                            }
+                            Err(e) => {
+                                verify_error.set(Some(e));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    verify_error.set(Some(e));
+                }
+            }
+            verify_busy.set(false);
+        });
     };
 
     let on_setup = move |_| {
@@ -384,7 +517,10 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
 
             // Granular scope, biometric, and auto-lock settings when enabled
             if config.enabled {
-                div { class: "pt-4 border-t border-border/60 space-y-4",
+                for remount_key in [*toggle_remount.read()] {
+                    div {
+                        key: "privacy-lock-controls-{remount_key}",
+                        class: "pt-4 border-t border-border/60 space-y-4",
                     if biometric_supported {
                         SettingsToggleRow {
                             title: "Biometric Unlock".to_string(),
@@ -397,7 +533,7 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
                             on_change: move |v| {
                                 let mut next = privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
                                 next.use_biometrics = v;
-                                privacy_lock::update_config(next);
+                                commit_or_verify_config(next);
                             },
                         }
                     }
@@ -426,7 +562,7 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
                             on_change: move |v| {
                                 let mut next = privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
                                 next.lock_app = v;
-                                privacy_lock::update_config(next);
+                                commit_or_verify_config(next);
                             },
                         }
                         SettingsToggleRow {
@@ -439,7 +575,7 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
                             on_change: move |v| {
                                 let mut next = privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
                                 next.lock_messages = v;
-                                privacy_lock::update_config(next);
+                                commit_or_verify_config(next);
                             },
                         }
                         SettingsToggleRow {
@@ -452,7 +588,7 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
                             on_change: move |v| {
                                 let mut next = privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
                                 next.lock_wallet = v;
-                                privacy_lock::update_config(next);
+                                commit_or_verify_config(next);
                             },
                         }
                         SettingsToggleRow {
@@ -465,7 +601,7 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
                             on_change: move |v| {
                                 let mut next = privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
                                 next.lock_key_backup = v;
-                                privacy_lock::update_config(next);
+                                commit_or_verify_config(next);
                             },
                         }
                     }
@@ -484,13 +620,13 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
                                 SegmentedChoice::new("900", "15 min"),
                                 SegmentedChoice::new("1800", "30 min"),
                             ],
-                            selected: timeout_selected,
+                            selected: timeout_selected.clone(),
                             on_select: move |val: String| {
                                 if let Ok(secs) = val.parse::<u64>() {
                                     let mut next =
                                         privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
                                     next.inactivity_timeout_secs = secs;
-                                    privacy_lock::update_config(next);
+                                    commit_or_verify_config(next);
                                 }
                             },
                         }
@@ -505,9 +641,114 @@ pub(super) fn PrivacyLockSettingsCard() -> Element {
                             on_change: move |v| {
                                 let mut next = privacy_lock::PRIVACY_LOCK_CONFIG.peek().clone();
                                 next.lock_on_background = v;
-                                privacy_lock::update_config(next);
+                                commit_or_verify_config(next);
                             },
                         }
+                    }
+                }
+                }
+            }
+        }
+
+        if pending_config_change.read().is_some() {
+            Modal {
+                open: true,
+                size: ModalSize::Sm,
+                dismissible: !*verify_busy.read(),
+                on_close: move |_| {
+                    if !*verify_busy.peek() {
+                        cancel_pending_verify();
+                    }
+                },
+                class: "p-6 rounded-2xl space-y-4".to_string(),
+                div { class: "flex flex-col items-center text-center space-y-2",
+                    div { class: "w-11 h-11 rounded-2xl bg-primary/12 border border-primary/25 text-primary flex items-center justify-center",
+                        LockIcon { class: "w-5 h-5".to_string() }
+                    }
+                    DialogTitle { class: "text-base font-bold text-foreground",
+                        "Verify Privacy Lock"
+                    }
+                    DialogDescription { class: "text-xs text-muted-foreground leading-relaxed",
+                        "Authenticate with your current PIN, passphrase, or biometrics before applying this Privacy Lock change."
+                    }
+                }
+
+                if let Some(ref err_msg) = *verify_error.read() {
+                    div {
+                        class: "rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-xs text-destructive",
+                        role: "alert",
+                        "{err_msg}"
+                    }
+                }
+
+                div { class: "space-y-2.5",
+                    label { class: "block text-xs font-medium text-foreground",
+                        "Current PIN or Passphrase"
+                    }
+                    div { class: "relative",
+                        input {
+                            class: "w-full px-3.5 py-2.5 pr-11 rounded-xl border border-border bg-background text-foreground text-sm focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50",
+                            r#type: if *verify_show_secret.read() { "text" } else { "password" },
+                            placeholder: "Enter current PIN or passphrase",
+                            autocomplete: "current-password",
+                            autofocus: true,
+                            value: "{verify_secret}",
+                            disabled: *verify_busy.read(),
+                            oninput: move |evt| {
+                                verify_secret.set(ZeroizeString(evt.value()));
+                                verify_error.set(None);
+                            },
+                            onkeydown: move |evt: KeyboardEvent| {
+                                if evt.key() == Key::Enter {
+                                    submit_verify_pin();
+                                }
+                            },
+                        }
+                        button {
+                            r#type: "button",
+                            class: "absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer",
+                            aria_label: if *verify_show_secret.read() { "Hide PIN or passphrase" } else { "Show PIN or passphrase" },
+                            onclick: move |_| {
+                                let next = !*verify_show_secret.peek();
+                                verify_show_secret.set(next);
+                            },
+                            if *verify_show_secret.read() {
+                                EyeOffIcon { class: "w-4 h-4".to_string() }
+                            } else {
+                                EyeIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "space-y-2 pt-1",
+                    button {
+                        r#type: "button",
+                        class: "w-full px-4 py-2.5 rounded-xl bg-primary text-primary-foreground font-semibold text-sm hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
+                        disabled: *verify_busy.read() || verify_secret.read().is_empty(),
+                        onclick: move |_| submit_verify_pin(),
+                        if *verify_busy.read() {
+                            "Verifying..."
+                        } else {
+                            "Verify & Apply"
+                        }
+                    }
+                    if config.use_biometrics && biometric_supported {
+                        button {
+                            r#type: "button",
+                            class: "w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-border bg-muted/50 hover:bg-accent text-foreground font-medium text-sm transition disabled:opacity-50 cursor-pointer",
+                            disabled: *verify_busy.read(),
+                            onclick: submit_verify_biometrics,
+                            ShieldIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "Verify with Biometrics" }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "w-full px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground font-medium text-xs transition disabled:opacity-50 cursor-pointer",
+                        disabled: *verify_busy.read(),
+                        onclick: move |_| cancel_pending_verify(),
+                        "Cancel"
                     }
                 }
             }

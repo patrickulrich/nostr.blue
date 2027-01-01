@@ -12,6 +12,7 @@
 use crate::components::icons;
 use crate::components::LoginModal;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 /// Source badge rendered on a tile's artwork.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,7 +147,7 @@ pub fn DiscoveryRail(props: DiscoveryRailProps) -> Element {
                                     handler.call(());
                                 }
                             },
-                            "Retry"
+                            {tr("common.retry")}
                         }
                     }
                 }

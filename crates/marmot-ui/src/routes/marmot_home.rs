@@ -136,7 +136,35 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
         let mut pks: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for g in groups_now.iter() {
-            if g.is_device_group || g.pending_confirmation {
+            if g.is_device_group || g.pending_confirmation || g.is_removed {
+                continue;
+            }
+            // P0-27: Resolve any ReInit successor lineage head so co-members of
+            // a group whose successor is still awaiting confirmation are never prefetched.
+            let mut cur = g.mls_group_id_hex.to_ascii_lowercase();
+            let mut visited = HashSet::new();
+            let mut lineage_unaccepted = false;
+            while visited.insert(cur.clone()) {
+                let Some(node) = groups_now
+                    .iter()
+                    .find(|cand| cand.mls_group_id_hex.eq_ignore_ascii_case(&cur))
+                else {
+                    break;
+                };
+                if node.pending_confirmation || node.is_removed {
+                    lineage_unaccepted = true;
+                    break;
+                }
+                match node
+                    .reinit_successor_group_id_hex
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(next) => cur = next.to_ascii_lowercase(),
+                    None => break,
+                }
+            }
+            if lineage_unaccepted {
                 continue;
             }
             for member in &g.members {

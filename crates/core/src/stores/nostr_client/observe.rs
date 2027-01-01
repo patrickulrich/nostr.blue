@@ -102,17 +102,37 @@ pub async fn observe_with_client(
     // are app-lifetime: one standing REQ, relay load bounded by the
     // single-subscription footprint, the DB keeps whatever arrives.
     let db_client = client.clone();
-    // Separate `running`, `dirty`, and `cancelled` flags:
+    // Separate generation-checked `running_gen`, `dirty`, and `cancelled` flags:
     // - `dirty` marks that at least one matching event arrived since the last DB read
-    // - `running` guarantees at most ONE debounce loop executes at any time
+    // - `running_gen` (`0` = idle, non-zero = active generation) with an RAII `Drop`
+    //   guard guarantees at most ONE debounce loop executes at any time AND that
+    //   cancelling the `spawn_forever` task mid-debounce (e.g. on `VirtualDom::drop`)
+    //   never bricks future observations (`W3-P1-03`).
     // - `cancelled` stops in-flight tasks immediately when `ObserveGuard` drops/shuts down
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct ObserveRunningGuard {
+        running_gen: Arc<std::sync::atomic::AtomicU64>,
+        my_gen: u64,
+    }
+    impl Drop for ObserveRunningGuard {
+        fn drop(&mut self) {
+            let _ = self.running_gen.compare_exchange(
+                self.my_gen,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+
+    let next_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let running_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[allow(clippy::arc_with_non_send_sync)] // dispatcher-safe callback shape
     let on_event: OnEvent = {
         let db_client = db_client.clone();
-        let running = running.clone();
+        let next_gen = next_gen.clone();
+        let running_gen = running_gen.clone();
         let dirty = dirty.clone();
         let cancelled = cancelled.clone();
         Arc::new(std::sync::Mutex::new(Box::new(
@@ -122,48 +142,78 @@ pub async fn observe_with_client(
                     return;
                 }
                 dirty.store(true, Ordering::Release);
-                if running.swap(true, Ordering::AcqRel) {
+                let mut my_gen = next_gen.fetch_add(1, Ordering::SeqCst);
+                if my_gen == 0 {
+                    my_gen = next_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                if running_gen
+                    .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
                     return;
                 }
+                let guard = ObserveRunningGuard {
+                    running_gen: running_gen.clone(),
+                    my_gen,
+                };
                 let db_client = db_client.clone();
                 let on_events = on_events.clone();
                 let make_query = make_query.clone();
-                let running = running.clone();
+                let next_gen = next_gen.clone();
+                let running_gen = running_gen.clone();
                 let dirty = dirty.clone();
                 let cancelled = cancelled.clone();
                 crate::platform::spawn::spawn_forever_catch_unwind(
                     "observe_db_requery",
                     async move {
+                        let mut guard = Some(guard);
                         loop {
-                        crate::platform::timer::sleep_ms(REQUERY_DEBOUNCE_MS as u32).await;
-                        if cancelled.load(Ordering::Acquire) {
-                            running.store(false, Ordering::Release);
-                            break;
-                        }
-                        if !dirty.swap(false, Ordering::AcqRel) {
-                            running.store(false, Ordering::Release);
-                            // Re-check `dirty` after clearing `running` to close
-                            // the race where an event arrived between swap(false)
-                            // and running.store(false).
-                            if dirty.load(Ordering::Acquire)
-                                && !cancelled.load(Ordering::Acquire)
-                                && !running.swap(true, Ordering::AcqRel)
-                            {
-                                continue;
+                            crate::platform::timer::sleep_ms(REQUERY_DEBOUNCE_MS as u32).await;
+                            if cancelled.load(Ordering::Acquire) {
+                                break;
                             }
-                            break;
-                        }
-                        let filter = make_query();
-                        match db_client.database().query(filter).await {
-                            Ok(events) => {
-                                if !cancelled.load(Ordering::Acquire) {
-                                    on_events(events.into_iter().collect());
+                            if !dirty.swap(false, Ordering::AcqRel) {
+                                // Drop the guard to release `running_gen` BEFORE
+                                // re-checking `dirty` so an event arriving between
+                                // `dirty.swap(false)` and release is never missed.
+                                guard.take();
+                                if dirty.load(Ordering::Acquire)
+                                    && !cancelled.load(Ordering::Acquire)
+                                {
+                                    let mut retry_gen = next_gen.fetch_add(1, Ordering::SeqCst);
+                                    if retry_gen == 0 {
+                                        retry_gen = next_gen.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    if running_gen
+                                        .compare_exchange(
+                                            0,
+                                            retry_gen,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok()
+                                    {
+                                        guard = Some(ObserveRunningGuard {
+                                            running_gen: running_gen.clone(),
+                                            my_gen: retry_gen,
+                                        });
+                                        continue;
+                                    }
                                 }
+                                break;
                             }
-                            Err(e) => log::debug!("observe: re-query failed: {e}"),
+                            let filter = make_query();
+                            match db_client.database().query(filter).await {
+                                Ok(events) => {
+                                    if !cancelled.load(Ordering::Acquire) {
+                                        on_events(events.into_iter().collect());
+                                    }
+                                }
+                                Err(e) => log::debug!("observe: re-query failed: {e}"),
+                            }
                         }
-                    }
-                });
+                    },
+                );
             },
         )))
     };

@@ -21,16 +21,12 @@ use dioxus::prelude::*;
 #[cfg(feature = "mobile_platform")]
 use crate::platform::pip;
 
-/// Recycle the audio session (cliff, JWT refresh, network change) and restore
-/// volume, deafen, and mute state.
-pub async fn recycle_active_session(pid: &str) -> Result<(), String> {
-    nest_room_store::set_connection_state(ConnectionState::Connecting);
-    let result = nests_audio::reconnect::recycle(pid).await;
+async fn restore_post_recycle_audio_state(pid: &str) {
     nest_room_store::clear_last_frame_at();
     let joined = *NEST_ROOM.resolve().is_joined().peek();
     let publishing = *NEST_ROOM.resolve().is_publishing().peek();
     let muted = *NEST_ROOM.resolve().is_muted().peek();
-    if result.is_ok() && joined {
+    if joined {
         let master_vol = *NEST_ROOM.resolve().master_volume().peek();
         let deafened = *NEST_ROOM.resolve().is_deafened().peek();
         let speaker_vols = NEST_ROOM.resolve().participant_volumes().peek().clone();
@@ -51,10 +47,42 @@ pub async fn recycle_active_session(pid: &str) -> Result<(), String> {
             log::warn!("Restoring unmuted state after recycle failed: {e}");
             nest_room_store::set_muted(true);
         }
+    }
+}
+
+/// Recycle the audio session (cliff, network change) and restore volume,
+/// deafen, and mute state.
+pub async fn recycle_active_session(pid: &str) -> Result<(), String> {
+    nest_room_store::set_connection_state(ConnectionState::Connecting);
+    let result = nests_audio::reconnect::recycle(pid).await;
+    if result.is_ok() {
+        restore_post_recycle_audio_state(pid).await;
     } else if let Err(ref e) = result {
+        nest_room_store::clear_last_frame_at();
         nest_room_store::set_connection_state(ConnectionState::Error(e.clone()));
     }
     result
+}
+
+/// Proactively refresh the MoQ JWT and recycle the session. Authenticaton runs
+/// **before** tearing down the existing connection, so transient auth/signer
+/// errors leave the live room and its `ConnectionState` undisturbed.
+async fn recycle_active_session_proactive_jwt(pid: &str) -> Result<(), String> {
+    match nests_audio::reconnect::recycle_proactive_jwt(pid).await {
+        nests_audio::reconnect::ProactiveRecycleOutcome::Reconnected => {
+            restore_post_recycle_audio_state(pid).await;
+            Ok(())
+        }
+        nests_audio::reconnect::ProactiveRecycleOutcome::PreAuthFailed(e) => {
+            log::warn!("Nest proactive JWT pre-auth failed (keeping active session alive): {e}");
+            Err(e)
+        }
+        nests_audio::reconnect::ProactiveRecycleOutcome::ReconnectFailed(e) => {
+            nest_room_store::clear_last_frame_at();
+            nest_room_store::set_connection_state(ConnectionState::Error(e.clone()));
+            Err(e)
+        }
+    }
 }
 
 /// Cleanly leave the currently joined Nest audio room from anywhere in the app
@@ -724,8 +752,36 @@ pub fn NestSessionHost() -> Element {
         });
         nest_room_store::set_cliff_task(cliff_task);
 
-        // Proactive 540s JWT refresh.
+        // Proactive 540s JWT refresh (and native MoQ bridge handover/cliff
+        // polling on `native_audio`). On `native_audio`, `NativeBridge`'s own
+        // `JwtRefreshTracker` drives `take_jwt_refresh_due` so we avoid running
+        // a conflicting duplicate 540s timer while keeping `set_jwt_refresh_task`
+        // as the single cancellable lifecycle slot.
         let jwt_task = spawn(async move {
+            #[cfg(feature = "native_audio")]
+            loop {
+                crate::platform::timer::sleep_ms(1_000).await;
+                if !*NEST_ROOM.resolve().is_joined().peek() {
+                    break;
+                }
+                let pid = NEST_ROOM.resolve().publisher_id().peek().clone();
+                if pid.is_empty() {
+                    continue;
+                }
+                if nests_audio::room::take_reconnect_requested(&pid) {
+                    log::info!("Native Nest bridge requested reconnect (cliff/handover)");
+                    let _ = recycle_active_session(&pid).await;
+                    nest_room_store::set_cliff_backoff_step(0);
+                    continue;
+                }
+                if nests_audio::room::take_jwt_refresh_due(&pid) {
+                    log::info!("Native Nest bridge proactive JWT refresh due (540s)");
+                    if let Err(e) = recycle_active_session_proactive_jwt(&pid).await {
+                        log::warn!("Native Nest JWT refresh failed: {e}");
+                    }
+                }
+            }
+            #[cfg(not(feature = "native_audio"))]
             loop {
                 crate::platform::timer::sleep_ms(540_000).await;
                 if !*NEST_ROOM.resolve().is_joined().peek() {
@@ -736,7 +792,7 @@ pub fn NestSessionHost() -> Element {
                     continue;
                 }
                 log::info!("Nest proactive JWT refresh (540s)");
-                if let Err(e) = recycle_active_session(&pid).await {
+                if let Err(e) = recycle_active_session_proactive_jwt(&pid).await {
                     log::warn!("Nest JWT refresh failed: {e}");
                 }
             }
@@ -762,6 +818,12 @@ pub fn NestSessionHost() -> Element {
             if pid.is_empty() {
                 return;
             }
+            #[cfg(feature = "native_audio")]
+            {
+                log::info!("Network recovered, signalling native Nest handover reconnect");
+                nests_audio::room::request_handover_reconnect(&pid);
+            }
+            #[cfg(not(feature = "native_audio"))]
             spawn(async move {
                 log::info!("Network recovered, recycling Nest MoQ session");
                 if let Err(e) = recycle_active_session(&pid).await {

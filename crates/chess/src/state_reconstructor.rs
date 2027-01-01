@@ -1,10 +1,10 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use nostr::event::{Event, EventId};
 use nostr::key::PublicKey;
 use nostrblue_protocol::chess::{jester_private_start_ref, JESTER_START_POSITION_HASH};
 use nostrblue_protocol::CompactSortExt;
-use rschess::Color;
 
 use super::game_state::GameState;
 use super::jester::{
@@ -199,248 +199,714 @@ fn is_draw_offer_event(ev: &Event, content: &JesterContent, head_event_id: Event
                 && !is_terminal_only_event(content)))
 }
 
-/// Find the earliest legal ply-1 move signed by `signer_filter` against `start_event`.
-fn find_earliest_ply1_move<'a>(
-    events: &'a [Event],
-    start_hex: &str,
-    start_ts: u64,
-    signer_filter: impl Fn(&PublicKey) -> bool,
-) -> Option<(&'a Event, String, GameState)> {
-    let mut candidates: Vec<(&'a Event, String, GameState)> = events
-        .iter()
-        .filter(|e| signer_filter(&e.pubkey) && e.created_at.as_secs() >= start_ts)
-        .filter(|e| has_valid_move_parent_tags(e, start_hex, None))
-        .filter_map(|e| {
-            let c = JesterContent::parse(&e.content)?;
-            if c.kind != JESTER_CONTENT_KIND_MOVE
-                || is_terminal_only_event(&c)
-                || c.history.len() != 1
-            {
-                return None;
-            }
-            let mut gs = GameState::new_game();
-            if !move_matches_history_tail(&gs, &c.history[0], c.mv.as_deref()) {
-                return None;
-            }
-            gs.make_move_san(&c.history[0]).ok()?;
-            Some((e, c.history[0].clone(), gs))
-        })
-        .collect();
-    candidates.sort_compact_by(|(a, _, _), (b, _, _)| {
-        a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
-    });
-    candidates.into_iter().next()
+#[derive(Clone, Copy)]
+struct DrawOfferRecord {
+    ts: u64,
+    id: EventId,
+    offerer: PublicKey,
 }
 
-fn resolve_players(
-    start_event: &Event,
+struct TerminalRecord<'a> {
+    ev: &'a Event,
+    content: JesterContent,
+}
+
+struct CandidateChain<'a> {
+    chain: Vec<&'a Event>,
+    game_state: GameState,
+    move_history: Vec<String>,
+    white_pubkey: Option<PublicKey>,
+    black_pubkey: Option<PublicKey>,
+    result: Option<String>,
+    termination: Option<String>,
+    terminal_ts: Option<u64>,
+    abandonment_anchor_at: u64,
+    opponent_has_participated: bool,
+    draw_offered_by: Option<PublicKey>,
+}
+
+struct PrefixEval {
+    result: Option<String>,
+    termination: Option<String>,
+    terminal_ts: Option<u64>,
+    /// Hard stop: board game-over or mutually-signed draw agreement (no child move can ever extend).
+    hard_stop: bool,
+    /// Soft cutoff timestamp (valid resignation or abandonment at this prefix): blocks any
+    /// child move with `created_at >= cutoff_ts` (or `observed_at >= cutoff_ts`).
+    move_cutoff_ts: Option<u64>,
+    abandonment_anchor_at: u64,
+    opponent_has_participated: bool,
+    draw_offered_by: Option<PublicKey>,
+}
+
+struct SearchCtx<'a> {
+    start_event: &'a Event,
+    start_hex: String,
+    start_ts: u64,
+    declared_black: bool,
+    is_open_public: bool,
+    ptag_opponent: Option<PublicKey>,
+    private_viewer: Option<PublicKey>,
+    events: &'a [Event],
+    children_by_parent: HashMap<EventId, Vec<(&'a Event, JesterContent)>>,
+    terminal_events: Vec<TerminalRecord<'a>>,
+    now_secs: Option<u64>,
+    observed_at: Option<&'a HashMap<EventId, u64>>,
+}
+
+impl<'a> SearchCtx<'a> {
+    fn is_allowed_opponent(&self, pk: &PublicKey) -> bool {
+        if *pk == self.start_event.pubkey {
+            return false;
+        }
+        if let Some(bound) = self.ptag_opponent {
+            *pk == bound
+        } else {
+            self.is_open_public || has_private_start_ref_for(self.start_event, pk)
+        }
+    }
+
+    fn clamp_to_now(&self, ts: u64) -> u64 {
+        match self.now_secs {
+            Some(now) => ts.min(now.saturating_add(MAX_CLOCK_SKEW_SECS)),
+            None => ts,
+        }
+    }
+
+    fn collect_draw_offers(
+        &self,
+        white_pk: PublicKey,
+        black_pk: PublicKey,
+        head_event_id: EventId,
+        last_move_at: u64,
+        move_history: &[String],
+    ) -> Vec<DrawOfferRecord> {
+        let mut offers = Vec::new();
+        for ev in self.events {
+            if ev.pubkey != white_pk && ev.pubkey != black_pk {
+                continue;
+            }
+            if ev.id != head_event_id && !has_start_event_tag(ev, &self.start_hex) {
+                continue;
+            }
+            let Some(c) = JesterContent::parse(&ev.content) else {
+                continue;
+            };
+            if is_draw_offer_event(ev, &c, head_event_id)
+                && c.history == move_history
+                && ev.created_at.as_secs() >= last_move_at
+            {
+                offers.push(DrawOfferRecord {
+                    ts: ev.created_at.as_secs(),
+                    id: ev.id,
+                    offerer: ev.pubkey,
+                });
+            }
+        }
+        offers
+    }
+
+    fn evaluate_prefix(
+        &self,
+        chain: &[&'a Event],
+        game_state: &GameState,
+        move_history: &[String],
+        white_pubkey: Option<PublicKey>,
+        black_pubkey: Option<PublicKey>,
+    ) -> PrefixEval {
+        let head_event = chain.last().copied().unwrap_or(self.start_event);
+        let head_event_id = head_event.id;
+        let last_move_at = head_event.created_at.as_secs();
+
+        let (mut opponent_has_participated, mut abandonment_anchor_at) = (false, last_move_at);
+        if let (Some(white_pk), Some(black_pk)) = (white_pubkey, black_pubkey) {
+            let side_to_move_pk = if !move_history.len().is_multiple_of(2) {
+                black_pk
+            } else {
+                white_pk
+            };
+            opponent_has_participated = self.start_event.pubkey == side_to_move_pk
+                || chain.iter().any(|e| e.pubkey == side_to_move_pk);
+
+            // Anchor abandonment strictly to `start_event` + verified move chain + local
+            // live-observed arrival timestamps (NEVER arbitrary `kind:2` control/chat events),
+            // clamping event timestamps against `now_secs + MAX_CLOCK_SKEW_SECS`.
+            let mut opponent_last_ts = if self.start_event.pubkey == side_to_move_pk {
+                self.clamp_to_now(self.start_ts)
+            } else {
+                0
+            };
+            for ev in chain {
+                if ev.pubkey == side_to_move_pk {
+                    opponent_last_ts = opponent_last_ts.max(self.clamp_to_now(ev.created_at.as_secs()));
+                }
+            }
+            let observed_head_ts = self
+                .observed_at
+                .and_then(|map| map.get(&head_event_id).copied())
+                .unwrap_or(0);
+            abandonment_anchor_at = last_move_at.max(opponent_last_ts).max(observed_head_ts);
+        }
+
+        // 1. Authoritative board game-over (checkmate / stalemate / automatic draw).
+        if game_state.head_is_checkmate() {
+            let res = if !move_history.len().is_multiple_of(2) {
+                "1-0"
+            } else {
+                "0-1"
+            };
+            return PrefixEval {
+                result: Some(res.to_string()),
+                termination: Some("checkmate".to_string()),
+                terminal_ts: Some(last_move_at),
+                hard_stop: true,
+                move_cutoff_ts: Some(last_move_at),
+                abandonment_anchor_at,
+                opponent_has_participated,
+                draw_offered_by: None,
+            };
+        }
+        if game_state.head_is_stalemate() {
+            return PrefixEval {
+                result: Some("1/2-1/2".to_string()),
+                termination: Some("stalemate".to_string()),
+                terminal_ts: Some(last_move_at),
+                hard_stop: true,
+                move_cutoff_ts: Some(last_move_at),
+                abandonment_anchor_at,
+                opponent_has_participated,
+                draw_offered_by: None,
+            };
+        }
+        if game_state.head_is_game_over() {
+            return PrefixEval {
+                result: Some("1/2-1/2".to_string()),
+                termination: Some("draw".to_string()),
+                terminal_ts: Some(last_move_at),
+                hard_stop: true,
+                move_cutoff_ts: Some(last_move_at),
+                abandonment_anchor_at,
+                opponent_has_participated,
+                draw_offered_by: None,
+            };
+        }
+
+        let (Some(white_pk), Some(black_pk)) = (white_pubkey, black_pubkey) else {
+            return PrefixEval {
+                result: None,
+                termination: None,
+                terminal_ts: None,
+                hard_stop: false,
+                move_cutoff_ts: None,
+                abandonment_anchor_at,
+                opponent_has_participated,
+                draw_offered_by: None,
+            };
+        };
+
+        let offers =
+            self.collect_draw_offers(white_pk, black_pk, head_event_id, last_move_at, move_history);
+        let draw_offered_by = offers
+            .iter()
+            .max_by_key(|o| (o.ts, o.id))
+            .map(|o| o.offerer);
+
+        for rec in &self.terminal_events {
+            let ev = rec.ev;
+            if ev.pubkey != white_pk && ev.pubkey != black_pk {
+                continue;
+            }
+            let content = &rec.content;
+            let ev_ts = ev.created_at.as_secs();
+            match (content.termination.as_deref(), content.result.as_deref()) {
+                // Only the losing player may sign their own resignation.
+                // Terminate this prefix when history matches (or is empty) and ev_ts >= last_move_at.
+                (Some("resignation"), Some("0-1"))
+                    if ev.pubkey == white_pk
+                        && ev_ts >= self.start_ts
+                        && ev_ts >= last_move_at
+                        && (content.history.is_empty() || content.history == move_history) =>
+                {
+                    return PrefixEval {
+                        result: Some("0-1".to_string()),
+                        termination: Some("resignation".to_string()),
+                        terminal_ts: Some(ev_ts),
+                        hard_stop: false,
+                        move_cutoff_ts: Some(ev_ts),
+                        abandonment_anchor_at,
+                        opponent_has_participated,
+                        draw_offered_by: None,
+                    };
+                }
+                (Some("resignation"), Some("1-0"))
+                    if ev.pubkey == black_pk
+                        && ev_ts >= self.start_ts
+                        && ev_ts >= last_move_at
+                        && (content.history.is_empty() || content.history == move_history) =>
+                {
+                    return PrefixEval {
+                        result: Some("1-0".to_string()),
+                        termination: Some("resignation".to_string()),
+                        terminal_ts: Some(ev_ts),
+                        hard_stop: false,
+                        move_cutoff_ts: Some(ev_ts),
+                        abandonment_anchor_at,
+                        opponent_has_participated,
+                        draw_offered_by: None,
+                    };
+                }
+                // Mutual draw agreement: valid against ANY opponent draw offer at this
+                // exact ply with `last_move_at <= offer_ts <= ev_ts` (never voidable by a
+                // subsequent `draw_offered: true` event or later move).
+                (Some("draw_agreement"), Some("1/2-1/2"))
+                    if content.history == move_history
+                        && ev_ts >= last_move_at
+                        && offers.iter().any(|offer| {
+                            offer.offerer != ev.pubkey
+                                && offer.ts >= last_move_at
+                                && offer.ts <= ev_ts
+                        }) =>
+                {
+                    return PrefixEval {
+                        result: Some("1/2-1/2".to_string()),
+                        termination: Some("draw_agreement".to_string()),
+                        terminal_ts: Some(ev_ts),
+                        hard_stop: true,
+                        move_cutoff_ts: Some(ev_ts),
+                        abandonment_anchor_at,
+                        opponent_has_participated,
+                        draw_offered_by: None,
+                    };
+                }
+                // Abandonment claim: FAIL CLOSED whenever `now_secs` is `None`.
+                (Some("abandonment"), Some("1-0"))
+                    if ev.pubkey == white_pk
+                        && !move_history.len().is_multiple_of(2)
+                        && opponent_has_participated
+                        && content.history == move_history
+                        && self
+                            .now_secs
+                            .is_some_and(|now| ev_ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS))
+                        && ev_ts.saturating_sub(abandonment_anchor_at) >= ABANDONMENT_CLAIM_SECS =>
+                {
+                    return PrefixEval {
+                        result: Some("1-0".to_string()),
+                        termination: Some("abandonment".to_string()),
+                        terminal_ts: Some(ev_ts),
+                        hard_stop: false,
+                        move_cutoff_ts: Some(ev_ts),
+                        abandonment_anchor_at,
+                        opponent_has_participated,
+                        draw_offered_by: None,
+                    };
+                }
+                (Some("abandonment"), Some("0-1"))
+                    if ev.pubkey == black_pk
+                        && !move_history.is_empty()
+                        && move_history.len().is_multiple_of(2)
+                        && opponent_has_participated
+                        && content.history == move_history
+                        && self
+                            .now_secs
+                            .is_some_and(|now| ev_ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS))
+                        && ev_ts.saturating_sub(abandonment_anchor_at) >= ABANDONMENT_CLAIM_SECS =>
+                {
+                    return PrefixEval {
+                        result: Some("0-1".to_string()),
+                        termination: Some("abandonment".to_string()),
+                        terminal_ts: Some(ev_ts),
+                        hard_stop: false,
+                        move_cutoff_ts: Some(ev_ts),
+                        abandonment_anchor_at,
+                        opponent_has_participated,
+                        draw_offered_by: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        PrefixEval {
+            result: None,
+            termination: None,
+            terminal_ts: None,
+            hard_stop: false,
+            move_cutoff_ts: None,
+            abandonment_anchor_at,
+            opponent_has_participated,
+            draw_offered_by,
+        }
+    }
+
+    fn apply_fallback_resignation(&self, candidate: &mut CandidateChain<'a>) {
+        if candidate.result.is_some() {
+            return;
+        }
+        let (Some(white_pk), Some(black_pk)) = (candidate.white_pubkey, candidate.black_pubkey)
+        else {
+            return;
+        };
+        for rec in &self.terminal_events {
+            let ev = rec.ev;
+            let ev_ts = ev.created_at.as_secs();
+            if ev_ts < self.start_ts {
+                continue;
+            }
+            match (
+                rec.content.termination.as_deref(),
+                rec.content.result.as_deref(),
+            ) {
+                (Some("resignation"), Some("0-1")) if ev.pubkey == white_pk => {
+                    candidate.result = Some("0-1".to_string());
+                    candidate.termination = Some("resignation".to_string());
+                    candidate.terminal_ts = Some(ev_ts);
+                    candidate.draw_offered_by = None;
+                    return;
+                }
+                (Some("resignation"), Some("1-0")) if ev.pubkey == black_pk => {
+                    candidate.result = Some("1-0".to_string());
+                    candidate.termination = Some("resignation".to_string());
+                    candidate.terminal_ts = Some(ev_ts);
+                    candidate.draw_offered_by = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Compare two verified candidate chains:
+/// 1. Longest verified alternating-turn chain wins.
+/// 2. At equal length, a verified terminal state beats a non-terminal branch;
+///    between two terminal states, earlier `terminal_ts` wins.
+/// 3. Lexicographically earliest `(created_at, EventId)` at the first diverging fork ply wins.
+fn is_better_candidate(candidate: &CandidateChain<'_>, best: &CandidateChain<'_>) -> bool {
+    match candidate.chain.len().cmp(&best.chain.len()) {
+        Ordering::Greater => return true,
+        Ordering::Less => return false,
+        Ordering::Equal => {}
+    }
+    match candidate.result.is_some().cmp(&best.result.is_some()) {
+        Ordering::Greater => return true,
+        Ordering::Less => return false,
+        Ordering::Equal => {}
+    }
+    if candidate.result.is_some()
+        && let (Some(c_ts), Some(b_ts)) = (candidate.terminal_ts, best.terminal_ts)
+    {
+        match b_ts.cmp(&c_ts) {
+            Ordering::Greater => return true,
+            Ordering::Less => return false,
+            Ordering::Equal => {}
+        }
+    }
+    for (c_ev, b_ev) in candidate.chain.iter().zip(best.chain.iter()) {
+        match (b_ev.created_at, b_ev.id).cmp(&(c_ev.created_at, c_ev.id)) {
+            Ordering::Greater => return true,
+            Ordering::Less => return false,
+            Ordering::Equal => {}
+        }
+    }
+    false
+}
+
+/// Resolve the unique parent `EventId` of a move event (`start_event.id` for ply 1;
+/// `prev_move_id` for ply > 1) so the move graph is a strict tree where each event
+/// is visited at most once during DFS (`O(M)` total work).
+fn extract_move_parent_id(
+    ev: &Event,
+    start_id: EventId,
+    start_hex: &str,
+    ply: usize,
+) -> Option<EventId> {
+    let e_tags = event_e_tags(ev);
+    if ply == 1 {
+        has_valid_move_parent_tags(ev, start_hex, None).then_some(start_id)
+    } else if e_tags.len() == 2 && e_tags[0].eq_ignore_ascii_case(start_hex) {
+        let prev_id = EventId::from_hex(e_tags[1]).ok()?;
+        (prev_id != start_id).then_some(prev_id)
+    } else {
+        None
+    }
+}
+
+fn build_search_ctx<'a>(
+    events: &'a [Event],
+    start_event: &'a Event,
     start_content: &JesterContent,
-    events: &[Event],
     viewer_pubkey: Option<&PublicKey>,
-) -> (Option<PublicKey>, Option<PublicKey>, bool) {
-    let challenger_pubkey = start_event.pubkey;
+    now_secs: Option<u64>,
+    observed_at: Option<&'a HashMap<EventId, u64>>,
+) -> SearchCtx<'a> {
     let start_hex = start_event.id.to_hex();
     let start_ts = start_event.created_at.as_secs();
     let is_open_public = is_public_open_challenge(start_event);
     let ptag_opponent = get_ptag_opponent(start_event);
-
-    let is_allowed_opponent = |pk: &PublicKey| -> bool {
-        if *pk == challenger_pubkey {
-            return false;
-        }
-        if let Some(bound) = ptag_opponent {
-            *pk == bound
-        } else {
-            is_open_public || has_private_start_ref_for(start_event, pk)
-        }
-    };
-
-    // Per Jester v0, the Start creator is White unless a legacy `player_color: "black"`
-    // event was created. Even for legacy `"black"` Start events, if the creator played
-    // ply 1 first (e.g. an upstream Jester v0 client ignoring `player_color`), resolve
-    // the creator as White so the game recovers cleanly instead of deadlocking at ply 0.
     let declared_black = start_content.player_color.as_deref() == Some("black");
-    let challenger_ply1 =
-        find_earliest_ply1_move(events, &start_hex, start_ts, |pk| *pk == challenger_pubkey);
-    let challenger_color = if !declared_black {
-        Color::White
-    } else if let Some((c_ev, _, _)) = challenger_ply1.as_ref() {
-        let non_challenger_ply1 =
-            find_earliest_ply1_move(events, &start_hex, start_ts, is_allowed_opponent);
-        match non_challenger_ply1 {
-            Some((o_ev, _, _))
-                if (o_ev.created_at, o_ev.id) < (c_ev.created_at, c_ev.id) =>
-            {
-                Color::Black
-            }
-            _ => Color::White,
-        }
-    } else {
-        Color::Black
-    };
-
-    // 1. Explicit `p` tag on start event strictly binds the opponent.
-    let opponent_pubkey = if let Some(ptag_opp) = ptag_opponent {
-        Some(ptag_opp)
-    } else if !is_open_public
+    let private_viewer = if ptag_opponent.is_none()
+        && !is_open_public
         && let Some(viewer) = viewer_pubkey
-        && *viewer != challenger_pubkey
+        && *viewer != start_event.pubkey
         && has_private_start_ref_for(start_event, viewer)
     {
-        // 2. Upstream private Jester v0 challenge using hashed `jester_private_start_ref`
-        // without a `p`-tag: SHA-256 preimage match proves `viewer` is the intended opponent.
         Some(*viewer)
     } else {
-        // 3. Open challenge (or private challenge without `p`-tag reconstructed by challenger
-        // or spectator after the invitee plays): bind opponent to the earliest legal
-        // first-opponent move signed by an authorized opponent.
-        let expected_first_opp_ply = if challenger_color == Color::White { 2 } else { 1 };
-
-        let mut opp_candidates: Vec<&Event> = events
-            .iter()
-            .filter(|e| is_allowed_opponent(&e.pubkey))
-            .filter(|e| {
-                let Some(c) = JesterContent::parse(&e.content) else {
-                    return false;
-                };
-                if c.kind != JESTER_CONTENT_KIND_MOVE
-                    || is_terminal_only_event(&c)
-                    || c.history.len() != expected_first_opp_ply
-                {
-                    return false;
-                }
-                if expected_first_opp_ply == 1 {
-                    if e.created_at.as_secs() < start_ts
-                        || !has_valid_move_parent_tags(e, &start_hex, None)
-                    {
-                        return false;
-                    }
-                    let mut gs = GameState::new_game();
-                    move_matches_history_tail(&gs, &c.history[0], c.mv.as_deref())
-                        && gs.make_move_san(&c.history[0]).is_ok()
-                } else {
-                    let Some((p1_ev, p1_san, p1_state)) = challenger_ply1.as_ref() else {
-                        return false;
-                    };
-                    let p1_hex = p1_ev.id.to_hex();
-                    if e.created_at.as_secs() < p1_ev.created_at.as_secs()
-                        || !has_valid_move_parent_tags(e, &start_hex, Some(&p1_hex))
-                        || c.history[0] != *p1_san
-                    {
-                        return false;
-                    }
-                    let mut probe = p1_state.clone();
-                    move_matches_history_tail(&probe, &c.history[1], c.mv.as_deref())
-                        && probe.make_move_san(&c.history[1]).is_ok()
-                }
-            })
-            .collect();
-        opp_candidates.sort_compact_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-        opp_candidates.first().map(|e| e.pubkey)
+        None
     };
 
-    if challenger_color == Color::White {
-        (Some(challenger_pubkey), opponent_pubkey, is_open_public)
-    } else {
-        (opponent_pubkey, Some(challenger_pubkey), is_open_public)
+    let mut children_by_parent: HashMap<EventId, Vec<(&'a Event, JesterContent)>> = HashMap::new();
+    let mut terminal_events: Vec<TerminalRecord<'a>> = Vec::new();
+    for ev in events {
+        let Some(c) = JesterContent::parse(&ev.content) else {
+            continue;
+        };
+        if is_control_or_legacy_terminal(&c) && is_terminal_only_event(&c) {
+            if has_start_event_tag(ev, &start_hex) {
+                terminal_events.push(TerminalRecord { ev, content: c });
+            }
+            continue;
+        }
+        if c.kind != JESTER_CONTENT_KIND_MOVE || c.history.is_empty() {
+            continue;
+        }
+        if let Some(parent_id) =
+            extract_move_parent_id(ev, start_event.id, &start_hex, c.history.len())
+        {
+            children_by_parent.entry(parent_id).or_default().push((ev, c));
+        }
+    }
+    for siblings in children_by_parent.values_mut() {
+        siblings.sort_compact_by(|(a, _), (b, _)| {
+            a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    terminal_events.sort_compact_by(|a, b| {
+        a.ev.created_at
+            .cmp(&b.ev.created_at)
+            .then_with(|| a.ev.id.cmp(&b.ev.id))
+    });
+
+    SearchCtx {
+        start_event,
+        start_hex,
+        start_ts,
+        declared_black,
+        is_open_public,
+        ptag_opponent,
+        private_viewer,
+        events,
+        children_by_parent,
+        terminal_events,
+        now_secs,
+        observed_at,
     }
 }
 
-/// Walk the verified alternating-turn move chain starting from ply 1.
+/// Tree DFS over all parent-linked, alternating-turn, SAN-legal move chains rooted at `start_event`.
 ///
-/// Every ply `n` MUST:
-/// - be signed by `white_pubkey` (odd `n`) or `black_pubkey` (even `n`),
-/// - have monotonically non-decreasing `created_at` (`ev.created_at >= prev.created_at`),
-/// - link via Jester v0 `e`-tags (`[start_id, start_id]` or legacy `[start_id]` for ply 1, `[start_id, prev_move_id]` for ply > 1),
-/// - extend the verified `n - 1` prefix,
-/// - carry a `content.move` matching the final SAN/UCI move appended to `content.history`,
-/// - pass full SAN legality verification from the starting board.
-fn walk_verified_chain<'a>(
-    events: &'a [Event],
-    start_event: &Event,
+/// Selects the longest verified alternating-turn chain (binding open-challenge seats to the
+/// branch confirmed by the challenger's replies so backdated earlier-ply forks cannot hijack
+/// seats or erase checkmates), while halting expansion once checkmate, stalemate, agreed draw,
+/// resignation, or valid abandonment is reached at a prefix.
+#[allow(clippy::too_many_arguments)]
+fn dfs_longest_chain<'a>(
+    ctx: &SearchCtx<'a>,
+    parent_id: EventId,
+    prev_created_at: u64,
     white_pubkey: Option<PublicKey>,
     black_pubkey: Option<PublicKey>,
-) -> (Vec<&'a Event>, GameState, Vec<String>) {
-    let start_hex = start_event.id.to_hex();
-    let mut parsed_moves: Vec<(&'a Event, JesterContent)> = events
-        .iter()
-        .filter_map(|e| {
-            let c = JesterContent::parse(&e.content)?;
-            if c.kind != JESTER_CONTENT_KIND_MOVE || is_terminal_only_event(&c) {
-                return None;
-            }
-            if c.history.is_empty() {
-                return None;
-            }
-            Some((e, c))
-        })
-        .collect();
-    parsed_moves.sort_compact_by(|(a, _), (b, _)| {
-        a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
+    chain: &mut Vec<&'a Event>,
+    game_state: &GameState,
+    move_history: &mut Vec<String>,
+    best: &mut Option<CandidateChain<'a>>,
+) {
+    // Fill an unbound private-challenge seat from the verified viewer preimage if available.
+    let eff_white = white_pubkey.or_else(|| {
+        if black_pubkey == Some(ctx.start_event.pubkey) {
+            ctx.ptag_opponent.or(ctx.private_viewer)
+        } else {
+            None
+        }
+    });
+    let eff_black = black_pubkey.or_else(|| {
+        if white_pubkey == Some(ctx.start_event.pubkey) {
+            ctx.ptag_opponent.or(ctx.private_viewer)
+        } else {
+            None
+        }
     });
 
-    let mut chain: Vec<&'a Event> = Vec::new();
-    let mut game_state = GameState::new_game();
-    let mut verified_history: Vec<String> = Vec::new();
-    let mut prev_created_at = start_event.created_at.as_secs();
-
-    loop {
-        let next_ply = verified_history.len() + 1;
-        let expected_signer = if !next_ply.is_multiple_of(2) {
-            let Some(white) = white_pubkey else {
-                break;
-            };
-            white
-        } else {
-            let Some(black) = black_pubkey else {
-                break;
-            };
-            black
-        };
-
-        let prev_move_hex = chain.last().map(|ev| ev.id.to_hex());
-
-        let mut next_match: Option<(&'a Event, String)> = None;
-        for (ev, content) in &parsed_moves {
-            if ev.pubkey != expected_signer || content.history.len() != next_ply {
-                continue;
-            }
-            // Reject backdated moves earlier than the preceding event (prevents forged abandonment).
-            if ev.created_at.as_secs() < prev_created_at {
-                continue;
-            }
-            if !has_valid_move_parent_tags(ev, &start_hex, prev_move_hex.as_deref()) {
-                continue;
-            }
-            if content.history[..verified_history.len()] != verified_history[..] {
-                continue;
-            }
-            let next_san = &content.history[next_ply - 1];
-            if !move_matches_history_tail(&game_state, next_san, content.mv.as_deref()) {
-                continue;
-            }
-            let mut probe = game_state.clone();
-            if probe.make_move_san(next_san).is_ok() {
-                game_state = probe;
-                next_match = Some((*ev, next_san.clone()));
-                break;
-            }
-        }
-
-        match next_match {
-            Some((ev, san)) => {
-                prev_created_at = ev.created_at.as_secs();
-                chain.push(ev);
-                verified_history.push(san);
-                if game_state.is_game_over() {
-                    break;
-                }
-            }
-            None => break,
-        }
+    let eval = ctx.evaluate_prefix(chain, game_state, move_history, eff_white, eff_black);
+    let candidate = CandidateChain {
+        chain: chain.clone(),
+        game_state: game_state.clone(),
+        move_history: move_history.clone(),
+        white_pubkey: eff_white,
+        black_pubkey: eff_black,
+        result: eval.result,
+        termination: eval.termination,
+        terminal_ts: eval.terminal_ts,
+        abandonment_anchor_at: eval.abandonment_anchor_at,
+        opponent_has_participated: eval.opponent_has_participated,
+        draw_offered_by: eval.draw_offered_by,
+    };
+    if best
+        .as_ref()
+        .is_none_or(|cur| is_better_candidate(&candidate, cur))
+    {
+        *best = Some(candidate);
     }
 
-    (chain, game_state, verified_history)
+    if eval.hard_stop {
+        return;
+    }
+
+    let Some(children) = ctx.children_by_parent.get(&parent_id) else {
+        return;
+    };
+
+    let next_ply = move_history.len() + 1;
+    let is_white_turn = !next_ply.is_multiple_of(2);
+
+    for (ev, content) in children {
+        if content.history.len() != next_ply {
+            continue;
+        }
+        let ev_ts = ev.created_at.as_secs();
+        // Reject backdated moves earlier than the preceding event.
+        if ev_ts < prev_created_at {
+            continue;
+        }
+        // Once resignation or valid abandonment occurred at `cutoff_ts`, no move at or after
+        // `cutoff_ts` (or observed after `cutoff_ts`) may extend this prefix.
+        if let Some(cutoff_ts) = eval.move_cutoff_ts {
+            let observed_after = ctx
+                .observed_at
+                .and_then(|m| m.get(&ev.id).copied())
+                .is_some_and(|obs| obs >= cutoff_ts);
+            if ev_ts >= cutoff_ts || observed_after {
+                continue;
+            }
+        }
+
+        // Resolve and verify alternating-turn seat binding for this child branch.
+        let (next_white, next_black) = if next_ply == 1 {
+            if ev.pubkey == ctx.start_event.pubkey {
+                // Challenger plays ply 1 (standard Jester v0, or legacy-black recovery).
+                (Some(ctx.start_event.pubkey), ctx.ptag_opponent)
+            } else if ctx.declared_black && ctx.is_allowed_opponent(&ev.pubkey) {
+                // Legacy `player_color: "black"` start where an authorized opponent plays ply 1.
+                (Some(ev.pubkey), Some(ctx.start_event.pubkey))
+            } else {
+                continue;
+            }
+        } else if is_white_turn {
+            match white_pubkey {
+                Some(w) if ev.pubkey == w => (white_pubkey, black_pubkey),
+                None if ctx.is_allowed_opponent(&ev.pubkey)
+                    && black_pubkey != Some(ev.pubkey) =>
+                {
+                    (Some(ev.pubkey), black_pubkey)
+                }
+                _ => continue,
+            }
+        } else {
+            match black_pubkey {
+                Some(b) if ev.pubkey == b => (white_pubkey, black_pubkey),
+                None if ctx.is_allowed_opponent(&ev.pubkey)
+                    && white_pubkey != Some(ev.pubkey) =>
+                {
+                    (white_pubkey, Some(ev.pubkey))
+                }
+                _ => continue,
+            }
+        };
+
+        if content.history[..move_history.len()] != move_history[..] {
+            continue;
+        }
+        let next_san = &content.history[next_ply - 1];
+        if !move_matches_history_tail(game_state, next_san, content.mv.as_deref()) {
+            continue;
+        }
+        let mut probe = game_state.clone();
+        if probe.make_move_san(next_san).is_err() {
+            continue;
+        }
+
+        chain.push(*ev);
+        move_history.push(next_san.clone());
+        dfs_longest_chain(
+            ctx,
+            ev.id,
+            ev_ts,
+            next_white,
+            next_black,
+            chain,
+            &probe,
+            move_history,
+            best,
+        );
+        move_history.pop();
+        chain.pop();
+    }
+}
+
+fn find_best_verified_chain<'a>(
+    events: &'a [Event],
+    start_event: &'a Event,
+    start_content: &JesterContent,
+    viewer_pubkey: Option<&PublicKey>,
+    now_secs: Option<u64>,
+    observed_at: Option<&'a HashMap<EventId, u64>>,
+) -> (CandidateChain<'a>, bool) {
+    let ctx = build_search_ctx(
+        events,
+        start_event,
+        start_content,
+        viewer_pubkey,
+        now_secs,
+        observed_at,
+    );
+    let (init_white, init_black) = if ctx.declared_black {
+        (ctx.ptag_opponent.or(ctx.private_viewer), Some(start_event.pubkey))
+    } else {
+        (Some(start_event.pubkey), ctx.ptag_opponent.or(ctx.private_viewer))
+    };
+
+    let mut chain = Vec::new();
+    let mut move_history = Vec::new();
+    let init_state = GameState::new_game();
+    let mut best: Option<CandidateChain<'a>> = None;
+
+    dfs_longest_chain(
+        &ctx,
+        start_event.id,
+        ctx.start_ts,
+        init_white,
+        init_black,
+        &mut chain,
+        &init_state,
+        &mut move_history,
+        &mut best,
+    );
+
+    let mut winner = best.unwrap_or_else(|| CandidateChain {
+        chain: Vec::new(),
+        game_state: GameState::new_game(),
+        move_history: Vec::new(),
+        white_pubkey: init_white,
+        black_pubkey: init_black,
+        result: None,
+        termination: None,
+        terminal_ts: None,
+        abandonment_anchor_at: ctx.start_ts,
+        opponent_has_participated: false,
+        draw_offered_by: None,
+    });
+    ctx.apply_fallback_resignation(&mut winner);
+    (winner, ctx.is_open_public)
 }
 
 /// Return the set of event IDs that must NEVER be evicted under spam pressure:
@@ -462,15 +928,21 @@ pub fn protected_game_event_ids(
     let Some(start_content) = JesterContent::parse(&start_event.content) else {
         return protected;
     };
-    let (white_pubkey, black_pubkey, _) =
-        resolve_players(start_event, &start_content, events, viewer_pubkey);
-    let (chain, _, _) = walk_verified_chain(events, start_event, white_pubkey, black_pubkey);
-    for ev in &chain {
+    let (winner, _) = find_best_verified_chain(
+        events,
+        start_event,
+        &start_content,
+        viewer_pubkey,
+        None,
+        None,
+    );
+    for ev in &winner.chain {
         protected.insert(ev.id);
     }
     let start_hex = start_event.id.to_hex();
     for ev in events {
-        let is_player = white_pubkey == Some(ev.pubkey) || black_pubkey == Some(ev.pubkey);
+        let is_player =
+            winner.white_pubkey == Some(ev.pubkey) || winner.black_pubkey == Some(ev.pubkey);
         if is_player
             && has_start_event_tag(ev, &start_hex)
             && JesterContent::parse(&ev.content)
@@ -488,9 +960,9 @@ pub fn protected_game_event_ids(
 pub fn find_best_move_event(events: &[Event]) -> Option<&Event> {
     let start_event = find_start_event(events)?;
     let start_content = JesterContent::parse(&start_event.content)?;
-    let (white_pubkey, black_pubkey, _) = resolve_players(start_event, &start_content, events, None);
-    let (chain, _, _) = walk_verified_chain(events, start_event, white_pubkey, black_pubkey);
-    chain.last().copied()
+    let (winner, _) =
+        find_best_verified_chain(events, start_event, &start_content, None, None, None);
+    winner.chain.last().copied()
 }
 
 pub fn find_start_event_by_id<'a>(
@@ -544,6 +1016,8 @@ pub fn reconstruct_for_game(
 /// Reconstruct verified chess game state with optional wall-clock (`now_secs`) and
 /// live-observed event arrival timestamps (`observed_at`) to defeat forged
 /// backdated or future-dated abandonment claims.
+///
+/// Fails closed on abandonment claims whenever `now_secs` is `None`.
 pub fn reconstruct_for_game_at(
     events: &[Event],
     expected_game_id: Option<&EventId>,
@@ -555,11 +1029,18 @@ pub fn reconstruct_for_game_at(
         find_start_event_by_id(events, expected_game_id).ok_or("No start event found")?;
     let start_content =
         JesterContent::parse(&start_event.content).ok_or("Invalid start content")?;
-    let start_hex = start_event.id.to_hex();
 
-    let (white_pubkey, black_pubkey, is_open_public) =
-        resolve_players(start_event, &start_content, events, viewer_pubkey);
+    let (winner, is_open_public) = find_best_verified_chain(
+        events,
+        start_event,
+        &start_content,
+        viewer_pubkey,
+        now_secs,
+        observed_at,
+    );
 
+    let white_pubkey = winner.white_pubkey;
+    let black_pubkey = winner.black_pubkey;
     let viewer_role = match viewer_pubkey {
         Some(pk) if white_pubkey.as_ref() == Some(pk) => ViewerRole::WhitePlayer,
         Some(pk) if black_pubkey.as_ref() == Some(pk) => ViewerRole::BlackPlayer,
@@ -574,215 +1055,36 @@ pub fn reconstruct_for_game_at(
         _ => ViewerRole::Spectator,
     };
 
-    let (chain, game_state, move_history) =
-        walk_verified_chain(events, start_event, white_pubkey, black_pubkey);
-
-    let head_event = chain.last().copied().unwrap_or(start_event);
+    let head_event = winner.chain.last().copied().unwrap_or(start_event);
     let head_event_id = head_event.id;
     let last_move_at = head_event.created_at.as_secs();
-    let reported_head_fen = chain
+    let reported_head_fen = winner
+        .chain
         .last()
         .and_then(|ev| JesterContent::parse(&ev.content))
         .and_then(|c| c.fen);
 
-    // Derive board game-over strictly from the verified board state — never
-    // trust unverified `content.result` or `content.fen` from remote events.
-    let (mut result, mut termination) = if game_state.is_checkmate() {
-        let res = if !move_history.len().is_multiple_of(2) {
-            "1-0"
-        } else {
-            "0-1"
-        };
-        (Some(res.to_string()), Some("checkmate".to_string()))
-    } else if game_state.is_stalemate() {
-        (Some("1/2-1/2".to_string()), Some("stalemate".to_string()))
-    } else if game_state.is_game_over() {
-        (Some("1/2-1/2".to_string()), Some("draw".to_string()))
+    let is_game_over = winner.game_state.head_is_game_over() || winner.result.is_some();
+    let draw_offered_by = if is_game_over {
+        None
     } else {
-        (None, None)
+        winner.draw_offered_by
     };
-
-    let mut draw_offered_by: Option<PublicKey> = None;
-    let mut opponent_has_participated = false;
-    let mut abandonment_anchor_at = last_move_at;
-
-    if let (Some(white_pk), Some(black_pk)) = (white_pubkey, black_pubkey) {
-        // Compute independent abandonment anchor and verify opponent participation:
-        // a player cannot claim abandonment against an opponent who never signed any
-        // event in the game (blocks unilateral backdated `start` + `m1` win forgery).
-        let side_to_move_pk = if !move_history.len().is_multiple_of(2) {
-            black_pk
-        } else {
-            white_pk
-        };
-        opponent_has_participated =
-            start_event.pubkey == side_to_move_pk || chain.iter().any(|e| e.pubkey == side_to_move_pk);
-
-        let mut opponent_last_ts = if start_event.pubkey == side_to_move_pk {
-            start_event.created_at.as_secs()
-        } else {
-            0
-        };
-        for ev in &chain {
-            if ev.pubkey == side_to_move_pk {
-                opponent_last_ts = opponent_last_ts.max(ev.created_at.as_secs());
-            }
-        }
-        for ev in events {
-            if ev.pubkey != side_to_move_pk || !has_start_event_tag(ev, &start_hex) {
-                continue;
-            }
-            if let Some(c) = JesterContent::parse(&ev.content)
-                && c.kind == JESTER_CONTENT_KIND_CONTROL
-                && c.history == move_history
-            {
-                opponent_last_ts = opponent_last_ts.max(ev.created_at.as_secs());
-            }
-        }
-        let observed_head_ts = observed_at
-            .and_then(|map| map.get(&head_event_id).copied())
-            .unwrap_or(0);
-        abandonment_anchor_at = last_move_at.max(opponent_last_ts).max(observed_head_ts);
-
-        if result.is_none() {
-            // Find the latest authorized draw offer bound to the current ply and
-            // explicitly referencing `start_event.id` (or attached to the verified head move).
-            let mut active_offer: Option<(u64, EventId, PublicKey)> = chain.last().and_then(|ev| {
-                let c = JesterContent::parse(&ev.content)?;
-                (c.draw_offered == Some(true)).then_some((ev.created_at.as_secs(), ev.id, ev.pubkey))
-            });
-            for ev in events {
-                if ev.pubkey != white_pk && ev.pubkey != black_pk {
-                    continue;
-                }
-                if ev.id != head_event_id && !has_start_event_tag(ev, &start_hex) {
-                    continue;
-                }
-                let Some(c) = JesterContent::parse(&ev.content) else {
-                    continue;
-                };
-                if is_draw_offer_event(ev, &c, head_event_id)
-                    && c.history == move_history
-                    && ev.created_at.as_secs() >= last_move_at
-                {
-                    let candidate = (ev.created_at.as_secs(), ev.id, ev.pubkey);
-                    if active_offer
-                        .as_ref()
-                        .is_none_or(|cur| (candidate.0, candidate.1) > (cur.0, cur.1))
-                    {
-                        active_offer = Some(candidate);
-                    }
-                }
-            }
-            draw_offered_by = active_offer.map(|(_, _, pk)| pk);
-
-            let mut terminal_events: Vec<(&Event, JesterContent)> = events
-                .iter()
-                .filter(|e| e.pubkey == white_pk || e.pubkey == black_pk)
-                .filter(|e| has_start_event_tag(e, &start_hex))
-                .filter_map(|e| {
-                    let c = JesterContent::parse(&e.content)?;
-                    if is_control_or_legacy_terminal(&c) && is_terminal_only_event(&c) {
-                        Some((e, c))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            terminal_events.sort_compact_by(|(a, _), (b, _)| {
-                a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
-            });
-
-            for (ev, content) in terminal_events {
-                let ev_ts = ev.created_at.as_secs();
-                match (content.termination.as_deref(), content.result.as_deref()) {
-                    // Only the losing player may sign their own resignation.
-                    (Some("resignation"), Some("0-1"))
-                        if ev.pubkey == white_pk && ev_ts >= start_event.created_at.as_secs() =>
-                    {
-                        result = Some("0-1".to_string());
-                        termination = Some("resignation".to_string());
-                        break;
-                    }
-                    (Some("resignation"), Some("1-0"))
-                        if ev.pubkey == black_pk && ev_ts >= start_event.created_at.as_secs() =>
-                    {
-                        result = Some("1-0".to_string());
-                        termination = Some("resignation".to_string());
-                        break;
-                    }
-                    // Mutual draw requires an active draw offer from the opponent at the
-                    // EXACT current ply and a timestamp >= both the offer and last move.
-                    (Some("draw_agreement"), Some("1/2-1/2"))
-                        if content.history == move_history
-                            && active_offer.is_some_and(|(offer_ts, _, offerer)| {
-                                offerer != ev.pubkey && ev_ts >= offer_ts && ev_ts >= last_move_at
-                            }) =>
-                    {
-                        result = Some("1/2-1/2".to_string());
-                        termination = Some("draw_agreement".to_string());
-                        break;
-                    }
-                    // Abandonment claim requires:
-                    // - exact `content.history == move_history`
-                    // - opponent's turn to move (at least 1 move played)
-                    // - opponent actually participated in the game
-                    // - not future-dated relative to wall clock (when provided)
-                    // - >= 3 days elapsed since the independent abandonment anchor.
-                    (Some("abandonment"), Some("1-0"))
-                        if ev.pubkey == white_pk
-                            && !move_history.len().is_multiple_of(2)
-                            && opponent_has_participated
-                            && content.history == move_history
-                            && now_secs
-                                .is_none_or(|now| ev_ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS))
-                            && ev_ts.saturating_sub(abandonment_anchor_at)
-                                >= ABANDONMENT_CLAIM_SECS =>
-                    {
-                        result = Some("1-0".to_string());
-                        termination = Some("abandonment".to_string());
-                        break;
-                    }
-                    (Some("abandonment"), Some("0-1"))
-                        if ev.pubkey == black_pk
-                            && !move_history.is_empty()
-                            && move_history.len().is_multiple_of(2)
-                            && opponent_has_participated
-                            && content.history == move_history
-                            && now_secs
-                                .is_none_or(|now| ev_ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS))
-                            && ev_ts.saturating_sub(abandonment_anchor_at)
-                                >= ABANDONMENT_CLAIM_SECS =>
-                    {
-                        result = Some("0-1".to_string());
-                        termination = Some("abandonment".to_string());
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let is_game_over = game_state.is_game_over() || result.is_some();
-    if is_game_over {
-        draw_offered_by = None;
-    }
 
     Ok(ReconstructedGameState {
         game_id: start_event.id,
         start_event_id: start_event.id,
         head_event_id,
         last_move_at,
-        abandonment_anchor_at,
-        opponent_has_participated,
+        abandonment_anchor_at: winner.abandonment_anchor_at,
+        opponent_has_participated: winner.opponent_has_participated,
         white_pubkey,
         black_pubkey,
         viewer_role,
-        game_state,
-        move_history,
-        result,
-        termination,
+        game_state: winner.game_state,
+        move_history: winner.move_history,
+        result: winner.result,
+        termination: winner.termination,
         is_game_over,
         draw_offered_by,
         reported_head_fen,
@@ -795,6 +1097,7 @@ mod tests {
     use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
     use nostr::key::Keys;
     use nostr::types::time::Timestamp;
+    use rschess::Color;
 
     fn sign_jester(keys: &Keys, content: &JesterContent, tags: Vec<Tag>, ts: u64) -> Event {
         EventBuilder::new(Kind::Custom(30), content.to_json())
@@ -1579,5 +1882,288 @@ mod tests {
         assert!(protected.contains(&start.id));
         assert!(protected.contains(&m1.id));
         assert!(protected.contains(&m2.id));
+    }
+
+    #[test]
+    fn backdated_earlier_ply_fork_cannot_erase_checkmate_chain() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(Color::White),
+            private_challenge_tags(&black.public_key(), true),
+            1_000,
+        );
+        // Fool's mate: 1. f3 e5 2. g4 Qh4#
+        let m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "f3", &[]),
+            vec![Tag::event(start.id), Tag::event(start.id)],
+            1_010,
+        );
+        let m2 = sign_jester(
+            &black,
+            &JesterContent::new_move("", "e5", &["f3".into()]),
+            vec![Tag::event(start.id), Tag::event(m1.id)],
+            1_020,
+        );
+        let m3 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "g4", &["f3".into(), "e5".into()]),
+            vec![Tag::event(start.id), Tag::event(m2.id)],
+            1_030,
+        );
+        let m4_mate = sign_jester(
+            &black,
+            &JesterContent::new_move("", "Qh4#", &["f3".into(), "e5".into(), "g4".into()]),
+            vec![Tag::event(start.id), Tag::event(m3.id)],
+            1_040,
+        );
+
+        // Losing White publishes a backdated alternate ply-1 move (`e4` at t=1_000 == start.ts)
+        // AND an alternate backdated ply-3 move (`e3` at t=1_020 == m2.ts) to try to erase checkmate.
+        let backdated_p1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id), Tag::event(start.id)],
+            1_000,
+        );
+        let backdated_p3 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e3", &["f3".into(), "e5".into()]),
+            vec![Tag::event(start.id), Tag::event(m2.id)],
+            1_020,
+        );
+
+        let state = reconstruct_for_game(
+            &[start, m1, m2, m3, m4_mate.clone(), backdated_p1, backdated_p3],
+            None,
+            Some(&black.public_key()),
+        )
+        .unwrap();
+        assert_eq!(state.move_history, vec!["f3", "e5", "g4", "Qh4#"]);
+        assert_eq!(state.head_event_id, m4_mate.id);
+        assert!(state.is_game_over);
+        assert_eq!(state.result.as_deref(), Some("0-1"));
+        assert_eq!(state.termination.as_deref(), Some("checkmate"));
+    }
+
+    #[test]
+    fn backdated_ply2_cannot_hijack_confirmed_open_challenge_seat() {
+        let challenger = Keys::generate();
+        let alice = Keys::generate();
+        let attacker = Keys::generate();
+
+        let start = sign_jester(
+            &challenger,
+            &JesterContent::new_start(Color::White),
+            public_open_tags(),
+            1_000,
+        );
+        let m1 = sign_jester(
+            &challenger,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id), Tag::event(start.id)],
+            1_010,
+        );
+        // Alice legitimately joins on ply 2 at t=1_020 and White confirms her seat by replying at ply 3.
+        let alice_m2 = sign_jester(
+            &alice,
+            &JesterContent::new_move("", "e5", &["e4".into()]),
+            vec![Tag::event(start.id), Tag::event(m1.id)],
+            1_020,
+        );
+        let white_m3 = sign_jester(
+            &challenger,
+            &JesterContent::new_move("", "Nf3", &["e4".into(), "e5".into()]),
+            vec![Tag::event(start.id), Tag::event(alice_m2.id)],
+            1_030,
+        );
+        // Attacker publishes a backdated legal ply-2 move at t=1_010 (earlier than Alice's t=1_020).
+        let hijack_m2 = sign_jester(
+            &attacker,
+            &JesterContent::new_move("", "c5", &["e4".into()]),
+            vec![Tag::event(start.id), Tag::event(m1.id)],
+            1_010,
+        );
+
+        let state = reconstruct_for_game(
+            &[start.clone(), m1, alice_m2, white_m3.clone(), hijack_m2],
+            Some(&start.id),
+            Some(&challenger.public_key()),
+        )
+        .unwrap();
+        assert_eq!(state.white_pubkey, Some(challenger.public_key()));
+        assert_eq!(state.black_pubkey, Some(alice.public_key()));
+        assert_eq!(state.move_history, vec!["e4", "e5", "Nf3"]);
+        assert_eq!(state.head_event_id, white_m3.id);
+    }
+
+    #[test]
+    fn later_draw_offer_or_move_cannot_void_agreed_draw() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(Color::White),
+            private_challenge_tags(&black.public_key(), true),
+            1_000,
+        );
+        let m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id), Tag::event(start.id)],
+            1_010,
+        );
+        let m2 = sign_jester(
+            &black,
+            &JesterContent::new_move("", "e5", &["e4".into()]),
+            vec![Tag::event(start.id), Tag::event(m1.id)],
+            1_020,
+        );
+        let white_offer = sign_jester(
+            &white,
+            &JesterContent::new_draw_offer("", &["e4".into(), "e5".into()]),
+            vec![Tag::event(start.id)],
+            1_030,
+        );
+        let black_accept = sign_jester(
+            &black,
+            &JesterContent::new_terminal(
+                "",
+                &["e4".into(), "e5".into()],
+                "1/2-1/2",
+                "draw_agreement",
+            ),
+            vec![Tag::event(start.id)],
+            1_040,
+        );
+        // Attacker (White) tries to void the finished draw by publishing a newer draw offer
+        // AND playing ply 3 after the mutual agreement.
+        let voiding_offer = sign_jester(
+            &white,
+            &JesterContent::new_draw_offer("", &["e4".into(), "e5".into()]),
+            vec![Tag::event(start.id)],
+            1_050,
+        );
+        let post_draw_move = sign_jester(
+            &white,
+            &JesterContent::new_move("", "Nf3", &["e4".into(), "e5".into()]),
+            vec![Tag::event(start.id), Tag::event(m2.id)],
+            1_060,
+        );
+
+        let state = reconstruct_for_game(
+            &[
+                start.clone(),
+                m1,
+                m2.clone(),
+                white_offer,
+                black_accept,
+                voiding_offer,
+                post_draw_move,
+            ],
+            Some(&start.id),
+            Some(&black.public_key()),
+        )
+        .unwrap();
+        assert!(state.is_game_over);
+        assert_eq!(state.result.as_deref(), Some("1/2-1/2"));
+        assert_eq!(state.termination.as_deref(), Some("draw_agreement"));
+        assert_eq!(state.move_history, vec!["e4", "e5"]);
+        assert_eq!(state.head_event_id, m2.id);
+    }
+
+    #[test]
+    fn abandonment_ignores_control_stalling_blocks_post_claim_moves_and_fails_closed_without_clock() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(Color::White),
+            private_challenge_tags(&black.public_key(), true),
+            1_000,
+        );
+        let m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id), Tag::event(start.id)],
+            1_100,
+        );
+        let m2 = sign_jester(
+            &black,
+            &JesterContent::new_move("", "e5", &["e4".into()]),
+            vec![Tag::event(start.id), Tag::event(m1.id)],
+            5_000,
+        );
+        let m3 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "Nf3", &["e4".into(), "e5".into()]),
+            vec![Tag::event(start.id), Tag::event(m2.id)],
+            5_100,
+        );
+
+        let claim_ts = 5_100 + ABANDONMENT_CLAIM_SECS;
+        // Stalling Black emits a far-future `kind:2` control/draw-offer event trying to push
+        // `abandonment_anchor_at` into the future forever.
+        let future_stall_control = sign_jester(
+            &black,
+            &JesterContent::new_draw_offer("", &["e4".into(), "e5".into(), "Nf3".into()]),
+            vec![Tag::event(start.id)],
+            claim_ts + 10 * ABANDONMENT_CLAIM_SECS,
+        );
+        let valid_abandon = sign_jester(
+            &white,
+            &JesterContent::new_terminal(
+                "",
+                &["e4".into(), "e5".into(), "Nf3".into()],
+                "1-0",
+                "abandonment",
+            ),
+            vec![Tag::event(start.id)],
+            claim_ts,
+        );
+        // Black also tries to play a late ply 4 AFTER the valid abandonment claim.
+        let late_m4 = sign_jester(
+            &black,
+            &JesterContent::new_move("", "Nc6", &["e4".into(), "e5".into(), "Nf3".into()]),
+            vec![Tag::event(start.id), Tag::event(m3.id)],
+            claim_ts + 60,
+        );
+
+        let all = vec![
+            start.clone(),
+            m1,
+            m2,
+            m3.clone(),
+            future_stall_control,
+            valid_abandon,
+            late_m4,
+        ];
+
+        // With `now_secs: None`, abandonment MUST fail closed!
+        let no_clock = reconstruct_for_game(&all, Some(&start.id), Some(&white.public_key())).unwrap();
+        assert!(
+            no_clock.termination.as_deref() != Some("abandonment"),
+            "abandonment must fail closed when now_secs is None"
+        );
+
+        // With wall clock at `claim_ts + 120`, future `kind:2` stalling is ignored and late ply 4 is rejected!
+        let with_clock = reconstruct_for_game_at(
+            &all,
+            Some(&start.id),
+            Some(&white.public_key()),
+            Some(claim_ts + 120),
+            None,
+        )
+        .unwrap();
+        assert!(with_clock.is_game_over);
+        assert_eq!(with_clock.result.as_deref(), Some("1-0"));
+        assert_eq!(with_clock.termination.as_deref(), Some("abandonment"));
+        assert_eq!(with_clock.move_history, vec!["e4", "e5", "Nf3"]);
+        assert_eq!(with_clock.abandonment_anchor_at, 5_100);
     }
 }

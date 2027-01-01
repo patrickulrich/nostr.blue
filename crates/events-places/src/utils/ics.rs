@@ -409,33 +409,65 @@ impl IcsDateTime {
     }
 }
 
-fn normalize_ics_date_string(d: &str) -> String {
-    if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) {
-        format!("{}-{}-{}", &d[0..4], &d[4..6], &d[6..8])
-    } else {
-        d.to_string()
+/// Parse and validate a date-only ICS value (`YYYYMMDD` or `YYYY-MM-DD`)
+/// into canonical `YYYY-MM-DD`, rejecting invalid calendar dates.
+pub(crate) fn parse_canonical_ics_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let date = NaiveDate::parse_from_str(trimmed, "%Y%m%d").ok()?;
+        return Some(date.format("%Y-%m-%d").to_string());
     }
+    if trimmed.len() == 10 {
+        let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()?;
+        return Some(date.format("%Y-%m-%d").to_string());
+    }
+    None
+}
+
+fn normalize_ics_date_string(d: &str) -> String {
+    parse_canonical_ics_date(d).unwrap_or_else(|| d.to_string())
 }
 
 /// Parse ICS content and extract VEVENT entries (works on all platforms).
+///
+/// Tracks component nesting depth inside `VEVENT` so nested subcomponents
+/// (such as `BEGIN:VALARM`..`END:VALARM`) never overwrite the parent
+/// `VEVENT`'s `SUMMARY`, `DESCRIPTION`, or other properties.
 pub fn parse_ics(content: &str) -> Vec<IcsEvent> {
     let mut events = Vec::new();
     let mut current_event: Option<IcsEvent> = None;
     let mut in_vevent = false;
+    let mut subcomponent_depth: usize = 0;
     let unfolded = unfold_ics_lines(content);
     for line in unfolded.lines() {
         let line = line.trim_end();
-        if line == "BEGIN:VEVENT" {
-            in_vevent = true;
-            current_event = Some(IcsEvent::default());
-        } else if line == "END:VEVENT" {
+        if !in_vevent {
+            if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+                in_vevent = true;
+                subcomponent_depth = 0;
+                current_event = Some(IcsEvent::default());
+            }
+            continue;
+        }
+        if line.eq_ignore_ascii_case("END:VEVENT") {
             if let Some(event) = current_event.take()
                 && (!event.title.is_empty() || event.start.is_some())
             {
                 events.push(event);
             }
             in_vevent = false;
-        } else if in_vevent
+            subcomponent_depth = 0;
+        } else if line
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("BEGIN:"))
+        {
+            subcomponent_depth = subcomponent_depth.saturating_add(1);
+        } else if line
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("END:"))
+        {
+            subcomponent_depth = subcomponent_depth.saturating_sub(1);
+        } else if subcomponent_depth == 0
             && let Some(ref mut event) = current_event
         {
             parse_ics_property(line, event);
@@ -682,11 +714,46 @@ fn unfold_ics_lines(content: &str) -> String {
     result
 }
 
+/// Split an unfolded RFC 5545 property line into `(name_and_params, value)`
+/// on the first `:` that occurs outside double-quoted parameter values.
+fn split_ics_property_line(line: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ':' if !in_quotes => return Some((&line[..idx], &line[idx + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split RFC 5545 property parameters on `;` outside double quotes.
+fn split_ics_params(params: &str) -> Vec<&str> {
+    if params.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    for (idx, ch) in params.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&params[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    parts
+}
+
 /// Parse a single ICS property line.
 fn parse_ics_property(line: &str, event: &mut IcsEvent) {
-    let (name_params, value) = match line.find(':') {
-        Some(idx) => (&line[..idx], &line[idx + 1..]),
-        None => return,
+    let Some((name_params, value)) = split_ics_property_line(line) else {
+        return;
     };
     let (name, params) = match name_params.find(';') {
         Some(idx) => (&name_params[..idx], &name_params[idx + 1..]),
@@ -737,20 +804,29 @@ fn parse_ics_property(line: &str, event: &mut IcsEvent) {
 /// Parse ICS datetime value with proper IANA `TZID=` resolution via `chrono-tz`.
 fn parse_ics_datetime(value: &str, params: &str) -> Option<IcsDateTime> {
     let value = value.trim();
-    let is_date_only = params.to_uppercase().contains("VALUE=DATE")
-        || (value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()));
-    let tzid = params
-        .split(';')
-        .find(|p| p.to_uppercase().starts_with("TZID="))
-        .map(|p| p.get(5..).unwrap_or("").trim_matches('"').to_string())
-        .filter(|s| !s.is_empty());
-    if is_date_only {
-        if value.len() >= 8 {
-            return Some(IcsDateTime::Date(
-                crate::utils::format::safe_slice(value, 8).to_string(),
-            ));
+    let param_list = split_ics_params(params);
+    let has_value_date = param_list.iter().any(|p| {
+        p.split_once('=').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("VALUE")
+                && v.trim().trim_matches('"').eq_ignore_ascii_case("DATE")
+        })
+    });
+    let tzid = param_list.iter().find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("TZID") {
+            let cleaned = v.trim().trim_matches('"').trim();
+            (!cleaned.is_empty()).then(|| cleaned.to_string())
+        } else {
+            None
         }
-    } else if value.ends_with('Z') {
+    });
+    if has_value_date {
+        return parse_canonical_ics_date(value).map(IcsDateTime::Date);
+    }
+    if let Some(canonical_date) = parse_canonical_ics_date(value) {
+        return Some(IcsDateTime::Date(canonical_date));
+    }
+    if value.ends_with('Z') {
         if let Some(ts) = parse_ics_wall_clock_utc(value) {
             return Some(IcsDateTime::DateTime(ts));
         }
@@ -1049,5 +1125,97 @@ END:VCALENDAR";
                 "bit,coin;dev".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_ics_ignores_nested_valarm_properties() {
+        let ics = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:alarm-test-1\r\n\
+SUMMARY:Bitcoin Builders Meetup\r\n\
+DESCRIPTION:Main conference talk and Q&A\r\n\
+DTSTART:20260315T180000Z\r\n\
+BEGIN:VALARM\r\n\
+ACTION:DISPLAY\r\n\
+TRIGGER:-PT15M\r\n\
+SUMMARY:Reminder: starts in 15 min\r\n\
+DESCRIPTION:Alarm description that must not overwrite VEVENT\r\n\
+END:VALARM\r\n\
+LOCATION:Austin, TX\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR";
+        let events = parse_ics(ics);
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev.title, "Bitcoin Builders Meetup");
+        assert_eq!(ev.description, "Main conference talk and Q&A");
+        assert_eq!(ev.location, "Austin, TX");
+    }
+
+    #[test]
+    fn test_parse_ics_honors_quoted_colons_in_parameters() {
+        let ics = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:quoted-param-1\r\n\
+SUMMARY;ALTREP=\"https://example.com:8443/details\":Quarterly Review\r\n\
+DTSTART;X-LABEL=\"Room: A; Floor: 2\";TZID=\"America/New_York\":20260115T090000\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR";
+        let events = parse_ics(ics);
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev.title, "Quarterly Review");
+        let expected_ts = NaiveDate::from_ymd_opt(2026, 1, 15)
+            .unwrap()
+            .and_hms_opt(14, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64;
+        assert_eq!(
+            ev.start,
+            Some(IcsDateTime::DateTimeWithTz {
+                timestamp: expected_ts,
+                timezone: "America/New_York".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_ics_value_date_normalizes_to_iso_and_validates_calendar_dates() {
+        let ics = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:date-only-1\r\n\
+SUMMARY:All-Day Retreat\r\n\
+DTSTART;VALUE=DATE:20260115\r\n\
+DTEND;VALUE=DATE:2026-01-18\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:invalid-date-1\r\n\
+SUMMARY:Invalid Feb 30\r\n\
+DTSTART;VALUE=DATE:20260230\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:datetime-param-1\r\n\
+SUMMARY:Explicit DateTime Value\r\n\
+DTSTART;VALUE=DATE-TIME:20260115T090000Z\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR";
+        let events = parse_ics(ics);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0].start,
+            Some(IcsDateTime::Date("2026-01-15".to_string()))
+        );
+        assert_eq!(
+            events[0].end,
+            Some(IcsDateTime::Date("2026-01-18".to_string()))
+        );
+        // Invalid calendar date (Feb 30) must be rejected cleanly.
+        assert_eq!(events[1].start, None);
+        // VALUE=DATE-TIME must NOT be misclassified as VALUE=DATE.
+        assert!(matches!(events[2].start, Some(IcsDateTime::DateTime(_))));
     }
 }

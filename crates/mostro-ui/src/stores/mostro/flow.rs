@@ -99,6 +99,11 @@ pub fn validate_add_invoice_sats(
     }
 }
 
+/// Default maximum `min_final_cltv_expiry_delta` enforced by Mostro daemons
+/// (`mostro/src/lightning/invoice.rs:69`). Invoices exceeding this value trigger
+/// an advisory warning in the UI.
+pub const DEFAULT_MAX_FINAL_CLTV_EXPIRY_DELTA: u64 = 144;
+
 fn allowed_bolt11_currencies(lnd_networks: &[String]) -> Vec<lightning_invoice::Currency> {
     if lnd_networks.is_empty() {
         return vec![lightning_invoice::Currency::Bitcoin];
@@ -110,6 +115,7 @@ fn allowed_bolt11_currencies(lnd_networks: &[String]) -> Vec<lightning_invoice::
             "testnet" | "testnet3" | "testnet4" => Some(lightning_invoice::Currency::BitcoinTestnet),
             "signet" => Some(lightning_invoice::Currency::Signet),
             "regtest" => Some(lightning_invoice::Currency::Regtest),
+            "simnet" => Some(lightning_invoice::Currency::Simnet),
             _ => None,
         };
         if let Some(c) = mapped
@@ -122,6 +128,25 @@ fn allowed_bolt11_currencies(lnd_networks: &[String]) -> Vec<lightning_invoice::
         out.push(lightning_invoice::Currency::Bitcoin);
     }
     out
+}
+
+/// Return an advisory warning string when a BOLT-11 payout invoice specifies a
+/// `min_final_cltv_expiry_delta` exceeding Mostro's default limit (`144` blocks).
+pub fn bolt11_cltv_expiry_warning(input: &str) -> Option<String> {
+    let normalized = normalize_payment_request(input);
+    let lower = normalized.to_ascii_lowercase();
+    if !(lower.starts_with("lnbc") || lower.starts_with("lntb") || lower.starts_with("lnsb")) {
+        return None;
+    }
+    let inv = lightning_invoice::Bolt11Invoice::from_str(&normalized).ok()?;
+    let cltv = inv.min_final_cltv_expiry_delta();
+    if cltv > DEFAULT_MAX_FINAL_CLTV_EXPIRY_DELTA {
+        Some(format!(
+            "Invoice min_final_cltv_expiry_delta ({cltv} blocks) exceeds Mostro's default cap ({DEFAULT_MAX_FINAL_CLTV_EXPIRY_DELTA} blocks) and may be rejected by the daemon."
+        ))
+    } else {
+        None
+    }
 }
 
 /// Validate a fixed-amount buyer invoice against an authoritative net satoshi
@@ -201,7 +226,10 @@ pub fn validate_invoice_for_node_full(
 /// rejects with `CantDo(InvalidInvoice)`).
 pub fn normalize_payment_request(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("lightning:") {
+    if trimmed
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("lightning:"))
+    {
         trimmed[10..]
             .trim()
             .trim_start_matches("//")
@@ -229,7 +257,7 @@ fn validate_invoice_for_node_inner(
     }
     let stripped = normalized.as_str();
     let lower = stripped.to_ascii_lowercase();
-    if lower.starts_with("lnbc") || lower.starts_with("lntb") {
+    if lower.starts_with("lnbc") || lower.starts_with("lntb") || lower.starts_with("lnsb") {
         match lightning_invoice::Bolt11Invoice::from_str(stripped) {
             Ok(inv) => {
                 if let Some(expiry) = inv.expires_at() {
@@ -254,6 +282,12 @@ fn validate_invoice_for_node_inner(
                         inv.currency(),
                         allowed
                     ));
+                }
+                let cltv = inv.min_final_cltv_expiry_delta();
+                if cltv > DEFAULT_MAX_FINAL_CLTV_EXPIRY_DELTA {
+                    log::warn!(
+                        "mostro: BOLT-11 payout invoice min_final_cltv_expiry_delta ({cltv}) exceeds default cap ({DEFAULT_MAX_FINAL_CLTV_EXPIRY_DELTA})"
+                    );
                 }
                 if let Some(msats) = inv.amount_milli_satoshis() {
                     if msats % 1000 != 0 {
@@ -284,22 +318,26 @@ fn validate_invoice_for_node_inner(
             Err(e) => Err(format!("Invalid BOLT11 invoice: {e}")),
         }
     } else if lower.starts_with("lnurl1") {
-        if lower.len() >= 16
-            && lower
-                .as_bytes()
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric())
+        if !stripped.contains('%')
+            && matches!(
+                nostrblue_protocol::zap_splits::LightningSplitTarget::parse(stripped),
+                Some(nostrblue_protocol::zap_splits::LightningSplitTarget::Lud06(_))
+            )
         {
             Ok(())
         } else {
-            Err("Invalid LNURL string".to_string())
+            Err("Invalid LNURL string (must be valid Bech32 lnurl1... encoding a public HTTPS endpoint)".to_string())
         }
-    } else if stripped.contains('@') && stripped.contains('.') {
-        let parts: Vec<&str> = stripped.split('@').collect();
-        if parts.len() == 2 && !parts[0].is_empty() && parts[1].contains('.') {
+    } else if stripped.contains('@') {
+        if !stripped.contains('%')
+            && matches!(
+                nostrblue_protocol::zap_splits::LightningSplitTarget::parse(stripped),
+                Some(nostrblue_protocol::zap_splits::LightningSplitTarget::Lud16(_))
+            )
+        {
             Ok(())
         } else {
-            Err("Invalid Lightning Address format".to_string())
+            Err("Invalid Lightning Address format or non-public host".to_string())
         }
     } else {
         Err(
@@ -1482,5 +1520,90 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("sub-satoshi"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn normalize_payment_request_handles_multibyte_utf8_without_panic() {
+        // Multi-byte char crossing byte index 10 must not panic.
+        assert_eq!(normalize_payment_request("lightnin🦀lnbc"), "lightnin🦀lnbc");
+        assert_eq!(normalize_payment_request("éééééééééé"), "éééééééééé");
+    }
+
+    #[test]
+    fn validate_invoice_supports_simnet_cltv_warning_and_rejects_ssrf_targets() {
+        use bitcoin::hashes::{sha256::Hash as Sha256, Hash as _};
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+        let sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let now = 1_750_000_000u64;
+
+        let build_inv = |currency: Currency, cltv: u64| -> String {
+            InvoiceBuilder::new(currency)
+                .description("simnet cltv test".into())
+                .payment_hash(Sha256::hash(b"simnet-cltv-test"))
+                .payment_secret(PaymentSecret([0x66; 32]))
+                .duration_since_epoch(std::time::Duration::from_secs(now))
+                .expiry_time(std::time::Duration::from_secs(7200))
+                .min_final_cltv_expiry_delta(cltv)
+                .amount_milli_satoshis(10_000_000)
+                .build_raw()
+                .unwrap()
+                .sign(|msg| Ok::<_, ()>(secp.sign_ecdsa_recoverable(msg, &sk)))
+                .unwrap()
+                .to_string()
+        };
+
+        // Simnet (`lnsb...`) passes on simnet daemon and fails on mainnet daemon.
+        let simnet_inv = build_inv(Currency::Simnet, 144);
+        assert!(simnet_inv.to_ascii_lowercase().starts_with("lnsb"));
+        assert!(
+            validate_invoice_for_node_full(
+                &simnet_inv,
+                Some(10_000),
+                Some(0.0),
+                &["simnet".to_string()],
+                Some(3600),
+                Some(1000),
+                now,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_invoice_for_node_full(
+                &simnet_inv,
+                Some(10_000),
+                Some(0.0),
+                &["mainnet".to_string()],
+                Some(3600),
+                Some(1000),
+                now,
+            )
+            .is_err()
+        );
+
+        // CLTV expiry warning fires strictly when `min_final_cltv_expiry_delta > 144`.
+        assert!(bolt11_cltv_expiry_warning(&simnet_inv).is_none());
+        let high_cltv_inv = build_inv(Currency::Bitcoin, 145);
+        let warn = bolt11_cltv_expiry_warning(&high_cltv_inv).expect("cltv 145 must warn");
+        assert!(warn.contains("145") && warn.contains("144"));
+
+        // Private/SSRF Lightning Addresses and invalid Bech32 LNURLs must fail offline.
+        let nets = vec!["mainnet".to_string()];
+        for bad in [
+            "user@127.0.0.1",
+            "user@169.254.169.254",
+            "user@10.0.0.1",
+            "user@localhost",
+            "user@mint.local",
+            "user name@example.com",
+            "lnurl1notvalidbech32checksum000000",
+        ] {
+            assert!(
+                validate_invoice_for_node_full(bad, None, None, &nets, Some(3600), Some(1000), now)
+                    .is_err(),
+                "expected offline rejection for {bad}"
+            );
+        }
     }
 }

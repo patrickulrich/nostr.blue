@@ -155,12 +155,14 @@ pub async fn get_mute_list_data() -> std::result::Result<MuteListData, String> {
             for tag in event.tags.iter() {
                 absorb_tag(&mut data, tag);
             }
-            if !event.content.trim().is_empty() {
+            let private_count = if !event.content.trim().is_empty() {
                 match crate::utils::list_encryption::decrypt_private_tags(&event).await {
                     Ok(private) => {
+                        let count = private.len();
                         for tag in &private {
                             absorb_tag(&mut data, tag);
                         }
+                        Some(count)
                     }
                     Err(e) => {
                         let requires_signer = dioxus::core::Runtime::try_current()
@@ -176,9 +178,13 @@ pub async fn get_mute_list_data() -> std::result::Result<MuteListData, String> {
                             ));
                         }
                         log::debug!("Mute list content is not a readable private list: {e}");
+                        None
                     }
                 }
-            }
+            } else {
+                Some(0)
+            };
+            crate::stores::list_backup_guard::observe_inbound_event(&event, private_count);
             Ok(data)
         }
         Ok(None) => Ok(MuteListData::default()),
@@ -252,11 +258,14 @@ fn tag_names_pubkey(tag: &nostr::event::Tag, target: &nostr::key::PublicKey) -> 
 }
 
 fn tag_names_word(tag: &nostr::event::Tag, word: &str) -> bool {
-    let target = word.trim().trim_start_matches('#');
-    (tag.kind() == "word" || tag.kind() == "t")
+    let target = word.trim();
+    if target.is_empty() {
+        return false;
+    }
+    tag.kind() == "word"
         && tag
             .content()
-            .is_some_and(|w| w.trim().trim_start_matches('#').eq_ignore_ascii_case(target))
+            .is_some_and(|w| w.trim().eq_ignore_ascii_case(target))
 }
 
 /// Mute a post (add to mute list kind 10000 as a private NIP-44 entry)
@@ -554,4 +563,29 @@ pub async fn report_user(
     .await;
     log::info!("User report queued: {}", event_id);
     Ok(event_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_names_word_only_matches_word_tags_without_stripping_hash() {
+        let word_tag = nostr::event::Tag::custom("word", vec!["  Topic  ".to_string()]);
+        let hash_word_tag = nostr::event::Tag::custom("word", vec!["#topic".to_string()]);
+        let hashtag_tag = nostr::event::Tag::custom("t", vec!["topic".to_string()]);
+        let hash_prefixed_hashtag = nostr::event::Tag::custom("t", vec!["#topic".to_string()]);
+
+        assert!(tag_names_word(&word_tag, "topic"));
+        assert!(tag_names_word(&word_tag, "  TOPIC "));
+        assert!(!tag_names_word(&word_tag, ""));
+        assert!(!tag_names_word(&word_tag, "   "));
+
+        // Must never collide with muted hashtags (`t` tags) or strip `#` prefixes.
+        assert!(!tag_names_word(&hashtag_tag, "topic"));
+        assert!(!tag_names_word(&hashtag_tag, "#topic"));
+        assert!(!tag_names_word(&hash_prefixed_hashtag, "topic"));
+        assert!(!tag_names_word(&hash_word_tag, "topic"));
+        assert!(tag_names_word(&hash_word_tag, "#topic"));
+    }
 }

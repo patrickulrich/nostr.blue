@@ -13,7 +13,65 @@ use crate::stores::ai_provider_store::PpqAccountState;
 use crate::stores::nwc_store;
 use dioxus::prelude::*;
 #[cfg(feature = "direct_digital_payments")]
+use nostrblue_protocol::zeroize_string::ZeroizeString;
+#[cfg(feature = "direct_digital_payments")]
 use serde::{Deserialize, Serialize};
+
+/// Format an NWC connection URI for safe UI display by stripping the `secret=`
+/// parameter (and all other sensitive query values) and showing only a short
+/// pubkey prefix plus relay host(s).
+#[cfg(any(feature = "direct_digital_payments", test))]
+fn redact_nwc_uri_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return "NWC wallet configured (secret redacted)".to_string();
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("nostr+walletconnect") {
+        return "NWC wallet configured (secret redacted)".to_string();
+    }
+    let pk_raw = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            parsed
+                .path_segments()
+                .and_then(|mut s| s.next())
+                .filter(|s| !s.is_empty())
+        });
+    let pk_summary = pk_raw.map(|pk| {
+        let chars: Vec<char> = pk.chars().collect();
+        if chars.len() > 16 {
+            let head: String = chars[..8].iter().collect();
+            let tail: String = chars[chars.len() - 6..].iter().collect();
+            format!("{head}…{tail}")
+        } else {
+            pk.to_string()
+        }
+    });
+    let mut relays: Vec<String> = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("relay") {
+            let relay_display = url::Url::parse(v.trim())
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .filter(|h| !h.is_empty());
+            if let Some(host) = relay_display
+                && !relays.contains(&host)
+            {
+                relays.push(host);
+                if relays.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    match (pk_summary, relays.is_empty()) {
+        (Some(pk), false) => format!("Wallet {pk} via {} (secret hidden)", relays.join(", ")),
+        (Some(pk), true) => format!("Wallet {pk} (secret hidden)"),
+        (None, false) => format!("NWC wallet via {} (secret hidden)", relays.join(", ")),
+        (None, true) => "NWC wallet configured (secret hidden)".to_string(),
+    }
+}
 
 #[cfg(feature = "direct_digital_payments")]
 const PPQ_PENDING_INVOICE_PREFIX: &str = "nostr_blue_ppq_pending_invoice_";
@@ -56,7 +114,7 @@ fn save_pending_ppq_invoice(account_key: &str, invoice: &PpqTopupInvoice) {
 }
 
 #[cfg(feature = "direct_digital_payments")]
-fn clear_pending_ppq_invoice(account_key: &str) {
+pub(crate) fn clear_pending_ppq_invoice(account_key: &str) {
     let _ = platform::storage::delete(&ppq_pending_invoice_key(account_key));
 }
 
@@ -104,7 +162,9 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
     #[cfg(feature = "direct_digital_payments")]
     let mut nwc_error = use_signal(|| None::<String>);
     #[cfg(feature = "direct_digital_payments")]
-    let mut nwc_url = use_signal(String::new);
+    let mut nwc_url = use_signal(ZeroizeString::default);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut use_site_wallet = use_signal(|| false);
     #[cfg(feature = "direct_digital_payments")]
     let mut nwc_threshold = use_signal(|| "10".to_string());
     #[cfg(feature = "direct_digital_payments")]
@@ -143,6 +203,8 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
         #[cfg(feature = "direct_digital_payments")]
         {
             nwc.set(None);
+            nwc_url.set(ZeroizeString::default());
+            use_site_wallet.set(false);
             topup_invoice.set(None);
             topup_error.set(None);
         }
@@ -722,7 +784,7 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                             }
                         }
                         if let Some(uri) = main_nwc_uri.as_ref() {
-                            p { class: "break-all text-xs text-muted-foreground", "{uri}" }
+                            p { class: "break-all text-xs text-muted-foreground", "{redact_nwc_uri_for_display(uri)}" }
                         }
                         button {
                             class: if main_nwc_uri.is_some() && !*nwc_loading.read() {
@@ -732,22 +794,37 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                             },
                             disabled: main_nwc_uri.is_none() || *nwc_loading.read(),
                             onclick: move |_| {
-                                if let Some(uri) = nwc_store::current_nwc_uri() {
-                                    nwc_url.set(uri);
+                                if nwc_store::current_nwc_uri().is_some() {
+                                    nwc_url.set(ZeroizeString::default());
+                                    use_site_wallet.set(true);
                                     nwc_error.set(None);
                                 }
                             },
-                            "Use Connected Site Wallet"
+                            if *use_site_wallet.read() {
+                                "Site Wallet Selected (Secret Hidden)"
+                            } else {
+                                "Use Connected Site Wallet"
+                            }
                         }
                     }
                     div { class: "grid gap-4 md:grid-cols-3",
                         label { class: "space-y-2 md:col-span-3",
                             span { class: "text-sm font-medium text-foreground", "NWC URL" }
                             input {
+                                r#type: "password",
+                                autocomplete: "off",
+                                placeholder: if *use_site_wallet.read() {
+                                    "Using connected site wallet (secret hidden)"
+                                } else {
+                                    "nostr+walletconnect://..."
+                                },
                                 class: "h-10 w-full rounded-lg border border-border bg-background px-3 text-sm",
                                 value: "{nwc_url}",
                                 disabled: *nwc_loading.read(),
-                                oninput: move |evt| nwc_url.set(evt.value()),
+                                oninput: move |evt| {
+                                    use_site_wallet.set(false);
+                                    nwc_url.set(ZeroizeString::from(evt.value()));
+                                },
                             }
                         }
                         label { class: "space-y-2",
@@ -774,7 +851,15 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                             class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
                             disabled: *nwc_loading.read(),
                             onclick: move |_| {
-                                let nwc_url_value = nwc_url.read().trim().to_string();
+                                let nwc_url_value = if *use_site_wallet.peek() {
+                                    ZeroizeString::from(
+                                        nwc_store::current_nwc_uri()
+                                            .map(|s| s.trim().to_string())
+                                            .unwrap_or_default(),
+                                    )
+                                } else {
+                                    ZeroizeString::from(nwc_url.peek().trim().to_string())
+                                };
                                 if nwc_url_value.is_empty() {
                                     nwc_error.set(Some("NWC URL is required".to_string()));
                                     return;
@@ -800,7 +885,11 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                                 let credit_id = connect_nwc_credit_id.clone();
                                 spawn(async move {
                                     match ppq::connect_nwc_auto_topup(&credit_id, &nwc_url_value, threshold_usd, topup_amount_usd).await {
-                                        Ok(next_nwc) => nwc.set(Some(next_nwc)),
+                                        Ok(next_nwc) => {
+                                            nwc.set(Some(next_nwc));
+                                            nwc_url.set(ZeroizeString::default());
+                                            use_site_wallet.set(false);
+                                        }
                                         Err(err) => nwc_error.set(Some(err)),
                                     }
                                     nwc_loading.set(false);
@@ -847,7 +936,7 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                                     .unwrap_or_else(|| "Unknown".to_string())}
                             }
                             if let Some(url) = nwc_state.nwc_url.as_ref() {
-                                p { class: "break-all text-muted-foreground", "{url}" }
+                                p { class: "break-all text-muted-foreground", "{redact_nwc_uri_for_display(url)}" }
                             }
                         }
                     }
@@ -1060,11 +1149,18 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                                                         onclick: move |_| {
                                                             let credit_id = key_credit_id_for_use.clone();
                                                             let key_id = key_clone.id.clone();
+                                                            let session_gen = crate::stores::auth_store::session_generation();
+                                                            let req_gen = request_generation.current();
                                                             keys_error.set(None);
                                                             is_saving.set(true);
                                                             spawn(async move {
                                                                 match ppq::get_api_key(&credit_id, &key_id, true).await {
                                                                     Ok(full_key) => {
+                                                                        if !crate::stores::auth_store::session_current(session_gen)
+                                                                            || request_generation.is_stale(req_gen)
+                                                                        {
+                                                                            return;
+                                                                        }
                                                                         if let Some(api_key) = full_key.api_key.as_ref() {
                                                                             set_active_ppq_key(sync, full_key.id.clone(), api_key.clone());
                                                                         } else {
@@ -1073,6 +1169,11 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                                                                         }
                                                                     }
                                                                     Err(err) => {
+                                                                        if !crate::stores::auth_store::session_current(session_gen)
+                                                                            || request_generation.is_stale(req_gen)
+                                                                        {
+                                                                            return;
+                                                                        }
                                                                         is_saving.set(false);
                                                                         keys_error.set(Some(err));
                                                                     }
@@ -1305,8 +1406,10 @@ fn load_nwc(
 
 /// Make `api_key` the one the account uses, and save.
 fn set_active_ppq_key(sync: ProviderStateSync, key_id: String, api_key: String) {
-    let mut next_state = sync.state.read().clone();
+    let mut next_state = sync.state.peek().clone();
     let Some(account) = next_state.ppq_account.as_mut() else {
+        let mut is_saving = sync.is_saving;
+        is_saving.set(false);
         let mut save_error = sync.save_error;
         save_error.set(Some("PPQ account is not configured".to_string()));
         return;
@@ -1318,7 +1421,7 @@ fn set_active_ppq_key(sync: ProviderStateSync, key_id: String, api_key: String) 
 
 /// Go back to the account's own key, and save.
 fn clear_active_ppq_key(sync: ProviderStateSync) {
-    let mut next_state = sync.state.read().clone();
+    let mut next_state = sync.state.peek().clone();
     let Some(account) = next_state.ppq_account.as_mut() else {
         return;
     };
@@ -1346,4 +1449,43 @@ fn parse_optional_f64(input: &str) -> Result<Option<f64>, String> {
 fn empty_to_none(input: String) -> Option<String> {
     let trimmed = input.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_nwc_uri_for_display;
+
+    #[test]
+    fn redacts_nwc_secret_and_shows_only_pubkey_prefix_and_relay_host() {
+        let secret = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let pubkey = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let uri = format!(
+            "nostr+walletconnect://{pubkey}?relay=wss%3A%2F%2Frelay.wallet.example%2Fv1&secret={secret}&lud16=user%40wallet.example"
+        );
+        let summary = redact_nwc_uri_for_display(&uri);
+        assert!(
+            !summary.contains(secret),
+            "secret must never appear in display summary: {summary}"
+        );
+        assert!(
+            !summary.contains("secret="),
+            "secret= query parameter must be stripped: {summary}"
+        );
+        assert!(
+            summary.contains("11223344") && summary.contains("ddeeff"),
+            "abbreviated pubkey should be shown: {summary}"
+        );
+        assert!(
+            summary.contains("relay.wallet.example"),
+            "relay host should be shown: {summary}"
+        );
+        assert!(
+            !summary.contains("user@wallet.example"),
+            "non-relay query params should not leak: {summary}"
+        );
+
+        let invalid = redact_nwc_uri_for_display("not-a-valid-uri?secret=topsecret123");
+        assert!(!invalid.contains("topsecret123"));
+        assert!(invalid.contains("redacted"));
+    }
 }

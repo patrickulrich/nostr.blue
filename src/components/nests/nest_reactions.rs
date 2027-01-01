@@ -80,7 +80,7 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
                 if emoji.is_empty() {
                     return;
                 }
-                let id = *counter.read();
+                let id = *counter.peek();
                 counter.set(id + 1);
                 let now = crate::platform::timestamp::now_secs() as f64;
                 floats.write().push((emoji, now, id));
@@ -89,16 +89,26 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
     }
 
     // Float GC — runs regardless of joined state so late-expiring floats
-    // from a just-left session still clear.
+    // from a just-left session still clear, skipping `.write()` whenever the
+    // list is empty or no reaction has expired yet.
     {
         let mut reactions = floating_reactions;
         use_future(move || async move {
             loop {
                 crate::platform::timer::sleep_ms(1000).await;
+                if reactions.peek().is_empty() {
+                    continue;
+                }
                 let now = crate::platform::timestamp::now_secs();
-                reactions.write().retain(|(_, created, _)| {
-                    now.saturating_sub(*created as u64) < REACTION_DISPLAY_SECS
-                });
+                let has_expired = reactions
+                    .peek()
+                    .iter()
+                    .any(|(_, created, _)| now.saturating_sub(*created as u64) >= REACTION_DISPLAY_SECS);
+                if has_expired {
+                    reactions.write().retain(|(_, created, _)| {
+                        now.saturating_sub(*created as u64) < REACTION_DISPLAY_SECS
+                    });
+                }
             }
         });
     }
@@ -131,7 +141,7 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
                                     spawn(async move {
                                         let _ = send_reaction(&coord, &emoji_for_send, &relays).await;
                                     });
-                                    let id = *counter.read();
+                                    let id = *counter.peek();
                                     counter.set(id + 1);
                                     let now = crate::platform::timestamp::now_secs() as f64;
                                     let mut floats_mut = floats.write();

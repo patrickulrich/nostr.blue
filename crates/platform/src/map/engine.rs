@@ -44,38 +44,49 @@ enum ResolvedWireStyle {
 }
 
 impl BasemapStyle {
-    fn resolve_wire(&self, dark: bool) -> Result<ResolvedWireStyle, String> {
+    fn resolve_wire_with_proxy(
+        &self,
+        dark: bool,
+        full_proxy_active: bool,
+    ) -> Result<(ResolvedWireStyle, bool), String> {
         if let Self::OfflinePack(pack_id) = self {
             let resolver = OFFLINE_PACK_RESOLVER
                 .get()
                 .ok_or_else(|| "Offline map storage is not initialized.".to_string())?;
             let url = resolver(pack_id)?;
-            return Ok(ResolvedWireStyle::OfflineUrl(url));
+            return Ok((ResolvedWireStyle::OfflineUrl(url), full_proxy_active));
         }
-        if crate::http::is_full_proxy_active() {
+        if full_proxy_active {
             return Err(
                 "Online map tiles are disabled while the full proxy is active. Select an offline map pack to browse offline."
                     .into(),
             );
         }
-        match self {
-            Self::Auto => Ok(if dark {
-                ResolvedWireStyle::Dark
-            } else {
-                ResolvedWireStyle::Liberty
-            }),
-            Self::Dark => Ok(ResolvedWireStyle::Dark),
-            Self::Fiord => Ok(ResolvedWireStyle::Fiord),
-            Self::Positron => Ok(ResolvedWireStyle::Positron),
-            Self::Liberty => Ok(ResolvedWireStyle::Liberty),
-            Self::Bright => Ok(ResolvedWireStyle::Bright),
-            Self::Osm => Ok(ResolvedWireStyle::Osm),
+        let style = match self {
+            Self::Auto => {
+                if dark {
+                    ResolvedWireStyle::Dark
+                } else {
+                    ResolvedWireStyle::Liberty
+                }
+            }
+            Self::Dark => ResolvedWireStyle::Dark,
+            Self::Fiord => ResolvedWireStyle::Fiord,
+            Self::Positron => ResolvedWireStyle::Positron,
+            Self::Liberty => ResolvedWireStyle::Liberty,
+            Self::Bright => ResolvedWireStyle::Bright,
+            Self::Osm => ResolvedWireStyle::Osm,
             Self::Custom(url) => {
                 crate::http::validate_outbound_url(url, false)?;
-                Ok(ResolvedWireStyle::Custom(url.clone()))
+                ResolvedWireStyle::Custom(url.clone())
             }
             Self::OfflinePack(_) => unreachable!(),
-        }
+        };
+        Ok((style, false))
+    }
+
+    fn resolve_wire(&self, dark: bool) -> Result<(ResolvedWireStyle, bool), String> {
+        self.resolve_wire_with_proxy(dark, crate::http::is_full_proxy_active())
     }
 }
 
@@ -86,6 +97,7 @@ struct WireMapConfig {
     style: ResolvedWireStyle,
     dark: bool,
     interactive: bool,
+    offline_only: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MapConfig {
@@ -164,12 +176,14 @@ impl MapHandle {
         dark: bool,
         handler: EventHandler<MapJsEvent>,
     ) -> Result<(), String> {
+        let (style, offline_only) = cfg.style.resolve_wire(dark)?;
         let wire = WireMapConfig {
             center: cfg.center,
             zoom: cfg.zoom,
-            style: cfg.style.resolve_wire(dark)?,
+            style,
             dark,
             interactive: cfg.interactive,
+            offline_only,
         };
         let mut channel = document::eval(
             r#"
@@ -270,9 +284,10 @@ impl MapHandle {
         Ok(())
     }
     pub fn set_basemap_style(self, style: &BasemapStyle, dark: bool) -> Result<(), String> {
+        let (resolved, offline_only) = style.resolve_wire(dark)?;
         self.send(
             "style",
-            json!({ "style": style.resolve_wire(dark)?, "dark": dark }),
+            json!({ "style": resolved, "dark": dark, "offline_only": offline_only }),
         );
         Ok(())
     }
@@ -285,4 +300,58 @@ pub struct MapPoint {
     #[serde(flatten)]
     pub point: Point,
     pub highlight: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_resolver(pack_id: &str) -> Result<String, String> {
+        Ok(format!("http://127.0.0.1:42424/packs/{pack_id}.pmtiles"))
+    }
+
+    #[test]
+    fn full_proxy_rejects_online_basemaps_and_sets_offline_only_for_packs() {
+        register_offline_pack_resolver(test_resolver);
+
+        for online in [
+            BasemapStyle::Auto,
+            BasemapStyle::Dark,
+            BasemapStyle::Osm,
+            BasemapStyle::Custom("https://tiles.example.org/style.json".to_string()),
+        ] {
+            assert!(
+                online.resolve_wire_with_proxy(false, true).is_err(),
+                "{online:?} must be refused when full proxy is active"
+            );
+        }
+
+        let (style, offline_only) = BasemapStyle::OfflinePack("world".to_string())
+            .resolve_wire_with_proxy(true, true)
+            .expect("offline pack allowed under full proxy");
+        assert!(offline_only, "offline_only flag must be true under full proxy");
+        assert!(matches!(style, ResolvedWireStyle::OfflineUrl(_)));
+
+        let wire = WireMapConfig {
+            center: Point { lat: 0.0, lon: 0.0 },
+            zoom: 5,
+            style,
+            dark: true,
+            interactive: true,
+            offline_only,
+        };
+        let encoded = serde_json::to_value(&wire).expect("serialize WireMapConfig");
+        assert_eq!(encoded.get("offline_only"), Some(&Value::Bool(true)));
+
+        let (_, offline_when_direct) = BasemapStyle::OfflinePack("world".to_string())
+            .resolve_wire_with_proxy(false, false)
+            .expect("offline pack allowed without proxy");
+        assert!(!offline_when_direct);
+
+        let (osm_style, osm_offline_only) = BasemapStyle::Osm
+            .resolve_wire_with_proxy(false, false)
+            .expect("online style allowed without proxy");
+        assert_eq!(osm_style, ResolvedWireStyle::Osm);
+        assert!(!osm_offline_only);
+    }
 }

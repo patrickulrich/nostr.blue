@@ -13,7 +13,7 @@ native = [
     "dep:cpal",
     "dep:log",
     "dep:moq-lite",
-    "dep:opus",
+    "dep:unsafe-libopus",
     "dep:tokio",
     "dep:universal-time",
     "dep:url",
@@ -24,7 +24,7 @@ native = [
 cpal = { version = "0.15", optional = true }
 log = { workspace = true, optional = true }
 moq-lite = { version = "0.16", optional = true }
-opus = { version = "0.4", optional = true }
+unsafe-libopus = { version = "0.1.3", optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time"], optional = true }
 universal-time = { workspace = true, optional = true }
 url = { workspace = true, optional = true }

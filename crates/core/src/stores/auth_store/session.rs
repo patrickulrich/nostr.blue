@@ -132,6 +132,7 @@ pub fn init_auth() {
 fn teardown_cancelled_session() {
     let account = AUTH_STATE.peek().pubkey.clone();
     supersede_session();
+    let teardown_gen = session_generation();
     clear_auth();
     for (storage_key, label) in [
         (STORAGE_KEY_NCRYPTSEC, "ncryptsec"),
@@ -154,11 +155,29 @@ fn teardown_cancelled_session() {
     crate::stores::signer::clear_signer();
     let teardown_account = account.clone();
     crate::platform::spawn::spawn_forever_catch_unwind("cancel_password_prompt_teardown", async move {
+        if !session_current(teardown_gen) {
+            return;
+        }
         let _ = nostr_client::set_read_only().await;
+        if !session_current(teardown_gen) {
+            return;
+        }
         let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
+        if !session_current(teardown_gen) {
+            return;
+        }
         crate::stores::nwc_store::disconnect_nwc_async(true).await;
+        if !session_current(teardown_gen) {
+            return;
+        }
         crate::lifecycle::run_pre_clear_auth_hooks().await;
+        if !session_current(teardown_gen) {
+            return;
+        }
         let _ = crate::lifecycle::run_post_logout_async_hooks(teardown_account).await;
+        if !session_current(teardown_gen) {
+            return;
+        }
         // Clear & zeroize secure-storage memory cache AFTER async logout hooks
         // finish deleting session secrets so headless desktop fallback vaults
         // can commit deletions before wiping their in-memory master key.

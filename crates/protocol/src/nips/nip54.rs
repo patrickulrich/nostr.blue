@@ -595,8 +595,9 @@ pub fn parse_wiki_redirect(event: &Event) -> Result<WikiRedirect, String> {
     }
     let pubkey = event.pubkey.to_hex();
     let from = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let to = if !event.content.trim().is_empty() {
-        normalize_wiki_dtag(&event.content)
+    let normalized_content = normalize_wiki_dtag(&event.content);
+    let to = if !normalized_content.is_empty() {
+        normalized_content
     } else {
         tag_value(event, "a")
             .and_then(|coord| coord.split(':').next_back().map(normalize_wiki_dtag))
@@ -1000,5 +1001,34 @@ mod tests {
         .unwrap();
         let parsed_explicit = parse_wiki_article(&ev_with_title).unwrap();
         assert_eq!(parsed_explicit.title, "Explicit Tag Title");
+    }
+
+    #[test]
+    fn p3_02_wiki_redirect_falls_back_to_a_tag_when_content_normalizes_empty() {
+        let keys = Keys::generate();
+        let target_coord = format!(
+            "{}:{}:Bitcoin-Protocol",
+            KIND_WIKI_ARTICLE,
+            keys.public_key().to_hex()
+        );
+
+        // Punctuation-only content (`"---"`) normalizes to `""` and MUST fall through to `a` tag.
+        let ev_with_fallback = EventBuilder::new(Kind::Custom(KIND_WIKI_REDIRECT), "---")
+            .tags([
+                Tag::identifier("btc"),
+                Tag::custom("a", vec![target_coord]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let redirect = parse_wiki_redirect(&ev_with_fallback).expect("falls back to a-tag");
+        assert_eq!(redirect.from, "btc");
+        assert_eq!(redirect.to, "bitcoin-protocol");
+
+        // Punctuation-only content with NO `a` tag MUST fail rather than returning empty `to`.
+        let ev_no_fallback = EventBuilder::new(Kind::Custom(KIND_WIKI_REDIRECT), "!!!")
+            .tags([Tag::identifier("btc")])
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_wiki_redirect(&ev_no_fallback).is_err());
     }
 }

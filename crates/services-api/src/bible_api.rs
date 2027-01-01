@@ -55,13 +55,34 @@ pub(crate) fn check_bible_http_status(
     }
 }
 
-/// Fetch a JSON payload from the Bible API with status validation and a hard size ceiling.
+/// Strictly validate a single URL path segment for Bible/Quran API routes.
+/// Rejects empty strings, `.`, `..`, `/`, `\`, `?`, `#`, `%`, whitespace, and ASCII control chars.
+pub(crate) fn validate_path_segment<'a>(segment: &'a str, label: &str) -> Result<&'a str, String> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains("..")
+        || segment.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')
+        })
+    {
+        return Err(format!("Invalid {label} path segment"));
+    }
+    Ok(segment)
+}
+
+/// Fetch a JSON payload from the Bible API with strict origin pinning, status
+/// validation, and a hard size ceiling.
 pub(crate) async fn fetch_bible_json<T: serde::de::DeserializeOwned>(
     url: &str,
     context: &str,
     max_bytes: usize,
 ) -> Result<T, String> {
-    let response = get_with_timeout(url, context).await?;
+    let validated_url = validate_bible_api_url(url)
+        .ok_or_else(|| format!("Refusing untrusted Bible API URL while {context}"))?;
+    let response = get_with_timeout(&validated_url, context).await?;
     check_bible_http_status(response.status(), context)?;
     read_response_json_bounded(response, max_bytes)
         .await
@@ -970,6 +991,7 @@ pub async fn fetch_translations() -> Result<Vec<Translation>, String> {
 }
 /// Fetch books for a specific translation
 pub async fn fetch_books(translation: &str) -> Result<Vec<Book>, String> {
+    let translation = validate_path_segment(translation, "translation")?;
     let url = format!(
         "{}/{}/books.json",
         BIBLE_API_BASE,
@@ -985,6 +1007,8 @@ pub async fn fetch_chapter(
     book: &str,
     chapter: u32,
 ) -> Result<ChapterResponse, String> {
+    let translation = validate_path_segment(translation, "translation")?;
+    let book = validate_path_segment(book, "book")?;
     let url = format!(
         "{}/{}/{}/{}.json",
         BIBLE_API_BASE,
@@ -999,8 +1023,21 @@ pub async fn fetch_chapter(
 /// `https://bible.helloao.org/api/...`, rejecting protocol-relative URLs,
 /// embedded credentials, explicit ports, path traversal, and foreign hosts.
 pub fn validate_bible_api_url(api_link: &str) -> Option<String> {
+    if api_link.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
     let trimmed = api_link.trim();
-    if trimmed.is_empty() || trimmed.starts_with("//") {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.contains('\\') {
+        return None;
+    }
+    if trimmed.split(['/', '?', '#']).any(|seg| {
+        seg == "."
+            || seg == ".."
+            || seg.eq_ignore_ascii_case("%2e")
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+    }) {
         return None;
     }
     let resolved = if trimmed.starts_with('/') {
@@ -1037,6 +1074,8 @@ pub async fn fetch_chapter_simple(
     book: &str,
     chapter: u32,
 ) -> Result<SimpleChapterResponse, String> {
+    let translation = validate_path_segment(translation, "translation")?;
+    let book = validate_path_segment(book, "book")?;
     let url = format!(
         "{}/{}/{}/{}.simple.json",
         BIBLE_API_BASE,
@@ -1068,11 +1107,14 @@ pub async fn fetch_chapter_plain_text_preferred(
 pub async fn fetch_complete_translation(
     translation: &str,
 ) -> Result<TranslationComplete, String> {
-    let url = format!(
+    let translation = validate_path_segment(translation, "translation")?;
+    let raw_url = format!(
         "{}/{}/complete.json",
         BIBLE_API_BASE,
         urlencoding::encode(translation),
     );
+    let url = validate_bible_api_url(&raw_url)
+        .ok_or_else(|| "Refusing untrusted Bible API URL while fetch complete translation".to_string())?;
     let client = redirect_following_http_client()?;
     let response = send_with_custom_timeout(
         client.get(&url),
@@ -1091,11 +1133,14 @@ pub async fn fetch_complete_translation(
 pub async fn fetch_complete_translation_simple(
     translation: &str,
 ) -> Result<SimpleTranslationComplete, String> {
-    let url = format!(
+    let translation = validate_path_segment(translation, "translation")?;
+    let raw_url = format!(
         "{}/{}/complete.simple.json",
         BIBLE_API_BASE,
         urlencoding::encode(translation),
     );
+    let url = validate_bible_api_url(&raw_url)
+        .ok_or_else(|| "Refusing untrusted Bible API URL while fetch simple complete translation".to_string())?;
     let client = redirect_following_http_client()?;
     let response = send_with_custom_timeout(
         client.get(&url),
@@ -1135,6 +1180,8 @@ pub async fn fetch_commentary_chapter(
     book: &str,
     chapter: u32,
 ) -> Result<CommentaryChapterResponse, String> {
+    let commentary = validate_path_segment(commentary, "commentary")?;
+    let book = validate_path_segment(book, "book")?;
     let url = format!(
         "{}/c/{}/{}/{}.json",
         BIBLE_API_BASE,
@@ -1153,6 +1200,7 @@ pub async fn fetch_cross_references(
     book: &str,
     chapter: u32,
 ) -> Result<CrossRefChapterResponse, String> {
+    let book = validate_path_segment(book, "book")?;
     let url = format!(
         "{}/d/open-cross-ref/{}/{}.json",
         BIBLE_API_BASE,
@@ -1166,15 +1214,27 @@ pub async fn fetch_cross_references(
     )
     .await
 }
-/// Get the API URL for a specific chapter (useful for NIP-84 r tag)
-pub fn get_chapter_api_url(translation: &str, book: &str, chapter: u32) -> String {
-    format!(
+/// Build and validate the API URL for a specific chapter (useful for NIP-84 r tag).
+pub fn try_get_chapter_api_url(
+    translation: &str,
+    book: &str,
+    chapter: u32,
+) -> Result<String, String> {
+    let translation = validate_path_segment(translation, "translation")?;
+    let book = validate_path_segment(book, "book")?;
+    Ok(format!(
         "{}/{}/{}/{}.json",
         BIBLE_API_BASE,
         urlencoding::encode(translation),
         urlencoding::encode(book),
         chapter,
-    )
+    ))
+}
+
+/// Get the API URL for a specific chapter (useful for NIP-84 r tag).
+/// Returns an empty string if `translation` or `book` fails path-segment validation.
+pub fn get_chapter_api_url(translation: &str, book: &str, chapter: u32) -> String {
+    try_get_chapter_api_url(translation, book, chapter).unwrap_or_default()
 }
 /// Get the display reference for a verse (e.g., "John 3:16 (BSB)")
 pub fn format_verse_reference(
@@ -1344,6 +1404,8 @@ pub fn build_chapter_response_from_offline(
     book_id: &str,
     chapter_num: u32,
 ) -> Option<ChapterResponse> {
+    let translation_id = validate_path_segment(&complete.translation.id, "translation").ok()?;
+    let book_id = validate_path_segment(book_id, "book").ok()?;
     let book = complete.books.iter().find(|b| b.id == book_id)?;
     let chapter_data = book
         .chapters
@@ -1357,7 +1419,8 @@ pub fn build_chapter_response_from_offline(
         .copied()
         .unwrap_or_else(|| book.number_of_chapters.max(first_chapter));
 
-    let translation_id = &complete.translation.id;
+    let enc_translation = urlencoding::encode(translation_id);
+    let enc_book = urlencoding::encode(&book.id);
     let (prev_link, next_link) = compute_adjacent_chapter_links(
         &complete.books,
         translation_id,
@@ -1377,19 +1440,19 @@ pub fn build_chapter_response_from_offline(
             first_chapter_number: first_chapter,
             first_chapter_api_link: format!(
                 "/api/{}/{}/{}.json",
-                translation_id, book.id, first_chapter
+                enc_translation, enc_book, first_chapter
             ),
             last_chapter_number: last_chapter,
             last_chapter_api_link: format!(
                 "/api/{}/{}/{}.json",
-                translation_id, book.id, last_chapter
+                enc_translation, enc_book, last_chapter
             ),
             total_number_of_verses: book.total_number_of_verses,
             is_apocryphal: book.is_apocryphal,
         },
         this_chapter_link: format!(
             "/api/{}/{}/{}.json",
-            translation_id, book_id, chapter_num
+            enc_translation, enc_book, chapter_num
         ),
         this_chapter_audio_links: chapter_data.this_chapter_audio_links.clone(),
         this_chapter_audio_timings: chapter_data.this_chapter_audio_timings.clone(),
@@ -1409,24 +1472,35 @@ fn compute_adjacent_chapter_links(
     book_id: &str,
     chapter_num: u32,
 ) -> (Option<String>, Option<String>) {
+    let Ok(translation_id) = validate_path_segment(translation_id, "translation") else {
+        return (None, None);
+    };
+    let Ok(book_id) = validate_path_segment(book_id, "book") else {
+        return (None, None);
+    };
     let Some(idx) = books.iter().position(|b| b.id == book_id) else {
         return (None, None);
     };
+    let enc_translation = urlencoding::encode(translation_id);
+    let enc_book = urlencoding::encode(book_id);
     let chapters = sorted_chapter_numbers(&books[idx]);
     let pos = chapters.iter().position(|&n| n == chapter_num);
 
     let prev_link = match pos {
         Some(p) if p > 0 => Some(format!(
             "/api/{}/{}/{}.json",
-            translation_id,
-            book_id,
+            enc_translation,
+            enc_book,
             chapters[p - 1]
         )),
         _ => books[..idx].iter().rev().find_map(|prev_book| {
+            let valid_prev_id = validate_path_segment(&prev_book.id, "book").ok()?;
             let prev_last = sorted_chapter_numbers(prev_book).last().copied()?;
             Some(format!(
                 "/api/{}/{}/{}.json",
-                translation_id, prev_book.id, prev_last
+                enc_translation,
+                urlencoding::encode(valid_prev_id),
+                prev_last
             ))
         }),
     };
@@ -1434,15 +1508,18 @@ fn compute_adjacent_chapter_links(
     let next_link = match pos {
         Some(p) if p + 1 < chapters.len() => Some(format!(
             "/api/{}/{}/{}.json",
-            translation_id,
-            book_id,
+            enc_translation,
+            enc_book,
             chapters[p + 1]
         )),
         _ => books[idx + 1..].iter().find_map(|next_book| {
+            let valid_next_id = validate_path_segment(&next_book.id, "book").ok()?;
             let next_first = sorted_chapter_numbers(next_book).first().copied()?;
             Some(format!(
                 "/api/{}/{}/{}.json",
-                translation_id, next_book.id, next_first
+                enc_translation,
+                urlencoding::encode(valid_next_id),
+                next_first
             ))
         }),
     };
@@ -1862,6 +1939,10 @@ mod tests {
             "https://bible.helloao.org:8443/api/BSB/JHN/4.json",
             "https://127.0.0.1/api/BSB/JHN/4.json",
             "/api/../../etc/passwd",
+            "/api/BSB/../JHN/4.json",
+            "/api/BSB/%2e%2e/JHN/4.json",
+            "\\evil.example/api/BSB/JHN/4.json",
+            "https://bible.helloao.org/api/BSB/JHN/4.json\r\n",
             "https://bible.helloao.org/not-api/file.json",
         ] {
             assert_eq!(
@@ -2012,5 +2093,40 @@ mod tests {
         assert!(t.allows_ai_processing());
         assert!(t.allows_derivatives());
         assert!(t.attribution_notice().unwrap().contains("Share-Alike"));
+    }
+
+    #[test]
+    fn path_segment_validator_blocks_traversal_and_special_chars() {
+        for ok in ["BSB", "eng_kjv", "1SA", "matthew-henry", "en.asad"] {
+            assert_eq!(validate_path_segment(ok, "seg").unwrap(), ok);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            "../books",
+            "a/b",
+            "a\\b",
+            "a?foo=1",
+            "a#frag",
+            "a%2e%2e",
+            "BSB\n",
+            "BSB\x00",
+            "BSB 1",
+        ] {
+            assert!(
+                validate_path_segment(bad, "seg").is_err(),
+                "path segment must be rejected: {bad:?}"
+            );
+        }
+        assert!(try_get_chapter_api_url("..", "GEN", 1).is_err());
+        assert_eq!(get_chapter_api_url("..", "GEN", 1), "");
+        assert!(validate_bible_api_url("/api/./BSB/GEN/1.json").is_none());
+        assert!(validate_bible_api_url("/api/%2e./BSB/GEN/1.json").is_none());
+
+        let mut poisoned = make_test_translation();
+        poisoned.translation.id = "..".to_string();
+        assert!(build_chapter_response_from_offline(&poisoned, "GEN", 1).is_none());
     }
 }

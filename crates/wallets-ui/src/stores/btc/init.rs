@@ -25,8 +25,8 @@ use super::signals::{
 };
 use super::worker::{
     call_btc_engine, shutdown_sync, WireBroadcastOutcome, WireBtcUtxo, WireBtcWorkerRequest,
-    WireBtcWorkerResponse, WireFeeRateEstimates, WireSendPlanPreview, WireSendRecipient,
-    WireWalletMode, WireWorkerStateSnapshot,
+    WireBtcWorkerResponse, WireFeeRateEstimates, WireLegacyMnemonicSweepResult,
+    WireSendPlanPreview, WireSendRecipient, WireWalletMode, WireWorkerStateSnapshot,
 };
 use crate::stores::{auth_store, onboarding};
 
@@ -37,13 +37,15 @@ const DEFAULT_PUBLIC_ESPLORA_ENDPOINTS: &[&str] = &[
 
 /// Metadata stored in memory for unconfirmed outgoing RBF transactions so the user
 /// can bump fees seamlessly on both Native and Web Worker backends.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PendingRbfTxMeta {
     raw_hex: String,
     inputs: Vec<WireBtcUtxo>,
     wallet_mode: WireWalletMode,
     change_output_index: Option<usize>,
     change_index: Option<u32>,
+    #[serde(default)]
+    uses_silent_payment: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -734,6 +736,7 @@ fn record_runtime_broadcast(
                 wallet_mode: p.wallet_mode,
                 change_output_index,
                 change_index: p.change_index,
+                uses_silent_payment: p.uses_silent_payment,
             },
         );
     }
@@ -744,6 +747,14 @@ fn record_runtime_broadcast(
 pub async fn sign_and_broadcast_preview(
     preview: WireSendPlanPreview,
     approved_max_fee_sats: Option<u64>,
+) -> Result<BtcBroadcastSummary, String> {
+    sign_and_broadcast_preview_inner(preview, approved_max_fee_sats, None).await
+}
+
+async fn sign_and_broadcast_preview_inner(
+    preview: WireSendPlanPreview,
+    approved_max_fee_sats: Option<u64>,
+    replaces_txid: Option<String>,
 ) -> Result<BtcBroadcastSummary, String> {
     verify_fee_within_approved_preview(preview.fee_sats, approved_max_fee_sats)?;
     let session_gen = auth_store::session_generation();
@@ -758,6 +769,7 @@ pub async fn sign_and_broadcast_preview(
                 custom_esplora_url,
                 max_fee_sats: max_fee,
                 max_fee_rate_sat_vb: None,
+                replaces_txid,
             })
             .await?
         }
@@ -768,6 +780,7 @@ pub async fn sign_and_broadcast_preview(
                     custom_esplora_url,
                     max_fee_sats: max_fee,
                     max_fee_rate_sat_vb: None,
+                    replaces_txid,
                 })
                 .await?
             }
@@ -778,6 +791,8 @@ pub async fn sign_and_broadcast_preview(
                 call_btc_engine(WireBtcWorkerRequest::FinalizeAndBroadcastPsbt {
                     psbt_input: signed_psbt,
                     sign_locally: false,
+                    expected_unsigned_psbt: Some(preview.unsigned_psbt_base64.clone()),
+                    replaces_txid,
                     custom_esplora_url,
                     max_fee_sats: max_fee,
                     max_fee_rate_sat_vb: None,
@@ -853,6 +868,8 @@ pub async fn import_and_broadcast_signed_psbt(
     let resp = call_btc_engine(WireBtcWorkerRequest::FinalizeAndBroadcastPsbt {
         psbt_input: trimmed,
         sign_locally,
+        expected_unsigned_psbt: None,
+        replaces_txid: None,
         custom_esplora_url,
         max_fee_sats,
         max_fee_rate_sat_vb: None,
@@ -948,6 +965,8 @@ pub async fn execute_sweep_nipbc_to_funding(
             call_btc_engine(WireBtcWorkerRequest::FinalizeAndBroadcastPsbt {
                 psbt_input: signed_psbt,
                 sign_locally: false,
+                expected_unsigned_psbt: Some(preview.unsigned_psbt_base64.clone()),
+                replaces_txid: None,
                 custom_esplora_url,
                 max_fee_sats: max_fee,
                 max_fee_rate_sat_vb: None,
@@ -1056,6 +1075,7 @@ pub async fn preview_rbf_bump(
         new_fee_rate_sat_vb,
         change_output_index: meta.change_output_index,
         change_index: meta.change_index,
+        uses_silent_payment: meta.uses_silent_payment,
         sign_and_broadcast: false,
         custom_esplora_url,
     })
@@ -1074,14 +1094,145 @@ pub async fn execute_rbf_bump(
     preview: WireSendPlanPreview,
 ) -> Result<BtcBroadcastSummary, String> {
     let max_fee = preview.fee_sats;
-    let summary = sign_and_broadcast_preview(preview, Some(max_fee)).await?;
     let norm_old = original_txid.trim().to_ascii_lowercase();
+    let summary =
+        sign_and_broadcast_preview_inner(preview, Some(max_fee), Some(norm_old.clone())).await?;
     let mut caches = RUNTIME_CACHES.lock().unwrap_or_else(|e| e.into_inner());
     caches.rbf_meta.remove(&norm_old);
     caches
         .local_txs
         .retain(|t| !t.txid.eq_ignore_ascii_case(&norm_old));
     Ok(summary)
+}
+
+/// Probe Esplora `/tx/{txid}` for HTTP 404 and explicitly release a stuck ambiguous spend lock
+/// once the transaction is confirmed absent from the mempool and locked UTXOs remain unspent.
+pub async fn release_ambiguous_spend_lock(txid: &str) -> Result<(), String> {
+    let norm = txid.trim().to_ascii_lowercase();
+    if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid Bitcoin transaction ID.".to_string());
+    }
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex().ok_or("Not authenticated")?;
+    if !is_wallet_ready() {
+        init_wallet_engine(true).await?;
+        ensure_btc_session_matches(session_gen, &expected_pk)?;
+    }
+    let custom_esplora_url = configured_custom_esplora_url();
+    let res = call_btc_engine(WireBtcWorkerRequest::ReleaseSpendLock {
+        txid: norm.clone(),
+        force: false,
+        custom_esplora_url,
+    })
+    .await;
+    ensure_btc_session_matches(session_gen, &expected_pk)?;
+
+    match res {
+        Ok(WireBtcWorkerResponse::State { snapshot, .. }) => {
+            {
+                let mut caches = RUNTIME_CACHES.lock().unwrap_or_else(|e| e.into_inner());
+                caches.rbf_meta.remove(&norm);
+                caches
+                    .local_txs
+                    .retain(|t| !(t.txid.eq_ignore_ascii_case(&norm) && !t.confirmed));
+            }
+            project_with_caches(&snapshot, None, None, true);
+            Ok(())
+        }
+        Ok(other) => Err(format!("Unexpected release-lock response: {other:?}")),
+        Err(e) => {
+            // Refresh state in case Esplora found the tx in mempool and cleared `ambiguous = false`.
+            if let Ok(WireBtcWorkerResponse::State { snapshot, .. }) =
+                call_btc_engine(WireBtcWorkerRequest::GetState).await
+                && ensure_btc_session_matches(session_gen, &expected_pk).is_ok()
+            {
+                project_with_caches(&snapshot, None, None, false);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Scan all archived superseded Funding Key phrases for spendable BIP-84 Bitcoin without broadcasting.
+pub async fn scan_archived_legacy_btc_mnemonics(
+    fee_rate_sat_vb: f64,
+) -> Result<Vec<WireLegacyMnemonicSweepResult>, String> {
+    scan_or_sweep_archived_legacy_btc(fee_rate_sat_vb, false).await
+}
+
+/// Scan and sweep all archived superseded Funding Key phrases into a fresh active BIP-84 SegWit address.
+pub async fn sweep_archived_legacy_btc_mnemonics(
+    fee_rate_sat_vb: f64,
+) -> Result<Vec<WireLegacyMnemonicSweepResult>, String> {
+    scan_or_sweep_archived_legacy_btc(fee_rate_sat_vb, true).await
+}
+
+async fn scan_or_sweep_archived_legacy_btc(
+    fee_rate_sat_vb: f64,
+    execute: bool,
+) -> Result<Vec<WireLegacyMnemonicSweepResult>, String> {
+    let session_gen = auth_store::session_generation();
+    let expected_pk = active_pubkey_hex().ok_or("Not authenticated")?;
+    let archived = onboarding::try_load_legacy_btc_mnemonics()?;
+    if archived.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !is_wallet_ready() {
+        init_wallet_engine(true).await?;
+        ensure_btc_session_matches(session_gen, &expected_pk)?;
+    }
+    let active_phrase = onboarding::load_funds_mnemonic();
+    let custom_esplora_url = configured_custom_esplora_url();
+    let mut results = Vec::new();
+    let mut latest_snapshot: Option<WireWorkerStateSnapshot> = None;
+    let mut fatal_err: Option<String> = None;
+
+    for phrase in archived {
+        ensure_btc_session_matches(session_gen, &expected_pk)?;
+        if active_phrase
+            .as_ref()
+            .is_some_and(|cur| cur.0.trim() == phrase.0.trim())
+        {
+            continue;
+        }
+        match call_btc_engine(WireBtcWorkerRequest::ScanAndSweepLegacyMnemonic {
+            mnemonic: phrase.0.clone(),
+            fee_rate_sat_vb,
+            execute,
+            gap_limit: None,
+            custom_esplora_url: custom_esplora_url.clone(),
+            max_fee_sats: None,
+        })
+        .await
+        {
+            Ok(WireBtcWorkerResponse::LegacySweepResult { result, snapshot }) => {
+                latest_snapshot = Some(*snapshot);
+                results.push(*result);
+            }
+            Ok(other) => {
+                fatal_err = Some(format!("Unexpected legacy sweep response: {other:?}"));
+            }
+            Err(e) => {
+                fatal_err = Some(e);
+            }
+        }
+    }
+
+    ensure_btc_session_matches(session_gen, &expected_pk)?;
+    if let Some(snapshot) = latest_snapshot {
+        project_with_caches(&snapshot, None, None, execute);
+    }
+    if let Some(err) = fatal_err {
+        if results.is_empty() {
+            return Err(err);
+        }
+        if dioxus::core::Runtime::try_current().is_some() {
+            BTC_ONCHAIN_WALLET.resolve().last_error().set(Some(format!(
+                "Some archived Funding Key phrase(s) could not be scanned/swept: {err}"
+            )));
+        }
+    }
+    Ok(results)
 }
 
 /// Publish a Bitcoin on-chain address into the user's NIP-A3 `kind:10133` payment targets.
@@ -1173,6 +1324,24 @@ pub fn reset_btc_wallet_memory() {
         *caches = BtcSessionRuntimeCaches::default();
     }
     reset_btc_signals();
+}
+
+/// Tear down and re-initialize an active Funding-Key BTC L1 engine whenever the
+/// Unified Funding Key is upgraded or replaced (`W1-P1-06`).
+pub async fn rekey_on_funds_key_change() {
+    let was_ready = is_wallet_ready();
+    let mode = active_mode_peek();
+    if !was_ready || mode != OnchainBtcWalletMode::FundingKey {
+        return;
+    }
+    let session_gen = nostrblue_core::stores::auth_store::session_generation();
+    reset_btc_wallet_memory();
+    if !nostrblue_core::stores::auth_store::session_current(session_gen) {
+        return;
+    }
+    if let Err(e) = init_and_sync_wallet().await {
+        log::warn!("Failed to re-key BTC L1 engine after Funding Key rotation: {e}");
+    }
 }
 
 /// Permanently purge encrypted BTC vault blobs belonging to `pubkey_hex` (account deletion).
@@ -1574,5 +1743,33 @@ mod tests {
         assert_eq!(tiers.slow_sat_vb, 3.0);
         assert_eq!(tiers.normal_sat_vb, 7.5);
         assert_eq!(tiers.fast_sat_vb, 14.0);
+    }
+
+    #[test]
+    fn pending_rbf_tx_meta_persists_uses_silent_payment_with_serde_default() {
+        let legacy_json = r#"{
+            "raw_hex": "02000000",
+            "inputs": [],
+            "wallet_mode": "funding_key_segwit",
+            "change_output_index": 1,
+            "change_index": 0
+        }"#;
+        let decoded: PendingRbfTxMeta =
+            serde_json::from_str(legacy_json).expect("legacy PendingRbfTxMeta must deserialize");
+        assert!(!decoded.uses_silent_payment);
+
+        let sp_meta = PendingRbfTxMeta {
+            raw_hex: "02000000".to_string(),
+            inputs: Vec::new(),
+            wallet_mode: WireWalletMode::FundingKeySegwit,
+            change_output_index: Some(1),
+            change_index: Some(2),
+            uses_silent_payment: true,
+        };
+        let encoded = serde_json::to_string(&sp_meta).expect("serialize");
+        let roundtrip: PendingRbfTxMeta = serde_json::from_str(&encoded).expect("deserialize");
+        assert!(roundtrip.uses_silent_payment);
+        assert_eq!(roundtrip.change_output_index, Some(1));
+        assert_eq!(roundtrip.change_index, Some(2));
     }
 }

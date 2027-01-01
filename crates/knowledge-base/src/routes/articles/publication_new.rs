@@ -17,32 +17,185 @@ use crate::components::icons::{
 };
 use crate::components::{
     AsciiDocContent, BookPickerModal, BookSelection, CitationPickerModal, CitationSelection,
-    MediaUploader, Modal, ModalSize,
+    ImageInsertData, ImageUploadDialog, MarkdownEditor, MediaUploader, MentionSelection, Modal,
+    ModalSize, NostrMentionDialog,
 };
 use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::stores::content::draft_store;
 use crate::stores::content::local_draft_store::{Draft, LocalDraftStore};
 use crate::stores::publication_store::{
-    self, AutoUpdate, PublicationIndexParams, PublicationType, SectionReference, KIND_INDEX,
+    self, AutoUpdate, PublicationIndexParams, PublicationSection, PublicationType,
+    SectionReference, KIND_CONTENT, KIND_INDEX,
 };
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip54::normalize_wiki_dtag;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
+use nostr::event::Kind;
 use serde::{Deserialize, Serialize};
+
+/// Normalize book picker markup so `[[...]]` is applied once and never double-wrapped.
+fn format_book_insertion(markup: &str) -> String {
+    let trimmed = markup.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
+        trimmed.to_string()
+    } else {
+        format!("[[{trimmed}]]")
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct SectionDraft {
+    /// Stable local UI key so reordering/removing sections preserves local editor state.
+    #[serde(default)]
+    stable_id: String,
     title: String,
     #[serde(default)]
     identifier: String,
     content: String,
-    /// Original `SectionReference` preserved verbatim for unloaded sections or nested `30040` sub-indexes.
+    /// Original `SectionReference` preserved verbatim (including `relay_hint` and 4th-element `event_id` pin).
     #[serde(default)]
     preserved_ref: Option<SectionReference>,
-    /// True when this entry represents an unloaded section or nested `30040` sub-index
-    /// that must be preserved intact rather than overwritten with a blank `30041` section.
+    /// True when this entry is unloaded, a nested `30040` sub-index, a non-`30041` kind
+    /// (e.g. `30818`/`30023`), or authored by another pubkey and must be preserved verbatim.
     #[serde(default)]
     is_preserved_only: bool,
+    /// Human-readable explanation displayed for read-only preserved references.
+    #[serde(default)]
+    preserved_reason: Option<String>,
+    /// Baseline content fingerprint captured when hydrating an owned `30041` section in `?edit=` mode.
+    /// Unchanged owned chapters reuse `preserved_ref` verbatim instead of republishing on every edit.
+    #[serde(default)]
+    baseline_hash: Option<u64>,
+}
+
+impl SectionDraft {
+    fn ui_key(&self, idx: usize) -> String {
+        if self.stable_id.is_empty() {
+            format!("sec-ed-{idx}")
+        } else {
+            self.stable_id.clone()
+        }
+    }
+
+    fn content_fingerprint(&self) -> u64 {
+        calculate_multi_hash(&[&self.title, &self.identifier, &self.content])
+    }
+
+    /// Returns `Some(&SectionReference)` when this section should reuse its original
+    /// index reference verbatim rather than publishing a new `kind 30041` event:
+    /// - Always for `is_preserved_only` entries (nested `30040`, non-`30041` kinds,
+    ///   third-party authored sections, or unloaded references);
+    /// - Also for owned `kind 30041` sections whose title, identifier, and content
+    ///   are unchanged from their hydrated baseline.
+    fn reusable_preserved_ref(&self) -> Option<&SectionReference> {
+        let orig = self.preserved_ref.as_ref()?;
+        if self.is_preserved_only || self.baseline_hash == Some(self.content_fingerprint()) {
+            Some(orig)
+        } else {
+            None
+        }
+    }
+}
+
+/// Build an editor [`SectionDraft`] when hydrating an existing publication in `?edit=` mode.
+///
+/// Preserves ANY section verbatim (`is_preserved_only = true`, keeping `relay_hint` and
+/// 4th-element `event_id` pin intact) unless it is a loaded `kind 30041` event authored by
+/// `active_editor_pubkey`. Owned `kind 30041` sections also record a `baseline_hash` so
+/// unchanged chapters reuse their existing `SectionReference` without republishing.
+fn hydrate_section_draft(
+    idx: usize,
+    sref: &SectionReference,
+    section: Option<&PublicationSection>,
+    fallback_title: Option<&str>,
+    active_editor_pubkey: Option<&str>,
+) -> SectionDraft {
+    let stable_id = format!("sec-hyd-{idx}-{}", sref.address);
+    let Some(sec) = section else {
+        return SectionDraft {
+            stable_id,
+            title: fallback_title.unwrap_or(&sref.address).to_string(),
+            identifier: sref.address.clone(),
+            content: String::new(),
+            preserved_ref: Some(sref.clone()),
+            is_preserved_only: true,
+            preserved_reason: Some(
+                "Existing section reference could not be loaded and will be preserved verbatim on update."
+                    .to_string(),
+            ),
+            baseline_hash: None,
+        };
+    };
+
+    if sec.is_index {
+        return SectionDraft {
+            stable_id,
+            title: sec.title.clone(),
+            identifier: sref.address.clone(),
+            content: String::new(),
+            preserved_ref: Some(sref.clone()),
+            is_preserved_only: true,
+            preserved_reason: Some(
+                "Nested sub-index (kind 30040) preserved verbatim on update (including relay hint & version pin)."
+                    .to_string(),
+            ),
+            baseline_hash: None,
+        };
+    }
+
+    if sec.event.kind != Kind::Custom(KIND_CONTENT) {
+        return SectionDraft {
+            stable_id,
+            title: sec.title.clone(),
+            identifier: sref.address.clone(),
+            content: String::new(),
+            preserved_ref: Some(sref.clone()),
+            is_preserved_only: true,
+            preserved_reason: Some(format!(
+                "Linked kind {} entry preserved verbatim on update (including relay hint & version pin).",
+                sec.event.kind.as_u16()
+            )),
+            baseline_hash: None,
+        };
+    }
+
+    let is_owned_by_editor = active_editor_pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|me| sec.event.pubkey.to_hex().eq_ignore_ascii_case(me));
+
+    if !is_owned_by_editor {
+        return SectionDraft {
+            stable_id,
+            title: sec.title.clone(),
+            identifier: sref.address.clone(),
+            content: String::new(),
+            preserved_ref: Some(sref.clone()),
+            is_preserved_only: true,
+            preserved_reason: Some(
+                "Section authored by another pubkey — preserved verbatim on update (including relay hint & version pin)."
+                    .to_string(),
+            ),
+            baseline_hash: None,
+        };
+    }
+
+    let mut draft = SectionDraft {
+        stable_id,
+        title: sec.title.clone(),
+        identifier: sec.d_tag.clone(),
+        content: sec.content.clone(),
+        preserved_ref: Some(sref.clone()),
+        is_preserved_only: false,
+        preserved_reason: None,
+        baseline_hash: None,
+    };
+    draft.baseline_hash = Some(draft.content_fingerprint());
+    draft
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -372,12 +525,57 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     let mut picker_target_idx = use_signal(|| None::<usize>);
     let mut show_citation_picker = use_signal(|| false);
     let mut show_book_picker = use_signal(|| false);
+    let mut show_inline_image_upload = use_signal(|| false);
+    let mut show_mention_dialog = use_signal(|| false);
+    let mut next_section_uid = use_signal(|| 1usize);
     let hydrate_guard = use_stale_guard();
+    let mut active_scope = use_signal(|| draft_scope.clone());
+    let mut last_edit_prop = use_signal(|| edit.clone());
     let mut last_session = use_signal(|| PublicationComposerSession {
         pubkey: auth_store::AUTH_STATE.peek().pubkey.clone(),
         has_signer: *nostr_client::HAS_SIGNER.peek(),
         session_gen: auth_store::session_generation(),
     });
+
+    // Reset form & hydration state if `?edit=` changes in place.
+    use_effect(use_reactive(&edit, move |next_edit| {
+        if *last_edit_prop.peek() == next_edit {
+            return;
+        }
+        let next_is_editing = next_edit.as_ref().is_some_and(|e| !e.trim().is_empty());
+        let next_scope = next_edit
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("new")
+            .to_string();
+        last_edit_prop.set(next_edit);
+        active_scope.set(next_scope);
+        hydrate_guard.bump();
+        pending_local_draft.set(None);
+        remote_baseline_hash.set(None);
+        active_cloud_draft_id.set(None);
+        draft_badge.set(None);
+        error.set(None);
+        title.set(String::new());
+        identifier.set(String::new());
+        summary.set(String::new());
+        author_name.set(String::new());
+        cover_image.set(String::new());
+        pub_type.set(PublicationType::Book);
+        auto_update.set(AutoUpdate::No);
+        version.set(String::new());
+        source_url.set(String::new());
+        published_on.set(String::new());
+        published_by.set(String::new());
+        collection.set(String::new());
+        external_ids_text.set(String::new());
+        derivative_author.set(String::new());
+        derivative_source.set(String::new());
+        topics.set(Vec::new());
+        sections.set(Vec::new());
+        auto_identifier.set(!next_is_editing);
+        hydrated.set(false);
+    }));
 
     // Reset all decrypted NIP-37 drafts, local draft prompts, and editor fields on
     // logout, signer detach, or in-place account switch so Account A's drafts never
@@ -421,7 +619,11 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             derivative_source.set(String::new());
             topics.set(Vec::new());
             sections.set(Vec::new());
-            auto_identifier.set(!is_editing);
+            let cur_editing = last_edit_prop
+                .peek()
+                .as_ref()
+                .is_some_and(|e| !e.trim().is_empty());
+            auto_identifier.set(!cur_editing);
             hydrated.set(false);
         }
     });
@@ -484,16 +686,16 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
 
     // Hydrate from `?edit=<naddr>` or local draft store.
     let edit_for_effect = edit.clone();
-    let scope_for_load = draft_scope.clone();
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
     use_effect(use_reactive(
         (&edit_for_effect, &client_init),
         move |(edit_opt, init)| {
-            let current_acc =
-                publication_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
+            let active_editor_pk = auth_store::AUTH_STATE.read().pubkey.clone();
+            let current_acc = publication_draft_account_key(active_editor_pk.as_deref());
             if *hydrated.read() {
                 return;
             }
+            let scope_for_load = active_scope.peek().clone();
             if let Some(naddr_str) = edit_opt.filter(|s| !s.trim().is_empty()) {
                 if !init {
                     return;
@@ -501,7 +703,8 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                 let session_gen = auth_store::session_generation();
                 let token = hydrate_guard.bump();
                 let acc = current_acc;
-                let scope = scope_for_load.clone();
+                let scope = scope_for_load;
+                let editor_pk = active_editor_pk;
                 spawn(async move {
                     // Read any crash-saved local draft BEFORE hydration completes so autosave
                     // can never overwrite it with initial/remote state.
@@ -524,33 +727,18 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             let mut drafts = Vec::new();
-                            for sref in &root.section_addresses {
-                                if let Some(sec) = tree.sections.get(&sref.address)
-                                    && !sec.is_index
-                                {
-                                    drafts.push(SectionDraft {
-                                        title: sec.title.clone(),
-                                        identifier: sec.d_tag.clone(),
-                                        content: sec.content.clone(),
-                                        preserved_ref: Some(sref.clone()),
-                                        is_preserved_only: false,
-                                    });
-                                } else {
-                                    // Preserve unloaded sections and nested `30040` sub-indexes verbatim
-                                    // so editing the root publication never silently drops them.
-                                    let fallback_title = tree
-                                        .nodes
-                                        .get(&sref.address)
-                                        .map(|n| n.title.clone())
-                                        .unwrap_or_else(|| sref.address.clone());
-                                    drafts.push(SectionDraft {
-                                        title: fallback_title,
-                                        identifier: sref.address.clone(),
-                                        content: String::new(),
-                                        preserved_ref: Some(sref.clone()),
-                                        is_preserved_only: true,
-                                    });
-                                }
+                            for (idx, sref) in root.section_addresses.iter().enumerate() {
+                                let fallback_title = tree
+                                    .nodes
+                                    .get(&sref.address)
+                                    .map(|n| n.title.as_str());
+                                drafts.push(hydrate_section_draft(
+                                    idx,
+                                    sref,
+                                    tree.sections.get(&sref.address),
+                                    fallback_title,
+                                    editor_pk.as_deref(),
+                                ));
                             }
                             let remote_snapshot = PublicationLocalDraft {
                                 title: root.title.clone(),
@@ -646,10 +834,10 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     ));
 
     // Crash-safe local autosave (strictly gated on completed hydration and no pending restore prompt).
-    let scope_for_save = draft_scope.clone();
     use_effect(move || {
         let current_acc =
             publication_draft_account_key(auth_store::AUTH_STATE.read().pubkey.as_deref());
+        let scope_for_save = active_scope.read().clone();
         let is_hydrated = *hydrated.read();
         let has_pending_prompt = pending_local_draft.read().is_some();
         let t = title.read().clone();
@@ -727,8 +915,13 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
     });
 
     let add_section = move |_| {
-        let mut secs = sections.read().clone();
-        secs.push(SectionDraft::default());
+        let uid = *next_section_uid.peek();
+        next_section_uid.set(uid + 1);
+        let mut secs = sections.peek().clone();
+        secs.push(SectionDraft {
+            stable_id: format!("sec-new-{uid}"),
+            ..Default::default()
+        });
         sections.set(secs);
     };
 
@@ -802,18 +995,17 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         });
     };
 
-    let scope_for_clear = draft_scope.clone();
     let handle_submit = use_callback(move |_: ()| {
-        if !*nostr_client::CLIENT_INITIALIZED.read() {
+        if !*nostr_client::CLIENT_INITIALIZED.peek() {
             error.set(Some("Client not initialized yet".to_string()));
             return;
         }
-        if !*nostr_client::HAS_SIGNER.read() {
+        if !*nostr_client::HAS_SIGNER.peek() {
             error.set(Some("Sign in with a writable signer to publish".to_string()));
             return;
         }
-        let title_val = title.read().clone();
-        let identifier_val = identifier.read().clone();
+        let title_val = title.peek().clone();
+        let identifier_val = identifier.peek().clone();
         if title_val.trim().is_empty() {
             error.set(Some("Title is required".to_string()));
             return;
@@ -822,40 +1014,39 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             error.set(Some("Identifier is required".to_string()));
             return;
         }
-        if sections.read().is_empty() {
+        if sections.peek().is_empty() {
             error.set(Some("Add at least one section".to_string()));
             return;
         }
-        let summary_val = summary.read().clone();
-        let author_val = author_name.read().clone();
-        let cover_val = cover_image.read().clone();
-        let type_val = *pub_type.read();
-        let auto_update_val = *auto_update.read();
-        let version_val = version.read().clone();
-        let source_url_val = source_url.read().clone();
-        let published_on_val = published_on.read().clone();
-        let published_by_val = published_by.read().clone();
-        let collection_val = collection.read().clone();
-        let external_ids_val = external_ids_text.read().clone();
-        let deriv_auth_val = derivative_author.read().clone();
-        let deriv_src_val = derivative_source.read().clone();
-        let topics_val = topics.read().clone();
-        let sections_val = sections.read().clone();
-        let pub_opts = nostr_options.read().to_publish_options();
+        let summary_val = summary.peek().clone();
+        let author_val = author_name.peek().clone();
+        let cover_val = cover_image.peek().clone();
+        let type_val = *pub_type.peek();
+        let auto_update_val = *auto_update.peek();
+        let version_val = version.peek().clone();
+        let source_url_val = source_url.peek().clone();
+        let published_on_val = published_on.peek().clone();
+        let published_by_val = published_by.peek().clone();
+        let collection_val = collection.peek().clone();
+        let external_ids_val = external_ids_text.peek().clone();
+        let deriv_auth_val = derivative_author.peek().clone();
+        let deriv_src_val = derivative_source.peek().clone();
+        let topics_val = topics.peek().clone();
+        let sections_val = sections.peek().clone();
+        let pub_opts = nostr_options.peek().to_publish_options();
         let acc_c = publication_draft_account_key(auth_store::get_pubkey().as_deref());
         let session_gen = auth_store::session_generation();
-        let scope_c = scope_for_clear.clone();
+        let scope_c = active_scope.peek().clone();
 
         spawn(async move {
             saving.set(true);
             error.set(None);
 
-            // 1. Publish edited sections as Kind 30041 while preserving unloaded / nested `30040` references verbatim.
+            // 1. Publish modified owned Kind 30041 sections while preserving nested `30040` sub-indexes,
+            //    non-`30041` / third-party entries, unloaded refs, and unchanged owned chapters verbatim.
             let mut section_refs: Vec<SectionReference> = Vec::new();
             for (idx, section) in sections_val.iter().enumerate() {
-                if section.is_preserved_only
-                    && let Some(ref orig_ref) = section.preserved_ref
-                {
+                if let Some(orig_ref) = section.reusable_preserved_ref() {
                     section_refs.push(orig_ref.clone());
                     continue;
                 }
@@ -975,28 +1166,80 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         });
     });
 
-    let handle_citation_select = move |sel: CitationSelection| {
-        if let Some(idx) = *picker_target_idx.peek() {
-            let mut secs = sections.write();
-            if let Some(sec) = secs.get_mut(idx) {
-                if !sec.content.is_empty() && !sec.content.ends_with([' ', '\n']) {
-                    sec.content.push(' ');
-                }
-                sec.content.push_str(&sel.markup);
-            }
+    let insert_into_target_section = move |text: String| {
+        let Some(idx) = *picker_target_idx.peek() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
         }
+        let Some((textarea_id, current_content)) = sections.peek().get(idx).map(|sec| {
+            (
+                format!("pub-section-editor-{}", sec.ui_key(idx)),
+                sec.content.clone(),
+            )
+        }) else {
+            return;
+        };
+        spawn(async move {
+            let (raw_start, raw_end) = match crate::platform::editor_dom::read_selection_range(
+                &textarea_id,
+                &current_content,
+            )
+            .await
+            {
+                Some(range) => range,
+                None => (current_content.len(), current_content.len()),
+            };
+            let mut secs = sections.write();
+            let Some(sec) = secs.get_mut(idx) else {
+                return;
+            };
+            let current = sec.content.clone();
+            let safe_start = current.floor_char_boundary(raw_start.min(current.len()));
+            let safe_end = current.floor_char_boundary(raw_end.min(current.len()));
+            let (s, e) = if safe_start <= safe_end {
+                (safe_start, safe_end)
+            } else {
+                (safe_end, safe_start)
+            };
+            let needs_leading_space = s > 0
+                && !current[..s].ends_with([' ', '\n', '\t'])
+                && !text.starts_with([' ', '\n']);
+            let insertion = if needs_leading_space {
+                format!(" {text}")
+            } else {
+                text
+            };
+            let new_content = format!("{}{}{}", &current[..s], insertion, &current[e..]);
+            let new_cursor = s + insertion.len();
+            sec.content = new_content.clone();
+            drop(secs);
+            crate::platform::timer::sleep_ms(10).await;
+            crate::platform::editor_dom::write_value_and_caret(
+                &textarea_id,
+                &new_content,
+                new_cursor,
+            )
+            .await;
+        });
+    };
+
+    let handle_citation_select = move |sel: CitationSelection| {
+        insert_into_target_section(sel.markup);
     };
 
     let handle_book_select = move |sel: BookSelection| {
-        if let Some(idx) = *picker_target_idx.peek() {
-            let mut secs = sections.write();
-            if let Some(sec) = secs.get_mut(idx) {
-                if !sec.content.is_empty() && !sec.content.ends_with([' ', '\n']) {
-                    sec.content.push(' ');
-                }
-                sec.content.push_str(&format!("[[{}]]", sel.markup));
-            }
-        }
+        insert_into_target_section(format_book_insertion(&sel.markup));
+    };
+
+    let handle_inline_image_uploaded = move |data: ImageInsertData| {
+        insert_into_target_section(data.to_markdown());
+    };
+
+    let handle_mention_select = move |selection: MentionSelection| {
+        insert_into_target_section(selection.uri);
+        show_mention_dialog.set(false);
     };
 
     let has_signer = *nostr_client::HAS_SIGNER.read();
@@ -1016,7 +1259,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             subtitle: Some("NKBIP-01 · Kind 30040/30041 · Structured book or documentation".to_string()),
             width: ComposerWidth::Studio,
             back_route: Some(crate::route_paths::publications_home().into()),
-            submit_label: if is_editing { "Update Publication".to_string() } else { "Publish".to_string() },
+            submit_label: if is_editing { "Update Publication".to_string() } else { tr("common.publish") },
             submitting_label: "Publishing…".to_string(),
             can_submit,
             is_submitting: *saving.read(),
@@ -1086,7 +1329,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                     r#type: "button",
                                     class: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
                                     onclick: move |_| {
-                                        if !draft_to_apply.identifier.is_empty() {
+                                        if !is_editing && !draft_to_apply.identifier.is_empty() {
                                             auto_identifier.set(false);
                                             identifier.set(draft_to_apply.identifier.clone());
                                         }
@@ -1202,15 +1445,25 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                             oninput: move |e| title.set(e.value()),
                         }
                     }
-                    ComposerField { label: "Identifier (d-tag)".to_string(), required: true,
+                    ComposerField {
+                        label: "Identifier (d-tag)".to_string(),
+                        required: true,
+                        helper: if is_editing {
+                            Some("Locked while editing so updates target the existing publication coordinate.".to_string())
+                        } else {
+                            None
+                        },
                         input {
-                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 disabled:opacity-60 disabled:cursor-not-allowed",
                             r#type: "text",
+                            disabled: is_editing,
                             placeholder: "publication-identifier",
                             value: "{identifier}",
                             oninput: move |e| {
-                                auto_identifier.set(false);
-                                identifier.set(e.value());
+                                if !is_editing {
+                                    auto_identifier.set(false);
+                                    identifier.set(e.value());
+                                }
                             },
                         }
                     }
@@ -1408,7 +1661,7 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                         div { class: "space-y-4",
                             for (idx, section) in sections.read().iter().enumerate() {
                                 SectionEditor {
-                                    key: "sec-ed-{idx}",
+                                    key: "{section.ui_key(idx)}",
                                     index: idx,
                                     total: sections_len,
                                     section: section.clone(),
@@ -1439,6 +1692,14 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                         picker_target_idx.set(Some(i));
                                         show_book_picker.set(true);
                                     },
+                                    on_open_image_upload: move |i: usize| {
+                                        picker_target_idx.set(Some(i));
+                                        show_inline_image_upload.set(true);
+                                    },
+                                    on_open_mention_dialog: move |i: usize| {
+                                        picker_target_idx.set(Some(i));
+                                        show_mention_dialog.set(true);
+                                    },
                                 }
                             }
                         }
@@ -1458,6 +1719,14 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             BookPickerModal {
                 show: show_book_picker,
                 on_select: handle_book_select,
+            }
+            NostrMentionDialog {
+                open: show_mention_dialog,
+                on_select: handle_mention_select,
+            }
+            ImageUploadDialog {
+                open: show_inline_image_upload,
+                on_insert: handle_inline_image_uploaded,
             }
 
             if *show_cloud_drafts.read() {
@@ -1527,7 +1796,9 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
                                                             pending_local_draft.set(None);
                                                             auto_identifier.set(false);
                                                             title.set(draft_load.title.clone());
-                                                            identifier.set(draft_load.identifier.clone());
+                                                            if !is_editing {
+                                                                identifier.set(draft_load.identifier.clone());
+                                                            }
                                                             summary.set(draft_load.summary.clone());
                                                             author_name.set(draft_load.author_name.clone());
                                                             cover_image.set(draft_load.cover_image.clone());
@@ -1602,10 +1873,40 @@ fn SectionEditor(
     on_remove: EventHandler<usize>,
     on_open_citation_picker: EventHandler<usize>,
     on_open_book_picker: EventHandler<usize>,
+    on_open_image_upload: EventHandler<usize>,
+    on_open_mention_dialog: EventHandler<usize>,
 ) -> Element {
     let mut expanded = use_signal(|| true);
+    let mut section_content = use_signal(|| section.content.clone());
+    let mut last_synced_content = use_signal(|| section.content.clone());
+    let mut latest_props = use_signal(|| (index, section.clone()));
+
+    use_effect(use_reactive((&index, &section), move |(idx, sec)| {
+        let parent_content = sec.content.clone();
+        latest_props.set((idx, sec));
+        if *last_synced_content.peek() != parent_content {
+            last_synced_content.set(parent_content.clone());
+            if *section_content.peek() != parent_content {
+                section_content.set(parent_content);
+            }
+        }
+    }));
+
+    use_effect(move || {
+        let current = section_content.read().clone();
+        if current == *last_synced_content.peek() {
+            return;
+        }
+        last_synced_content.set(current.clone());
+        let (idx, mut updated) = latest_props.peek().clone();
+        updated.content = current;
+        latest_props.set((idx, updated.clone()));
+        on_update.call((idx, updated));
+    });
+
     let can_up = index > 0;
     let can_down = index + 1 < total;
+    let section_textarea_id = format!("pub-section-editor-{}", section.ui_key(index));
 
     rsx! {
         div { class: "border border-border/70 rounded-2xl overflow-hidden bg-background/60",
@@ -1653,10 +1954,12 @@ fn SectionEditor(
                 if section.is_preserved_only {
                     div { class: "p-4 space-y-2 text-xs text-muted-foreground",
                         p {
-                            if section.identifier.starts_with("30040:") {
+                            if let Some(ref reason) = section.preserved_reason {
+                                "{reason}"
+                            } else if section.identifier.starts_with("30040:") {
                                 "Nested sub-index preserved verbatim on update."
                             } else {
-                                "Existing section reference could not be loaded and will be preserved verbatim on update."
+                                "Existing section reference will be preserved verbatim on update (including relay hint & version pin)."
                             }
                         }
                         div { class: "font-mono text-[11px] break-all px-2.5 py-1.5 rounded-lg bg-muted/40 text-foreground",
@@ -1721,18 +2024,20 @@ fn SectionEditor(
                                     }
                                 }
                             }
-                            textarea {
-                                class: "w-full h-52 px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
-                                placeholder: "Write chapter prose in AsciiDoc…",
-                                value: "{section.content}",
-                                oninput: {
-                                    let sec = section.clone();
-                                    move |e| {
-                                        let mut updated = sec.clone();
-                                        updated.content = e.value();
-                                        on_update.call((index, updated));
-                                    }
-                                },
+                            div { style: "height: 360px;",
+                                MarkdownEditor {
+                                    content: section_content,
+                                    min_height: 360,
+                                    placeholder: "Write chapter prose in AsciiDoc or Markdown…".to_string(),
+                                    show_toolbar: true,
+                                    textarea_id: Some(section_textarea_id),
+                                    on_image_upload_request: move |_| {
+                                        on_open_image_upload.call(index);
+                                    },
+                                    on_mention_request: move |_| {
+                                        on_open_mention_dialog.call(index);
+                                    },
+                                }
                             }
                         }
                     }
@@ -1745,6 +2050,7 @@ fn SectionEditor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::event::FinalizeEvent;
 
     #[test]
     fn publication_nip37_unsigned_event_roundtrip_and_legacy_fallback() {
@@ -1771,6 +2077,7 @@ mod tests {
                 content: "== Chapter 1\n\nBody text.".to_string(),
                 preserved_ref: None,
                 is_preserved_only: false,
+                ..Default::default()
             }],
             saved_at: 1_750_000_000,
         };
@@ -1841,5 +2148,106 @@ mod tests {
             publication_draft_account_key(acct_a.pubkey.as_deref()),
             publication_draft_account_key(acct_b.pubkey.as_deref())
         );
+    }
+
+    #[test]
+    fn hydrate_section_draft_preserves_non_30041_third_party_and_unchanged_owned_chapters() {
+        use nostr_sdk::prelude::{EventBuilder, Keys, Tag};
+
+        let editor_keys = Keys::generate();
+        let other_keys = Keys::generate();
+        let editor_pk = editor_keys.public_key().to_hex();
+        let other_pk = other_keys.public_key().to_hex();
+
+        // 1. Owned kind 30041 chapter: editable, but reuses original ref verbatim while unchanged!
+        let owned_ev = EventBuilder::new(Kind::Custom(KIND_CONTENT), "Original chapter body")
+            .tags([
+                Tag::identifier("ch-1"),
+                Tag::custom("title", vec!["Chapter 1"]),
+            ])
+            .finalize(&editor_keys)
+            .unwrap();
+        let owned_sec = publication_store::parse_publication_section(&owned_ev).unwrap();
+        let owned_ref = SectionReference {
+            address: format!("{KIND_CONTENT}:{editor_pk}:ch-1"),
+            relay_hint: Some("wss://kb.example.com".to_string()),
+            event_id: Some(owned_ev.id.to_hex()),
+        };
+        let mut owned_draft = hydrate_section_draft(
+            0,
+            &owned_ref,
+            Some(&owned_sec),
+            None,
+            Some(&editor_pk),
+        );
+        assert!(!owned_draft.is_preserved_only);
+        assert_eq!(owned_draft.reusable_preserved_ref(), Some(&owned_ref));
+        // Editing the chapter invalidates the baseline hash so ONLY dirty chapters republish.
+        owned_draft.content.push_str("\n\nEdited paragraph.");
+        assert_eq!(owned_draft.reusable_preserved_ref(), None);
+
+        // 2. Third-party authored kind 30041 chapter: preserved-only with relay hint & pin intact!
+        let third_party_ev = EventBuilder::new(Kind::Custom(KIND_CONTENT), "Guest chapter")
+            .tags([
+                Tag::identifier("guest-ch"),
+                Tag::custom("title", vec!["Guest Chapter"]),
+            ])
+            .finalize(&other_keys)
+            .unwrap();
+        let third_party_sec = publication_store::parse_publication_section(&third_party_ev).unwrap();
+        let third_party_ref = SectionReference {
+            address: format!("{KIND_CONTENT}:{other_pk}:guest-ch"),
+            relay_hint: Some("wss://guest.example.com".to_string()),
+            event_id: Some(third_party_ev.id.to_hex()),
+        };
+        let third_party_draft = hydrate_section_draft(
+            1,
+            &third_party_ref,
+            Some(&third_party_sec),
+            None,
+            Some(&editor_pk),
+        );
+        assert!(third_party_draft.is_preserved_only);
+        assert_eq!(
+            third_party_draft.reusable_preserved_ref(),
+            Some(&third_party_ref)
+        );
+
+        // 3. Non-30041 leaf (e.g., kind 30818 wiki page authored even by the editor): preserved-only!
+        let wiki_ev = EventBuilder::new(Kind::Custom(30818), "Wiki body")
+            .tags([
+                Tag::identifier("nostr"),
+                Tag::custom("title", vec!["Nostr"]),
+            ])
+            .finalize(&editor_keys)
+            .unwrap();
+        let wiki_sec = publication_store::parse_publication_section(&wiki_ev).unwrap();
+        let wiki_ref = SectionReference {
+            address: format!("30818:{editor_pk}:nostr"),
+            relay_hint: Some("wss://wiki.example.com".to_string()),
+            event_id: Some(wiki_ev.id.to_hex()),
+        };
+        let wiki_draft = hydrate_section_draft(
+            2,
+            &wiki_ref,
+            Some(&wiki_sec),
+            None,
+            Some(&editor_pk),
+        );
+        assert!(wiki_draft.is_preserved_only);
+        assert_eq!(wiki_draft.reusable_preserved_ref(), Some(&wiki_ref));
+    }
+
+    #[test]
+    fn format_book_insertion_avoids_double_wrapping() {
+        assert_eq!(
+            format_book_insertion("book::bible:genesis 2:4-9 | kjv"),
+            "[[book::bible:genesis 2:4-9 | kjv]]"
+        );
+        assert_eq!(
+            format_book_insertion("[[book::bible:genesis 2:4-9 | kjv]]"),
+            "[[book::bible:genesis 2:4-9 | kjv]]"
+        );
+        assert_eq!(format_book_insertion("   "), "");
     }
 }

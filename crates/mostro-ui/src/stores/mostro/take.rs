@@ -541,13 +541,18 @@ where
         None
     };
     trade.daemon_fee_rate = node.fee;
-    trade.cashu_mint_url = req.order.cashu_mint_url.clone().or_else(|| {
-        if is_cashu_order {
-            node.all_cashu_mint_urls().into_iter().next()
-        } else {
-            None
-        }
-    });
+    trade.cashu_mint_url = req
+        .order
+        .cashu_mint_url
+        .as_deref()
+        .and_then(|u| nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(u).ok())
+        .or_else(|| {
+            if is_cashu_order {
+                node.all_cashu_mint_urls().into_iter().next()
+            } else {
+                None
+            }
+        });
     if matches!(req.order.order_type, crate::utils::nip69::OrderType::Sell)
         && let Some(ref inv) = effective_buyer_invoice
     {

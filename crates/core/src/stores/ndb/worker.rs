@@ -71,6 +71,18 @@ pub fn take_event_receiver() -> Option<tokio::sync::mpsc::UnboundedReceiver<NdbE
         .and_then(|(_, rx_mutex)| rx_mutex.lock().unwrap_or_else(|e| e.into_inner()).take())
 }
 
+/// Return the NDB event receiver to `NDB_EVENT_CHANNELS` when a `VirtualDom`
+/// tears down and drops `start_ndb_event_processor()`, keeping the channel open
+/// for the next recreated `VirtualDom` (`W3-P1-03`).
+pub(crate) fn put_event_receiver(rx: tokio::sync::mpsc::UnboundedReceiver<NdbEvent>) {
+    if let Some((_, rx_mutex)) = NDB_EVENT_CHANNELS.get() {
+        let mut guard = rx_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(rx);
+        }
+    }
+}
+
 pub fn start_ndb_worker() -> Result<(), String> {
     // Idempotent: a second start would leave the first worker owning the
     // registered channels while a second thread spun on its own (unreachable)

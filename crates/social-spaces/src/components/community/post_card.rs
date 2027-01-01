@@ -35,6 +35,7 @@ use crate::stores::ui::settings_store::get_canonical_external_origin;
 use crate::utils::format::{format_npub_short, format_relative_time_or, format_sats_human};
 use crate::utils::nip36;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr_sdk::prelude::Tag;
 use nostrblue_ui::{ActionMenuPanel, ActionMenuTrigger, MENU_ITEM_CLASS};
 
@@ -489,14 +490,23 @@ pub fn CommunityPostCard(
                 div {
                     class: "flex items-center gap-2 pt-3 mt-3 border-t border-border/70",
                     onclick: move |e: MouseEvent| e.stop_propagation(),
-                    if matches!(post.approval_status, ApprovalStatus::Pending) {
+                    if matches!(
+                        post.approval_status,
+                        ApprovalStatus::Pending | ApprovalStatus::Removed(_)
+                    ) {
                         button {
                             r#type: "button",
                             class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition disabled:opacity-50 cursor-pointer",
                             disabled: *approving.read(),
                             onclick: move |_| handle_approve.call(()),
                             CheckIcon { class: "w-3.5 h-3.5".to_string() }
-                            if *approving.read() { "Approving…" } else { "Approve" }
+                            if *approving.read() {
+                                "Approving…"
+                            } else if matches!(post.approval_status, ApprovalStatus::Removed(_)) {
+                                "Re-approve"
+                            } else {
+                                "Approve"
+                            }
                         }
                     }
                     if !matches!(post.approval_status, ApprovalStatus::Removed(_)) {
@@ -536,7 +546,7 @@ pub fn CommunityPostCard(
                             class: "px-3.5 py-2 rounded-xl border border-border hover:bg-accent text-sm font-medium cursor-pointer",
                             disabled: *removing.read(),
                             onclick: move |_| show_remove_dialog.set(false),
-                            "Cancel"
+                            {tr("common.cancel")}
                         }
                         button {
                             r#type: "button",
@@ -556,7 +566,7 @@ pub fn CommunityPostCard(
                 title: format!("Ban {}?", author_name),
                 message: "This adds the author to the community ban list (kind 34553) and hides their posts from approved feeds.".to_string(),
                 confirm_text: Some("Ban Author".to_string()),
-                cancel_text: Some("Cancel".to_string()),
+                cancel_text: Some(tr("common.cancel")),
                 on_confirm: handle_confirm_ban,
                 on_cancel: move |_| show_ban_confirm.set(false),
             }

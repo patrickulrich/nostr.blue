@@ -53,6 +53,7 @@ pub enum WalletsChunkArgs {
         open: Signal<bool>,
         origin: String,
         invoice_id: String,
+        expected_grains: Option<u64>,
         on_close: EventHandler<()>,
         on_settled: Option<EventHandler<(String, String)>>,
     },
@@ -95,7 +96,7 @@ fn render_wallets_chunk(args: WalletsChunkArgs) -> Element {
             rsx! { crate::routes::settings::settings_payments::SettingsPayments {} }
         }
         WalletsChunkArgs::ZapModal(props) => {
-            crate::components::zap_modal::ZapModalInner(*props)
+            rsx! { crate::components::zap_modal::ZapModalInner { inner: *props } }
         }
         #[cfg(feature = "cashu")]
         WalletsChunkArgs::CashuSendLightningModal {
@@ -122,6 +123,7 @@ fn render_wallets_chunk(args: WalletsChunkArgs) -> Element {
             open,
             origin,
             invoice_id,
+            expected_grains,
             on_close,
             on_settled,
         } => {
@@ -130,6 +132,7 @@ fn render_wallets_chunk(args: WalletsChunkArgs) -> Element {
                     open,
                     origin,
                     invoice_id,
+                    expected_grains,
                     on_close,
                     on_settled,
                 }
@@ -171,35 +174,69 @@ pub fn WalletHub(
 
 #[component]
 pub fn ClinkOfferPaySheetLazy(
-    open: Signal<bool>,
+    mut open: Signal<bool>,
     offer_bech32: String,
     #[props(default)]
     recipient_pubkey: Option<String>,
     on_close: EventHandler<()>,
 ) -> Element {
+    if !*open.read() {
+        return rsx! {};
+    }
     rsx! {
-        LazyVerticalBoundary {
-            loader: WALLETS_LOADER,
-            args: WalletsChunkArgs::ClinkOfferPaySheet {
-                open,
-                offer_bech32,
-                recipient_pubkey,
-                on_close,
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("CLINK Offer".to_string()),
+            on_cancel: move |_| {
+                open.set(false);
+                on_close.call(());
             },
-            label: "CLINK Offer".to_string(),
-            compact: true,
+            LazyVerticalBoundary {
+                loader: WALLETS_LOADER,
+                args: WalletsChunkArgs::ClinkOfferPaySheet {
+                    open,
+                    offer_bech32,
+                    recipient_pubkey,
+                    on_close,
+                },
+                label: "CLINK Offer".to_string(),
+                compact: true,
+            }
         }
     }
 }
 
 #[component]
 pub fn SettingsPaymentsLazy() -> Element {
-    rsx! { LazyVerticalBoundary { loader: WALLETS_LOADER, args: WalletsChunkArgs::SettingsPayments, label: "Payment Settings".to_string() } }
+    rsx! {
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("Payment Settings".to_string()),
+            LazyVerticalBoundary {
+                loader: WALLETS_LOADER,
+                args: WalletsChunkArgs::SettingsPayments,
+                label: "Payment Settings".to_string(),
+            }
+        }
+    }
 }
 
 #[component]
 pub fn ZapModalLazy(inner: ZapModalProps) -> Element {
-    rsx! { LazyVerticalBoundary { loader: WALLETS_LOADER, args: WalletsChunkArgs::ZapModal(Box::new(inner)), label: "Zap".to_string(), compact: true } }
+    let on_close = inner.on_close;
+    rsx! {
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("Zap".to_string()),
+            on_cancel: Some(on_close),
+            LazyVerticalBoundary {
+                loader: WALLETS_LOADER,
+                args: WalletsChunkArgs::ZapModal(Box::new(inner)),
+                label: "Zap".to_string(),
+                compact: true,
+            }
+        }
+    }
 }
 
 #[cfg(feature = "cashu")]
@@ -209,14 +246,19 @@ pub fn CashuSendLightningModalLazy(
     on_close: EventHandler<()>,
 ) -> Element {
     rsx! {
-        LazyVerticalBoundary {
-            loader: WALLETS_LOADER,
-            args: WalletsChunkArgs::CashuSendLightningModal {
-                initial_invoice,
-                on_close,
-            },
-            label: "Cashu Payment".to_string(),
-            compact: true,
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("Cashu Payment".to_string()),
+            on_cancel: Some(on_close),
+            LazyVerticalBoundary {
+                loader: WALLETS_LOADER,
+                args: WalletsChunkArgs::CashuSendLightningModal {
+                    initial_invoice,
+                    on_close,
+                },
+                label: "Cashu Payment".to_string(),
+                compact: true,
+            }
         }
     }
 }
@@ -224,6 +266,69 @@ pub fn CashuSendLightningModalLazy(
 #[cfg(feature = "cashu")]
 #[component]
 pub fn CashuTokenCardLazy(token: String) -> Element {
+    let mut unlock_requested = use_signal(|| false);
+    let wallet_locked = crate::stores::privacy_lock::is_scope_locked_tracked(
+        crate::stores::privacy_lock::LockScope::Wallet,
+    );
+    use_effect(use_reactive(&wallet_locked, move |locked| {
+        if !locked && *unlock_requested.peek() {
+            unlock_requested.set(false);
+        }
+    }));
+
+    if wallet_locked {
+        let parsed_summary = nostrblue_protocol::cashu_types::decode_cashu_token_offline(&token)
+            .ok()
+            .map(|p| {
+                nostrblue_protocol::cashu_types::format_cashu_amount(
+                    p.total_amount,
+                    p.unit.as_str(),
+                )
+            });
+        return rsx! {
+            div {
+                class: "my-2 p-4 bg-amber-500/10 border border-amber-500/25 rounded-2xl flex items-center justify-between gap-3",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    div { class: "w-7 h-7 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0",
+                        crate::components::icons::LockIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
+                    div { class: "min-w-0",
+                        p { class: "text-sm font-semibold text-amber-700 dark:text-amber-300 truncate",
+                            if let Some(ref amt) = parsed_summary {
+                                "Cashu Token · {amt}"
+                            } else {
+                                "Cashu Token"
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground",
+                            "Wallet locked — authenticate to claim"
+                        }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "px-3.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-full text-xs font-semibold transition shrink-0 cursor-pointer",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        unlock_requested.set(true);
+                    },
+                    "Unlock & Claim"
+                }
+            }
+            if *unlock_requested.read() {
+                crate::components::PrivacyLockGate {
+                    scope: crate::stores::privacy_lock::LockScope::Wallet,
+                    label: Some("Cashu Token".to_string()),
+                    on_cancel: move |_| {
+                        unlock_requested.set(false);
+                    },
+                    {rsx! {}}
+                }
+            }
+        };
+    }
+
     rsx! {
         LazyVerticalBoundary {
             loader: WALLETS_LOADER,
@@ -250,25 +355,39 @@ pub fn LegacyWalletUpgradeBannerLazy() -> Element {
 #[cfg(feature = "scruple")]
 #[component]
 pub fn ScruplePayCheckoutModalLazy(
-    open: Signal<bool>,
+    mut open: Signal<bool>,
     origin: String,
     invoice_id: String,
+    #[props(default)]
+    expected_grains: Option<u64>,
     on_close: EventHandler<()>,
     #[props(default)]
     on_settled: Option<EventHandler<(String, String)>>,
 ) -> Element {
+    if !*open.read() {
+        return rsx! {};
+    }
     rsx! {
-        LazyVerticalBoundary {
-            loader: WALLETS_LOADER,
-            args: WalletsChunkArgs::ScruplePayCheckoutModal {
-                open,
-                origin,
-                invoice_id,
-                on_close,
-                on_settled,
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("Scruple Checkout".to_string()),
+            on_cancel: move |_| {
+                open.set(false);
+                on_close.call(());
             },
-            label: "Scruple Checkout".to_string(),
-            compact: true,
+            LazyVerticalBoundary {
+                loader: WALLETS_LOADER,
+                args: WalletsChunkArgs::ScruplePayCheckoutModal {
+                    open,
+                    origin,
+                    invoice_id,
+                    expected_grains,
+                    on_close,
+                    on_settled,
+                },
+                label: "Scruple Checkout".to_string(),
+                compact: true,
+            }
         }
     }
 }

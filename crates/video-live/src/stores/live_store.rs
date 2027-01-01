@@ -200,6 +200,67 @@ pub fn close_mini_player() {
     *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
 }
 
+/// Returns `true` if `url` uses the Media-over-QUIC (`moq://`) scheme.
+pub fn is_moq_stream_url(url: &str) -> bool {
+    url.trim()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("moq://"))
+}
+
+/// Returns `true` if `url` is a directly playable HTTP(S) live stream URL (HLS/MP4/WebM),
+/// excluding `moq://` WebTransport URLs which HTML5 `<video>` cannot decode directly.
+pub fn is_http_playable_stream_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || is_moq_stream_url(trimmed) {
+        return false;
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Partition a live stream's `streaming_urls` into preferred HTTP(S) playable URLs
+/// (`primary`, `fallbacks`) and an optional `moq://` URL when present.
+///
+/// Always prefers non-`moq://` HTTP(S) URLs (HLS `.m3u8` first, then direct video)
+/// whenever multiple streaming URLs exist so `moq://` is never fed into HTML5 `<video>`.
+pub fn select_playable_streaming_urls(
+    streaming_urls: &[String],
+) -> (Option<String>, Vec<String>, Option<String>) {
+    let mut http_hls = Vec::new();
+    let mut http_other = Vec::new();
+    let mut moq_url: Option<String> = None;
+
+    for raw in streaming_urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_moq_stream_url(trimmed) {
+            moq_url.get_or_insert_with(|| trimmed.to_string());
+        } else if is_http_playable_stream_url(trimmed) {
+            if trimmed.to_ascii_lowercase().contains(".m3u8") {
+                if !http_hls.iter().any(|u: &String| u == trimmed) {
+                    http_hls.push(trimmed.to_string());
+                }
+            } else if !http_other.iter().any(|u: &String| u == trimmed) {
+                http_other.push(trimmed.to_string());
+            }
+        }
+    }
+
+    http_hls.extend(http_other);
+    let mut iter = http_hls.into_iter();
+    let primary = iter.next();
+    let fallbacks: Vec<String> = iter.collect();
+    (primary, fallbacks, moq_url)
+}
+
 /// O(1) reactive lookup for whether a pubkey currently has an active live stream.
 pub fn live_stream_for_host_tracked(pubkey_hex: &str) -> Option<LiveHostEntry> {
     let key = pubkey_hex.to_ascii_lowercase();
@@ -897,5 +958,35 @@ mod tests {
             host_entry.is_some(),
             "moq:// live stream must populate LIVE_NOW_BY_HOST"
         );
+    }
+
+    #[test]
+    fn test_select_playable_streaming_urls_prefers_http_over_moq_and_detects_moq_only() {
+        let mixed = vec![
+            "moq://moq.example.com:4443/live/room1".to_string(),
+            "https://cdn.example.com/stream.mp4".to_string(),
+            "https://cdn.example.com/live.m3u8".to_string(),
+        ];
+        let (primary, fallbacks, moq) = select_playable_streaming_urls(&mixed);
+        assert_eq!(
+            primary.as_deref(),
+            Some("https://cdn.example.com/live.m3u8")
+        );
+        assert_eq!(fallbacks, vec!["https://cdn.example.com/stream.mp4"]);
+        assert_eq!(
+            moq.as_deref(),
+            Some("moq://moq.example.com:4443/live/room1")
+        );
+
+        let moq_only = vec!["moq://moq.example.com:4443/live/only".to_string()];
+        let (p2, fb2, moq2) = select_playable_streaming_urls(&moq_only);
+        assert!(p2.is_none());
+        assert!(fb2.is_empty());
+        assert_eq!(
+            moq2.as_deref(),
+            Some("moq://moq.example.com:4443/live/only")
+        );
+        assert!(is_moq_stream_url("MOQ://relay.example.com/live"));
+        assert!(!is_http_playable_stream_url("moq://relay.example.com/live"));
     }
 }

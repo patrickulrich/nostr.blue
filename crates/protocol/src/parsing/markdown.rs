@@ -90,21 +90,45 @@ pub struct RenderedArticle {
     pub read_time_minutes: usize,
 }
 
-/// Merge adjacent `Event::Text` chunks so punctuation-splitting by the parser
-/// never breaks admonition headers (`[!TIP]`), inline entity matching, or highlight spans.
+/// Merge adjacent `Event::Text` chunks in O(N) amortized time using a single
+/// reusable `String` buffer so punctuation-splitting by the parser never breaks
+/// admonition headers (`[!TIP]`), inline entity matching, or highlight spans (`W2-P1-24`).
 fn coalesce_text_events<'a>(iter: impl Iterator<Item = Event<'a>>) -> Vec<Event<'a>> {
     let mut merged: Vec<Event<'a>> = Vec::new();
+    let mut pending_single: Option<CowStr<'a>> = None;
+    let mut pending_buf = String::new();
+
+    let flush = |merged: &mut Vec<Event<'a>>,
+                 pending_single: &mut Option<CowStr<'a>>,
+                 pending_buf: &mut String| {
+        if !pending_buf.is_empty() {
+            let text = std::mem::take(pending_buf);
+            merged.push(Event::Text(CowStr::Boxed(text.into_boxed_str())));
+        } else if let Some(single) = pending_single.take() {
+            merged.push(Event::Text(single));
+        }
+    };
+
     for ev in iter {
-        match (merged.last_mut(), ev) {
-            (Some(Event::Text(prev)), Event::Text(next)) => {
-                let mut combined = String::with_capacity(prev.len() + next.len());
-                combined.push_str(prev);
-                combined.push_str(&next);
-                *prev = CowStr::Boxed(combined.into_boxed_str());
+        match ev {
+            Event::Text(next) => {
+                if !pending_buf.is_empty() {
+                    pending_buf.push_str(&next);
+                } else if let Some(prev) = pending_single.take() {
+                    pending_buf.reserve(prev.len() + next.len());
+                    pending_buf.push_str(&prev);
+                    pending_buf.push_str(&next);
+                } else {
+                    pending_single = Some(next);
+                }
             }
-            (_, other) => merged.push(other),
+            other => {
+                flush(&mut merged, &mut pending_single, &mut pending_buf);
+                merged.push(other);
+            }
         }
     }
+    flush(&mut merged, &mut pending_single, &mut pending_buf);
     merged
 }
 
@@ -280,6 +304,8 @@ pub(crate) fn apply_highlights_to_plain_text(
         return None;
     }
     let mut matches: Vec<(usize, usize, &ArticleHighlightSpan)> = Vec::new();
+    // Disjoint accepted intervals keyed by `start -> end` for O(log M) overlap checks (`W2-P1-24`).
+    let mut covered: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for hl in highlights {
         let q = hl.quote.trim();
         if q.len() < 4 || !is_safe_highlight_id(&hl.id) {
@@ -289,8 +315,19 @@ pub(crate) fn apply_highlights_to_plain_text(
         while let Some(rel_idx) = text[search_from..].find(q) {
             let start = search_from + rel_idx;
             let end = start + q.len();
-            let overlaps = matches.iter().any(|(ms, me, _)| start < *me && end > *ms);
-            if !overlaps {
+            let overlaps_prev = covered
+                .range(..=start)
+                .next_back()
+                .is_some_and(|(_, &prev_end)| prev_end > start);
+            let overlaps_next = covered
+                .range((
+                    std::ops::Bound::Excluded(start),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some_and(|(&next_start, _)| next_start < end);
+            if !overlaps_prev && !overlaps_next {
+                covered.insert(start, end);
                 matches.push((start, end, hl));
             }
             search_from = end;
@@ -768,9 +805,25 @@ pub fn render_article_document(
                 let title_str = title.trim().to_string();
                 let mut end_idx = i + 1;
                 let mut alt = String::new();
-                while end_idx < events.len() && !matches!(events[end_idx], Event::End(TagEnd::Image)) {
-                    if let Event::Text(t) | Event::Code(t) = &events[end_idx] {
-                        alt.push_str(t);
+                let mut depth = 1usize;
+                while end_idx < events.len() {
+                    match &events[end_idx] {
+                        Event::Start(Tag::Image { .. }) => {
+                            depth += 1;
+                        }
+                        Event::End(TagEnd::Image) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        Event::Text(t) | Event::Code(t) => {
+                            alt.push_str(t);
+                        }
+                        Event::SoftBreak | Event::HardBreak => {
+                            alt.push(' ');
+                        }
+                        _ => {}
                     }
                     end_idx += 1;
                 }
@@ -796,7 +849,7 @@ pub fn render_article_document(
                     ));
                 }
                 image_depth = image_depth.saturating_sub(1);
-                i = end_idx + 1;
+                i = (end_idx + 1).min(events.len());
                 continue;
             }
 
@@ -1058,19 +1111,26 @@ fn autolink_events<'a>(
 fn convert_mermaid_blocks(html: &str) -> String {
     const OPEN: &str = "<pre><code class=\"language-mermaid\">";
     const CLOSE: &str = "</code></pre>";
-    let mut result = html.to_string();
-    while let Some(start) = result.find(OPEN) {
+    if !html.contains(OPEN) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = html[cursor..].find(OPEN) {
+        let start = cursor + rel_start;
         let code_start = start + OPEN.len();
-        let Some(end_offset) = result[code_start..].find(CLOSE) else {
+        let Some(end_offset) = html[code_start..].find(CLOSE) else {
             break;
         };
         let code_end = code_start + end_offset;
-        let diagram_content = &result[code_start..code_end];
-        let replacement = format!("<div class=\"mermaid\">{}</div>", diagram_content);
-        let block_end = code_end + CLOSE.len();
-        result = format!("{}{}{}", &result[..start], replacement, &result[block_end..]);
+        out.push_str(&html[cursor..start]);
+        out.push_str("<div class=\"mermaid\">");
+        out.push_str(&html[code_start..code_end]);
+        out.push_str("</div>");
+        cursor = code_end + CLOSE.len();
     }
-    result
+    out.push_str(&html[cursor..]);
+    out
 }
 
 fn is_safe_code_language_class(token: &str) -> bool {
@@ -1417,6 +1477,7 @@ pub(crate) fn sanitize_html_with_options_and_image_base(
                 "task-checked",
                 "task-unchecked",
                 "nb-math-inline",
+                "nb-math-block",
             ],
         )
         .add_allowed_classes("mtable", crate::parsing::latex::MathMlAttr::ALLOWED_CLASSES.iter().copied())
@@ -2011,5 +2072,70 @@ Key quote about sovereign publishing lives here."#;
         assert!(!lc.contains("onclick"), "onclick leaked: {cleaned}");
         assert!(!lc.contains("<script"), "script leaked: {cleaned}");
         assert!(!lc.contains("annotation-xml"), "annotation-xml leaked: {cleaned}");
+    }
+
+    #[test]
+    fn w2_p1_24_markdown_coalesce_mermaid_and_highlights_scale_linearly() {
+        // 10,000 adjacent Text events coalesce into one Event::Text in O(N).
+        let events = coalesce_text_events(
+            (0..10_000).map(|_| Event::Text(CowStr::Borrowed("!"))),
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            Event::Text(s) => assert_eq!(s.len(), 10_000),
+            other => panic!("expected coalesced text, got {other:?}"),
+        }
+
+        // Many mermaid blocks convert in a single forward pass.
+        let mermaid_html =
+            "<pre><code class=\"language-mermaid\">graph TD; A-->B</code></pre>".repeat(500);
+        let converted = convert_mermaid_blocks(&mermaid_html);
+        assert!(!converted.contains("language-mermaid"));
+        assert_eq!(converted.matches("<div class=\"mermaid\">").count(), 500);
+
+        // Many repeated highlight matches resolve in O(M log M).
+        let text = "abcd ".repeat(2_000);
+        let hl = ArticleHighlightSpan {
+            id: "hl1".to_string(),
+            quote: "abcd".to_string(),
+            color_id: "gold".to_string(),
+        };
+        let rendered = apply_highlights_to_plain_text(&text, &[&hl]).expect("highlighted");
+        assert_eq!(rendered.matches("<mark ").count(), 2_000);
+    }
+
+    #[test]
+    fn nested_markdown_image_does_not_leak_tail_alt_text() {
+        let md = "Before ![outer ![inner](https://example.com/2.png) tail](https://example.com/1.png) after.";
+        let allowed = render_article_document(md, &ArticleRenderOptions::default());
+        assert_eq!(allowed.images.len(), 1);
+        assert_eq!(allowed.images[0].src, "https://example.com/1.png");
+        assert_eq!(allowed.images[0].alt, "outer inner tail");
+        assert!(
+            !allowed.html.contains("> tail") && !allowed.html.contains(">tail"),
+            "nested image tail leaked into body HTML: {}",
+            allowed.html
+        );
+        assert!(allowed.html.contains("Before") && allowed.html.contains("after."));
+
+        let disallowed = render_article_document(
+            md,
+            &ArticleRenderOptions {
+                allow_images: false,
+                ..Default::default()
+            },
+        );
+        assert!(disallowed.images.is_empty());
+        assert!(!disallowed.html.contains("outer"), "{}", disallowed.html);
+        assert!(!disallowed.html.contains("inner"), "{}", disallowed.html);
+        assert!(!disallowed.html.contains("tail"), "{}", disallowed.html);
+        assert!(disallowed.html.contains("Before") && disallowed.html.contains("after."));
+
+        let unsafe_outer =
+            "Before ![outer ![inner](https://example.com/2.png) tail](javascript:alert(1)) after.";
+        let stripped = render_article_document(unsafe_outer, &ArticleRenderOptions::default());
+        assert!(stripped.images.is_empty());
+        assert!(!stripped.html.contains("tail"), "{}", stripped.html);
+        assert!(!stripped.html.contains("javascript:"), "{}", stripped.html);
     }
 }

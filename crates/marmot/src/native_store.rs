@@ -14,7 +14,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use nostrblue_protocol::marmot_types::{
     DecryptedMarmotMessage, LoadedMarmotPartitions, StoragePartitionOp,
 };
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -383,13 +383,48 @@ impl NativeMarmotStore {
         Ok(())
     }
 
-    /// Persist decrypted timeline messages for a group atomically.
+    /// Persist decrypted timeline messages for a group atomically, preserving
+    /// durable `content_scrubbed` expired tombstones so relay backfill / replay
+    /// can never resurrect an expired disappearing message (`W2-P1-14`).
     pub fn upsert_chat_messages(&mut self, messages: &[DecryptedMarmotMessage]) -> Result<(), String> {
         if messages.is_empty() {
             return Ok(());
         }
-        let mut sealed = Vec::with_capacity(messages.len());
-        for msg in messages {
+        // Check existing rows first so already-scrubbed expired tombstones are
+        // never overwritten by replayed non-scrubbed messages.
+        let mut to_write: Vec<&DecryptedMarmotMessage> = Vec::with_capacity(messages.len());
+        {
+            let mut check_stmt = self
+                .conn
+                .prepare("SELECT nonce, ciphertext FROM chat_messages WHERE group_id = ?1 AND event_id = ?2")
+                .map_err(|e| format!("Failed preparing tombstone check query: {e}"))?;
+            for msg in messages {
+                if !msg.is_content_scrubbed() {
+                    let existing_row: Option<(Vec<u8>, Vec<u8>)> = check_stmt
+                        .query_row(params![&msg.mls_group_id_hex, &msg.event_id], |row| {
+                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                        })
+                        .optional()
+                        .map_err(|e| format!("Failed checking existing Marmot message row: {e}"))?;
+                    if let Some((nonce, ct)) = existing_row {
+                        let aad_key = format!("msg:{}:{}", msg.mls_group_id_hex, msg.event_id);
+                        if let Ok(plain) = self.open_row(&aad_key, &nonce, &ct)
+                            && let Ok(existing) =
+                                serde_json::from_slice::<DecryptedMarmotMessage>(&plain)
+                            && existing.is_content_scrubbed()
+                        {
+                            continue;
+                        }
+                    }
+                }
+                to_write.push(msg);
+            }
+        }
+        if to_write.is_empty() {
+            return Ok(());
+        }
+        let mut sealed = Vec::with_capacity(to_write.len());
+        for msg in to_write {
             let aad_key = format!("msg:{}:{}", msg.mls_group_id_hex, msg.event_id);
             let json = serde_json::to_vec(msg)
                 .map_err(|e| format!("Failed encoding Marmot chat message: {e}"))?;
@@ -584,14 +619,143 @@ impl NativeMarmotStore {
         Ok(out)
     }
 
-    /// Prune expired disappearing messages (`expires_at <= now_secs`).
+    /// Scrub expired disappearing messages (`expires_at <= now_secs`) in-place
+    /// into durable `content_scrubbed` tombstones (preventing relay-backfill
+    /// resurrection) and cascade-scrub edit (`1009`) / reaction (`7`) modifier
+    /// edges targeting those expired messages (`W2-P1-14`).
     pub fn prune_expired_chat_messages(&mut self, now_secs: u64) -> Result<usize, String> {
-        self.conn
-            .execute(
-                "DELETE FROM chat_messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-                params![now_secs as i64],
+        use nostrblue_protocol::marmot_types::{KIND_INNER_EDIT, KIND_INNER_REACTION};
+        use std::collections::{HashMap, HashSet};
+
+        let mut expired_rows = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT group_id, event_id, nonce, ciphertext
+                     FROM chat_messages
+                     WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                )
+                .map_err(|e| format!("Failed querying expired Marmot messages: {e}"))?;
+            let rows = stmt
+                .query_map(params![now_secs as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("Failed mapping expired Marmot messages: {e}"))?;
+            for row in rows {
+                expired_rows
+                    .push(row.map_err(|e| format!("Failed reading expired Marmot row: {e}"))?);
+            }
+        }
+        if expired_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut updates: Vec<(String, String, [u8; 12], Vec<u8>)> = Vec::new();
+        let mut expired_by_group: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut newly_scrubbed = 0usize;
+
+        for (group_id, event_id, nonce, ct) in expired_rows {
+            let aad_key = format!("msg:{group_id}:{event_id}");
+            let plain = self.open_row(&aad_key, &nonce, &ct)?;
+            let mut msg: DecryptedMarmotMessage = serde_json::from_slice(&plain)
+                .map_err(|e| format!("Failed decoding expired Marmot message: {e}"))?;
+            expired_by_group
+                .entry(group_id.clone())
+                .or_default()
+                .insert(event_id.to_ascii_lowercase());
+            if !msg.is_content_scrubbed() {
+                msg.scrub_expired_in_place();
+                let json = serde_json::to_vec(&msg)
+                    .map_err(|e| format!("Failed encoding scrubbed tombstone: {e}"))?;
+                let (new_nonce, new_ct) = self.seal(&aad_key, &json)?;
+                updates.push((group_id, event_id, new_nonce, new_ct));
+                newly_scrubbed += 1;
+            }
+        }
+
+        // Cascade-scrub edit (`1009`) and reaction (`7`) modifier edges in the
+        // same groups whose `e` tag references any expired message ID.
+        for (group_id, expired_ids) in &expired_by_group {
+            let mut mod_rows = Vec::new();
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT event_id, nonce, ciphertext
+                         FROM chat_messages
+                         WHERE group_id = ?1 AND (kind = ?2 OR kind = ?3)",
+                    )
+                    .map_err(|e| format!("Failed querying modifier edges for scrub: {e}"))?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            group_id,
+                            i64::from(KIND_INNER_EDIT),
+                            i64::from(KIND_INNER_REACTION)
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, Vec<u8>>(2)?,
+                            ))
+                        },
+                    )
+                    .map_err(|e| format!("Failed mapping modifier edges for scrub: {e}"))?;
+                for row in rows {
+                    mod_rows
+                        .push(row.map_err(|e| format!("Failed reading modifier edge row: {e}"))?);
+                }
+            }
+            for (event_id, nonce, ct) in mod_rows {
+                let aad_key = format!("msg:{group_id}:{event_id}");
+                let plain = self.open_row(&aad_key, &nonce, &ct)?;
+                let mut msg: DecryptedMarmotMessage = serde_json::from_slice(&plain)
+                    .map_err(|e| format!("Failed decoding modifier edge message: {e}"))?;
+                if msg.is_content_scrubbed() {
+                    continue;
+                }
+                let references_expired = msg.tags.iter().any(|t| {
+                    t.first().map(String::as_str) == Some("e")
+                        && t.get(1)
+                            .is_some_and(|id| expired_ids.contains(&id.to_ascii_lowercase()))
+                });
+                if references_expired {
+                    msg.scrub_expired_in_place();
+                    let json = serde_json::to_vec(&msg)
+                        .map_err(|e| format!("Failed encoding scrubbed modifier edge: {e}"))?;
+                    let (new_nonce, new_ct) = self.seal(&aad_key, &json)?;
+                    updates.push((group_id.clone(), event_id, new_nonce, new_ct));
+                    newly_scrubbed += 1;
+                }
+            }
+        }
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed starting expired scrub tx: {e}"))?;
+        for (group_id, event_id, new_nonce, new_ct) in updates {
+            tx.execute(
+                "UPDATE chat_messages SET nonce = ?1, ciphertext = ?2 WHERE group_id = ?3 AND event_id = ?4",
+                params![new_nonce.as_slice(), new_ct.as_slice(), group_id, event_id],
             )
-            .map_err(|e| format!("Failed pruning expired Marmot messages: {e}"))
+            .map_err(|e| format!("Failed persisting scrubbed Marmot tombstone: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed committing scrubbed Marmot tombstones: {e}"))?;
+        self.enforce_sidecars_if_file_backed();
+        Ok(newly_scrubbed)
     }
 
     /// Delete a single persisted chat message locally ("Delete for me").

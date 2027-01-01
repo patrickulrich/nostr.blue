@@ -89,6 +89,9 @@ impl OnchainZapStatus {
 pub struct VerifiedOnchainZap {
     pub event_id: String,
     pub txid: String,
+    /// Matched recipient NIP-BC Taproot `(vout_index, value_sats)` outputs in `txid`,
+    /// used for strict global `(txid, vout)` deduplication across notes.
+    pub matched_vouts: Vec<(u32, u64)>,
     pub sender_pubkey: String,
     pub recipient_pubkey: String,
     pub target_event_id: Option<String>,
@@ -181,32 +184,45 @@ pub fn active_esplora_endpoint() -> Result<String, String> {
     resolve_esplora_endpoint(configured.as_deref())
 }
 
-/// Canonical `(txid, target_key)` deduplication key for on-chain BTC zaps.
-pub fn onchain_zap_dedup_key(txid: &str, target_key: Option<&str>) -> (String, String) {
-    (
-        txid.trim().to_ascii_lowercase(),
-        target_key.unwrap_or("").trim().to_ascii_lowercase(),
-    )
+/// Canonical global `(txid, vout)` outpoint deduplication key for on-chain BTC zaps.
+///
+/// Strictly omits `target_key` so a single confirmed Bitcoin output can never be
+/// replayed across multiple notes to inflate totals (matching `BchTipAccumulator`).
+pub fn onchain_zap_outpoint_key(txid: &str, vout: u32) -> (String, u32) {
+    (txid.trim().to_ascii_lowercase(), vout)
 }
 
-/// Filter to strictly confirmed on-chain zaps and deduplicate by `(txid, target_key)`.
+/// Filter to strictly confirmed on-chain zaps and deduplicate globally by `(txid, vout)`
+/// across notes, selecting the canonical winner deterministically by earliest `created_at`
+/// (tie-broken by lexicographically lowest `event_id`).
 ///
 /// Unconfirmed (`Pending`) zaps are always excluded.
 #[cfg(test)]
 pub fn dedup_confirmed_onchain_zaps(zaps: &[VerifiedOnchainZap]) -> Vec<VerifiedOnchainZap> {
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    use nostrblue_protocol::CompactSortExt;
+
+    let mut confirmed: Vec<VerifiedOnchainZap> = zaps
+        .iter()
+        .filter(|z| z.status.is_confirmed())
+        .cloned()
+        .collect();
+    confirmed.sort_compact_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.event_id.cmp(&b.event_id))
+    });
+
+    let mut seen_outpoints: HashSet<(String, u32)> = HashSet::new();
     let mut out = Vec::new();
-    for zap in zaps {
-        if !zap.status.is_confirmed() {
-            continue;
+    for zap in confirmed {
+        let mut claimed_sats = 0u64;
+        for &(vout, sats) in &zap.matched_vouts {
+            if seen_outpoints.insert(onchain_zap_outpoint_key(&zap.txid, vout)) {
+                claimed_sats = claimed_sats.saturating_add(sats);
+            }
         }
-        let target = zap
-            .target_event_id
-            .as_deref()
-            .or(zap.target_coordinate.as_deref());
-        let key = onchain_zap_dedup_key(&zap.txid, target);
-        if seen.insert(key) {
-            out.push(zap.clone());
+        if claimed_sats > 0 {
+            out.push(zap);
         }
     }
     out
@@ -263,7 +279,11 @@ pub fn verify_esplora_tx_json(
         .ok_or_else(|| "Esplora tx JSON missing 'vout' array".to_string())?;
 
     let mut total_sats: u64 = 0;
-    for vout in vouts {
+    let mut matched_vouts: Vec<(u32, u64)> = Vec::new();
+    for (idx, vout) in vouts.iter().enumerate() {
+        let Ok(vout_idx) = u32::try_from(idx) else {
+            break;
+        };
         let Some(spk) = vout.get("scriptpubkey").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -273,12 +293,14 @@ pub fn verify_esplora_tx_json(
         }
         if spk_trimmed.eq_ignore_ascii_case(&recipient_script_hex)
             && let Some(val) = vout.get("value").and_then(|v| v.as_u64())
+            && val > 0
         {
             total_sats = total_sats.saturating_add(val);
+            matched_vouts.push((vout_idx, val));
         }
     }
 
-    if total_sats == 0 {
+    if total_sats == 0 || matched_vouts.is_empty() {
         return Err(
             "Rejected: transaction contains no positive output paying recipient NIP-BC Taproot script"
                 .to_string(),
@@ -314,6 +336,7 @@ pub fn verify_esplora_tx_json(
     Ok(VerifiedOnchainZap {
         event_id: receipt.event_id.clone(),
         txid: expected_txid,
+        matched_vouts,
         sender_pubkey: receipt.sender_pubkey.to_ascii_lowercase(),
         recipient_pubkey: receipt.recipient_pubkey.to_ascii_lowercase(),
         target_event_id: receipt.target_event_id.clone(),
@@ -733,41 +756,65 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_confirmed_zaps_strictly_by_txid_and_target() {
+    fn deduplicates_confirmed_zaps_globally_by_txid_and_vout_across_notes() {
         let sender = Keys::generate();
-        let recipient = Keys::generate();
+        let recipient_a = Keys::generate();
+        let recipient_b = Keys::generate();
         let txid = "9".repeat(64);
         let target_a = "1".repeat(64);
         let target_b = "2".repeat(64);
 
-        let r1 = make_receipt(&sender, &recipient, &txid, Some(&target_a));
-        let r1_dup = make_receipt(&sender, &recipient, &txid, Some(&target_a));
-        let r2_diff_target = make_receipt(&sender, &recipient, &txid, Some(&target_b));
+        let mut r1 = make_receipt(&sender, &recipient_a, &txid, Some(&target_a));
+        r1.created_at = 1_700_000_010;
+        let mut r1_dup = make_receipt(&sender, &recipient_a, &txid, Some(&target_a));
+        r1_dup.created_at = 1_700_000_020;
+        // Cross-note replay of the SAME txid/vout=0 to the SAME recipient on a DIFFERENT note:
+        let mut r2_replay = make_receipt(&sender, &recipient_a, &txid, Some(&target_b));
+        r2_replay.created_at = 1_700_000_030;
+        // Distinct output (vout=1) in the same batched tx paying recipient_b on target_b:
+        let mut r3_distinct_vout = make_receipt(&sender, &recipient_b, &txid, Some(&target_b));
+        r3_distinct_vout.created_at = 1_700_000_040;
 
         let tx_confirmed = serde_json::json!({
             "txid": txid,
-            "vout": [{ "scriptpubkey": script_hex(&recipient), "value": 15_000 }],
+            "vout": [
+                { "scriptpubkey": script_hex(&recipient_a), "value": 15_000 },
+                { "scriptpubkey": script_hex(&recipient_b), "value": 25_000 }
+            ],
             "status": { "confirmed": true, "block_height": 880_000 }
         });
         let tx_pending = serde_json::json!({
             "txid": txid,
-            "vout": [{ "scriptpubkey": script_hex(&recipient), "value": 15_000 }],
+            "vout": [{ "scriptpubkey": script_hex(&recipient_a), "value": 15_000 }],
             "status": { "confirmed": false }
         });
 
         let v1 = verify_esplora_tx_json(&r1, &tx_confirmed, Some(880_002)).unwrap();
+        assert_eq!(v1.matched_vouts, vec![(0, 15_000)]);
         let v1_dup = verify_esplora_tx_json(&r1_dup, &tx_confirmed, Some(880_002)).unwrap();
-        let v2 = verify_esplora_tx_json(&r2_diff_target, &tx_confirmed, Some(880_002)).unwrap();
+        let v2_replay = verify_esplora_tx_json(&r2_replay, &tx_confirmed, Some(880_002)).unwrap();
+        let v3_distinct =
+            verify_esplora_tx_json(&r3_distinct_vout, &tx_confirmed, Some(880_002)).unwrap();
+        assert_eq!(v3_distinct.matched_vouts, vec![(1, 25_000)]);
         let v_pending = verify_esplora_tx_json(&r1, &tx_pending, Some(880_002)).unwrap();
 
-        let deduped = dedup_confirmed_onchain_zaps(&[v_pending, v1, v1_dup, v2]);
+        // Pass in reverse order to also verify canonical earliest-created_at winner selection.
+        let deduped = dedup_confirmed_onchain_zaps(&[
+            v_pending,
+            v2_replay,
+            v1_dup,
+            v1,
+            v3_distinct,
+        ]);
         assert_eq!(
             deduped.len(),
             2,
-            "duplicate (txid, target_a) and pending zap must be excluded; distinct (txid, target_b) kept"
+            "replaying (txid, vout=0) across target_a and target_b must count strictly once, while distinct (txid, vout=1) counts separately"
         );
         assert_eq!(deduped[0].target_event_id.as_deref(), Some(target_a.as_str()));
+        assert_eq!(deduped[0].matched_vouts, vec![(0, 15_000)]);
         assert_eq!(deduped[1].target_event_id.as_deref(), Some(target_b.as_str()));
+        assert_eq!(deduped[1].matched_vouts, vec![(1, 25_000)]);
     }
 
     #[test]

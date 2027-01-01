@@ -142,8 +142,13 @@ pub fn init() {
         lifecycle::register_session_clear_hook(stores::ai_provider_store::clear_relay_state);
         lifecycle::register_post_logout_async_hook(|outgoing_pubkey| {
             Box::pin(async move {
+                #[cfg(feature = "direct_digital_payments")]
+                stores::ai_provider_store::clear_pending_ppq_invoice_for_pubkey(
+                    outgoing_pubkey.as_deref(),
+                );
                 let key =
                     stores::ai_chat_store::account_key_for_pubkey(outgoing_pubkey.as_deref());
+                components::ai_report_modal::clear_ai_reports_for_account(&key);
                 stores::ai_chat_store::clear_chat_state(&key)
                     .await
                     .map_err(|e| format!("Failed to clear AI chat history during logout: {e}"))

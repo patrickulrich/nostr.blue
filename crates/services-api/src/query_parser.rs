@@ -488,6 +488,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
                 && !neg.is_empty()
             {
                 pending_or = false;
+                last_text = None;
                 result.exclude_terms.push(neg.to_lowercase());
                 continue;
             }
@@ -510,18 +511,21 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if token.starts_with('-') && token.len() > 1 {
             pending_or = false;
+            last_text = None;
             result.exclude_terms.push(token[1..].to_lowercase());
             continue;
         }
 
         if token.starts_with('#') && token.len() > 1 {
             pending_or = false;
+            last_text = None;
             result.hashtags.push(token[1..].to_lowercase());
             continue;
         }
 
         if let Some(value) = token.strip_prefix("from:") {
             pending_or = false;
+            last_text = None;
             if let Ok(pk) = PublicKey::from_hex(value) {
                 result.authors.push(pk);
             } else if let Ok(nip19) = Nip19::from_bech32(value) {
@@ -538,6 +542,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("to:") {
             pending_or = false;
+            last_text = None;
             if !value.is_empty() {
                 if let Ok(pk) = PublicKey::from_hex(value) {
                     let hex = pk.to_hex();
@@ -572,6 +577,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("label:") {
             pending_or = false;
+            last_text = None;
             let trimmed = value.trim();
             if !trimmed.is_empty() {
                 result.labels.push(trimmed.to_string());
@@ -581,6 +587,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("L:") {
             pending_or = false;
+            last_text = None;
             let trimmed = value.trim();
             if !trimmed.is_empty() {
                 result.label_namespaces.push(trimmed.to_string());
@@ -590,6 +597,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("group:") {
             pending_or = false;
+            last_text = None;
             let trimmed = value.trim();
             if !trimmed.is_empty() {
                 result.groups.push(trimmed.to_string());
@@ -599,6 +607,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("kind:") {
             pending_or = false;
+            last_text = None;
             match value.to_ascii_lowercase().as_str() {
                 "reply" | "replies" => {
                     if !result.pseudo_kinds.contains(&PseudoKind::Reply) {
@@ -623,6 +632,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("since:") {
             pending_or = false;
+            last_text = None;
             if let Some(ts) = parse_time_value(value) {
                 result.since = Some(ts);
             }
@@ -631,6 +641,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("until:") {
             pending_or = false;
+            last_text = None;
             if let Some(ts) = parse_time_value(value) {
                 result.until = Some(ts);
             }
@@ -642,6 +653,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
             .or_else(|| token.strip_prefix("language:"))
         {
             pending_or = false;
+            last_text = None;
             if !value.is_empty() {
                 result.language = Some(value.to_lowercase());
             }
@@ -650,6 +662,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("domain:") {
             pending_or = false;
+            last_text = None;
             if !value.is_empty() {
                 result.domain = Some(value.to_lowercase());
             }
@@ -658,6 +671,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(ext) = parse_nip73_operator(token) {
             pending_or = false;
+            last_text = None;
             if !result.external_ids.contains(&ext) {
                 result.external_ids.push(ext);
             }
@@ -666,6 +680,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("observer:") {
             pending_or = false;
+            last_text = None;
             if let Ok(pk) = PublicKey::from_hex(value) {
                 result.observer = Some(pk.to_hex());
                 continue;
@@ -686,6 +701,7 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
 
         if let Some(value) = token.strip_prefix("sort:") {
             pending_or = false;
+            last_text = None;
             match value.to_ascii_lowercase().as_str() {
                 "rank" => {
                     result.sort = Some(WotSort::Rank);
@@ -703,12 +719,14 @@ pub fn parse_query(input: &str) -> ParsedSearchQuery {
             && let Ok(min_rank) = value.parse::<u32>()
         {
             pending_or = false;
+            last_text = None;
             result.min_rank = Some(min_rank);
             continue;
         }
 
         if token.eq_ignore_ascii_case("include:spam") {
             pending_or = false;
+            last_text = None;
             result.include_spam = true;
             continue;
         }
@@ -1820,6 +1838,46 @@ mod tests {
         let q_lower = parse_query("this or that");
         assert!(q_lower.or_groups.is_empty());
         assert_eq!(q_lower.free_terms, vec!["this", "or", "that"]);
+    }
+
+    #[test]
+    fn test_or_does_not_bind_across_filter_operators() {
+        let q_from = parse_query("bitcoin from:alice OR bob");
+        assert!(
+            q_from.or_groups.is_empty(),
+            "OR must not bind across from: operator: {:?}",
+            q_from.or_groups
+        );
+        assert_eq!(q_from.author_names, vec!["alice".to_string()]);
+        assert!(q_from.free_terms.contains(&"bitcoin".to_string()));
+        assert!(q_from.free_terms.contains(&"bob".to_string()));
+
+        let q_tag = parse_query("bitcoin #nostr OR lightning");
+        assert!(
+            q_tag.or_groups.is_empty(),
+            "OR must not bind across #hashtag operator: {:?}",
+            q_tag.or_groups
+        );
+        assert_eq!(q_tag.hashtags, vec!["nostr".to_string()]);
+        assert!(q_tag.free_terms.contains(&"bitcoin".to_string()));
+        assert!(q_tag.free_terms.contains(&"lightning".to_string()));
+
+        let q_neg_quoted = parse_query("bitcoin -\"spam phrase\" OR lightning");
+        assert!(
+            q_neg_quoted.or_groups.is_empty(),
+            "OR must not bind across negated quoted term: {:?}",
+            q_neg_quoted.or_groups
+        );
+        assert_eq!(q_neg_quoted.exclude_terms, vec!["spam phrase".to_string()]);
+
+        let q_after_group = parse_query("bitcoin OR lightning from:alice OR cashu");
+        assert_eq!(
+            q_after_group.or_groups,
+            vec![vec!["bitcoin".to_string(), "lightning".to_string()]],
+            "OR after filter operator must not extend a prior OR group"
+        );
+        assert_eq!(q_after_group.author_names, vec!["alice".to_string()]);
+        assert!(q_after_group.free_terms.contains(&"cashu".to_string()));
     }
 
     #[test]

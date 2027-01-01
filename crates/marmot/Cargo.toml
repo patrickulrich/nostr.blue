@@ -17,7 +17,7 @@ getrandom = { workspace = true }
 hex = { workspace = true }
 marmot-pairing = { git = "https://github.com/marmot-protocol/mdk.git", rev = "b07a8abc6077cf53b4e8339fb94c34168491ab85" }
 nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
-nostrblue-protocol = { path = "../protocol" }
+nostrblue-protocol = { path = "../protocol", default-features = false }
 openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562" }
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }

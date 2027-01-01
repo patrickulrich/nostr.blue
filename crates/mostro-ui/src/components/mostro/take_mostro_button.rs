@@ -4,6 +4,7 @@ use crate::components::mostro::receive_invoice_picker::ReceiveInvoicePicker;
 use crate::components::mostro::use_mostro_back_dismiss;
 use crate::components::Modal;
 use crate::services::btc_price;
+use crate::stores::mostro::i18n;
 use crate::stores::mostro::take::{take_order_with_progress, TakeStage};
 use crate::stores::mostro::{self, MostroNodeConfig, TakeRequest};
 use crate::stores::{auth_store, nostr_client};
@@ -64,11 +65,11 @@ pub fn TakeMostroButton(order: P2POrder) -> Element {
     // Taker-perspective CTA: taking a Sell order means WE are buying BTC (emerald);
     // taking a Buy order means WE are selling BTC (amber).
     let cta_label = if *taking.read() {
-        "Taking…"
+        i18n::tr("mostro.taking")
     } else if is_sell {
-        "Buy BTC"
+        "Buy BTC".to_string()
     } else {
-        "Sell BTC"
+        "Sell BTC".to_string()
     };
     let cta_class = if *taking.read() {
         "px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-muted text-muted-foreground cursor-wait"
@@ -179,7 +180,7 @@ fn DaemonSwitchModal(
                 }
             },
             class: "p-6 w-full max-w-md space-y-4".to_string(),
-            DialogTitle { class: "text-base font-bold", "Switch Mostro Daemon?" }
+            DialogTitle { class: "text-base font-bold", {i18n::tr("mostro.switch_daemon")} }
             p { class: "text-xs text-muted-foreground leading-relaxed",
                 "This order belongs to a different Mostro escrow daemon. Switching makes it your active daemon for browsing and taking this order."
             }
@@ -218,7 +219,7 @@ fn DaemonSwitchModal(
                     class: "flex-1 px-3 py-2 border border-border rounded-xl text-sm text-muted-foreground hover:bg-accent transition cursor-pointer",
                     disabled: *switching.read(),
                     onclick: move |_| on_cancel.call(()),
-                    "Cancel"
+                    {i18n::tr("common.cancel")}
                 }
                 button {
                     r#type: "button",
@@ -258,7 +259,7 @@ fn DaemonSwitchModal(
                     } else if has_blockers {
                         "Switch Anyway"
                     } else {
-                        "Switch & Continue"
+                        {i18n::tr("mostro.switch_and_take")}
                     }
                 }
             }
@@ -516,6 +517,9 @@ fn PreTakeReviewModal(
             class: "p-0 w-full max-w-md max-h-[85vh] flex flex-col overflow-hidden".to_string(),
             // Sticky Modal Header
             div { class: "px-5 py-4 border-b border-border shrink-0 space-y-0.5",
+                p { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
+                    {i18n::tr("mostro.take_order")}
+                }
                 DialogTitle { class: "text-base font-bold", "{title}" }
                 p { class: "text-xs text-muted-foreground",
                     if is_sell {
@@ -617,7 +621,7 @@ fn PreTakeReviewModal(
                         rsx! {
                             div { class: "space-y-2",
                                 div { class: "flex items-center justify-between gap-2 flex-wrap text-xs",
-                                    label { class: "font-medium", "Choose Amount ({order.currency})" }
+                                    label { class: "font-medium", {format!("{} ({})", i18n::tr("mostro.specify_amount"), order.currency)} }
                                     div { class: "flex items-center gap-1",
                                         button {
                                             r#type: "button",
@@ -690,7 +694,7 @@ fn PreTakeReviewModal(
                         expected_sats: net_buyer_sats,
                         is_fixed_sats: is_fixed_sats_order,
                         auto_prefill_lud16: true,
-                        label: "Payout Invoice or Lightning Address (optional)".to_string(),
+                        label: i18n::tr("mostro.payout_invoice_optional"),
                         helper_text: Some(if is_fixed_sats_order {
                             "Leave blank to provide your invoice after the seller locks escrow.".to_string()
                         } else {
@@ -768,18 +772,19 @@ fn PreTakeReviewModal(
                     class: "px-3.5 py-2 border border-border rounded-xl text-sm text-muted-foreground hover:bg-accent transition cursor-pointer disabled:opacity-50",
                     disabled: is_busy,
                     onclick: move |_| on_close.call(()),
-                    "Cancel"
+                    {i18n::tr("common.cancel")}
                 }
                 if is_sell && !is_cashu_order && !invoice_input.read().trim().is_empty() {
                     button {
                         r#type: "button",
                         class: "px-3 py-2 border border-border rounded-xl text-sm hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                        title: "Provide payout invoice later",
                         disabled: !can_submit,
                         onclick: {
                             let mut submit = submit_take.clone();
                             move |_| submit(false)
                         },
-                        "Provide Later"
+                        {i18n::tr("mostro.skip")}
                     }
                 }
                 button {
@@ -793,7 +798,7 @@ fn PreTakeReviewModal(
                     onclick: move |_| submit_take(true),
                     if is_busy {
                         SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
-                        span { "Taking…" }
+                        span { {i18n::tr("mostro.taking")} }
                     } else if is_sell {
                         span { "Confirm Buy BTC" }
                     } else {

@@ -13,6 +13,7 @@ use crate::components::{
     UserAvatar, WotAuthorCue,
 };
 use crate::stores::profiles;
+use crate::stores::ui::i18n::tr;
 
 /// Structured receipt data rendered inside [`TxReceiptSheet`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +111,7 @@ pub fn TxReceiptSheet(
                         }
                         button {
                             r#type: "button",
-                            aria_label: "Close receipt",
+                            aria_label: tr("common.close"),
                             class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
                             onclick: move |_| {
                                 open.set(false);
@@ -255,7 +256,7 @@ pub fn TxReceiptSheet(
                                             span { class: "text-muted-foreground", "Payment Preimage" }
                                             CopyButton {
                                                 value: preimage.clone(),
-                                                label: Some("Copy".to_string()),
+                                                label: Some(tr("common.copy")),
                                             }
                                         }
                                         p { class: "font-mono text-[11px] break-all text-foreground bg-background p-2 rounded-lg border border-border/60",
@@ -269,7 +270,7 @@ pub fn TxReceiptSheet(
                                             span { class: "text-muted-foreground", "Transaction ID" }
                                             CopyButton {
                                                 value: txid.clone(),
-                                                label: Some("Copy".to_string()),
+                                                label: Some(tr("common.copy")),
                                             }
                                         }
                                         p { class: "font-mono text-[11px] break-all text-foreground bg-background p-2 rounded-lg border border-border/60",

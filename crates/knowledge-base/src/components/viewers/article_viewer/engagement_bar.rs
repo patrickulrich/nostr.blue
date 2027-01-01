@@ -15,6 +15,7 @@ use crate::stores::{bookmarks, nostr_client};
 use crate::utils::article_meta::{get_coordinate, get_image, get_title};
 use crate::utils::{format_sats_compact, is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr_sdk::prelude::{Event as NostrEvent, EventId, Filter, Kind, SingleLetterTag};
 use std::collections::{HashMap, HashSet};
 
@@ -381,7 +382,7 @@ pub fn ArticleEngagementBar(
                                 } else if is_bookmarked {
                                     "Saved"
                                 } else {
-                                    "Save"
+                                    {tr("common.save")}
                                 }
                             }
                         }

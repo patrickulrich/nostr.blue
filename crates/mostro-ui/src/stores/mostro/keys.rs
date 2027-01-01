@@ -210,6 +210,48 @@ impl MostroKeys {
         }
     }
 
+    /// Derive the ephemeral per-order trade key (`trade_index >= 1`) strictly
+    /// required for Cashu 2-of-3 escrow operations (Track A–D lock, P2P signing,
+    /// and sweep).
+    ///
+    /// Rejects `None`, `Some(0)`, out-of-range indices, any derived key matching
+    /// the master `identity_keys`, and (when supplied) any mismatch against the
+    /// trade's recorded `my_trade_pubkey`.
+    pub fn require_ephemeral_trade_key(
+        &self,
+        trade_index: Option<u32>,
+        expected_pubkey_hex: Option<&str>,
+    ) -> Result<Keys, String> {
+        let idx = match trade_index {
+            Some(i) if i > 0 => i,
+            _ => {
+                return Err(
+                    "Cashu 2-of-3 escrow requires an ephemeral per-order trade key (trade_index >= 1); refusing master identity key fallback (index 0)."
+                        .to_string(),
+                );
+            }
+        };
+        let derived = self.get_trade_key_by_index(idx)?;
+        if derived.public_key() == self.identity_keys.public_key() {
+            return Err(
+                "Derived trade key matches master identity key; refusing Cashu escrow operation."
+                    .to_string(),
+            );
+        }
+        if let Some(expected) = expected_pubkey_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let derived_hex = derived.public_key().to_hex();
+            if !derived_hex.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "Derived trade key ({derived_hex}) does not match trade's recorded pubkey ({expected})."
+                ));
+            }
+        }
+        Ok(derived)
+    }
+
     /// Return the identity keypair to pass to `send_mostro_message` for a
     /// specific trade:
     /// - Full Privacy mode (`trade_privacy_mode == true`): returns `trade_keys`
@@ -1599,5 +1641,51 @@ mod tests {
 
         super::super::trade_store::clear_memory();
         clear_memory();
+    }
+
+    #[test]
+    fn test_require_ephemeral_trade_key_rejects_zero_none_identity_and_mismatch() {
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let k2 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 2).unwrap();
+        let trade_branch =
+            wallet_keys::NostrHdBranchKey::from_mnemonic(words, None, MOSTRO_ACCOUNT, 0).unwrap();
+        let mk = MostroKeys {
+            mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
+            trade_index: 5,
+            identity_keys: id.clone(),
+            storage_keys: id.clone(),
+            identity_epoch: 0,
+            identity_epoch_seq: 0,
+            owner_pubkey_hex: None,
+            privacy_mode: false,
+            trade_branch,
+        };
+
+        // None and Some(0) MUST fail closed (never fall back to master identity_keys).
+        assert!(mk.require_ephemeral_trade_key(None, None).is_err());
+        assert!(mk.require_ephemeral_trade_key(Some(0), None).is_err());
+        assert!(mk.require_ephemeral_trade_key(Some(MAX_TRADE_INDEX + 1), None).is_err());
+
+        // Valid index >= 1 returns the ephemeral key and verifies optional expected pubkey.
+        let k2_hex = k2.public_key().to_hex();
+        let derived = mk
+            .require_ephemeral_trade_key(Some(2), Some(&k2_hex))
+            .expect("valid ephemeral index must succeed");
+        assert_eq!(derived.public_key().to_hex(), k2_hex);
+        assert_ne!(derived.public_key(), id.public_key());
+
+        // Mismatched expected pubkey (including master identity key) must be rejected.
+        assert!(
+            mk.require_ephemeral_trade_key(Some(2), Some(&id.public_key().to_hex()))
+                .is_err()
+        );
+
+        // Even if identity_keys were somehow corrupted to equal a derived key, reject it.
+        let poisoned = MostroKeys {
+            identity_keys: k2.clone(),
+            ..mk
+        };
+        assert!(poisoned.require_ephemeral_trade_key(Some(2), None).is_err());
     }
 }

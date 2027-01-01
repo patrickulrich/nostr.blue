@@ -515,12 +515,45 @@ pub async fn sync_ui_signals(client: &Client) {
 /// `RELAY_POOL`, and `RelayCursors` update reactively on every relay status
 /// transition (coalesced over a 100ms burst window) instead of waiting for the
 /// periodic background maintenance timer.
+///
+/// Guarded by a generation-checked `AtomicU64` RAII `Drop` latch so each
+/// `VirtualDom` runs at most one instance and cleanly restarts on Android
+/// Activity recreation (`W3-P1-03`).
 pub fn start_monitor_sync() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static MONITOR_SYNC_NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    static MONITOR_SYNC_RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+
+    struct MonitorSyncGuard(u64);
+    impl Drop for MonitorSyncGuard {
+        fn drop(&mut self) {
+            let _ = MONITOR_SYNC_RUNNING_GEN.compare_exchange(
+                self.0,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
     let Some(mut rx) = crate::stores::nostr_client::subscribe_monitor() else {
         log::warn!("start_monitor_sync: Monitor not initialized yet");
         return;
     };
+    let mut my_gen = MONITOR_SYNC_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if my_gen == 0 {
+        my_gen = MONITOR_SYNC_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if MONITOR_SYNC_RUNNING_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let guard = MonitorSyncGuard(my_gen);
     crate::platform::spawn::spawn_forever_catch_unwind("relay_monitor_sync", async move {
+        let _guard = guard;
         while let Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) = rx.recv().await
         {
             // Coalesce burst transitions (e.g., 8 relays connecting at boot).
@@ -537,11 +570,42 @@ pub fn start_monitor_sync() {
 /// Start the background health maintenance loop (quarantine, unconnectable
 /// pruning, and dormant gossip sweep). UI state is driven reactively by
 /// [`start_monitor_sync`].
-/// Call once after client initialization.
+///
+/// Guarded by a generation-checked `AtomicU64` RAII `Drop` latch so each
+/// `VirtualDom` runs at most one instance and cleanly restarts on Android
+/// Activity recreation (`W3-P1-03`).
 ///
 /// The poll loop re-reads `get_client()` every tick instead of holding the
 /// boot-time `Arc<Client>` forever (the client is rebuilt on login/logout).
 pub fn start_health_poll(_client: Arc<Client>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static HEALTH_POLL_NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    static HEALTH_POLL_RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+
+    struct HealthPollGuard(u64);
+    impl Drop for HealthPollGuard {
+        fn drop(&mut self) {
+            let _ = HEALTH_POLL_RUNNING_GEN.compare_exchange(
+                self.0,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let mut my_gen = HEALTH_POLL_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if my_gen == 0 {
+        my_gen = HEALTH_POLL_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if HEALTH_POLL_RUNNING_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let guard = HealthPollGuard(my_gen);
     #[cfg(target_arch = "wasm32")]
     {
         // Single sequential loop — matches the native path below.
@@ -549,6 +613,7 @@ pub fn start_health_poll(_client: Arc<Client>) {
         // risked task accumulation and handle churn in the externref table
         // when the tab was idle (the very symptom this file is hardening against).
         crate::platform::spawn::spawn_local_catch_unwind("health_poll", async move {
+            let _guard = guard;
             let mut tick: u32 = 0;
             let mut pruned: std::collections::HashSet<String> = Default::default();
             let mut last_gen = crate::stores::nostr_client::client_generation();
@@ -578,6 +643,7 @@ pub fn start_health_poll(_client: Arc<Client>) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         crate::platform::spawn::spawn_forever_catch_unwind("health_poll", async move {
+            let _guard = guard;
             let mut tick: u32 = 0;
             let mut pruned: std::collections::HashSet<String> = Default::default();
             let mut last_gen = crate::stores::nostr_client::client_generation();

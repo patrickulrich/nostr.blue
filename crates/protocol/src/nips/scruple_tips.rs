@@ -107,30 +107,137 @@ pub fn format_scruple_auto(grains: u64) -> String {
     }
 }
 
+/// Validate and strip strictly canonical English thousands-grouped commas
+/// (e.g., `"1,234"` or `"12,345,678"`) from an integer whole-part string.
+///
+/// Rejects ambiguous or locale-decimal comma formats such as `"0,01"`, `"0,001"`,
+/// `"1,5"`, `"1,23"`, `",5"`, `"1,234,"`, or `"1234,567"`.
+fn strip_valid_thousands_commas(whole_str: &str) -> Result<String, &'static str> {
+    if !whole_str.contains(',') {
+        return Ok(whole_str.to_string());
+    }
+    let mut parts = whole_str.split(',');
+    let first = parts.next().unwrap_or("");
+    if first.is_empty()
+        || first.len() > 3
+        || first.starts_with('0')
+        || !first.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("Ambiguous comma placement in XSL amount (use '.' for decimals)");
+    }
+    let mut out = String::with_capacity(whole_str.len());
+    out.push_str(first);
+    let mut saw_group = false;
+    for group in parts {
+        if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Ambiguous comma placement in XSL amount (use '.' for decimals)");
+        }
+        saw_group = true;
+        out.push_str(group);
+    }
+    if !saw_group {
+        return Err("Ambiguous comma placement in XSL amount (use '.' for decimals)");
+    }
+    Ok(out)
+}
+
+/// Strictly parse a BIP-21 `scruple:` URI `amount=` decimal XSL value into
+/// exact grains (`1 XSL = 100_000_000 grains`).
+///
+/// Allows ONLY ASCII digits `0..=9` and at most one `.` (no commas, no `+`/`-`
+/// signs, no `℈`/`XSL` suffixes, non-empty digits, `<= 8` fractional digits, strictly `> 0`).
+pub fn parse_xsl_uri_amount(raw: &str) -> Result<u64, String> {
+    let s = raw;
+    if s.is_empty() {
+        return Err("Empty XSL URI amount".to_string());
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(
+            "Invalid XSL URI amount: only ASCII digits and at most one '.' are permitted"
+                .to_string(),
+        );
+    }
+    let (whole_str, frac_str) = match s.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') {
+                return Err("Invalid decimal XSL URI amount".to_string());
+            }
+            (w, Some(f))
+        }
+        None => (s, None),
+    };
+    if whole_str.is_empty() && frac_str.is_none_or(str::is_empty) {
+        return Err("Invalid XSL URI amount".to_string());
+    }
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str
+            .parse::<u64>()
+            .map_err(|_| "XSL URI amount overflow".to_string())?
+    };
+    let frac: u64 = match frac_str {
+        None | Some("") => 0,
+        Some(f) => {
+            if f.len() > 8 {
+                return Err(
+                    "XSL supports at most 8 decimal places (1 grain = 10^-8 XSL)".to_string(),
+                );
+            }
+            let mut padded = String::with_capacity(8);
+            padded.push_str(f);
+            for _ in f.len()..8 {
+                padded.push('0');
+            }
+            padded
+                .parse::<u64>()
+                .map_err(|_| "Invalid fractional XSL URI amount".to_string())?
+        }
+    };
+    let grains = whole
+        .checked_mul(GRAINS_PER_XSL)
+        .and_then(|w| w.checked_add(frac))
+        .ok_or_else(|| "XSL URI amount exceeds maximum representable grains".to_string())?;
+    if grains == 0 {
+        return Err("scruple: URI amount must be greater than 0".to_string());
+    }
+    Ok(grains)
+}
+
 /// Parse a user-entered decimal XSL string (up to 8 fractional digits) into exact grains
 /// without floating-point precision loss.
+///
+/// Accepts strictly valid thousands-grouped commas in the integer part (e.g. `"1,234.56"`)
+/// and rejects ambiguous comma formats (such as European decimals `"0,01"` or `"1,5"`).
 pub fn parse_xsl_to_grains(input: &str) -> Result<u64, String> {
-    let cleaned = input
-        .trim()
-        .trim_start_matches('℈')
-        .trim_end_matches("XSL")
-        .trim_end_matches("xsl")
-        .trim()
-        .replace(',', "");
-    if cleaned.is_empty() {
+    let mut trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix('℈') {
+        trimmed = rest.trim_start();
+    }
+    if trimmed.len() >= 3
+        && let Some(tail) = trimmed.get(trimmed.len() - 3..)
+        && tail.eq_ignore_ascii_case("xsl")
+    {
+        trimmed = trimmed[..trimmed.len() - 3].trim_end();
+    }
+    if trimmed.is_empty() {
         return Err("Empty XSL amount".to_string());
     }
-    if cleaned.starts_with('-') {
+    if trimmed.starts_with('-') {
         return Err("XSL amount cannot be negative".to_string());
     }
-    let cleaned = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    let cleaned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if cleaned.is_empty() {
+        return Err("Invalid XSL amount".to_string());
+    }
     let mut parts = cleaned.split('.');
-    let whole_str = parts.next().unwrap_or("");
+    let raw_whole = parts.next().unwrap_or("");
     let frac_str = parts.next();
     if parts.next().is_some() {
         return Err("Invalid decimal XSL amount".to_string());
     }
-    if whole_str.is_empty() && frac_str.is_none() {
+    let whole_str = strip_valid_thousands_commas(raw_whole).map_err(str::to_string)?;
+    if whole_str.is_empty() && frac_str.is_none_or(str::is_empty) {
         return Err("Invalid XSL amount".to_string());
     }
     let whole: u64 = if whole_str.is_empty() {
@@ -1376,6 +1483,33 @@ mod tests {
         assert_eq!(parse_xsl_to_grains("12.34567890").unwrap(), 1_234_567_890);
         assert!(parse_xsl_to_grains("0.000000001").is_err());
         assert!(parse_xsl_to_grains("-1").is_err());
+
+        // Bare punctuation / signs MUST fail instead of returning Ok(0).
+        for bad in [
+            "", ".", "+.", "-.", ",.", "+", "℈", "XSL", "0,01", "0,001", "1,5", "1,23",
+            "1234,567", ",5", "1.2,3",
+        ] {
+            assert!(
+                parse_xsl_to_grains(bad).is_err(),
+                "parse_xsl_to_grains must reject {bad:?}"
+            );
+        }
+        // Valid thousands-grouped interactive input succeeds.
+        assert_eq!(parse_xsl_to_grains("1,234.56").unwrap(), 123_456_000_000);
+        assert_eq!(parse_xsl_to_grains("10,000 XSL").unwrap(), 1_000_000_000_000);
+
+        // Strict BIP-21 URI amount parser rejects commas, signs, suffixes, zero, and bare dot.
+        assert_eq!(parse_xsl_uri_amount("1.25").unwrap(), 125_000_000);
+        assert_eq!(parse_xsl_uri_amount(".5").unwrap(), 50_000_000);
+        for bad in [
+            "", "0", "0.0", ".", "+.", "+1", "-1", "0,01", "1,5", "1,234", "℈1", "1XSL",
+            "0.000000001", "1..2",
+        ] {
+            assert!(
+                parse_xsl_uri_amount(bad).is_err(),
+                "parse_xsl_uri_amount must reject {bad:?}"
+            );
+        }
     }
 
     #[test]

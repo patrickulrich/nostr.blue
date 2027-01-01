@@ -1899,10 +1899,54 @@ fn BchTipNotification(event: NostrEvent) -> Element {
 
 #[component]
 fn Bolt12ZapNotification(event: NostrEvent) -> Element {
-    let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(&event) else {
+    let verified_res = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(&event);
+    let my_pk_hex = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .clone()
+        .unwrap_or_default();
+    let (payer_pk, is_bound, needs_offer_resolution) = match &verified_res {
+        Ok(verified)
+            if verified.offer_crypto_bound
+                && !my_pk_hex.is_empty()
+                && verified.recipient_pubkey.eq_ignore_ascii_case(&my_pk_hex) =>
+        {
+            let binding = crate::stores::bolt12_store::check_recipient_offer_binding_tracked(
+                &my_pk_hex,
+                &verified.offer,
+            );
+            let is_bound = binding == crate::stores::bolt12_store::Bolt12OfferBinding::Bound;
+            let needs_resolution = !is_bound
+                && crate::stores::bolt12_store::fresh_cached_bolt12_offers(&my_pk_hex).is_none();
+            (
+                verified.payer_pubkey.clone().unwrap_or_default(),
+                is_bound,
+                needs_resolution,
+            )
+        }
+        _ => (String::new(), false, false),
+    };
+
+    let pk_for_queue = payer_pk.clone();
+    let resolve_pk = my_pk_hex.clone();
+    use_effect(use_reactive!(
+        |(pk_for_queue, is_bound, resolve_pk, needs_offer_resolution)| {
+            if needs_offer_resolution && !resolve_pk.is_empty() {
+                crate::stores::bolt12_store::request_bolt12_offers_resolution(&resolve_pk);
+            }
+            if is_bound && !pk_for_queue.is_empty() && profiles::get_profile(&pk_for_queue).is_none()
+            {
+                profiles::queue_profile_request(pk_for_queue.clone());
+            }
+        }
+    ));
+
+    let Ok(verified) = verified_res else {
         return rsx! {};
     };
-    let payer_pk = verified.payer_pubkey.clone().unwrap_or_default();
+    if !is_bound {
+        return rsx! {};
+    }
     let is_anonymous = payer_pk.is_empty();
     let sats = verified.amount_msats / 1_000;
     let comment = verified.comment.trim().to_string();
@@ -1914,12 +1958,6 @@ fn Bolt12ZapNotification(event: NostrEvent) -> Element {
     let meta = (!is_anonymous)
         .then(|| profiles::get_profile_tracked(&payer_pk))
         .flatten();
-    let pk_for_queue = payer_pk.clone();
-    use_effect(use_reactive!(|pk_for_queue| {
-        if !pk_for_queue.is_empty() && profiles::get_profile(&pk_for_queue).is_none() {
-            profiles::queue_profile_request(pk_for_queue.clone());
-        }
-    }));
 
     let target_post = validated_eid
         .as_deref()
@@ -2014,9 +2052,26 @@ fn Bolt12ZapNotification(event: NostrEvent) -> Element {
 
 #[component]
 fn OnchainZapNotification(event: NostrEvent) -> Element {
-    let Some(verified) =
-        crate::services::aggregation::OnchainZapVerifier::peek_verified(&event)
-    else {
+    let mut copied_txid = use_signal(|| false);
+    let verified_opt = crate::services::aggregation::OnchainZapVerifier::peek_verified(&event);
+    let confirmed_sender_pk = verified_opt
+        .as_ref()
+        .filter(|v| {
+            matches!(
+                v.status,
+                crate::services::aggregation::OnchainZapStatus::Confirmed { .. }
+            )
+        })
+        .map(|v| v.sender_pubkey.clone())
+        .unwrap_or_default();
+    let pk_for_queue = confirmed_sender_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if !pk_for_queue.is_empty() && profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+
+    let Some(verified) = verified_opt else {
         return rsx! {};
     };
     let crate::services::aggregation::OnchainZapStatus::Confirmed {
@@ -2028,8 +2083,7 @@ fn OnchainZapNotification(event: NostrEvent) -> Element {
         return rsx! {};
     };
 
-    let mut copied_txid = use_signal(|| false);
-    let sender_pk = verified.sender_pubkey.clone();
+    let sender_pk = confirmed_sender_pk;
     let txid = verified.txid.clone();
     let txid_short = if txid.len() >= 16 {
         format!("{}…{}", &txid[..8], &txid[txid.len() - 8..])
@@ -2045,12 +2099,6 @@ fn OnchainZapNotification(event: NostrEvent) -> Element {
     let meta = (!sender_pk.is_empty())
         .then(|| profiles::get_profile_tracked(&sender_pk))
         .flatten();
-    let pk_for_queue = sender_pk.clone();
-    use_effect(use_reactive!(|pk_for_queue| {
-        if !pk_for_queue.is_empty() && profiles::get_profile(&pk_for_queue).is_none() {
-            profiles::queue_profile_request(pk_for_queue.clone());
-        }
-    }));
 
     let target_post = validated_eid
         .as_deref()

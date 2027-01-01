@@ -1,5 +1,5 @@
 use crate::hooks::use_stale_guard::StaleGuard;
-use crate::services::ai_chat::ChatModelKind;
+use crate::services::ai_chat::{ChatModelKind, TokenUsage};
 use crate::stores::ai_chat_store::PersistedChatState;
 use std::hash::{Hash, Hasher};
 
@@ -11,6 +11,8 @@ pub struct DisplayMessage {
     pub reasoning: Option<String>,
     pub images: Vec<ChatImage>,
     pub tool_calls: Vec<ExecutedToolCall>,
+    pub usage: Option<TokenUsage>,
+    pub routstr_request_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

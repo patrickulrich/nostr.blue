@@ -159,17 +159,22 @@ pub async fn init_bookmarks() -> Result<(), String> {
             // A replaceable event: when relays disagree, the newest version wins.
             if let Some(event) = events.into_iter().max_by_key(|event| event.created_at) {
                 let public = bookmark_refs_from_tags(&event.tags);
-                let private = if !event.content.trim().is_empty() {
+                let (private, private_count) = if !event.content.trim().is_empty() {
                     match crate::utils::list_encryption::decrypt_private_tags(&event).await {
-                        Ok(tags) => bookmark_refs_from_tag_slice(&tags),
+                        Ok(tags) => {
+                            let refs = bookmark_refs_from_tag_slice(&tags);
+                            let count = refs.len();
+                            (refs, Some(count))
+                        }
                         Err(e) => {
                             log::warn!("Could not decrypt private bookmarks: {}", e);
-                            Vec::new()
+                            (Vec::new(), None)
                         }
                     }
                 } else {
-                    Vec::new()
+                    (Vec::new(), Some(0))
                 };
+                crate::stores::list_backup_guard::observe_inbound_event(&event, private_count);
                 set_private_bookmarks_set(&private);
                 let merged = merge_bookmark_lists(public, private);
                 log::info!("Loaded {} bookmarks", merged.len());

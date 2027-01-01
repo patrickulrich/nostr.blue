@@ -122,7 +122,25 @@ pub fn CodeFileViewer(
         .map(Language::detect)
         .filter(|l| *l != Language::Plain)
         .unwrap_or_else(|| Language::detect(&filename));
+    const MAX_RENDER_LINES: usize = 2000;
     let is_binary = is_binary_extension(&filename) || looks_binary_content(&content);
+    let highlighted = use_memo(use_reactive(
+        (&content, &lang, &is_binary),
+        move |(src, language, binary)| {
+            if binary {
+                return Vec::new();
+            }
+            let truncated_src: String = if src.lines().count() > MAX_RENDER_LINES {
+                src.lines()
+                    .take(MAX_RENDER_LINES)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                src
+            };
+            highlight_code(language, &truncated_src)
+        },
+    ));
 
     if is_binary {
         return rsx! {
@@ -144,20 +162,8 @@ pub fn CodeFileViewer(
         };
     }
 
-    const MAX_RENDER_LINES: usize = 2000;
     let total_lines = content.lines().count();
     let is_truncated = total_lines > MAX_RENDER_LINES;
-    let highlighted = use_memo(use_reactive((&content, &lang), move |(src, language)| {
-        let truncated_src: String = if src.lines().count() > MAX_RENDER_LINES {
-            src.lines()
-                .take(MAX_RENDER_LINES)
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            src
-        };
-        highlight_code(language, &truncated_src)
-    }));
     let rendered_lines = highlighted.read();
     let line_number_width = total_lines.to_string().len().max(2);
     let code_cell_class = if line_wrap {

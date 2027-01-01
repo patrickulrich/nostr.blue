@@ -18,6 +18,7 @@ use crate::components::{
     Nip05Badge, SettingsNavRow, SettingsStatusPill, SettingsTone, UserAvatar,
 };
 use crate::routes::Route;
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::format::{format_npub_short, truncate_pubkey};
 use dioxus::prelude::*;
@@ -81,8 +82,8 @@ pub fn Settings() -> Element {
     rsx! {
         SettingsShell {
             active_category: SettingsCategory::Account,
-            page_title: "Settings".to_string(),
-            page_subtitle: Some("Manage account, notifications, payments, trust, and relays".to_string()),
+            page_title: tr("settings.title"),
+            page_subtitle: Some(tr("settings.subtitle")),
             is_hub_root: true,
 
             // ── Mobile / Tablet (< 1024px): Categorized Settings Hub ──
@@ -92,6 +93,7 @@ pub fn Settings() -> Element {
                     SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
                     input {
                         r#type: "search",
+                        aria_label: "{tr(\"common.search\")}",
                         class: "w-full pl-10 pr-9 py-2.5 rounded-full bg-muted/65 border border-border/70 text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 focus:bg-background transition",
                         placeholder: "Search settings, NIPs, relays, WoT...",
                         value: "{mobile_search}",
@@ -248,9 +250,10 @@ pub fn Settings() -> Element {
                                 }
                                 Link {
                                     to: Route::SettingsSafety {},
+                                    title: "{tr(\"settings.content_moderation_desc\")}",
                                     class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border/70 bg-card hover:bg-accent text-xs font-medium text-foreground transition",
                                     ShieldIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
-                                    "Safety & Moderation"
+                                    "{tr(\"settings.content_moderation\")}"
                                 }
                                 Link {
                                     to: Route::SettingsPrivacy {},
@@ -260,7 +263,7 @@ pub fn Settings() -> Element {
                                 Link {
                                     to: Route::SettingsBlocklist {},
                                     class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border/70 bg-card hover:bg-accent text-xs font-medium text-foreground transition",
-                                    "Blocked"
+                                    "{tr(\"settings.blocked_users\")}"
                                     if blocked_count > 0 {
                                         SettingsStatusPill {
                                             label: blocked_count.to_string(),

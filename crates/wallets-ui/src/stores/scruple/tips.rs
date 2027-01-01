@@ -450,11 +450,8 @@ pub fn queue_tip_config_request(pubkey_hex: String) {
                 loop {
                     crate::platform::timer::sleep_ms(TIP_CONFIG_BATCH_DEBOUNCE_MS).await;
                     if !auth_store::session_current(session_gen) {
-                        let mut q = TIP_CONFIG_BATCH_QUEUE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        q.pending.clear();
-                        q.scheduled = false;
+                        // Logout's own `clear_tip_session_caches()` clears the outgoing session's
+                        // queue; never wipe a newer session's pending tip-config batch or flag.
                         return;
                     }
                     let batch: Vec<String> = {
@@ -473,6 +470,9 @@ pub fn queue_tip_config_request(pubkey_hex: String) {
                         out
                     };
                     let _ = fetch_tip_configs_batch(&batch).await;
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
                 }
             },
         );

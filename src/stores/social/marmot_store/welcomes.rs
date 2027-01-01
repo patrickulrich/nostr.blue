@@ -680,7 +680,7 @@ pub(crate) async fn apply_reloaded_init_result(
         return;
     }
     refresh_group_signal(init_res.groups);
-    refresh_pending_welcomes_signal(init_res.pending_welcomes);
+    refresh_pending_welcomes_signal(init_res.pending_welcomes).await;
     if let Ok(mut handled) = handled_welcomes_lock().lock() {
         for id in init_res.handled_welcome_ids {
             handled.insert(id);
@@ -731,7 +731,7 @@ pub fn dismiss_welcome(wrap_event_id: &str) {
             if let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await {
                 log::error!("Failed persisting MarkWelcomeHandled for {wrap_id}: {e}");
             } else if let Some(welcomes) = m.pending_welcomes {
-                refresh_pending_welcomes_signal(welcomes);
+                refresh_pending_welcomes_signal(welcomes).await;
             }
         }
     });
@@ -748,11 +748,10 @@ fn normalized_origin_key(raw_url: &str) -> Option<(String, String, u16)> {
     Some((scheme, host, port))
 }
 
-/// Return trusted Blossom servers for automatic `0xF2E1` ratchet-tree fetches:
-/// the user's configured Blossom servers (plus default fallback) and, when
-/// `mls_group_id_hex` names an existing accepted group (or `None` for accepted
-/// groups in sibling flows), that group's authenticated `blossom_endpoints`.
-pub(super) fn trusted_blossom_servers_for_group(mls_group_id_hex: Option<&str>) -> Vec<String> {
+/// Return ONLY the user's configured Blossom servers plus the default fallback
+/// server (never including claimed group Blossom endpoints from unverified
+/// invitations or Rejoin Welcomes — `W2-P1-12`).
+pub(super) fn user_blossom_servers_only() -> Vec<String> {
     use crate::stores::blossom_store::BlossomServersStoreStoreExt;
 
     let mut servers: Vec<String> = if dioxus::core::Runtime::try_current().is_some() {
@@ -764,9 +763,22 @@ pub(super) fn trusted_blossom_servers_for_group(mls_group_id_hex: Option<&str>) 
     } else {
         Vec::new()
     };
-    if servers.is_empty() {
+    if !servers
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(crate::stores::blossom_store::DEFAULT_SERVER))
+    {
         servers.push(crate::stores::blossom_store::DEFAULT_SERVER.to_string());
     }
+    servers
+}
+
+/// Return trusted Blossom servers for automatic sibling `0xF2E1` ratchet-tree
+/// fetches: the user's configured Blossom servers (plus default fallback) and,
+/// when `mls_group_id_hex` names an existing accepted group (or `None` for
+/// accepted groups in sibling flows), that group's authenticated
+/// `blossom_endpoints`.
+pub(super) fn trusted_blossom_servers_for_group(mls_group_id_hex: Option<&str>) -> Vec<String> {
+    let mut servers = user_blossom_servers_only();
     if dioxus::core::Runtime::try_current().is_some() {
         let groups = MARMOT_GROUPS.peek();
         for g in groups.iter() {
@@ -790,6 +802,8 @@ pub(super) fn trusted_blossom_servers_for_group(mls_group_id_hex: Option<&str>) 
 
 /// Partition public HTTPS `0xF2E1` ratchet-tree locator URLs into
 /// `(trusted_urls, untrusted_urls, untrusted_host_labels)`.
+/// Untrusted host labels display both Unicode and ASCII punycode when they
+/// differ (`W2-P1-12`).
 pub(super) fn classify_ratchet_tree_urls(
     urls: &[String],
     trusted_servers: &[String],
@@ -813,12 +827,10 @@ pub(super) fn classify_ratchet_tree_urls(
             trusted_urls.push(trimmed.to_string());
         } else {
             untrusted_urls.push(trimmed.to_string());
-            let label = if origin.2 == 443 {
-                origin.1.clone()
-            } else {
-                format!("{}:{}", origin.1, origin.2)
-            };
-            if !untrusted_hosts.contains(&label) {
+            if let Some(label) =
+                nostrblue_protocol::marmot_types::format_untrusted_host_display(trimmed)
+                && !untrusted_hosts.contains(&label)
+            {
                 untrusted_hosts.push(label);
             }
         }
@@ -829,7 +841,8 @@ pub(super) fn classify_ratchet_tree_urls(
 /// Download an external `0xF2E1` ratchet-tree ciphertext blob from public
 /// Blossom locator URLs strictly WITHOUT BUD-11 `Authorization: Nostr` headers
 /// or HTTP 402 payment prompts, always prioritizing trusted Blossom servers
-/// first and refusing untrusted hosts unless `allow_untrusted_hosts` is true (`P1-33`).
+/// first, enforcing the 16 MiB blob cap, and refusing untrusted hosts unless
+/// `allow_untrusted_hosts` is true (`W2-P1-12`).
 pub(super) async fn download_ratchet_tree_blob_with_policy(
     urls: &[String],
     expected_sha256: Option<&str>,
@@ -849,7 +862,16 @@ pub(super) async fn download_ratchet_tree_blob_with_policy(
         )
         .await
         {
-            Ok(bytes) => return Ok(BASE64_STD.encode(&bytes)),
+            Ok(bytes) => {
+                if bytes.len() > MAX_RATCHET_TREE_BLOB_SIZE_BYTES as usize {
+                    last_err = format!(
+                        "External ratchet-tree blob exceeds 16 MiB cap ({} bytes)",
+                        bytes.len()
+                    );
+                    continue;
+                }
+                return Ok(BASE64_STD.encode(&bytes));
+            }
             Err(e) => last_err = e,
         }
     }
@@ -867,7 +889,16 @@ pub(super) async fn download_ratchet_tree_blob_with_policy(
             )
             .await
             {
-                Ok(bytes) => return Ok(BASE64_STD.encode(&bytes)),
+                Ok(bytes) => {
+                    if bytes.len() > MAX_RATCHET_TREE_BLOB_SIZE_BYTES as usize {
+                        last_err = format!(
+                            "External ratchet-tree blob exceeds 16 MiB cap ({} bytes)",
+                            bytes.len()
+                        );
+                        continue;
+                    }
+                    return Ok(BASE64_STD.encode(&bytes));
+                }
                 Err(e) => last_err = e,
             }
         }
@@ -895,12 +926,17 @@ async fn check_inviter_blocked_fail_closed(inviter_hex: &str) -> Result<(), Stri
 }
 
 /// Accept a pending Welcome with explicit untrusted Blossom host consent control,
-/// enforcing host blocked-inviter checks before dialing any external Blossom URL
-/// or invoking MDK (`P1-33`).
+/// enforcing host blocked-inviter checks and 16 MiB blob caps before dialing
+/// any external Blossom URL or invoking MDK (`W2-P1-12`).
+///
+/// Auto-trusts ONLY user/deployment Blossom servers PLUS predecessor-authenticated
+/// `ReInit` endpoints (when the local predecessor is already accepted). Never
+/// trusts claimed group endpoints for unverified Rejoin Welcomes, and never
+/// silently auto-rejoins an already-active group (returns `RejoinOfferCreated`).
 pub async fn accept_welcome_with_consent(
     wrap_event_id: &str,
     allow_untrusted_hosts: bool,
-) -> Result<MarmotGroupSummary, String> {
+) -> Result<nostrblue_core::lifecycle::MarmotAcceptWelcomeOutcome, String> {
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
     let pubkey_hex = active_pubkey_hex()?;
@@ -925,18 +961,35 @@ pub async fn accept_welcome_with_consent(
         return Err("Account session changed".to_string());
     }
 
-    let trusted_servers = trusted_blossom_servers_for_group(
-        pending
-            .as_ref()
-            .filter(|pw| pw.is_rejoin)
-            .map(|pw| pw.info.mls_group_id_hex.as_str()),
-    );
+    // W2-P1-12: Trust ONLY user/deployment Blossom servers PLUS verified
+    // `ReInit` predecessor endpoints (never claimed group endpoints for Rejoin).
+    let mut trusted_servers = user_blossom_servers_only();
+    if let Ok(MarmotWorkerResponse::WelcomeTrustedBlossomEndpoints { endpoints }) =
+        call_marmot_engine(MarmotWorkerRequest::GetWelcomeTrustedBlossomEndpoints {
+            welcome_id_hex: wrap_event_id.to_string(),
+        })
+        .await
+    {
+        for ep in endpoints {
+            if !ep.trim().is_empty() && !trusted_servers.iter().any(|s| s.eq_ignore_ascii_case(&ep))
+            {
+                trusted_servers.push(ep);
+            }
+        }
+    }
 
     let mut ratchet_tree_blob_b64: Option<String> = None;
     if let Some(ref pw) = pending
         && pw.requires_ratchet_tree_fetch
         && !pw.info.ratchet_tree_urls.is_empty()
     {
+        if let Some(sz) = pw.info.ratchet_tree_size
+            && sz > MAX_RATCHET_TREE_BLOB_SIZE_BYTES
+        {
+            return Err(format!(
+                "External ratchet-tree blob size ({sz} bytes) exceeds 16 MiB cap"
+            ));
+        }
         ratchet_tree_blob_b64 = Some(
             download_ratchet_tree_blob_with_policy(
                 &pw.info.ratchet_tree_urls,
@@ -993,15 +1046,36 @@ pub async fn accept_welcome_with_consent(
             })
             .await?
         {
-            ratchet_tree_blob_b64 = Some(
-                download_ratchet_tree_blob_with_policy(
-                    &ratchet_tree_urls,
-                    ratchet_tree_sha256_hex.as_deref(),
-                    &trusted_servers,
-                    allow_untrusted_hosts,
-                )
-                .await?,
-            );
+            match download_ratchet_tree_blob_with_policy(
+                &ratchet_tree_urls,
+                ratchet_tree_sha256_hex.as_deref(),
+                &trusted_servers,
+                allow_untrusted_hosts,
+            )
+            .await
+            {
+                Ok(b64) => {
+                    ratchet_tree_blob_b64 = Some(b64);
+                }
+                Err(e) => {
+                    // W2-P1-12: Surface discovered Rejoin `0xF2E1` locator URLs
+                    // onto `MARMOT_PENDING_WELCOMES` so the UI immediately
+                    // renders the untrusted-host consent checkbox before retry.
+                    if !allow_untrusted_hosts && dioxus::core::Runtime::try_current().is_some() {
+                        let mut list = MARMOT_PENDING_WELCOMES.write();
+                        if let Some(entry) = list
+                            .iter_mut()
+                            .find(|w| w.wrap_event_id.eq_ignore_ascii_case(wrap_event_id))
+                        {
+                            entry.requires_ratchet_tree_fetch = true;
+                            entry.info.requires_ratchet_tree_fetch = true;
+                            entry.info.ratchet_tree_urls = ratchet_tree_urls;
+                            entry.info.ratchet_tree_sha256_hex = ratchet_tree_sha256_hex;
+                        }
+                    }
+                    return Err(e);
+                }
+            }
             if !auth_store::session_current(session_gen) {
                 return Err("Account session changed".to_string());
             }
@@ -1009,7 +1083,7 @@ pub async fn accept_welcome_with_consent(
         rejoin_unwrapped = Some(unwrapped);
     }
 
-    let join_res = match call_marmot_engine(MarmotWorkerRequest::AcceptPendingWelcome {
+    match call_marmot_engine(MarmotWorkerRequest::AcceptPendingWelcome {
         welcome_id_hex: wrap_event_id.to_string(),
         ratchet_tree_blob_b64,
         rejoin_unwrapped,
@@ -1017,28 +1091,46 @@ pub async fn accept_welcome_with_consent(
     })
     .await?
     {
-        MarmotWorkerResponse::GroupMutation(r) => *r,
-        _ => return Err("Unexpected response from Marmot AcceptPendingWelcome".to_string()),
-    };
-    if !auth_store::session_current(session_gen) {
-        return Err("Account session changed".to_string());
+        MarmotWorkerResponse::GroupMutation(r) => {
+            let join_res = *r;
+            if !auth_store::session_current(session_gen) {
+                return Err("Account session changed".to_string());
+            }
+            commit_partition_ops(&pubkey_hex, &join_res.partition_ops).await?;
+            if let Ok(mut handled) = handled_welcomes_lock().lock() {
+                handled.insert(wrap_event_id.to_string());
+            }
+            refresh_group_signal(join_res.groups);
+            MARMOT_PENDING_WELCOMES
+                .write()
+                .retain(|w| w.wrap_event_id != wrap_event_id);
+            apply_drained_effects(&pubkey_hex, join_res.effects, false, session_gen).await;
+            Ok(nostrblue_core::lifecycle::MarmotAcceptWelcomeOutcome::Joined(
+                Box::new(join_res.summary),
+            ))
+        }
+        MarmotWorkerResponse::RejoinOfferCreated {
+            group_id_hex,
+            welcome_id_hex,
+            pending_welcomes,
+            partition_ops,
+            effects,
+        } => {
+            if !auth_store::session_current(session_gen) {
+                return Err("Account session changed".to_string());
+            }
+            commit_partition_ops(&pubkey_hex, &partition_ops).await?;
+            refresh_pending_welcomes_signal(pending_welcomes).await;
+            apply_drained_effects(&pubkey_hex, *effects, false, session_gen).await;
+            Ok(
+                nostrblue_core::lifecycle::MarmotAcceptWelcomeOutcome::RejoinOfferCreated {
+                    group_id_hex,
+                    welcome_id_hex,
+                },
+            )
+        }
+        _ => Err("Unexpected response from Marmot AcceptPendingWelcome".to_string()),
     }
-    commit_partition_ops(&pubkey_hex, &join_res.partition_ops).await?;
-    if let Ok(mut handled) = handled_welcomes_lock().lock() {
-        handled.insert(wrap_event_id.to_string());
-    }
-    refresh_group_signal(join_res.groups);
-    MARMOT_PENDING_WELCOMES
-        .write()
-        .retain(|w| w.wrap_event_id != wrap_event_id);
-    apply_drained_effects(&pubkey_hex, join_res.effects, false, session_gen).await;
-    Ok(join_res.summary)
-}
-
-/// Accept a pending Welcome upon explicit user confirmation (prioritizing
-/// trusted Blossom servers first and allowing user-consented external hosts).
-pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, String> {
-    accept_welcome_with_consent(wrap_event_id, true).await
 }
 
 /// Accept a pending unsolicited MLS group invitation (`pending_confirmation == true`),
@@ -1093,11 +1185,16 @@ pub async fn accept_pending_group_invitation(
     Ok(res.summary)
 }
 
-/// Decline a pending unsolicited MLS group invitation (`pending_confirmation == true`):
-/// stages & publishes MLS `Leave` / `StepDownAndLeave` (never leaving an already
-/// accepted chat), clears `pending_confirmation` with replay protection, and
-/// archives the room locally.
-pub async fn decline_pending_group_invitation(mls_group_id_hex: &str) -> Result<(), String> {
+/// Decline a pending unsolicited MLS group invitation (`W2-P1-11`):
+/// - Checks live MLS tree admins before deciding `StepDownAndLeave` vs `AdminDepletion`.
+/// - Persists durable `Declined { leave_pending: true }` (NEVER `Accepted`) before
+///   publishing Leave, awaits confirmed relay delivery (even for standalone
+///   `SelfRemove` proposals), and finalizes to `Declined { leave_pending: false }`
+///   ONLY after Leave is confirmed on relays.
+pub async fn decline_pending_group_invitation_with_options(
+    mls_group_id_hex: &str,
+    confirm_admin_step_down: bool,
+) -> Result<nostrblue_core::lifecycle::MarmotDeclineInviteOutcome, String> {
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
     let pubkey_hex = active_pubkey_hex()?;
@@ -1106,13 +1203,14 @@ pub async fn decline_pending_group_invitation(mls_group_id_hex: &str) -> Result<
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }
-    let staged = match call_marmot_engine(MarmotWorkerRequest::DeclinePendingGroupInvitation {
+    let outcome = match call_marmot_engine(MarmotWorkerRequest::DeclinePendingGroupInvitation {
         mls_group_id_hex: mls_group_id_hex.to_string(),
+        confirm_admin_step_down,
         now_secs: timestamp::now_secs(),
     })
     .await?
     {
-        MarmotWorkerResponse::StagedCommit(s) => *s,
+        MarmotWorkerResponse::DeclinePendingInvite(res) => *res,
         _ => {
             return Err(
                 "Unexpected response from Marmot DeclinePendingGroupInvitation".to_string(),
@@ -1122,42 +1220,125 @@ pub async fn decline_pending_group_invitation(mls_group_id_hex: &str) -> Result<
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }
-    let resolved_gid = {
-        let groups = MARMOT_GROUPS.peek();
-        let mut cur = mls_group_id_hex.to_ascii_lowercase();
-        let mut visited = HashSet::new();
-        while visited.insert(cur.clone()) {
-            if let Some(next) = groups
-                .iter()
-                .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(&cur))
-                .and_then(|g| g.reinit_successor_group_id_hex.as_deref())
-                .filter(|s| !s.is_empty())
-            {
-                cur = next.to_ascii_lowercase();
-            } else {
-                break;
-            }
+    let (resolved_gid, staged) = match outcome {
+        MarmotDeclinePendingResult::AdminStepDownRequired {
+            active_admin_count, ..
+        } => {
+            return Ok(
+                nostrblue_core::lifecycle::MarmotDeclineInviteOutcome::AdminStepDownRequired {
+                    active_admin_count,
+                },
+            );
         }
-        cur
+        MarmotDeclinePendingResult::AdminDepletion { .. } => {
+            return Ok(nostrblue_core::lifecycle::MarmotDeclineInviteOutcome::AdminDepletion);
+        }
+        MarmotDeclinePendingResult::StagedLeave {
+            resolved_group_id_hex,
+            staged,
+        } => (resolved_group_id_hex, *staged),
     };
+
     if staged.commit_event.is_some() {
-        finish_staged_commit_delivery(&pubkey_hex, &resolved_gid, staged, session_gen).await?;
+        finish_staged_commit_delivery_confirmed(&pubkey_hex, &resolved_gid, staged, session_gen)
+            .await?;
     } else {
         commit_partition_ops(&pubkey_hex, &staged.partition_ops).await?;
         apply_drained_effects(&pubkey_hex, staged.effects, false, session_gen).await;
     }
+
+    // Phase 2: Leave confirmed on relays -> finalize durable `Declined` state.
+    let fin = match call_marmot_engine(MarmotWorkerRequest::FinalizeDeclinedGroupInvitation {
+        mls_group_id_hex: resolved_gid.clone(),
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => *m,
+        _ => {
+            return Err(
+                "Unexpected response from Marmot FinalizeDeclinedGroupInvitation".to_string(),
+            );
+        }
+    };
+    commit_partition_ops(&pubkey_hex, &fin.partition_ops).await?;
+    if let Some(groups) = fin.groups {
+        refresh_group_signal(groups);
+    }
+    apply_drained_effects(&pubkey_hex, fin.effects, false, session_gen).await;
+
     let room_key = dms::mls_read_key(&resolved_gid);
     dms::set_room_archived(&room_key, true);
     if !resolved_gid.eq_ignore_ascii_case(mls_group_id_hex) {
         dms::set_room_archived(&dms::mls_read_key(mls_group_id_hex), true);
     }
+    if ACTIVE_MLS_GROUP.peek().as_deref().is_some_and(|a| {
+        a.eq_ignore_ascii_case(&resolved_gid) || a.eq_ignore_ascii_case(mls_group_id_hex)
+    }) {
+        *ACTIVE_MLS_GROUP.write() = None;
+    }
+    Ok(nostrblue_core::lifecycle::MarmotDeclineInviteOutcome::Declined)
+}
+
+/// Zero-contact local decline ("Ignore & Forget", `W2-P1-11`): drops local MLS
+/// state via `Engine::forget_group_local`, records `set_invitation_generation_decision(gen, false)`,
+/// deletes cached group messages, and archives locally WITHOUT contacting any
+/// untrusted relay.
+pub async fn decline_pending_group_invitation_local(
+    mls_group_id_hex: &str,
+) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let pubkey_hex = active_pubkey_hex()?;
+    let lock = group_commit_lock(mls_group_id_hex);
+    let _guard = lock.lock().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let mutation = match call_marmot_engine(MarmotWorkerRequest::DeclinePendingGroupInvitationLocal {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => *m,
+        _ => {
+            return Err(
+                "Unexpected response from Marmot DeclinePendingGroupInvitationLocal".to_string(),
+            );
+        }
+    };
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    commit_partition_ops(&pubkey_hex, &mutation.partition_ops).await?;
+    if let Some(groups) = mutation.groups {
+        refresh_group_signal(groups);
+    }
+    if let Some(welcomes) = mutation.pending_welcomes {
+        refresh_pending_welcomes_signal(welcomes).await;
+    }
+    if let Some(existing_msgs) = MARMOT_MESSAGES.resolve().peek_entry(mls_group_id_hex) {
+        evict_decrypted_media_for_messages(mls_group_id_hex, &existing_msgs);
+    }
+    MARMOT_MESSAGES.resolve().remove_entry(mls_group_id_hex);
+    dms::set_room_archived(&dms::mls_read_key(mls_group_id_hex), true);
     if ACTIVE_MLS_GROUP
         .peek()
         .as_deref()
-        .is_some_and(|a| a.eq_ignore_ascii_case(&resolved_gid) || a.eq_ignore_ascii_case(mls_group_id_hex))
+        .is_some_and(|a| a.eq_ignore_ascii_case(mls_group_id_hex))
     {
         *ACTIVE_MLS_GROUP.write() = None;
     }
+    let _ = persist_messages_change(
+        &pubkey_hex,
+        Vec::new(),
+        None,
+        Some(mls_group_id_hex.to_string()),
+        None,
+    )
+    .await;
+    apply_drained_effects(&pubkey_hex, mutation.effects, false, session_gen).await;
     Ok(())
 }
 
@@ -1250,7 +1431,7 @@ pub(super) async fn ingest_unwrapped_inbox_gift_wrap_async(
     if let Some(groups) = res.groups {
         refresh_group_signal(groups);
     }
-    refresh_pending_welcomes_signal(res.pending_welcomes);
+    refresh_pending_welcomes_signal(res.pending_welcomes).await;
     apply_drained_effects(&pubkey_hex, res.effects, notify_live, session_gen).await;
 
     if notify_live {
@@ -1633,14 +1814,27 @@ mod tests {
         let urls = vec![
             "https://blossom.primal.net/aaaa".to_string(),
             "https://evil-tracker.example/aaaa".to_string(),
+            "https://xn--pple-43d.example/aaaa".to_string(),
             "http://insecure.example/aaaa".to_string(),
             "https://127.0.0.1/aaaa".to_string(),
         ];
         let (ok_trusted, ok_untrusted, untrusted_hosts) =
             classify_ratchet_tree_urls(&urls, &trusted);
         assert_eq!(ok_trusted, vec!["https://blossom.primal.net/aaaa"]);
-        assert_eq!(ok_untrusted, vec!["https://evil-tracker.example/aaaa"]);
-        assert_eq!(untrusted_hosts, vec!["evil-tracker.example"]);
+        assert_eq!(
+            ok_untrusted,
+            vec![
+                "https://evil-tracker.example/aaaa",
+                "https://xn--pple-43d.example/aaaa"
+            ]
+        );
+        assert_eq!(
+            untrusted_hosts,
+            vec![
+                "\u{2066}evil-tracker.example\u{2069}",
+                "\u{2066}\u{0430}pple.example (xn--pple-43d.example)\u{2069}",
+            ]
+        );
     }
 }
 

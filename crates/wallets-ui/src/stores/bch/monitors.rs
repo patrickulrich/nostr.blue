@@ -23,10 +23,12 @@ const RECONNECT_MAX_MS: u32 = 60_000;
 const HEADER_SYNC_BATCHES_PER_STEP: u32 = 8;
 const HEADER_SYNC_STEP_YIELD_MS: u32 = 50;
 const HEADER_SYNC_MAX_ROUNDS_PER_RUN: usize = 32;
+const SAME_HEIGHT_REORG_COOLDOWN_SECS: u64 = 10;
 
 static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SYNC_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static HEADER_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_SAME_HEIGHT_CATCHUP_SECS: AtomicU64 = AtomicU64::new(0);
 static RECONNECT_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static RECONNECT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +54,7 @@ pub fn stop_background_monitors() {
     MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
     SYNC_SCHEDULED.store(false, Ordering::SeqCst);
     HEADER_SYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
+    LAST_SAME_HEIGHT_CATCHUP_SECS.store(0, Ordering::SeqCst);
     RECONNECT_SCHEDULED.store(false, Ordering::SeqCst);
     RECONNECT_ATTEMPTS.store(0, Ordering::SeqCst);
     tips::stop_live_bch_tip_subscription();
@@ -224,8 +227,28 @@ pub fn ensure_background_monitors_started() {
                     synced,
                 } => {
                     update_header_sync_signals(verified_height, target_height, synced);
-                    if !synced && target_height > verified_height {
-                        trigger_header_sync_catchup();
+                    if !synced {
+                        if target_height > verified_height {
+                            trigger_header_sync_catchup();
+                        } else {
+                            // Same-height competing tip or reorg signal: trigger catch-up with
+                            // rate-limiting so equal-work ties or transient errors never spin.
+                            let now = crate::platform::timestamp::now_secs();
+                            let prev = LAST_SAME_HEIGHT_CATCHUP_SECS.load(Ordering::Acquire);
+                            if (prev == 0
+                                || now.saturating_sub(prev) >= SAME_HEIGHT_REORG_COOLDOWN_SECS)
+                                && LAST_SAME_HEIGHT_CATCHUP_SECS
+                                    .compare_exchange(
+                                        prev,
+                                        now.max(1),
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                trigger_header_sync_catchup();
+                            }
+                        }
                     }
                 }
                 BchWorkerPushEvent::ScripthashChanged { .. }

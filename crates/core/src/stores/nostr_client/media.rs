@@ -826,6 +826,149 @@ pub async fn publish_voice_message_with_options(
     log::info!("Voice message queued: {}", event_id);
     Ok(result)
 }
+fn build_voice_message_reply_builder(
+    audio_url: &str,
+    duration: f64,
+    waveform: &[u8],
+    reply_to: &nostr::event::Event,
+    mime_type: Option<String>,
+) -> std::result::Result<nostr::event::EventBuilder, String> {
+    use nostr::prelude::*;
+    use std::borrow::Cow;
+    use std::collections::HashSet;
+
+    let (duration_u64, waveform) = validate_voice_params(duration, waveform)?;
+    let url = nostr::types::url::Url::parse(audio_url)
+        .map_err(|e| format!("Invalid audio URL: {}", e))?;
+
+    let parent_pubkey = reply_to.pubkey;
+    let parent_kind = reply_to.kind;
+    if parent_kind != Kind::VoiceMessage && parent_kind != Kind::VoiceMessageReply {
+        return Err("Can only reply to voice messages (Kind 1222 or 1244)".to_string());
+    }
+
+    let parent_target = CommentTarget::event(reply_to.id, parent_kind, Some(parent_pubkey), None);
+
+    // NIP-22 / NIP-A0: ALWAYS emit uppercase root tags (`E`/`P`/`K`).
+    // - Direct reply to kind 1222 (`VoiceMessage`): root == parent (`K = 1222`).
+    // - Nested reply to kind 1244 (`VoiceMessageReply`): prefer `nip22::extract_root`
+    //   (preserving original root `E`/`P`/`K`, defaulting `K = 1222` when absent),
+    //   falling back to legacy NIP-10/raw `E` extraction, and finally `reply_to` itself.
+    let (root_target, root_pubkey): (CommentTarget<'static>, Option<PublicKey>) =
+        if parent_kind == Kind::VoiceMessage {
+            (
+                CommentTarget::event(reply_to.id, Kind::VoiceMessage, Some(parent_pubkey), None),
+                Some(parent_pubkey),
+            )
+        } else if let Some(extracted) = nostr::nips::nip22::extract_root(reply_to) {
+            match extracted {
+                CommentTarget::Event {
+                    id,
+                    relay_hint,
+                    pubkey_hint,
+                    kind,
+                } => {
+                    let root_kind = match kind {
+                        Some(k) if k != Kind::VoiceMessageReply => k,
+                        _ => Kind::VoiceMessage,
+                    };
+                    (
+                        CommentTarget::event(
+                            id,
+                            root_kind,
+                            pubkey_hint,
+                            relay_hint.map(|r| Cow::Owned(r.into_owned())),
+                        ),
+                        pubkey_hint,
+                    )
+                }
+                CommentTarget::Coordinate {
+                    address,
+                    relay_hint,
+                } => {
+                    let pk = address.public_key;
+                    (
+                        CommentTarget::coordinate(
+                            Cow::Owned(address.into_owned()),
+                            relay_hint.map(|r| Cow::Owned(r.into_owned())),
+                        ),
+                        Some(pk),
+                    )
+                }
+                CommentTarget::External { content, hint } => (
+                    CommentTarget::external(
+                        Cow::Owned(content.into_owned()),
+                        hint.map(|h| Cow::Owned(h.into_owned())),
+                    ),
+                    None,
+                ),
+            }
+        } else {
+            let (root_event_id, root_pk, root_relay_url) = extract_root_from_event(reply_to);
+            if let Some(root_id_str) = root_event_id
+                && let Ok(root_eid) = EventId::parse(&root_id_str)
+            {
+                (
+                    CommentTarget::event(
+                        root_eid,
+                        Kind::VoiceMessage,
+                        root_pk,
+                        root_relay_url.map(Cow::Owned),
+                    ),
+                    root_pk,
+                )
+            } else {
+                (
+                    CommentTarget::event(
+                        reply_to.id,
+                        Kind::VoiceMessage,
+                        Some(parent_pubkey),
+                        None,
+                    ),
+                    Some(parent_pubkey),
+                )
+            }
+        };
+
+    let voice_builder =
+        nostr::nips::nipa0::VoiceMessageReplyBuilder::new(url, parent_target).root(root_target);
+    let mut builder = voice_builder.into_event_builder();
+
+    let mut tags = Vec::new();
+    let waveform_str = waveform
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut imeta_fields = vec![
+        format!("url {}", audio_url),
+        format!("duration {}", duration_u64),
+        format!("waveform {}", waveform_str),
+    ];
+    let final_mime_type = mime_type
+        .or_else(|| detect_mime_type(audio_url))
+        .unwrap_or_else(|| "audio/webm".to_string());
+    imeta_fields.push(format!("m {}", final_mime_type));
+    tags.push(Tag::custom("imeta", imeta_fields));
+
+    // `parent_target.as_vec(false)` already emitted `["p", parent_pubkey]`, so seed
+    // `seen_p` with `parent_pubkey` and deduplicate all additional `p` tags.
+    let mut seen_p: HashSet<PublicKey> = HashSet::new();
+    seen_p.insert(parent_pubkey);
+    if let Some(root_pk) = root_pubkey
+        && seen_p.insert(root_pk)
+    {
+        tags.push(Tag::public_key(root_pk));
+    }
+    for public_key in reply_to.tags.public_keys() {
+        if seen_p.insert(public_key) {
+            tags.push(Tag::public_key(public_key));
+        }
+    }
+    builder = builder.tags(tags);
+    Ok(builder)
+}
+
 /// Publish a voice message reply (Kind 1244) with relay feedback
 /// NIP-A0: https://github.com/nostr-protocol/nips/blob/master/A0.md
 /// NIP-22: https://github.com/nostr-protocol/nips/blob/master/22.md
@@ -844,73 +987,8 @@ pub async fn publish_voice_message_reply_tracked(
         "Publishing voice message reply to: {}",
         reply_to.id.to_hex()
     );
-    let (duration_u64, waveform) = validate_voice_params(duration, &waveform)?;
-    let url = nostr::types::url::Url::parse(&audio_url).map_err(|e| format!("Invalid audio URL: {}", e))?;
-    let (root_event_id, root_pubkey, root_relay_url) = extract_root_from_event(&reply_to);
-    let parent_id = reply_to.id.to_hex();
-    let parent_pubkey = reply_to.pubkey;
-    let parent_kind = reply_to.kind;
-    use nostr::prelude::*;
-    let parent_target = if parent_kind.as_u16() == 1222 || parent_kind.as_u16() == 1244 {
-        let event_id = EventId::parse(&parent_id)
-            .map_err(|e| format!("Failed to parse parent event ID: {}", e))?;
-        CommentTarget::event(event_id, parent_kind, Some(parent_pubkey), None)
-    } else {
-        return Err("Can only reply to voice messages (Kind 1222 or 1244)".to_string());
-    };
-    let root_target = if let Some(root_id) = root_event_id {
-        if root_id != parent_id {
-            let event_id = EventId::parse(&root_id)
-                .map_err(|e| format!("Failed to parse root event ID: {}", e))?;
-            use std::borrow::Cow;
-            Some(CommentTarget::event(
-                event_id,
-                reply_to.kind,
-                root_pubkey,
-                root_relay_url.as_ref().map(Cow::Borrowed),
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mut voice_builder = nostr::nips::nipa0::VoiceMessageReplyBuilder::new(url, parent_target);
-    if let Some(root_target) = root_target {
-        voice_builder = voice_builder.root(root_target);
-    }
-    let mut builder = voice_builder.into_event_builder();
-    use nostr::event::Tag;
-    let mut tags = Vec::new();
-    let waveform_str = waveform
-        .iter()
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut imeta_fields = vec![
-        format!("url {}", audio_url),
-        format!("duration {}", duration_u64),
-        format!("waveform {}", waveform_str),
-    ];
-    let final_mime_type = mime_type
-        .or_else(|| detect_mime_type(&audio_url))
-        .unwrap_or_else(|| "audio/webm".to_string());
-    imeta_fields.push(format!("m {}", final_mime_type));
-    tags.push(Tag::custom("imeta", imeta_fields));
-    tags.push(Tag::public_key(parent_pubkey));
-    if let Some(root_pk) = root_pubkey
-        && root_pk != parent_pubkey {
-            let already_tagged = reply_to.tags.public_keys().any(|pk| pk == root_pk);
-            if !already_tagged {
-                tags.push(Tag::public_key(root_pk));
-            }
-        }
-    for public_key in reply_to.tags.public_keys() {
-        if public_key != parent_pubkey {
-            tags.push(Tag::public_key(public_key));
-        }
-    }
-    builder = builder.tags(tags);
+    let builder =
+        build_voice_message_reply_builder(&audio_url, duration, &waveform, &reply_to, mime_type)?;
     let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Media,
@@ -1501,5 +1579,141 @@ mod story_tag_tests {
             .and_then(|t| t.content())
             .and_then(|v| v.parse::<u64>().ok());
         assert_eq!(expiration, Some(now + wire::STORY_WINDOW_SECS));
+    }
+}
+
+#[cfg(test)]
+mod voice_reply_tests {
+    use super::build_voice_message_reply_builder;
+    use nostr::nips::nip22::{self, CommentTarget};
+    use nostr::prelude::*;
+
+    #[test]
+    fn direct_reply_to_voice_message_emits_nip22_root_and_deduped_p_tags() {
+        let root_keys = Keys::generate();
+        let replier_keys = Keys::generate();
+        let root_voice = EventBuilder::new(Kind::VoiceMessage, "https://cdn.example/root.ogg")
+            .finalize(&root_keys)
+            .unwrap();
+
+        let reply = build_voice_message_reply_builder(
+            "https://cdn.example/reply1.ogg",
+            4.2,
+            &[10, 40, 80],
+            &root_voice,
+            Some("audio/ogg".to_string()),
+        )
+        .unwrap()
+        .finalize(&replier_keys)
+        .unwrap();
+
+        assert_eq!(reply.kind, Kind::VoiceMessageReply);
+        let Some(CommentTarget::Event { id, kind, pubkey_hint, .. }) = nip22::extract_root(&reply)
+        else {
+            panic!("expected NIP-22 Event root target on direct voice reply");
+        };
+        assert_eq!(id, root_voice.id);
+        assert_eq!(kind, Some(Kind::VoiceMessage));
+        assert_eq!(pubkey_hint, Some(root_voice.pubkey));
+
+        let Some(CommentTarget::Event {
+            id: p_id,
+            kind: p_kind,
+            pubkey_hint: p_pk,
+            ..
+        }) = nip22::extract_parent(&reply)
+        else {
+            panic!("expected NIP-22 Event parent target on direct voice reply");
+        };
+        assert_eq!(p_id, root_voice.id);
+        assert_eq!(p_kind, Some(Kind::VoiceMessage));
+        assert_eq!(p_pk, Some(root_voice.pubkey));
+
+        // Lowercase `p` tag must appear exactly once for `root_voice.pubkey`.
+        let lower_p: Vec<String> = reply
+            .tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                (s.first().map(String::as_str) == Some("p")).then(|| s[1].clone())
+            })
+            .collect();
+        assert_eq!(lower_p, vec![root_voice.pubkey.to_hex()]);
+    }
+
+    #[test]
+    fn nested_reply_preserves_original_root_kind_1222_and_dedups_participants() {
+        let root_keys = Keys::generate();
+        let first_replier = Keys::generate();
+        let second_replier = Keys::generate();
+        let mentioned_keys = Keys::generate();
+
+        let root_voice = EventBuilder::new(Kind::VoiceMessage, "https://cdn.example/root.ogg")
+            .tag(Tag::public_key(mentioned_keys.public_key()))
+            .finalize(&root_keys)
+            .unwrap();
+
+        // First reply carries `E`/`P`/`K=1222`, `e`/`p`/`k=1222`, and duplicate participant tags.
+        let first_reply = build_voice_message_reply_builder(
+            "https://cdn.example/reply1.ogg",
+            3.0,
+            &[12, 24],
+            &root_voice,
+            None,
+        )
+        .unwrap()
+        .tag(Tag::public_key(mentioned_keys.public_key()))
+        .finalize(&first_replier)
+        .unwrap();
+
+        let nested_reply = build_voice_message_reply_builder(
+            "https://cdn.example/reply2.ogg",
+            5.0,
+            &[50, 90],
+            &first_reply,
+            Some("audio/webm".to_string()),
+        )
+        .unwrap()
+        .finalize(&second_replier)
+        .unwrap();
+
+        // Root MUST stay the original kind-1222 voice message (not 1244).
+        let Some(CommentTarget::Event { id, kind, pubkey_hint, .. }) =
+            nip22::extract_root(&nested_reply)
+        else {
+            panic!("expected NIP-22 Event root target on nested voice reply");
+        };
+        assert_eq!(id, root_voice.id);
+        assert_eq!(kind, Some(Kind::VoiceMessage));
+        assert_eq!(pubkey_hint, Some(root_voice.pubkey));
+
+        // Parent MUST point to `first_reply` with `k=1244`.
+        let Some(CommentTarget::Event {
+            id: p_id,
+            kind: p_kind,
+            pubkey_hint: p_pk,
+            ..
+        }) = nip22::extract_parent(&nested_reply)
+        else {
+            panic!("expected NIP-22 Event parent target on nested voice reply");
+        };
+        assert_eq!(p_id, first_reply.id);
+        assert_eq!(p_kind, Some(Kind::VoiceMessageReply));
+        assert_eq!(p_pk, Some(first_reply.pubkey));
+
+        // Lowercase `p` tags must contain each participant strictly once.
+        let lower_p: Vec<String> = nested_reply
+            .tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                (s.first().map(String::as_str) == Some("p")).then(|| s[1].clone())
+            })
+            .collect();
+        let unique: std::collections::HashSet<&String> = lower_p.iter().collect();
+        assert_eq!(lower_p.len(), unique.len(), "duplicate p tags: {lower_p:?}");
+        assert!(unique.contains(&first_reply.pubkey.to_hex()));
+        assert!(unique.contains(&root_voice.pubkey.to_hex()));
+        assert!(unique.contains(&mentioned_keys.public_key().to_hex()));
     }
 }

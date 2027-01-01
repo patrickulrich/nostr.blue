@@ -478,6 +478,9 @@ pub fn Notifications() -> Element {
                 spawn(async move {
                     crate::services::aggregation::prime_zap_recipient_pubkeys(&[pk]).await;
                 });
+                // Warm our own `kind:10058` BOLT12 offer list so valid `kind:9736` zaps
+                // pass strict fail-closed offer binding without blocking first paint.
+                crate::stores::bolt12_store::request_bolt12_offers_resolution(&pk.to_hex());
                 #[cfg(feature = "bch")]
                 crate::stores::bch::queue_bch_address_request(pk.to_hex());
             }
@@ -896,6 +899,11 @@ pub fn Notifications() -> Element {
         let _bch_ver = *crate::stores::bch::VERIFIED_BCH_TIPS_VERSION.read();
         let my_pk = auth_store::get_pubkey()
             .and_then(|hex| PublicKey::from_hex(&hex).ok());
+        // Tracked per-key read of our own `kind:10058` BOLT12 offers so `processed_feed`
+        // reactively promotes verified `kind:9736` zaps as soon as offers arrive.
+        let my_bolt12_offers = my_pk.as_ref().and_then(|pk| {
+            crate::stores::bolt12_store::get_cached_bolt12_offers_tracked(&pk.to_hex())
+        });
         let settings_snap = SETTINGS.read();
         let notif_prefs = settings_snap.notifications.clone();
         let anti_spam_global = settings_snap.anti_spam_enabled;
@@ -974,16 +982,31 @@ pub fn Notifications() -> Element {
                     continue;
                 }
             }
-            // Fail closed on unverified/forged NIP-B1 `kind:9736` BOLT12 zaps and
-            // deduplicate strictly by `payment_hash_hex`.
+            // Fail closed on unverified/forged NIP-B1 `kind:9736` BOLT12 zaps,
+            // strictly bind `verified.offer` against our published `kind:10058` list,
+            // and deduplicate strictly by `payment_hash_hex`.
             if let NotificationType::Bolt12Zap(ev) = notif {
                 let Some(ref pk) = my_pk else {
                     continue;
                 };
+                let pk_hex = pk.to_hex();
                 let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(ev) else {
                     continue;
                 };
-                if !verified.recipient_pubkey.eq_ignore_ascii_case(&pk.to_hex()) {
+                if !verified.offer_crypto_bound
+                    || !verified.recipient_pubkey.eq_ignore_ascii_case(&pk_hex)
+                {
+                    continue;
+                }
+                let offer_bound = my_bolt12_offers.as_ref().is_some_and(|offers| {
+                    offers
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(&verified.offer))
+                });
+                if !offer_bound {
+                    if crate::stores::bolt12_store::fresh_cached_bolt12_offers(&pk_hex).is_none() {
+                        crate::stores::bolt12_store::request_bolt12_offers_resolution(&pk_hex);
+                    }
                     continue;
                 }
                 if !seen_bolt12_payment_hashes.insert(verified.payment_hash_hex.to_ascii_lowercase())

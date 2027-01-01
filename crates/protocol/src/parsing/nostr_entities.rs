@@ -25,21 +25,18 @@ pub static BARE_BECH32_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 /// typographic/curly closing quotes.
 pub fn clean_url_trailing_punctuation(url: &str) -> &str {
     let mut s = url;
+    let opens = s.bytes().filter(|&b| b == b'(').count();
+    let mut closes = s.bytes().filter(|&b| b == b')').count();
     loop {
-        let before = s;
+        let before_len = s.len();
         s = s.trim_end_matches([
             '.', ',', ';', ':', '!', '?', ']', '}', '\'', '"', '>', '”', '’', '»', '›',
         ]);
-        while s.ends_with(')') {
-            let opens = s.bytes().filter(|&b| b == b'(').count();
-            let closes = s.bytes().filter(|&b| b == b')').count();
-            if closes > opens {
-                s = &s[..s.len() - 1];
-            } else {
-                break;
-            }
+        while s.ends_with(')') && closes > opens {
+            s = &s[..s.len() - 1];
+            closes -= 1;
         }
-        if s.len() == before.len() {
+        if s.len() == before_len {
             break;
         }
     }
@@ -77,5 +74,14 @@ mod tests {
             .unwrap();
         // 'b' and 'i' are invalid in the Bech32 alphabet; match must stop before 'b'.
         assert!(!m.as_str().ends_with("big"));
+    }
+
+    #[test]
+    fn clean_url_trailing_punctuation_is_linear_on_many_closing_parens() {
+        let huge = format!("https://example.com/wiki/Rust_(lang){}", ").".repeat(25_000));
+        assert_eq!(
+            clean_url_trailing_punctuation(&huge),
+            "https://example.com/wiki/Rust_(lang)"
+        );
     }
 }

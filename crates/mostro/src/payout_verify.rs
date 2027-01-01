@@ -85,6 +85,7 @@ fn allowed_currencies_from_lnd_networks(lnd_networks: &[String]) -> Vec<Currency
             "testnet" | "testnet3" | "testnet4" => Some(Currency::BitcoinTestnet),
             "signet" => Some(Currency::Signet),
             "regtest" => Some(Currency::Regtest),
+            "simnet" => Some(Currency::Simnet),
             _ => None,
         };
         if let Some(c) = mapped
@@ -97,6 +98,18 @@ fn allowed_currencies_from_lnd_networks(lnd_networks: &[String]) -> Vec<Currency
         out.push(Currency::Bitcoin);
     }
     out
+}
+
+fn strip_lightning_scheme(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("lightning:"))
+    {
+        trimmed[10..].trim().trim_start_matches("//").trim()
+    } else {
+        trimmed
+    }
 }
 
 /// Verify that `preimage_hex` is the 32-byte SHA-256 preimage for `payment_request`.
@@ -143,11 +156,7 @@ pub fn verify_payout_proof_full(
         }
     };
 
-    let pr_clean = payment_request.trim();
-    let pr_no_scheme = pr_clean
-        .strip_prefix("lightning:")
-        .or_else(|| pr_clean.strip_prefix("LIGHTNING:"))
-        .unwrap_or(pr_clean);
+    let pr_no_scheme = strip_lightning_scheme(payment_request);
 
     let invoice = match Bolt11Invoice::from_str(pr_no_scheme) {
         Ok(inv) => inv,
@@ -175,10 +184,7 @@ pub fn verify_payout_proof_full(
     // Pin payment_hash against buyer's submitted BOLT-11 (skipping Lightning Address / LNURL
     // since Mostro resolves a fresh invoice at payout time).
     if let Some(mine_raw) = my_payout_invoice.map(str::trim).filter(|s| !s.is_empty()) {
-        let mine_no_scheme = mine_raw
-            .strip_prefix("lightning:")
-            .or_else(|| mine_raw.strip_prefix("LIGHTNING:"))
-            .unwrap_or(mine_raw);
+        let mine_no_scheme = strip_lightning_scheme(mine_raw);
         let lower = mine_no_scheme.to_ascii_lowercase();
         let is_lnaddr_or_lnurl = lower.contains('@') || lower.starts_with("lnurl");
         if !is_lnaddr_or_lnurl
@@ -375,5 +381,11 @@ mod tests {
             &["mainnet".to_string()],
         );
         assert!(lnaddr_ok.is_verified());
+
+        // Simnet (`lnsb...`) is recognized when advertised in `lnd_networks`.
+        assert_eq!(
+            allowed_currencies_from_lnd_networks(&["simnet".to_string()]),
+            vec![Currency::Simnet]
+        );
     }
 }

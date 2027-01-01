@@ -283,7 +283,7 @@ pub(super) fn CameraNotes(node: u64, point: Point) -> Element {
                         .and_then(|p| crate::stores::profiles::display_name_or_name(&p))
                         .unwrap_or_else(|| crate::utils::truncate_pubkey(&pk));
                     let ago = crate::utils::format_relative_time_or(
-                        e.created_at.as_secs() * 1000,
+                        e.created_at.as_secs(),
                         "",
                     );
                     rsx! {

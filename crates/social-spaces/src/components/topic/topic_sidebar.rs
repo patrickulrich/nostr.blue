@@ -6,6 +6,7 @@ use crate::stores::topic_store::{
     LOADING_SUBSCRIPTIONS,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 fn nav_class(active: bool, extra: &str) -> String {
     let base = "px-4 py-2 text-sm rounded-full hover:bg-accent transition";
@@ -78,7 +79,7 @@ pub fn TopicSidebar(#[props(default)] current_topic: Option<String>) -> Element 
                     Link {
                         to: crate::route_paths::topic_discover(),
                         class: "{discover_class}",
-                        "Discover"
+                        {tr("spaces.discover")}
                     }
                     Link {
                         to: crate::route_paths::topic_search(),
@@ -118,7 +119,7 @@ pub fn TopicSidebar(#[props(default)] current_topic: Option<String>) -> Element 
                     if loading {
                         div {
                             class: "text-sm text-muted-foreground",
-                            "Loading..."
+                            {tr("common.loading")}
                         }
                     } else {
                         div {

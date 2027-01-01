@@ -62,8 +62,6 @@ redirect! {
     fn MusicPlaylistDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
     #[cfg(feature = "podcasts")]
     fn PodcastNostrDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
-    #[cfg(feature = "podcasts")]
-    fn PodcastNostrEpisodeDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
     #[cfg(feature = "nests")]
     fn NestDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
     fn CitationDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
@@ -257,5 +255,20 @@ redirect! {
             tab,
             uri: None,
         }
+    }
+}
+
+/// Podcast Nostr episode route: preserves `?t={secs}` deep links by rendering
+/// the episode viewer directly when a timestamp is present, while keeping the
+/// canonical redirect to `Route::AddressViewer` for bare links.
+#[cfg(feature = "podcasts")]
+#[component]
+pub fn PodcastNostrEpisodeDetail(naddr: String, t: Option<u64>) -> Element {
+    let nav = navigator();
+    if t.is_some() {
+        rsx! { crate::routes::audio_split::PodcastEpisodeViewerLazy { naddr, t } }
+    } else {
+        nav.replace(Route::AddressViewer { address: naddr });
+        rsx! {}
     }
 }

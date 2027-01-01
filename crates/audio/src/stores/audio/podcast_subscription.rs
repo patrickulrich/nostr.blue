@@ -88,6 +88,9 @@ impl PodcastSubscription {
 #[derive(Clone, Debug, PartialEq, Store, Default)]
 pub struct PodcastSubscriptionState {
     pub subscriptions: Vec<PodcastSubscription>,
+    /// Subscriptions discovered from NIP-F4 `kind:10054` so publishing updates
+    /// to the `kind:30003` bookmark set never wipes `10054`-only subscriptions.
+    pub f4_subscriptions: Vec<PodcastSubscription>,
     pub loading: bool,
     pub error: Option<String>,
     pub loaded: bool,
@@ -130,13 +133,14 @@ impl PodcastCategory {
 }
 
 pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
+    let session_gen = auth_store::session_generation();
     log::info!("Fetching podcast subscriptions from Nostr (NIP-51 Kind 30003)...");
     {
         let mut state = PODCAST_SUBS.write();
         state.loading = true;
         state.error = None;
     }
-    if !auth_store::is_authenticated() {
+    if !auth_store::AUTH_STATE.peek().is_authenticated {
         log::info!("Not authenticated, no subscriptions to fetch");
         let mut state = PODCAST_SUBS.write();
         state.loading = false;
@@ -173,6 +177,9 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
         }
     };
     relay::wait_for_user_relays(Duration::from_secs(10), "podcast subscriptions").await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(Vec::new());
+    }
     // Acquire client AFTER waiting for user relays so a client rebuild during
     // login/reconnect cannot leave this fetch on a closed pool.
     let client = match nostr_client::get_client() {
@@ -197,13 +204,19 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
         .kind(Kind::from(F4_FAVORITES_KIND))
         .limit(5);
     nostr_client::ensure_relays_ready(&client).await;
-    let mut subscriptions = match nostr_client::fetch_with_client(
+    if !auth_store::session_current(session_gen) {
+        return Ok(Vec::new());
+    }
+    let fetch_result = nostr_client::fetch_with_client(
         &client,
         nostr_client::FetchTarget::Auto(vec![filter_30003, filter_10054]),
         nostr_client::FetchProfile::Std,
     )
-    .await
-    {
+    .await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(Vec::new());
+    }
+    let (mut subscriptions, f4_subscriptions) = match fetch_result {
         Ok(events) => {
             let newest_30003 = events
                 .iter()
@@ -214,12 +227,13 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
                 .filter(|e| e.kind == Kind::from(F4_FAVORITES_KIND))
                 .max_by_key(|event| event.created_at);
             let mut merged = Vec::new();
+            let mut f4_only = Vec::new();
             let mut seen_ids: HashSet<String> = HashSet::new();
             if let Some(event) = newest_30003 {
                 log::info!("Found podcast subscriptions event (30003): {}", event.id);
                 for sub in parse_subscription_tags(event.tags.iter()) {
                     if let Some(id) = sub.id()
-                        && seen_ids.insert(id.to_lowercase())
+                        && seen_ids.insert(id.trim().to_ascii_lowercase())
                     {
                         merged.push(sub);
                     }
@@ -228,14 +242,15 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
             if let Some(event) = newest_10054 {
                 log::info!("Found NIP-F4 podcast favorites event (10054): {}", event.id);
                 for sub in parse_f4_favorite_tags(event.tags.iter()) {
+                    f4_only.push(sub.clone());
                     if let Some(id) = sub.id()
-                        && seen_ids.insert(id.to_lowercase())
+                        && seen_ids.insert(id.trim().to_ascii_lowercase())
                     {
                         merged.push(sub);
                     }
                 }
             }
-            merged
+            (merged, f4_only)
         }
         Err(e) => {
             let error_msg = format!("Fetch error: {}", e);
@@ -274,14 +289,22 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
     // show_cache on native so Library, auto-sync & Android Auto work after restart.
     #[cfg(feature = "native")]
     {
-        if let Ok(cached_shows) = crate::stores::downloads::db::get_shows().await {
+        let cached_shows_res = crate::stores::downloads::db::get_shows().await;
+        if !auth_store::session_current(session_gen) {
+            return Ok(Vec::new());
+        }
+        if let Ok(cached_shows) = cached_shows_res {
             hydrate_subscriptions_from_show_cache(&mut subscriptions, &cached_shows);
         }
     }
 
+    if !auth_store::session_current(session_gen) {
+        return Ok(Vec::new());
+    }
     {
         let mut state = PODCAST_SUBS.write();
         state.subscriptions = subscriptions.clone();
+        state.f4_subscriptions = f4_subscriptions;
         state.loading = false;
         state.loaded = true;
         state.error = None;
@@ -299,8 +322,9 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
                 let Ok(pc20_doc) = podcast_favorites::fetch_favorites().await else {
                     return;
                 };
-                if dioxus::core::Runtime::try_current().is_none()
-                    || !auth_store::is_authenticated()
+                if !auth_store::session_current(session_gen)
+                    || dioxus::core::Runtime::try_current().is_none()
+                    || !auth_store::AUTH_STATE.peek().is_authenticated
                 {
                     return;
                 }
@@ -335,11 +359,17 @@ pub async fn fetch_subscriptions() -> Result<Vec<PodcastSubscription>, String> {
                 }
                 #[cfg(feature = "native")]
                 {
-                    if let Ok(cached_shows) = crate::stores::downloads::db::get_shows().await {
+                    let cached_shows_res = crate::stores::downloads::db::get_shows().await;
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    if let Ok(cached_shows) = cached_shows_res {
                         hydrate_subscriptions_from_show_cache(&mut additions, &cached_shows);
                     }
                 }
-                if dioxus::core::Runtime::try_current().is_none() {
+                if !auth_store::session_current(session_gen)
+                    || dioxus::core::Runtime::try_current().is_none()
+                {
                     return;
                 }
                 let snapshot = {
@@ -613,15 +643,51 @@ const LIST_TITLE: &str = "My Podcast Subscriptions";
 /// tags — `title`, and `k` saying what its `i` entries name — come with its
 /// first entry and stay.
 fn add_rss_subscription_tag(podcast_guid: &str) -> ListMutation {
-    ListMutation::add(Tag::custom(
-        "i",
-        [format!("podcast:guid:{podcast_guid}")],
-    ))
+    let target = podcast_guid.trim().to_string();
+    ListMutation::add_tag_unless(
+        Tag::custom("i", [format!("podcast:guid:{target}")]),
+        move |tag| {
+            tag.kind() == "i"
+                && tag
+                    .content()
+                    .and_then(|v| v.trim().strip_prefix("podcast:guid:"))
+                    .is_some_and(|g| g.trim().eq_ignore_ascii_case(&target))
+        },
+    )
     .and_add_tag_unless(
         Tag::custom("title", [LIST_TITLE]),
         |tag| tag.kind() == "title",
     )
     .and_add_tag_unless(Tag::custom("k", ["podcast:guid"]), |tag| tag.kind() == "k")
+}
+
+/// Batch delta adding multiple RSS GUIDs in a single `kind:30003` event publish.
+fn add_rss_subscription_tags_batch(podcast_guids: &[String]) -> ListMutation {
+    let mut mutation = ListMutation::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in podcast_guids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
+            continue;
+        }
+        let target = trimmed.to_string();
+        mutation = mutation.and_add_tag_unless(
+            Tag::custom("i", [format!("podcast:guid:{target}")]),
+            move |tag| {
+                tag.kind() == "i"
+                    && tag
+                        .content()
+                        .and_then(|v| v.trim().strip_prefix("podcast:guid:"))
+                        .is_some_and(|g| g.trim().eq_ignore_ascii_case(&target))
+            },
+        );
+    }
+    mutation
+        .and_add_tag_unless(
+            Tag::custom("title", [LIST_TITLE]),
+            |tag| tag.kind() == "title",
+        )
+        .and_add_tag_unless(Tag::custom("k", ["podcast:guid"]), |tag| tag.kind() == "k")
 }
 
 /// The change that subscribes to a Nostr podcast. An entry already naming
@@ -642,13 +708,17 @@ fn add_nostr_subscription_tag(coordinate: &str, relay_hint: Option<&str>) -> Lis
 }
 
 /// The change that unsubscribes from `id` — a GUID or a coordinate: every
-/// entry naming it, and nothing else.
+/// entry naming it (case-insensitively), and nothing else.
 fn remove_subscription_tag(id: &str) -> ListMutation {
-    let id = id.to_string();
-    let guid = format!("podcast:guid:{id}");
+    let target = id.trim().to_string();
     ListMutation::remove_where(move |tag| match tag.kind() {
-        "i" => tag.content() == Some(guid.as_str()),
-        "a" => tag.content() == Some(id.as_str()),
+        "i" => tag
+            .content()
+            .and_then(|v| v.trim().strip_prefix("podcast:guid:"))
+            .is_some_and(|g| g.trim().eq_ignore_ascii_case(&target)),
+        "a" => tag
+            .content()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(&target)),
         _ => false,
     })
 }
@@ -687,34 +757,84 @@ async fn publish_change(mutation: ListMutation) -> Result<Published, String> {
 fn remember_rss(podcast_guid: &str, podcast_id: Option<u64>, feed_url: Option<&str>) {
     if podcast_id.is_some() || feed_url.is_some() {
         let mut state = PODCAST_SUBS.write();
-        state
-            .subscriptions
-            .retain(|s| s.id().as_deref() != Some(podcast_guid));
+        state.subscriptions.retain(|s| {
+            !s.id()
+                .is_some_and(|sid| sid.trim().eq_ignore_ascii_case(podcast_guid.trim()))
+        });
         state.subscriptions.push(PodcastSubscription::from_rss(
-            podcast_guid.to_string(),
+            podcast_guid.trim().to_string(),
             podcast_id,
             feed_url.map(String::from),
         ));
     }
 }
 
-/// Show the subscriptions as the published set holds them — so the list in
-/// memory is what is on the user's relays, not what this device last
-/// computed — keeping what memory knows about each entry.
-fn show_published(tags: &[Tag]) {
-    let known = PODCAST_SUBS.read().subscriptions.clone();
-    let subscriptions: Vec<PodcastSubscription> = parse_subscription_tags(tags.iter())
-        .into_iter()
-        .map(|subscription| {
-            known
-                .iter()
-                .find(|k| k.id() == subscription.id())
-                .cloned()
-                .unwrap_or(subscription)
-        })
-        .collect();
+/// Pure merge of newly published `kind:30003` subscriptions with preserved
+/// `kind:10054` and `kind:10333` subscriptions, retaining known session metadata
+/// and optionally excluding an explicitly unsubscribed ID (case-insensitively).
+fn merge_published_subscriptions(
+    published_tags: &[Tag],
+    known: &[PodcastSubscription],
+    f4_subs: &[PodcastSubscription],
+    pc20_guids: &[String],
+    excluded_id: Option<&str>,
+) -> Vec<PodcastSubscription> {
+    let excluded_norm = excluded_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut merged: Vec<PodcastSubscription> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_unique = |sub: PodcastSubscription| {
+        let Some(raw_id) = sub.id() else {
+            return;
+        };
+        let norm_id = raw_id.trim().to_ascii_lowercase();
+        if norm_id.is_empty()
+            || excluded_norm.as_deref() == Some(norm_id.as_str())
+            || !seen.insert(norm_id)
+        {
+            return;
+        }
+        merged.push(sub);
+    };
+
+    for sub in parse_subscription_tags(published_tags.iter()) {
+        push_unique(sub);
+    }
+    for sub in f4_subs {
+        push_unique(sub.clone());
+    }
+    for guid in pc20_guids {
+        push_unique(PodcastSubscription::from_rss(guid.clone(), None, None));
+    }
+    preserve_known_metadata(&mut merged, known);
+    merged
+}
+
+/// Show the subscriptions as the published set holds them — merged with
+/// non-`30003` (`kind:10054` and `kind:10333`) subscriptions so publishing a
+/// `kind:30003` update never wipes cross-kind follows — keeping what memory
+/// knows about each entry.
+fn show_published(tags: &[Tag], excluded_id: Option<&str>) {
+    let (known, f4_subs) = {
+        let state = PODCAST_SUBS.peek();
+        (state.subscriptions.clone(), state.f4_subscriptions.clone())
+    };
+    let pc20_guids = podcast_favorites::PC20_FAVORITES
+        .peek()
+        .doc
+        .feed_guids(Pc20Medium::Podcast);
+    let subscriptions =
+        merge_published_subscriptions(tags, &known, &f4_subs, &pc20_guids, excluded_id);
     {
         let mut state = PODCAST_SUBS.write();
+        if let Some(ex) = excluded_id {
+            state.f4_subscriptions.retain(|s| {
+                !s.id()
+                    .is_some_and(|sid| sid.trim().eq_ignore_ascii_case(ex.trim()))
+            });
+        }
         state.subscriptions = subscriptions.clone();
     }
     mirror_subscriptions_browse_cache(&subscriptions);
@@ -735,15 +855,51 @@ pub async fn add_rss_subscription(
     }
     let published = publish_change(add_rss_subscription_tag(podcast_guid)).await?;
     remember_rss(podcast_guid, podcast_id, feed_url);
-    show_published(&published.tags);
+    show_published(&published.tags, None);
     // Best-effort cross-app mirror to Podcasting 2.0 `kind 10333`.
-    let guid_mirror = podcast_guid.to_string();
+    let guid_mirror = podcast_guid.trim().to_string();
     crate::platform::spawn::spawn_forever_catch_unwind("pc20-mirror-add", async move {
         if let Err(e) = podcast_favorites::add_feed(Pc20Medium::Podcast, &guid_mirror).await {
             log::debug!("kind 10333 mirror add skipped: {e}");
         }
     });
     Ok(())
+}
+
+/// Batch-subscribe multiple RSS podcasts in a single `kind:30003` publish and
+/// a single `kind:10333` cross-app mirror publish (used by OPML import).
+pub async fn add_rss_subscriptions_batch(
+    entries: &[(String, Option<u64>, Option<String>)],
+) -> Result<Vec<String>, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut pending: Vec<(String, Option<u64>, Option<String>)> = Vec::new();
+    for (guid, podcast_id, feed_url) in entries {
+        let trimmed = guid.trim();
+        if trimmed.is_empty()
+            || is_subscribed(trimmed)
+            || !seen.insert(trimmed.to_ascii_lowercase())
+        {
+            continue;
+        }
+        pending.push((trimmed.to_string(), *podcast_id, feed_url.clone()));
+    }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let guids: Vec<String> = pending.iter().map(|(g, _, _)| g.clone()).collect();
+    let published = publish_change(add_rss_subscription_tags_batch(&guids)).await?;
+    for (guid, podcast_id, feed_url) in &pending {
+        remember_rss(guid, *podcast_id, feed_url.as_deref());
+    }
+    show_published(&published.tags, None);
+    // Single best-effort cross-app mirror publish to Podcasting 2.0 `kind 10333`.
+    let mirror_guids = guids.clone();
+    crate::platform::spawn::spawn_forever_catch_unwind("pc20-mirror-add-batch", async move {
+        if let Err(e) = podcast_favorites::add_feeds(Pc20Medium::Podcast, &mirror_guids).await {
+            log::debug!("kind 10333 batch mirror add skipped: {e}");
+        }
+    });
+    Ok(guids)
 }
 
 pub async fn add_nostr_subscription(
@@ -755,21 +911,26 @@ pub async fn add_nostr_subscription(
         return Err("Already subscribed to this podcast".to_string());
     }
     let published = publish_change(add_nostr_subscription_tag(coordinate, relay_hint)).await?;
-    show_published(&published.tags);
+    show_published(&published.tags, None);
     Ok(())
 }
 
 pub async fn remove_subscription(id: &str) -> Result<(), String> {
     log::info!("Removing subscription: {}", id);
+    let trimmed = id.trim();
     let was_rss = PODCAST_SUBS
         .peek()
         .subscriptions
         .iter()
-        .any(|s| s.podcast_guid.as_deref() == Some(id));
-    let published = publish_change(remove_subscription_tag(id)).await?;
-    show_published(&published.tags);
+        .any(|s| {
+            s.podcast_guid
+                .as_deref()
+                .is_some_and(|g| g.trim().eq_ignore_ascii_case(trimmed))
+        });
+    let published = publish_change(remove_subscription_tag(trimmed)).await?;
+    show_published(&published.tags, Some(trimmed));
     if was_rss {
-        let guid_mirror = id.to_string();
+        let guid_mirror = trimmed.to_string();
         crate::platform::spawn::spawn_forever_catch_unwind("pc20-mirror-remove", async move {
             if let Err(e) = podcast_favorites::remove_feed(Pc20Medium::Podcast, &guid_mirror).await
             {
@@ -789,11 +950,16 @@ pub struct OpmlImportReport {
 }
 
 /// Import selected OPML 2.0 feeds: resolves each feed URL via Podcast Index
-/// (trying https/http + `add_feed_by_url`), falling back to direct RSS feed
-/// parsing to obtain a GUID/feed identity when unlisted.
+/// (with `get_podcast_by_url`'s internal `https`/`http` retry + `add_feed_by_url`),
+/// falling back to direct RSS feed parsing to obtain a GUID/feed identity when
+/// unlisted, then publishes ONE batched `kind:30003` + ONE `kind:10333` update.
 pub async fn import_opml_feeds(feeds: &[OpmlFeed]) -> OpmlImportReport {
     let mut report = OpmlImportReport::default();
     let has_signer = nostr_client::has_signer();
+    type PendingOpmlBatchEntry = (String, Option<u64>, String, String, Option<String>);
+    let mut pending_batch: Vec<PendingOpmlBatchEntry> = Vec::new();
+    let mut batch_seen_guids: HashSet<String> = HashSet::new();
+
     for feed in feeds {
         let url = feed.xml_url.trim();
         if url.is_empty() {
@@ -806,16 +972,6 @@ pub async fn import_opml_feeds(feeds: &[OpmlFeed]) -> OpmlImportReport {
 
         if has_signer {
             if let Ok(pi_feed) = crate::services::podcast_index::get_podcast_by_url(url).await {
-                resolved_guid = pi_feed.podcast_guid.clone();
-                resolved_id = Some(pi_feed.id);
-                if !pi_feed.title.is_empty() {
-                    resolved_title = pi_feed.title.clone();
-                }
-                resolved_image = pi_feed.get_image().map(String::from);
-            } else if let Some(alt_url) = swap_http_scheme(url)
-                && let Ok(pi_feed) =
-                    crate::services::podcast_index::get_podcast_by_url(&alt_url).await
-            {
                 resolved_guid = pi_feed.podcast_guid.clone();
                 resolved_id = Some(pi_feed.id);
                 if !pi_feed.title.is_empty() {
@@ -853,38 +1009,61 @@ pub async fn import_opml_feeds(feeds: &[OpmlFeed]) -> OpmlImportReport {
 
         let guid = resolved_guid
             .unwrap_or_else(|| crate::stores::downloads::identity::normalize_feed_url(url));
+        let guid_norm = guid.trim().to_ascii_lowercase();
 
-        if is_subscribed(&guid) {
+        if is_subscribed(&guid) || !batch_seen_guids.insert(guid_norm) {
             report.already_subscribed += 1;
             continue;
         }
 
-        if has_signer {
-            match add_rss_subscription(&guid, resolved_id, Some(url)).await {
-                Ok(()) => {
-                    update_subscription_metadata(&guid, Some(&resolved_title), resolved_image.as_deref(), Some(url));
-                    report.subscribed += 1;
+        pending_batch.push((
+            guid,
+            resolved_id,
+            url.to_string(),
+            resolved_title,
+            resolved_image,
+        ));
+    }
+
+    if pending_batch.is_empty() {
+        return report;
+    }
+
+    if has_signer {
+        let batch_entries: Vec<(String, Option<u64>, Option<String>)> = pending_batch
+            .iter()
+            .map(|(guid, id, url, _, _)| (guid.clone(), *id, Some(url.clone())))
+            .collect();
+        match add_rss_subscriptions_batch(&batch_entries).await {
+            Ok(_) => {
+                for (guid, _, url, title, image) in &pending_batch {
+                    update_subscription_metadata(
+                        guid,
+                        Some(title),
+                        image.as_deref(),
+                        Some(url),
+                    );
                 }
-                Err(e) => report.failed.push((resolved_title, e)),
+                report.subscribed += pending_batch.len();
             }
-        } else {
-            // Signed-out local session subscription (usable with OPML/RSS).
-            let mut sub = PodcastSubscription::from_rss(guid.clone(), resolved_id, Some(url.to_string()));
-            sub.title = Some(resolved_title);
-            sub.image = resolved_image;
-            PODCAST_SUBS.write().subscriptions.push(sub);
+            Err(e) => {
+                for (_, _, _, title, _) in pending_batch {
+                    report.failed.push((title, e.clone()));
+                }
+            }
+        }
+    } else {
+        // Signed-out local session subscriptions (usable with OPML/RSS).
+        let mut state = PODCAST_SUBS.write();
+        for (guid, resolved_id, url, title, image) in pending_batch {
+            let mut sub = PodcastSubscription::from_rss(guid, resolved_id, Some(url));
+            sub.title = Some(title);
+            sub.image = image;
+            state.subscriptions.push(sub);
             report.subscribed += 1;
         }
     }
     report
-}
-
-fn swap_http_scheme(url: &str) -> Option<String> {
-    if let Some(rest) = url.strip_prefix("https://") {
-        Some(format!("http://{rest}"))
-    } else {
-        url.strip_prefix("http://").map(|rest| format!("https://{rest}"))
-    }
 }
 
 /// Update in-memory metadata (title/image/feed_url) for a subscribed podcast so
@@ -1109,11 +1288,12 @@ pub fn get_nostr_podcasts() -> Vec<String> {
 }
 
 pub fn is_subscribed(id: &str) -> bool {
+    let target = id.trim();
     PODCAST_SUBS
         .read()
         .subscriptions
         .iter()
-        .any(|s| s.id().as_deref() == Some(id))
+        .any(|s| s.id().is_some_and(|sid| sid.trim().eq_ignore_ascii_case(target)))
 }
 
 pub fn is_loading() -> bool {
@@ -1286,6 +1466,55 @@ mod tests {
         assert_eq!(subs[1].title, None);
         assert_eq!(subs[1].image, None);
         assert_eq!(subs[1].feed_url, None);
+    }
+
+    #[test]
+    fn merge_published_preserves_f4_and_pc20_subscriptions_and_honors_removal() {
+        let tags = preview_mutation(None, &add_rss_subscription_tag(GUID), Some(D_TAG));
+        let f4 = vec![PodcastSubscription::from_nostr(
+            "10154:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a:".to_string(),
+            None,
+        )];
+        let pc20 = vec!["PC20-ONLY-GUID".to_string(), GUID.to_uppercase()];
+        let mut known_guid = PodcastSubscription::from_rss(GUID.to_uppercase(), Some(42), None);
+        known_guid.title = Some("Show Title".to_string());
+
+        let merged = merge_published_subscriptions(&tags, &[known_guid], &f4, &pc20, None);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].title.as_deref(), Some("Show Title"));
+        assert!(merged.iter().any(|s| s.id().as_deref() == Some("PC20-ONLY-GUID")));
+        assert!(merged.iter().any(|s| s.nostr_coordinate.as_deref().is_some_and(|c| c.starts_with("10154:"))));
+
+        // Explicit removal filters case-insensitively across all sources.
+        let after_remove = merge_published_subscriptions(
+            &tags,
+            &merged,
+            &f4,
+            &pc20,
+            Some("pc20-only-guid"),
+        );
+        assert_eq!(after_remove.len(), 2);
+        assert!(!after_remove.iter().any(|s| s.id().is_some_and(|id| id.eq_ignore_ascii_case("pc20-only-guid"))));
+    }
+
+    #[test]
+    fn batch_rss_mutation_deduplicates_case_insensitively() {
+        let guids = vec![
+            "abc-123".to_string(),
+            "ABC-123".to_string(),
+            "def-456".to_string(),
+        ];
+        let tags = preview_mutation(None, &add_rss_subscription_tags_batch(&guids), Some(D_TAG));
+        let subs = parse_subscription_tags(tags.iter());
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].podcast_guid.as_deref(), Some("abc-123"));
+        assert_eq!(subs[1].podcast_guid.as_deref(), Some("def-456"));
+
+        // Case-insensitive removal matches uppercase variants too.
+        let removed = preview_mutation(Some(&event(&tags)), &remove_subscription_tag("ABC-123"), Some(D_TAG));
+        let remaining = parse_subscription_tags(removed.iter());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].podcast_guid.as_deref(), Some("def-456"));
     }
 
     fn event(tags: &[Tag]) -> nostr::event::Event {

@@ -91,7 +91,10 @@ fn parse_incoming_payment_payload(raw: &str) -> Result<IncomingPaymentPayload, S
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Payment payload 'token' must be a non-empty string".to_string())?;
-        if token.len() >= 6 && token[..6].eq_ignore_ascii_case("cashu:") {
+        if token
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cashu:"))
+        {
             return Err("Payment payload 'token' must not include a 'cashu:' URI prefix".to_string());
         }
         let id = match obj.get("id") {
@@ -2024,5 +2027,18 @@ mod tests {
             verify_received_net_amount(100, Some(100), &CashuCurrencyUnit::Sat).unwrap(),
             100
         );
+    }
+
+    #[test]
+    fn parse_incoming_payment_payload_handles_multibyte_utf8_token_prefix() {
+        // Multi-byte char crossing byte index 6 must not panic.
+        let payload = r#"{"token":"cashu🦀token"}"#;
+        let parsed = super::parse_incoming_payment_payload(payload).expect("valid json payload");
+        match parsed {
+            super::IncomingPaymentPayload::Token { token, .. } => {
+                assert_eq!(token, "cashu🦀token")
+            }
+            super::IncomingPaymentPayload::Legacy(_) => panic!("expected Token variant"),
+        }
     }
 }

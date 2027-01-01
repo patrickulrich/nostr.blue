@@ -730,11 +730,16 @@ fn FeaturedStreamHero(
         preview_active.set(false);
     }));
 
-    let Some(meta) = parse_live_stream(&event) else {
+    let parsed_meta = parse_live_stream(&event);
+    let host_pk = parsed_meta
+        .as_ref()
+        .map(|meta| meta.primary_author_pubkey().to_string())
+        .unwrap_or_default();
+    let author_meta = use_author_metadata(host_pk.clone());
+
+    let Some(meta) = parsed_meta else {
         return rsx! {};
     };
-    let host_pk = meta.primary_author_pubkey().to_string();
-    let author_meta = use_author_metadata(host_pk.clone());
     let host_name = author_meta
         .read()
         .as_ref()

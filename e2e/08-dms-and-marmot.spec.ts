@@ -15,7 +15,7 @@ test('signed-out /dms shows Sign In CTA, hides auth actions, and renders a singl
 
   await expect(page.getByText('Sign in to view messages')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole('button', { name: 'Sign In', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /New conversation/i })).toBeHidden();
+  await expect(page.getByRole('button', { name: /New Message/i })).toBeHidden();
   await expect(page.getByRole('button', { name: /Refresh/i })).toBeHidden();
 
   expect(fatalErrors).toEqual([]);
@@ -71,10 +71,10 @@ test('NIP-17 DMs in unified /dms preserve older threads on refresh, open protoco
   ).toBeVisible({ timeout: 15_000 });
 
   // Send a NIP-17 reply to Bob and confirm delivery confirmation appears
-  const dmInput = page.locator('textarea[placeholder^="Write a message"]');
+  const dmInput = page.locator('textarea[placeholder^="Type a message"]');
   await expect(dmInput).toBeVisible({ timeout: 10_000 });
   await dmInput.fill('Hi Bob from Playwright E2E!');
-  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(
     page.locator('span').filter({ hasText: 'Hi Bob from Playwright E2E!' }).first(),
   ).toBeVisible({ timeout: 15_000 });
@@ -83,7 +83,7 @@ test('NIP-17 DMs in unified /dms preserve older threads on refresh, open protoco
   });
 
   // NewConversationSheet -> NIP-17 DM normalizes npub1... to existing hex conversation
-  await page.getByRole('button', { name: 'New conversation', exact: true }).click();
+  await page.getByRole('button', { name: 'New Message', exact: true }).click();
   await expect(page.getByText('Direct Message (NIP-17)')).toBeVisible({ timeout: 10_000 });
   await page.getByText('Direct Message (NIP-17)').click();
   const recipientInput = page.locator('input[placeholder*="npub1"]');
@@ -91,14 +91,14 @@ test('NIP-17 DMs in unified /dms preserve older threads on refresh, open protoco
   await recipientInput.fill(accounts.bob.npub);
   const newMsgBox = page.locator('textarea');
   await newMsgBox.fill('Normalized npub follow-up');
-  await page.getByRole('button', { name: 'Send Encrypted', exact: true }).click();
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(
     page.locator('span').filter({ hasText: 'Normalized npub follow-up' }).first(),
   ).toBeVisible({ timeout: 15_000 });
 
   // Mobile 390x844 master-detail check: Back button visible and zero horizontal overflow
   await page.setViewportSize({ width: 390, height: 844 });
-  const backBtn = page.getByRole('button', { name: 'Back to conversations' });
+  const backBtn = page.locator('main#main-content').getByRole('button', { name: 'Back', exact: true });
   await expect(backBtn).toBeVisible({ timeout: 10_000 });
   const overflowPx = await page.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,

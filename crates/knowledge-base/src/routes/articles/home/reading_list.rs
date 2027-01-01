@@ -9,7 +9,7 @@ use crate::stores::article_progress::{
     dismiss_progress, list_continue_reading, ArticleReadingProgress,
 };
 use crate::stores::bookmarks::{self, BookmarkedEventsStoreStoreExt, BOOKMARKED_EVENTS};
-use crate::stores::nostr_client;
+use crate::stores::{auth_store, nostr_client};
 use crate::utils::article_meta::get_coordinate;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::Event;
@@ -42,8 +42,16 @@ pub fn ArticlesReadingListView(
     });
 
     use_effect(move || {
+        let _active_pk = auth_store::AUTH_STATE.read().pubkey.clone();
+        continue_reading.set(list_continue_reading());
+    });
+
+    use_effect(move || {
+        let _active_pk = auth_store::AUTH_STATE.read().pubkey.clone();
         let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
         let coords = bookmarked_article_coords.read().clone();
+        let stamp = fetch_guard.bump();
+        let session_gen = auth_store::session_generation();
         if !client_ready {
             return;
         }
@@ -53,25 +61,24 @@ pub fn ArticlesReadingListView(
             load_error.set(None);
             return;
         }
-        let stamp = fetch_guard.bump();
         loading_saved.set(true);
         load_error.set(None);
         spawn(async move {
             match fetch_saved_articles_by_coords(&coords).await {
                 Ok(events) => {
-                    if fetch_guard.is_stale(stamp) {
+                    if fetch_guard.is_stale(stamp) || !auth_store::session_current(session_gen) {
                         return;
                     }
                     saved_articles.set(events);
                 }
                 Err(e) => {
-                    if fetch_guard.is_stale(stamp) {
+                    if fetch_guard.is_stale(stamp) || !auth_store::session_current(session_gen) {
                         return;
                     }
                     load_error.set(Some(e));
                 }
             }
-            if !fetch_guard.is_stale(stamp) {
+            if !fetch_guard.is_stale(stamp) && auth_store::session_current(session_gen) {
                 loading_saved.set(false);
             }
         });

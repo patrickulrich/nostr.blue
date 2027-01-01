@@ -46,6 +46,11 @@ pub struct ComposerBodyProps {
     /// renders the primary publish CTA in its frosted header.
     #[props(default = false)]
     pub hide_submit_button: bool,
+    /// Optional event tags (such as `imeta` or custom NIP-30 `emoji` tags)
+    /// forwarded into the live `RichContent` preview alongside auto-detected
+    /// pending `imeta` attachments and custom emoji shortcodes.
+    #[props(default)]
+    pub preview_tags: Vec<nostr::event::Tag>,
 }
 
 #[component]
@@ -177,10 +182,28 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                                 }
                             }
                         } else {
+                            let mut live_preview_tags = props.preview_tags.clone();
+                            for url in &attached_media_urls {
+                                if let Some(fields) =
+                                    crate::stores::media::imeta::peek_imeta_fields_for(url)
+                                {
+                                    let tag = nostr::event::Tag::custom("imeta", fields);
+                                    if !live_preview_tags.contains(&tag) {
+                                        live_preview_tags.push(tag);
+                                    }
+                                }
+                            }
+                            for emoji_tag in
+                                crate::utils::custom_emoji::build_custom_emoji_tags(&materialized)
+                            {
+                                if !live_preview_tags.contains(&emoji_tag) {
+                                    live_preview_tags.push(emoji_tag);
+                                }
+                            }
                             rsx! {
                                 RichContent {
                                     content: materialized,
-                                    tags: Vec::new(),
+                                    tags: live_preview_tags,
                                     interactive_media: false,
                                 }
                             }
@@ -522,7 +545,10 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                                                             aria_label: "Remove split",
                                                             class: "text-muted-foreground hover:text-foreground cursor-pointer",
                                                             onclick: move |_| {
-                                                                zap_splits.write().remove(idx);
+                                                                let mut list = zap_splits.write();
+                                                                if idx < list.len() {
+                                                                    list.remove(idx);
+                                                                }
                                                             },
                                                             XIcon { class: "w-3 h-3".to_string() }
                                                         }

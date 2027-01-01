@@ -21,19 +21,26 @@ pub fn PublicationTocDynamic(
     on_back: EventHandler<()>,
     #[props(default)] on_sections_resolved: Option<EventHandler<Vec<PublicationSection>>>,
 ) -> Element {
-    let refs_to_show: Vec<SectionReference> = if let Some(ref parent) = current_parent {
-        parent.child_addresses.clone()
-    } else {
-        tree.root.section_addresses.clone()
-    };
-    let current_title = current_parent
-        .as_ref()
-        .map(|p| p.title.clone())
-        .unwrap_or_else(|| tree.root.title.clone());
     let parent_key = current_parent
         .as_ref()
         .map(|p| p.a_tag.clone())
         .unwrap_or_else(|| tree.root.a_tag.clone());
+    let ancestors = tree.ancestor_set_for(&parent_key);
+    let raw_refs = if let Some(ref parent) = current_parent {
+        &parent.child_addresses
+    } else {
+        &tree.root.section_addresses
+    };
+    let mut seen_refs = std::collections::HashSet::new();
+    let refs_to_show: Vec<SectionReference> = raw_refs
+        .iter()
+        .filter(|r| !ancestors.contains(&r.address) && seen_refs.insert(r.address.as_str()))
+        .cloned()
+        .collect();
+    let current_title = current_parent
+        .as_ref()
+        .map(|p| p.title.clone())
+        .unwrap_or_else(|| tree.root.title.clone());
     let item_count = refs_to_show.len();
     let has_parent = current_parent.is_some();
 
@@ -61,6 +68,7 @@ pub fn PublicationTocDynamic(
                     DynamicTocList {
                         key: "{parent_key}",
                         section_refs,
+                        ancestors: ancestors.clone(),
                         tree: tree.clone(),
                         selected: selected.clone(),
                         on_select,
@@ -75,6 +83,7 @@ pub fn PublicationTocDynamic(
 #[component]
 fn DynamicTocList(
     section_refs: Vec<SectionReference>,
+    ancestors: std::collections::HashSet<String>,
     tree: PublicationTree,
     selected: Option<String>,
     on_select: EventHandler<String>,
@@ -205,14 +214,24 @@ fn DynamicTocList(
                         .as_ref()
                         .map(|s| s.title.clone())
                         .unwrap_or_else(|| tree.title_for(&sref.address));
-                    let is_index = resolved
-                        .as_ref()
-                        .map(|s| s.is_index && !s.child_addresses.is_empty())
-                        .unwrap_or_else(|| sref.address.starts_with("30040:"));
-                    let child_count = resolved
-                        .as_ref()
-                        .map(|s| s.child_addresses.len())
-                        .unwrap_or(0);
+                    let (is_index, child_count) = match resolved.as_ref() {
+                        Some(s) if s.is_index => {
+                            let mut item_ancestors = ancestors.clone();
+                            item_ancestors.extend(tree.ancestor_set_for(&s.a_tag));
+                            let mut seen = std::collections::HashSet::new();
+                            let valid_children = s
+                                .child_addresses
+                                .iter()
+                                .filter(|c| {
+                                    !item_ancestors.contains(&c.address)
+                                        && seen.insert(c.address.as_str())
+                                })
+                                .count();
+                            (valid_children > 0, valid_children)
+                        }
+                        Some(_) => (false, 0),
+                        None => (sref.address.starts_with("30040:"), 0),
+                    };
                     let click_addr = target_addr.clone();
                     rsx! {
                         li { key: "{sref.address}-{idx}",

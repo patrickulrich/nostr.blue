@@ -215,7 +215,7 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
         clock: &C,
         max_batches: Option<u32>,
     ) -> BchResult<BchHeaderSyncStatus> {
-        let handshake = client.ensure_handshake(self.network).await?;
+        let handshake = client.ensure_handshake_with_fresh_tip(self.network).await?;
         let max_plausible = max_plausible_chain_tip(clock.now_secs(), self.network);
         let server_tip = handshake.tip_height.min(max_plausible);
         self.target_height = self.target_height.max(server_tip);
@@ -239,8 +239,8 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
                     && self
                         .tip_hash()
                         .is_some_and(|local_h| !local_h.eq_ignore_ascii_case(srv_hash))
+                    && let Some(fork_h) = self.reconcile_reorg(client, clock, server_tip).await?
                 {
-                    let fork_h = self.reconcile_reorg(client, clock, server_tip).await?;
                     reorg_fork_height = Some(fork_h);
                 }
                 break;
@@ -255,10 +255,12 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
             // Detect fork on first header's `prev_block_hash`.
             let local_tip_le = self.tip_hash_le()?;
             if chunk.headers[0][4..36] != local_tip_le {
-                let fork_h = self.reconcile_reorg(client, clock, server_tip).await?;
-                reorg_fork_height = Some(fork_h);
-                batches_done = batches_done.saturating_add(1);
-                continue;
+                if let Some(fork_h) = self.reconcile_reorg(client, clock, server_tip).await? {
+                    reorg_fork_height = Some(fork_h);
+                    batches_done = batches_done.saturating_add(1);
+                    continue;
+                }
+                break;
             }
 
             self.validate_and_append_batch(local_tip + 1, &chunk.headers, clock)
@@ -481,11 +483,27 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
                 }
             }
         }
-        if let Some((_, last_raw)) = ring.back()
-            && self
-                .tip_hash()
-                .is_none_or(|exp| !header_hash_display(last_raw).eq_ignore_ascii_case(exp))
-        {
+        let mut consistent = ring.back().is_some_and(|(_, last_raw)| {
+            self.tip_hash()
+                .is_some_and(|exp| header_hash_display(last_raw).eq_ignore_ascii_case(exp))
+        });
+        if consistent {
+            for pair in ring.iter().zip(ring.iter().skip(1)) {
+                if pair.1.1[4..36] != header_hash_le(&pair.0.1) {
+                    consistent = false;
+                    break;
+                }
+            }
+        }
+        if consistent && start > cp_h {
+            consistent = self
+                .load_raw_header_from_chunks(cp_h)
+                .await
+                .ok()
+                .zip(self.checkpoint().map(|cp| cp.block_hash.clone()))
+                .is_some_and(|(raw, exp)| header_hash_display(&raw).eq_ignore_ascii_case(&exp));
+        }
+        if !consistent {
             self.meta = None;
             self.recent_headers.clear();
             self.chunk_cache.clear();
@@ -525,7 +543,6 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
         self.storage
             .save_bytes(&self.chunk_key(0), &chunk0_bytes)
             .await?;
-        self.put_chunk_cache(0, chunk0_bytes);
 
         let meta = HeaderChainMeta {
             magic: HEADER_META_MAGIC.to_string(),
@@ -537,7 +554,11 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
             tail_11_timestamps: checkpoint.recent_11_timestamps,
             checkpoint,
         };
-        self.save_meta(&meta).await?;
+        if let Err(err) = self.save_meta(&meta).await {
+            let _ = self.storage.delete_bytes(&self.chunk_key(0)).await;
+            return Err(err);
+        }
+        self.put_chunk_cache(0, chunk0_bytes);
         self.recent_headers.push_back((meta.tip_height, raw));
         self.target_height = self.target_height.max(meta.tip_height);
         self.meta = Some(meta);
@@ -741,9 +762,11 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
             chainwork = chainwork.saturating_add(work);
         }
 
-        // Phase 2: Persist headers into 2,016-header binary chunks.
+        // Phase 2: Persist headers into 2,016-header binary chunks (deferring chunk_cache update
+        // until `save_meta` succeeds so storage failure never splits chunk_cache from `self.meta`).
         let cp_height = meta.checkpoint.height;
-        self.write_headers_to_chunks(cp_height, start_height, headers, false)
+        let staged_chunks = self
+            .write_headers_to_chunks(cp_height, start_height, headers, false)
             .await?;
 
         // Phase 3: Persist updated metadata LAST (crash-safe commit boundary).
@@ -755,7 +778,11 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
         new_meta.tip_hash = hex::encode(tip_hash_be);
         new_meta.tip_chainwork_be_hex = hex::encode(chainwork.to_be_bytes());
         new_meta.tail_11_timestamps = prev_11;
-        self.save_meta(&new_meta).await?;
+        if let Err(err) = self.save_meta(&new_meta).await {
+            self.rollback_staged_chunks(&staged_chunks).await;
+            return Err(err);
+        }
+        self.commit_staged_chunks(staged_chunks);
         self.meta = Some(new_meta);
 
         // Update bounded in-memory tail ring buffer.
@@ -771,13 +798,14 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
     }
 
     /// Resolve a chain reorganization up to [`MAX_REORG_DEPTH`] (100 blocks, never past
-    /// `cp_height`). Requires strictly greater cumulative `U256` PoW chainwork before atomic commit.
+    /// `cp_height`). Requires strictly greater cumulative `U256` PoW chainwork before atomic commit;
+    /// equal-work same-height competing tips keep our first-seen local tip non-fatally (`Ok(None)`).
     async fn reconcile_reorg<T: BchFulcrumTransport, C: BchClock>(
         &mut self,
         client: &FulcrumClient<'_, T>,
         clock: &C,
         server_tip: u64,
-    ) -> BchResult<u64> {
+    ) -> BchResult<Option<u64>> {
         let meta = self
             .meta
             .as_ref()
@@ -892,7 +920,14 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
             }
         }
 
-        // Step 5: Fork-choice gate — require STRICTLY GREATER cumulative PoW chainwork!
+        // Step 5: Fork-choice gate — require STRICTLY GREATER cumulative PoW chainwork to reorg;
+        // a valid equal-work same-height competing tip keeps the first-seen local tip non-fatally.
+        if !staged.is_empty()
+            && server_tip == local_tip
+            && candidate_chainwork == local_tip_chainwork
+        {
+            return Ok(None);
+        }
         if staged.is_empty() || candidate_chainwork <= local_tip_chainwork {
             return Err(BchError::InvalidTx(
                 "rejected candidate fork: cumulative PoW chainwork is not strictly greater than local tip"
@@ -905,7 +940,8 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
         let new_tip_height = fork_h + (staged.len() as u64);
         let new_last_chunk = (new_tip_height - cp_height) / HEADER_CHUNK_LEN;
 
-        self.write_headers_to_chunks(cp_height, fork_h + 1, &staged, true)
+        let staged_chunks = self
+            .write_headers_to_chunks(cp_height, fork_h + 1, &staged, true)
             .await?;
 
         let mut new_tip_be = parent_hash_le;
@@ -915,7 +951,11 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
         new_meta.tip_hash = hex::encode(new_tip_be);
         new_meta.tip_chainwork_be_hex = hex::encode(candidate_chainwork.to_be_bytes());
         new_meta.tail_11_timestamps = prev_11;
-        self.save_meta(&new_meta).await?;
+        if let Err(err) = self.save_meta(&new_meta).await {
+            self.rollback_staged_chunks(&staged_chunks).await;
+            return Err(err);
+        }
+        self.commit_staged_chunks(staged_chunks);
         self.meta = Some(new_meta);
 
         // Delete any orphaned trailing chunks beyond `new_last_chunk`.
@@ -935,7 +975,7 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
         }
         self.recent_headers = new_ring;
 
-        Ok(fork_h)
+        Ok(Some(fork_h))
     }
 
     /// Enforce all 6 Bitcoin Cash consensus header rules on one candidate 80-byte header.
@@ -1114,7 +1154,8 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
         start_height: u64,
         headers: &[[u8; HEADER_BYTES]],
         truncate_tail_chunk: bool,
-    ) -> BchResult<()> {
+    ) -> BchResult<Vec<StagedChunkWrite>> {
+        let mut staged: Vec<StagedChunkWrite> = Vec::new();
         let mut idx = 0usize;
         while idx < headers.len() {
             let h = start_height + (idx as u64);
@@ -1125,12 +1166,25 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
             let take = max_in_chunk.min(headers.len() - idx);
             let is_final_write = idx + take == headers.len();
 
+            // Capture previous persisted chunk bytes without mutating `self.chunk_cache` before
+            // `save_meta` succeeds so storage failure leaves cache + disk rollback-consistent.
+            let previous_bytes = if let Some((_, cached)) = self
+                .chunk_cache
+                .iter()
+                .find(|(c_idx, _)| *c_idx == chunk_idx)
+            {
+                Some(cached.clone())
+            } else {
+                self.storage.load_bytes(&self.chunk_key(chunk_idx)).await?
+            };
+
             let mut chunk_bytes = if slot == 0 {
                 Vec::with_capacity(take * HEADER_BYTES)
             } else {
-                let mut existing = self.load_chunk_bytes(chunk_idx).await?;
+                let mut existing = previous_bytes.clone().unwrap_or_default();
                 let prefix_len = slot * HEADER_BYTES;
                 if existing.len() < prefix_len {
+                    self.rollback_staged_chunks(&staged).await;
                     return Err(BchError::Storage(format!(
                         "corrupt header chunk {chunk_idx}: len {} < expected prefix {prefix_len}",
                         existing.len()
@@ -1147,14 +1201,57 @@ impl<H: BchHeaderStorage> BchHeaderChain<H> {
                 chunk_bytes.truncate((slot + take) * HEADER_BYTES);
             }
 
-            self.storage
+            if let Err(err) = self
+                .storage
                 .save_bytes(&self.chunk_key(chunk_idx), &chunk_bytes)
-                .await?;
-            self.put_chunk_cache(chunk_idx, chunk_bytes);
+                .await
+            {
+                self.rollback_staged_chunks(&staged).await;
+                self.chunk_cache.retain(|(c_idx, _)| *c_idx != chunk_idx);
+                return Err(err);
+            }
+            staged.push(StagedChunkWrite {
+                chunk_idx,
+                previous_bytes,
+                new_bytes: chunk_bytes,
+            });
             idx += take;
         }
-        Ok(())
+        Ok(staged)
     }
+
+    async fn rollback_staged_chunks(&mut self, staged: &[StagedChunkWrite]) {
+        for entry in staged.iter().rev() {
+            match &entry.previous_bytes {
+                Some(prev) => {
+                    let _ = self
+                        .storage
+                        .save_bytes(&self.chunk_key(entry.chunk_idx), prev)
+                        .await;
+                }
+                None => {
+                    let _ = self
+                        .storage
+                        .delete_bytes(&self.chunk_key(entry.chunk_idx))
+                        .await;
+                }
+            }
+            self.chunk_cache
+                .retain(|(c_idx, _)| *c_idx != entry.chunk_idx);
+        }
+    }
+
+    fn commit_staged_chunks(&mut self, staged: Vec<StagedChunkWrite>) {
+        for entry in staged {
+            self.put_chunk_cache(entry.chunk_idx, entry.new_bytes);
+        }
+    }
+}
+
+struct StagedChunkWrite {
+    chunk_idx: u64,
+    previous_bytes: Option<Vec<u8>>,
+    new_bytes: Vec<u8>,
 }
 
 /// Verify an Electrum 1.4 historical block header Merkle inclusion proof (`h <= cp_height`)
@@ -1853,5 +1950,156 @@ mod tests {
         )
         .expect_err("duplicate left sibling MUST be rejected");
         assert!(matches!(cve_err, BchError::InvalidTx(ref m) if m.contains("CVE-2012-2459")));
+    }
+
+    #[tokio::test]
+    async fn equal_work_same_height_competing_tip_keeps_local_tip_non_fatally() {
+        let params = synthetic_asert_params();
+        let (cp, orig_headers) = build_checkpoint_and_chain(&params, 5, 0x20, |_| 600);
+        let cp_raw: [u8; HEADER_BYTES] = hex::decode(&cp.raw_header_hex).unwrap().try_into().unwrap();
+        let storage = Arc::new(MemHeaderStorage::default());
+        let clock = FixedClock(1_700_050_000);
+
+        let mut chain = BchHeaderChain::open_with_checkpoint(
+            BchNetwork::Chipnet,
+            params,
+            cp.clone(),
+            storage,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let transport = MockHeaderTransport::new(cp_raw, cp.height, orig_headers.clone());
+        let client = FulcrumClient::new(&transport);
+        chain.sync_headers_step(&client, &clock, None).await.unwrap();
+        let orig_tip_hash = chain.tip_hash().unwrap().to_string();
+        let orig_work = chain.tip_chainwork();
+
+        // Build a valid competing block at the EXACT same height (`cp.height + 5`) with identical
+        // parent (`orig_headers[3]`) and identical ASERT `nBits` -> equal cumulative chainwork!
+        let parent_raw = orig_headers[3];
+        let parent_h = cp.height + 4;
+        let parent_ts = header_timestamp(&parent_raw);
+        let rival_ts = parent_ts + 600;
+        let rival_bits = next_bits_required(
+            &params,
+            parent_h,
+            u64::from(parent_ts),
+            u64::from(rival_ts),
+        )
+        .unwrap();
+        let rival_tip = mine_header(header_hash_le(&parent_raw), [0xee; 32], rival_ts, rival_bits);
+        assert_ne!(header_hash_display(&rival_tip), orig_tip_hash);
+
+        let mut rival_chain = orig_headers[..4].to_vec();
+        rival_chain.push(rival_tip);
+        transport.replace_chain(cp_raw, rival_chain);
+
+        // Equal-work same-height tie MUST return Ok keeping our first-seen local tip (no fatal abort).
+        let st = chain.sync_headers_step(&client, &clock, None).await.unwrap();
+        assert!(st.synced);
+        assert_eq!(st.reorg_fork_height, None);
+        assert_eq!(st.verified_height, cp.height + 5);
+        assert_eq!(chain.tip_hash().unwrap(), orig_tip_hash);
+        assert_eq!(chain.tip_chainwork(), orig_work);
+    }
+
+    #[tokio::test]
+    async fn save_meta_failure_rolls_back_chunks_and_leaves_cache_uncorrupted() {
+        struct FailMetaHeaderStorage {
+            inner: MemHeaderStorage,
+            fail_meta_writes: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl BchHeaderStorage for FailMetaHeaderStorage {
+            async fn load_bytes(&self, key: &str) -> BchResult<Option<Vec<u8>>> {
+                self.inner.load_bytes(key).await
+            }
+            async fn save_bytes(&self, key: &str, data: &[u8]) -> BchResult<()> {
+                if key.ends_with("meta")
+                    && self
+                        .fail_meta_writes
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(BchError::Storage("simulated meta write failure".into()));
+                }
+                self.inner.save_bytes(key, data).await
+            }
+            async fn delete_bytes(&self, key: &str) -> BchResult<()> {
+                self.inner.delete_bytes(key).await
+            }
+            async fn clear_prefix(&self, prefix: &str) -> BchResult<()> {
+                self.inner.clear_prefix(prefix).await
+            }
+        }
+
+        let params = synthetic_asert_params();
+        let (cp, orig_headers) = build_checkpoint_and_chain(&params, 4, 0x30, |_| 600);
+        let cp_raw: [u8; HEADER_BYTES] = hex::decode(&cp.raw_header_hex).unwrap().try_into().unwrap();
+        let storage = Arc::new(FailMetaHeaderStorage {
+            inner: MemHeaderStorage::default(),
+            fail_meta_writes: std::sync::atomic::AtomicBool::new(false),
+        });
+        let clock = FixedClock(1_700_050_000);
+
+        let mut chain = BchHeaderChain::open_with_checkpoint(
+            BchNetwork::Chipnet,
+            params,
+            cp.clone(),
+            storage.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let transport = MockHeaderTransport::new(cp_raw, cp.height, orig_headers.clone());
+        let client = FulcrumClient::new(&transport);
+        chain.sync_headers_step(&client, &clock, None).await.unwrap();
+        let orig_tip_hash = chain.tip_hash().unwrap().to_string();
+        let orig_h3_hash = header_hash_display(&orig_headers[2]);
+
+        // Build a heavier competing fork from height `cp.height + 2`, then fail `save_meta`.
+        let fork_h = cp.height + 2;
+        let mut heavier = orig_headers[..2].to_vec();
+        let mut prev_h = header_hash_le(&orig_headers[1]);
+        let mut prev_ts = header_timestamp(&orig_headers[1]);
+        for i in 0..4u64 {
+            let h = fork_h + 1 + i;
+            let next_ts = prev_ts + 600;
+            let bits = next_bits_required(&params, h - 1, u64::from(prev_ts), u64::from(next_ts))
+                .unwrap();
+            let raw = mine_header(prev_h, [0xf0 + (i as u8); 32], next_ts, bits);
+            prev_h = header_hash_le(&raw);
+            prev_ts = next_ts;
+            heavier.push(raw);
+        }
+        transport.replace_chain(cp_raw, heavier);
+
+        storage
+            .fail_meta_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = chain
+            .sync_headers_step(&client, &clock, None)
+            .await
+            .expect_err("simulated save_meta failure must fail reorg");
+        assert!(matches!(err, BchError::Storage(_)));
+
+        // Both in-memory `meta`/cache AND persisted chunks must remain intact at the original chain!
+        assert_eq!(chain.tip_height(), cp.height + 4);
+        assert_eq!(chain.tip_hash().unwrap(), orig_tip_hash);
+        let h3_from_chunks = chain.load_raw_header_from_chunks(cp.height + 3).await.unwrap();
+        assert_eq!(header_hash_display(&h3_from_chunks), orig_h3_hash);
+
+        // Cold re-open from persisted storage must also hydrate cleanly at the original tip.
+        storage
+            .fail_meta_writes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let reopened = BchHeaderChain::open(BchNetwork::Chipnet, storage)
+            .await
+            .unwrap();
+        assert_eq!(reopened.tip_height(), cp.height + 4);
+        assert_eq!(reopened.tip_hash().unwrap(), orig_tip_hash);
     }
 }

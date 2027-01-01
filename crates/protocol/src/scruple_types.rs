@@ -3187,6 +3187,7 @@ pub enum ScrupleWorkerResponse {
     ProposedPartialTx {
         json: String,
         inspection: PartialTxInspection,
+        snapshot: Box<ScrupleProjectedSnapshot>,
     },
     PartialTxInspection {
         inspection: PartialTxInspection,

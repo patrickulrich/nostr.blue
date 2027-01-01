@@ -108,12 +108,37 @@ pub fn BchInFlightStrip() -> Element {
                         {
                             let txid = tx.txid.clone();
                             let is_ambiguous = tx.status != PendingTxStatus::BroadcastAccepted;
+                            let is_sweep = tx.is_sweep;
+                            let is_consolidation =
+                                tx.is_self_consolidation || (!is_sweep && tx.amount_sats == 0);
                             let has_raw_hex = tx.raw_tx_hex.is_some();
                             let is_busy = busy_key.read().as_deref() == Some(txid.as_str());
                             let row_cls = if is_ambiguous {
                                 "rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
                             } else {
                                 "rounded-xl border border-border/80 bg-muted/20 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            };
+                            let status_label = if is_sweep {
+                                if is_ambiguous {
+                                    "Incoming Sweep Uncertain"
+                                } else {
+                                    "Incoming Sweep (0-conf)"
+                                }
+                            } else if is_consolidation {
+                                if is_ambiguous {
+                                    "Consolidation Uncertain (Inputs Locked)"
+                                } else {
+                                    "Consolidating UTXOs (0-conf)"
+                                }
+                            } else if is_ambiguous {
+                                "Broadcast Uncertain (Inputs Locked)"
+                            } else {
+                                "In Mempool (0-conf)"
+                            };
+                            let addr_prefix = if is_sweep || is_consolidation {
+                                "Into"
+                            } else {
+                                "To"
                             };
                             rsx! {
                                 div {
@@ -123,26 +148,36 @@ pub fn BchInFlightStrip() -> Element {
                                         div { class: "flex items-center gap-2 flex-wrap",
                                             if is_ambiguous {
                                                 span { class: "font-semibold text-amber-700 dark:text-amber-300",
-                                                    "Broadcast Uncertain (Inputs Locked)"
+                                                    "{status_label}"
                                                 }
                                             } else {
                                                 span { class: "font-semibold text-foreground",
-                                                    "In Mempool (0-conf)"
+                                                    "{status_label}"
                                                 }
                                             }
-                                            span { class: "font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums",
-                                                "-{format_bch_unit(tx.amount_sats, unit)}"
+                                            if is_sweep {
+                                                span { class: "font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums",
+                                                    "+{format_bch_unit(tx.amount_sats, unit)}"
+                                                }
+                                            } else if !is_consolidation {
+                                                span { class: "font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums",
+                                                    "-{format_bch_unit(tx.amount_sats, unit)}"
+                                                }
                                             }
                                             span { class: "text-[11px] text-muted-foreground tabular-nums",
                                                 "fee: {tx.fee_sats} sats"
                                             }
                                         }
                                         p { class: "text-[11px] font-mono text-muted-foreground truncate",
-                                            "To: {truncate_mid(&tx.recipient_address, 18, 10)}"
+                                            "{addr_prefix}: {truncate_mid(&tx.recipient_address, 18, 10)}"
                                         }
                                         if is_ambiguous {
                                             p { class: "text-[11px] text-amber-700/90 dark:text-amber-300/90",
-                                                "Network timed out during broadcast. Inputs stay locked to prevent double-spend until confirmed, rebroadcast, or verified absent."
+                                                if is_sweep {
+                                                    "Network timed out during sweep broadcast. Check Fulcrum status or rebroadcast to settle incoming funds."
+                                                } else {
+                                                    "Network timed out during broadcast. Inputs stay locked to prevent double-spend until confirmed, rebroadcast, or verified absent."
+                                                }
                                             }
                                         }
                                     }

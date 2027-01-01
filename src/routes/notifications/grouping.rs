@@ -162,25 +162,57 @@ impl NotificationDisplayItem {
     }
 }
 
-fn first_e_tag_hex(event: &NostrEvent) -> Option<String> {
+/// Extract the target event ID from a reaction/repost/zap/nutzap event.
+///
+/// Per NIP-25 (`kind:7`), the reacted-to event ID MUST be the **last** `e` tag
+/// (multi-`e` reactions on replies carry the thread root first and the target
+/// reply last). Using `.rfind(...)` handles both single-`e` events and NIP-25
+/// multi-`e` reactions accurately.
+fn last_e_tag_hex(event: &NostrEvent) -> Option<String> {
     event
         .tags
         .iter()
-        .find(|tag| tag.kind() == "e")
+        .rfind(|tag| {
+            tag.kind() == "e"
+                && tag
+                    .content()
+                    .is_some_and(|id| nostr::event::EventId::from_hex(id).is_ok())
+        })
         .and_then(|tag| tag.content())
-        .filter(|id| nostr::event::EventId::from_hex(id).is_ok())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+/// Extract the NIP-25 target author pubkey (the **last** valid `p` tag).
+#[cfg(test)]
+fn last_p_tag_hex(event: &NostrEvent) -> Option<String> {
+    event
+        .tags
+        .iter()
+        .rfind(|tag| {
+            tag.kind() == "p"
+                && tag
+                    .content()
+                    .is_some_and(|pk| nostr::key::PublicKey::from_hex(pk).is_ok())
+        })
+        .and_then(|tag| tag.content())
         .map(|s| s.to_ascii_lowercase())
 }
 
 pub(super) fn extract_reaction_emoji(event: &NostrEvent) -> (String, Option<String>) {
-    let custom_url = if event.content.starts_with(':') && event.content.ends_with(':') {
-        let shortcode = event.content.trim_matches(':');
+    let trimmed = event.content.trim();
+    let is_shortcode =
+        trimmed.starts_with(':') && trimmed.ends_with(':') && trimmed.len() > 2;
+    let custom_url = if is_shortcode {
+        let shortcode = trimmed.trim_matches(':');
         event.tags.iter().find_map(|tag| {
             let slice = tag.as_slice();
             if slice.first().map(|k| k == "emoji").unwrap_or(false)
                 && slice.get(1).map(|s| s == shortcode).unwrap_or(false)
             {
-                slice.get(2).cloned()
+                slice
+                    .get(2)
+                    .filter(|url| crate::utils::validation::is_valid_http_url(url))
+                    .cloned()
             } else {
                 None
             }
@@ -188,12 +220,16 @@ pub(super) fn extract_reaction_emoji(event: &NostrEvent) -> (String, Option<Stri
     } else {
         None
     };
-    let emoji = if event.content.is_empty() || event.content == "+" {
+    // Per NIP-25: only `""` / `"+"` is a like and `"-"` is a dislike; custom
+    // emoji `:shortcode:` and arbitrary emoji reactions must NOT count as `"+"`/`"-"`.
+    let emoji = if custom_url.is_some() || is_shortcode {
+        trimmed.to_string()
+    } else if trimmed.is_empty() || trimmed == "+" {
         "Like".to_string()
-    } else if event.content == "-" {
+    } else if trimmed == "-" {
         "Dislike".to_string()
     } else {
-        event.content.clone()
+        trimmed.to_string()
     };
     (emoji, custom_url)
 }
@@ -262,13 +298,20 @@ pub fn group_notifications(
                 output.push(NotificationDisplayItem::Single(item.clone()));
             }
             NotificationType::Bolt12Zap(ev) => {
-                let Some(verified) =
-                    nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(ev).ok()
+                let Some(pk) = my_pubkey else {
+                    continue;
+                };
+                let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(ev)
                 else {
                     continue;
                 };
-                if let Some(pk) = my_pubkey
-                    && !verified.recipient_pubkey.eq_ignore_ascii_case(&pk.to_hex())
+                let pk_hex = pk.to_hex();
+                if !verified.offer_crypto_bound
+                    || !verified.recipient_pubkey.eq_ignore_ascii_case(&pk_hex)
+                    || crate::stores::bolt12_store::check_recipient_offer_binding(
+                        &pk_hex,
+                        &verified.offer,
+                    ) != crate::stores::bolt12_store::Bolt12OfferBinding::Bound
                 {
                     continue;
                 }
@@ -309,7 +352,7 @@ pub fn group_notifications(
                 }
             }
             NotificationType::Reaction(ev) | NotificationType::Repost(ev) => {
-                if let Some(target_id) = first_e_tag_hex(ev) {
+                if let Some(target_id) = last_e_tag_hex(ev) {
                     let day = local_epoch_day(ev.created_at.as_secs(), tz_offset_secs);
                     target_buckets
                         .entry((target_id, day))
@@ -333,7 +376,7 @@ pub fn group_notifications(
                     continue;
                 }
                 let day = local_epoch_day(ev.created_at.as_secs(), tz_offset_secs);
-                if let Some(target_id) = first_e_tag_hex(ev) {
+                if let Some(target_id) = last_e_tag_hex(ev) {
                     target_buckets
                         .entry((target_id, day))
                         .or_default()
@@ -345,7 +388,7 @@ pub fn group_notifications(
             #[cfg(feature = "cashu")]
             NotificationType::Nutzap(ev) => {
                 let day = local_epoch_day(ev.created_at.as_secs(), tz_offset_secs);
-                if let Some(target_id) = first_e_tag_hex(ev) {
+                if let Some(target_id) = last_e_tag_hex(ev) {
                     target_buckets
                         .entry((target_id, day))
                         .or_default()
@@ -731,5 +774,250 @@ mod tests {
             NotificationDisplayItem::UnifiedSet(u) => assert_eq!(u.reactions.len(), 5),
             other => panic!("expected 5-actor UnifiedSet, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nip25_reaction_groups_by_last_e_tag_and_preserves_custom_emoji_semantics() {
+        let thread_root = nostr::event::EventId::from_slice(&[0xaa; 32]).unwrap();
+        let reply_target = nostr::event::EventId::from_slice(&[0xbb; 32]).unwrap();
+        let root_author = Keys::generate().public_key();
+        let reply_author = Keys::generate().public_key();
+        let ts = 1_700_000_000u64;
+
+        let react_multi_e = signed_event(
+            Kind::Reaction,
+            "+",
+            vec![
+                Tag::event(thread_root),
+                Tag::event(reply_target),
+                Tag::public_key(root_author),
+                Tag::public_key(reply_author),
+            ],
+            ts + 10,
+        );
+        let react_direct = signed_event(
+            Kind::Reaction,
+            ":custom_plus:",
+            vec![
+                Tag::event(reply_target),
+                Tag::custom("emoji", ["custom_plus", "https://example.com/plus.png"]),
+            ],
+            ts + 20,
+        );
+
+        assert_eq!(last_e_tag_hex(&react_multi_e), Some(reply_target.to_hex()));
+        assert_eq!(last_p_tag_hex(&react_multi_e), Some(reply_author.to_hex()));
+
+        let (shortcode_label, shortcode_url) = extract_reaction_emoji(&react_direct);
+        assert_eq!(shortcode_label, ":custom_plus:");
+        assert_eq!(shortcode_url.as_deref(), Some("https://example.com/plus.png"));
+        assert_ne!(shortcode_label, "Like");
+        assert_ne!(shortcode_label, "Dislike");
+
+        let grouped = group_notifications(
+            &[
+                NotificationType::Reaction(react_multi_e),
+                NotificationType::Reaction(react_direct),
+            ],
+            None,
+            0,
+            true,
+        );
+        assert_eq!(grouped.len(), 1);
+        match &grouped[0] {
+            NotificationDisplayItem::UnifiedSet(u) => {
+                assert_eq!(u.target_event_id, reply_target.to_hex());
+                assert_eq!(u.reactions.len(), 2);
+            }
+            other => panic!("expected UnifiedSet on reply_target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bolt12_zap_grouping_fails_closed_until_kind_10058_bound() {
+        use nostrblue_protocol::nips::bolt12::{
+            canonicalize_mainnet_bolt12_offer, BITCOIN_MAINNET_CHAIN_HASH,
+        };
+        use nostrblue_protocol::nips::nip_b1::{
+            bolts1346_constants::*, build_bolt12_zap_event_builder,
+            build_bolt12_zap_intent_builder, expected_payer_note, ln_branch, tagged_hash,
+            Bolt12ZapIntentParams, TAG_INVOICE_SIGNATURE, TAG_LN_LEAF, TAG_LN_NONCE,
+            TAG_PAYER_PROOF_SIGNATURE,
+        };
+        use secp256k1::{Keypair, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
+        use sha2::{Digest, Sha256};
+
+        const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        fn encode_bolt12_bech32(hrp: &str, payload: &[u8]) -> String {
+            let mut out = String::with_capacity(hrp.len() + 1 + (payload.len() * 8).div_ceil(5));
+            out.push_str(hrp);
+            out.push('1');
+            let mut acc: u32 = 0;
+            let mut bits: u32 = 0;
+            for &b in payload {
+                acc = (acc << 8) | u32::from(b);
+                bits += 8;
+                while bits >= 5 {
+                    bits -= 5;
+                    out.push(BECH32_CHARSET[((acc >> bits) & 0x1f) as usize] as char);
+                }
+            }
+            if bits > 0 {
+                out.push(BECH32_CHARSET[((acc << (5 - bits)) & 0x1f) as usize] as char);
+            }
+            out
+        }
+        fn write_bigsize(v: u64, out: &mut Vec<u8>) {
+            if v < 0xfd {
+                out.push(v as u8);
+            } else if v <= 0xffff {
+                out.push(0xfd);
+                out.extend_from_slice(&(v as u16).to_be_bytes());
+            } else if v <= 0xffff_ffff {
+                out.push(0xfe);
+                out.extend_from_slice(&(v as u32).to_be_bytes());
+            } else {
+                out.push(0xff);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        fn encode_tu64(val: u64) -> Vec<u8> {
+            if val == 0 {
+                return Vec::new();
+            }
+            let be = val.to_be_bytes();
+            let first = be.iter().position(|&b| b != 0).unwrap_or(8);
+            be[first..].to_vec()
+        }
+        fn make_tlv(t: u64, val: &[u8]) -> (u64, Vec<u8>) {
+            let mut out = Vec::new();
+            write_bigsize(t, &mut out);
+            write_bigsize(val.len() as u64, &mut out);
+            out.extend_from_slice(val);
+            (t, out)
+        }
+        fn reduce_merkle(nodes: &[[u8; 32]]) -> [u8; 32] {
+            if nodes.len() == 1 {
+                return nodes[0];
+            }
+            let k = 1usize << (usize::BITS - 1 - (nodes.len() - 1).leading_zeros());
+            ln_branch(reduce_merkle(&nodes[..k]), reduce_merkle(&nodes[k..]))
+        }
+        fn merkle_root(tlvs: &[(u64, Vec<u8>)]) -> [u8; 32] {
+            let first_bytes = &tlvs[0].1;
+            let nodes: Vec<[u8; 32]> = tlvs
+                .iter()
+                .map(|(t, raw)| {
+                    let leaf = tagged_hash(TAG_LN_LEAF, raw);
+                    let mut nonce_tag = Vec::with_capacity(TAG_LN_NONCE.len() + first_bytes.len());
+                    nonce_tag.extend_from_slice(TAG_LN_NONCE);
+                    nonce_tag.extend_from_slice(first_bytes);
+                    let mut type_bytes = Vec::new();
+                    write_bigsize(*t, &mut type_bytes);
+                    let nonce = tagged_hash(&nonce_tag, &type_bytes);
+                    ln_branch(leaf, nonce)
+                })
+                .collect();
+            reduce_merkle(&nodes)
+        }
+        fn make_kp(seed: u8) -> (Keypair, [u8; 33]) {
+            let secp = Secp256k1::new();
+            let sk = SecretKey::from_byte_array(&[seed; 32]).unwrap();
+            let kp = Keypair::from_secret_key(&secp, &sk);
+            let pk = SecpPublicKey::from_keypair(&kp).serialize();
+            (kp, pk)
+        }
+
+        let secp = Secp256k1::new();
+        let (payee_kp, payee_pk) = make_kp(0x61);
+        let (payer_kp, payer_pk) = make_kp(0x62);
+        let offer_tlvs = vec![
+            make_tlv(TLV_OFFER_CHAINS, &BITCOIN_MAINNET_CHAIN_HASH),
+            make_tlv(10, b"grouping-test"),
+            make_tlv(22, &payee_pk),
+        ];
+        let offer_payload: Vec<u8> = offer_tlvs
+            .iter()
+            .flat_map(|(_, b)| b.iter().copied())
+            .collect();
+        let offer =
+            canonicalize_mainnet_bolt12_offer(&encode_bolt12_bech32("lno", &offer_payload))
+                .unwrap();
+
+        let recipient = Keys::generate();
+        let payer = Keys::generate();
+        let recipient_hex = recipient.public_key().to_hex();
+        let amount_msats = 12_000u64;
+
+        let intent_ev = build_bolt12_zap_intent_builder(&Bolt12ZapIntentParams {
+            recipient_pubkey: recipient.public_key(),
+            amount_msats,
+            offer: offer.clone(),
+            zap_id: "fedcba9876543210fedcba9876543210".to_string(),
+            target_event_id: None,
+            target_coordinate: None,
+            target_kind: None,
+            comment: "hi".to_string(),
+            relays: Vec::new(),
+        })
+        .unwrap()
+        .finalize(&payer)
+        .unwrap();
+
+        let preimage = [0x77u8; 32];
+        let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+        let payer_note = expected_payer_note(&intent_ev.id.to_hex());
+
+        let mut invoice_tlvs = vec![make_tlv(TLV_INVREQ_METADATA, &[0xde, 0xad, 0xbe, 0xef])];
+        invoice_tlvs.extend(offer_tlvs);
+        invoice_tlvs.push(make_tlv(TLV_INVREQ_CHAIN, &BITCOIN_MAINNET_CHAIN_HASH));
+        invoice_tlvs.push(make_tlv(TLV_INVREQ_PAYER_ID, &payer_pk));
+        invoice_tlvs.push(make_tlv(TLV_INVREQ_PAYER_NOTE, payer_note.as_bytes()));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_CREATED_AT, &encode_tu64(1_700_000_000)));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_PAYMENT_HASH, &payment_hash));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_AMOUNT, &encode_tu64(amount_msats)));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_NODE_ID, &payee_pk));
+        invoice_tlvs.sort_by_key(|(t, _)| *t);
+
+        let inv_root = merkle_root(&invoice_tlvs);
+        let inv_sig = secp
+            .sign_schnorr_no_aux_rand(&tagged_hash(TAG_INVOICE_SIGNATURE, &inv_root), &payee_kp)
+            .to_byte_array();
+
+        let mut proof_body_tlvs = invoice_tlvs.clone();
+        proof_body_tlvs.push(make_tlv(TLV_PROOF_PREIMAGE, &preimage));
+        let proof_root = merkle_root(&proof_body_tlvs);
+        let proof_sig = secp
+            .sign_schnorr_no_aux_rand(
+                &tagged_hash(TAG_PAYER_PROOF_SIGNATURE, &proof_root),
+                &payer_kp,
+            )
+            .to_byte_array();
+
+        let mut wire_tlvs = invoice_tlvs;
+        wire_tlvs.push(make_tlv(TLV_SIGNATURE, &inv_sig));
+        wire_tlvs.push(make_tlv(TLV_PROOF_SIGNATURE, &proof_sig));
+        wire_tlvs.push(make_tlv(TLV_PROOF_PREIMAGE, &preimage));
+        wire_tlvs.sort_by_key(|(t, _)| *t);
+        let wire_bytes: Vec<u8> = wire_tlvs
+            .into_iter()
+            .flat_map(|(_, b)| b.into_iter())
+            .collect();
+        let proof_lnp = encode_bolt12_bech32(HRP_PAYER_PROOF, &wire_bytes);
+
+        let ev = build_bolt12_zap_event_builder(&intent_ev, &proof_lnp, false)
+            .unwrap()
+            .finalize(&payer)
+            .unwrap();
+
+        let items = vec![NotificationType::Bolt12Zap(ev)];
+        // Unbound -> excluded from display items.
+        assert!(group_notifications(&items, Some(&recipient.public_key()), 0, true).is_empty());
+        assert!(group_notifications(&items, None, 0, true).is_empty());
+
+        // Bound -> included once.
+        crate::stores::bolt12_store::store_cached_bolt12_offers(&recipient_hex, vec![offer]);
+        let grouped = group_notifications(&items, Some(&recipient.public_key()), 0, true);
+        assert_eq!(grouped.len(), 1);
     }
 }

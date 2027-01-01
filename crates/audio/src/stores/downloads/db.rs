@@ -459,6 +459,49 @@ pub async fn get_all_show_settings() -> Result<Vec<ShowSettings>, String> {
     .await
 }
 
+pub async fn get_show_settings(show_key: &str) -> Result<Option<ShowSettings>, String> {
+    let show_key = show_key.to_string();
+    with_db(move |conn| {
+        conn.query_row(
+            "SELECT show_key, playback_speed, skip_intro_secs, skip_outro_secs, \
+             auto_download, auto_queue, keep_episodes FROM show_settings WHERE show_key = ?1",
+            rusqlite::params![show_key],
+            |row| {
+                Ok(ShowSettings {
+                    show_key: row.get(0)?,
+                    playback_speed: row.get(1)?,
+                    skip_intro_secs: row.get::<_, i64>(2)?.max(0) as u32,
+                    skip_outro_secs: row.get::<_, i64>(3)?.max(0) as u32,
+                    auto_download: row.get::<_, i64>(4)? != 0,
+                    auto_queue: row.get::<_, i64>(5)? != 0,
+                    keep_episodes: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+                })
+            },
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other.to_string()),
+        })
+    })
+    .await
+}
+
+pub async fn set_show_auto_queue(show_key: &str, auto_queue: bool) -> Result<(), String> {
+    let show_key = show_key.to_string();
+    let flag = i64::from(auto_queue);
+    with_db(move |conn| {
+        conn.execute(
+            "INSERT INTO show_settings (show_key, auto_queue) VALUES (?1, ?2) \
+             ON CONFLICT(show_key) DO UPDATE SET auto_queue = excluded.auto_queue",
+            rusqlite::params![show_key, flag],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+}
+
 pub async fn upsert_offline_bundle(bundle: &OfflineBundle) -> Result<(), String> {
     let bundle = bundle.clone();
     with_db(move |conn| {

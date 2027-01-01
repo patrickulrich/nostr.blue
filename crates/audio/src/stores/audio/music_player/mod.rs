@@ -829,10 +829,16 @@ fn play_track_internal(
         let artist = ms_track.artist.clone();
         let album = ms_track.album.clone().unwrap_or_default();
         let artwork = ms_track.album_art_url.clone();
-        let duration = ms_track.duration.unwrap_or(0) as f64;
+        let duration = if ms_track.is_live_stream {
+            0.0
+        } else {
+            ms_track.duration.unwrap_or(0) as f64
+        };
         crate::platform::mpris::update_now_playing(
             &title, &artist, &album, duration, start_pos.unwrap_or(0.0), true, artwork.as_deref(),
         );
+        #[cfg(feature = "desktop")]
+        sync_mpris_controls();
     }
     spawn(async move {
         publish_music_status(&track).await;
@@ -1053,16 +1059,88 @@ pub fn reorder_queue(from_idx: usize, to_idx: usize) {
     mark_queue_dirty();
 }
 
+/// Append tracks silently to the playback queue (used by per-show `auto_queue`)
+/// without starting unsolicited playback when idle, deduplicating by track ID.
+pub fn enqueue_tracks_silently(tracks: Vec<MusicTrack>) -> usize {
+    if tracks.is_empty() {
+        return 0;
+    }
+    let mut state = MUSIC_PLAYER.write();
+    let existing_ids: std::collections::HashSet<String> =
+        state.playlist.iter().map(|t| t.id.clone()).collect();
+    let mut added = 0usize;
+    let was_empty = state.playlist.is_empty() && state.current_track.is_none();
+    for track in tracks {
+        if !track.is_live_stream
+            && !track.media_url.is_empty()
+            && !existing_ids.contains(&track.id)
+            && !state.playlist.iter().any(|t| t.id == track.id)
+        {
+            state.playlist.push(track);
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return 0;
+    }
+    if was_empty {
+        state.current_index = 0;
+        state.current_track = state.playlist.first().cloned();
+        state.is_playing = false;
+    }
+    if state.shuffle_enabled {
+        state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), state.current_index);
+    }
+    if !was_empty {
+        sync_queue_to_native(&state);
+    }
+    drop(state);
+    mark_queue_dirty();
+    added
+}
+
+/// Move a track within the shuffled Up Next order from display index `from_pos` to `to_pos`.
+pub fn reorder_shuffle_queue(from_pos: usize, to_pos: usize) {
+    let mut state = MUSIC_PLAYER.write();
+    let len = state.shuffle_order.len();
+    if !state.shuffle_enabled || from_pos >= len || to_pos >= len || from_pos == to_pos {
+        return;
+    }
+    let item = state.shuffle_order.remove(from_pos);
+    state.shuffle_order.insert(to_pos, item);
+    drop(state);
+    mark_queue_dirty();
+}
+
 /// Clear all upcoming tracks after the currently playing track.
 pub fn clear_upcoming_queue() {
     let mut state = MUSIC_PLAYER.write();
     if state.playlist.is_empty() {
         return;
     }
-    let keep_len = (state.current_index + 1).min(state.playlist.len());
-    state.playlist.truncate(keep_len);
-    if state.shuffle_enabled {
+    if state.shuffle_enabled && state.shuffle_order.len() == state.playlist.len() {
+        let cur_pos = state
+            .shuffle_order
+            .iter()
+            .position(|&i| i == state.current_index)
+            .unwrap_or(0);
+        let keep_set: std::collections::HashSet<usize> =
+            state.shuffle_order[..=cur_pos].iter().copied().collect();
+        let active_id = state.current_track.as_ref().map(|t| t.id.clone());
+        state.playlist = state
+            .playlist
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| keep_set.contains(idx))
+            .map(|(_, t)| t.clone())
+            .collect();
+        state.current_index = active_id
+            .and_then(|id| state.playlist.iter().position(|t| t.id == id))
+            .unwrap_or(0);
         state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), state.current_index);
+    } else {
+        let keep_len = (state.current_index + 1).min(state.playlist.len());
+        state.playlist.truncate(keep_len);
     }
     sync_queue_to_native(&state);
     drop(state);
@@ -1111,35 +1189,46 @@ pub fn set_active_markers(track_id: String, mut markers: Vec<PlayerMarker>) {
     }
 }
 
-/// Find the active chapter / verse marker at `time_secs`.
+/// Find the active chapter / verse marker at `time_secs` (supporting JSON Chapters 1.2
+/// `toc: false` silent chapters with optional `end_time`: a silent chapter overrides
+/// artwork/URL during `start_time <= t < end_time` and yields back once `t >= end_time`).
 pub fn active_marker_at(markers: &[PlayerMarker], time_secs: f64) -> Option<&PlayerMarker> {
     if markers.is_empty() || !time_secs.is_finite() {
         return None;
     }
-    let idx = markers
-        .partition_point(|m| m.start_time <= time_secs + 0.05)
-        .saturating_sub(1);
-    markers.get(idx).filter(|m| time_secs + 0.05 >= m.start_time)
+    let upper = markers.partition_point(|m| m.start_time <= time_secs + 0.05);
+    for idx in (0..upper).rev() {
+        let m = &markers[idx];
+        if m.end_time.is_none_or(|end| !end.is_finite() || time_secs < end) {
+            return Some(m);
+        }
+    }
+    None
 }
 
-/// Jump to the previous marker (with a 3s grace period inside the current marker).
-/// Falls back to `previous_track()` when no markers exist or at the first marker.
+/// Jump to the previous visible (`toc == true`) marker (with a 3s grace period inside the current marker).
+/// Falls back to `previous_track()` when no visible markers exist or at the first marker.
 pub fn jump_prev_marker() {
     let target = {
         let state = MUSIC_PLAYER.peek();
-        if state.active_markers.is_empty() {
+        let toc_starts: Vec<f64> = state
+            .active_markers
+            .iter()
+            .filter(|m| m.toc)
+            .map(|m| m.start_time)
+            .collect();
+        if toc_starts.is_empty() {
             None
         } else {
             let t = state.current_time;
-            let cur_idx = state
-                .active_markers
-                .partition_point(|m| m.start_time <= t + 0.05)
+            let cur_idx = toc_starts
+                .partition_point(|&start| start <= t + 0.05)
                 .saturating_sub(1);
-            let cur_start = state.active_markers[cur_idx].start_time;
+            let cur_start = toc_starts[cur_idx];
             if t - cur_start > 3.0 {
                 Some(cur_start)
             } else if cur_idx > 0 {
-                Some(state.active_markers[cur_idx - 1].start_time)
+                Some(toc_starts[cur_idx - 1])
             } else {
                 Some(0.0)
             }
@@ -1152,16 +1241,22 @@ pub fn jump_prev_marker() {
     }
 }
 
-/// Jump to the next chapter / verse marker, or `next_track()` at the final marker.
+/// Jump to the next visible (`toc == true`) chapter / verse marker, or `next_track()` at the final marker.
 pub fn jump_next_marker() {
     let target = {
         let state = MUSIC_PLAYER.peek();
-        if state.active_markers.is_empty() {
+        let toc_starts: Vec<f64> = state
+            .active_markers
+            .iter()
+            .filter(|m| m.toc)
+            .map(|m| m.start_time)
+            .collect();
+        if toc_starts.is_empty() {
             None
         } else {
             let t = state.current_time;
-            let next_idx = state.active_markers.partition_point(|m| m.start_time <= t + 0.25);
-            state.active_markers.get(next_idx).map(|m| m.start_time)
+            let next_idx = toc_starts.partition_point(|&start| start <= t + 0.25);
+            toc_starts.get(next_idx).copied()
         }
     };
     if let Some(secs) = target {
@@ -1411,6 +1506,19 @@ pub fn pause_if_playing() {
     }
 }
 
+/// Resume playback if currently paused with a loaded track (no-op when already
+/// playing or empty). Used by `<audio onplay>` and Web Media Session `'play'`
+/// handlers to sync external OS/hardware play events into reactive state.
+pub fn play_if_paused() {
+    let should_resume = {
+        let state = MUSIC_PLAYER.peek();
+        state.current_track.is_some() && !state.is_playing
+    };
+    if should_resume {
+        toggle_play();
+    }
+}
+
 /// Toggle play/pause
 pub fn toggle_play() {
     let now_secs = crate::platform::timestamp::now_secs();
@@ -1463,13 +1571,39 @@ pub fn toggle_play() {
         spawn(async move {
             crate::platform::media_session::set_playback_state(false).await;
         });
-        crate::platform::mpris::update_now_playing("", "", "", 0.0, 0.0, false, None);
+        if let Some(track) = state.current_track.as_ref() {
+            let dur = if track.is_live_stream {
+                0.0
+            } else if state.duration.is_finite() && state.duration > 0.0 {
+                state.duration
+            } else {
+                track.duration.unwrap_or(0) as f64
+            };
+            crate::platform::mpris::update_now_playing(
+                &track.title,
+                &track.artist,
+                track.album.as_deref().unwrap_or(""),
+                dur,
+                state.current_time,
+                false,
+                track.album_art_url.as_deref(),
+            );
+        } else {
+            crate::platform::mpris::update_now_playing("", "", "", 0.0, 0.0, false, None);
+        }
     } else if let Some(track) = state.current_track.clone() {
         crate::stores::media::pause_all_inline_videos();
+        let dur = if track.is_live_stream {
+            0.0
+        } else if state.duration.is_finite() && state.duration > 0.0 {
+            state.duration
+        } else {
+            track.duration.unwrap_or(0) as f64
+        };
         crate::platform::mpris::update_now_playing(
             &track.title, &track.artist,
             track.album.as_deref().unwrap_or(""),
-            track.duration.unwrap_or(0) as f64, state.current_time, true,
+            dur, state.current_time, true,
             track.album_art_url.as_deref(),
         );
         spawn(async move {
@@ -1551,6 +1685,7 @@ mod transport_command_tests {
 enum NextTrackTransition {
     Noop,
     ReplayCurrent,
+    PausedAtEnd,
     StoppedAtEnd,
     AdvanceTo(usize),
 }
@@ -1560,8 +1695,6 @@ fn advance_next_track_state(state: &mut MusicPlayerState) -> NextTrackTransition
         return NextTrackTransition::Noop;
     }
     state.clip_stop_at_secs = None;
-    state.active_markers_track_id = None;
-    state.active_markers.clear();
     match state.loop_mode {
         LoopMode::Track => {
             state.current_time = 0.0;
@@ -1569,41 +1702,48 @@ fn advance_next_track_state(state: &mut MusicPlayerState) -> NextTrackTransition
             state.replay_seq = state.replay_seq.wrapping_add(1);
             return NextTrackTransition::ReplayCurrent;
         }
-        LoopMode::None if state.stop_at_end && state.current_index >= state.playlist.len() - 1 => {
+        LoopMode::None | LoopMode::Queue => {}
+    }
+
+    let next_idx_opt: Option<usize> = if state.shuffle_enabled && !state.shuffle_order.is_empty() {
+        let logical = state
+            .shuffle_order
+            .iter()
+            .position(|&i| i == state.current_index)
+            .unwrap_or(0);
+        if logical + 1 < state.shuffle_order.len() {
+            state.shuffle_order.get(logical + 1).copied()
+        } else if state.loop_mode == LoopMode::Queue {
+            state.shuffle_order.first().copied()
+        } else {
+            None
+        }
+    } else if state.current_index + 1 < state.playlist.len() {
+        Some(state.current_index + 1)
+    } else if state.loop_mode == LoopMode::Queue {
+        Some(0)
+    } else {
+        None
+    };
+
+    let Some(next_idx) = next_idx_opt else {
+        // Reached the end of the queue in `LoopMode::None`.
+        if state.stop_at_end {
+            state.active_markers_track_id = None;
+            state.active_markers.clear();
             state.is_playing = false;
             state.is_visible = false;
             state.current_track = None;
             state.stop_at_end = false;
             return NextTrackTransition::StoppedAtEnd;
         }
-        LoopMode::None | LoopMode::Queue => {}
-    }
-    let next_idx = if state.shuffle_enabled && !state.shuffle_order.is_empty() {
-        let logical = state
-            .shuffle_order
-            .iter()
-            .position(|&i| i == state.current_index)
-            .unwrap_or(0);
-        let next_logical = (logical + 1) % state.shuffle_order.len();
-        if next_logical == 0 && state.loop_mode == LoopMode::None && !state.stop_at_end {
-            if let Some(&actual) = state.shuffle_order.get(next_logical) {
-                state.current_index = actual;
-            }
-        } else if let Some(&actual) = state.shuffle_order.get(next_logical) {
-            state.current_index = actual;
-        } else {
-            state.current_index = (state.current_index + 1) % state.playlist.len();
-        }
-        state.current_index
-    } else if state.loop_mode == LoopMode::Queue
-        || !state.stop_at_end
-        || state.current_index < state.playlist.len() - 1
-    {
-        state.current_index = (state.current_index + 1) % state.playlist.len();
-        state.current_index
-    } else {
-        return NextTrackTransition::Noop;
+        state.is_playing = false;
+        return NextTrackTransition::PausedAtEnd;
     };
+
+    state.active_markers_track_id = None;
+    state.active_markers.clear();
+    state.current_index = next_idx;
     state.current_track = state.playlist.get(next_idx).cloned();
     state.is_playing = true;
     state.current_time = 0.0;
@@ -1627,6 +1767,29 @@ pub fn next_track() {
     }
     match advance_next_track_state(&mut state) {
         NextTrackTransition::Noop => {
+            mark_queue_dirty();
+            return;
+        }
+        NextTrackTransition::PausedAtEnd => {
+            let track = state.current_track.clone();
+            let pos = state.current_time;
+            #[cfg(feature = "mobile_platform")]
+            let _ = android_media::pause();
+            drop(state);
+            if let Some(track) = track {
+                crate::platform::mpris::update_now_playing(
+                    &track.title,
+                    &track.artist,
+                    track.album.as_deref().unwrap_or(""),
+                    track.duration.unwrap_or(0) as f64,
+                    pos,
+                    false,
+                    track.album_art_url.as_deref(),
+                );
+                spawn(async move {
+                    crate::platform::media_session::set_playback_state(false).await;
+                });
+            }
             mark_queue_dirty();
             return;
         }
@@ -1663,7 +1826,8 @@ pub fn next_track() {
         crate::platform::mpris::update_now_playing(
             &track.title, &track.artist,
             track.album.as_deref().unwrap_or(""),
-            track.duration.unwrap_or(0) as f64, 0.0, true,
+            if track.is_live_stream { 0.0 } else { track.duration.unwrap_or(0) as f64 },
+            0.0, true,
             track.album_art_url.as_deref(),
         );
         let t = track.clone();
@@ -1681,6 +1845,9 @@ pub fn next_track() {
             crate::platform::media_session::set_playback_state(true).await;
         });
     }
+    drop(state);
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
     mark_queue_dirty();
 }
 /// Play previous track in playlist
@@ -1746,7 +1913,8 @@ pub fn previous_track() {
         crate::platform::mpris::update_now_playing(
             &track.title, &track.artist,
             track.album.as_deref().unwrap_or(""),
-            track.duration.unwrap_or(0) as f64, 0.0, true,
+            if track.is_live_stream { 0.0 } else { track.duration.unwrap_or(0) as f64 },
+            0.0, true,
             track.album_art_url.as_deref(),
         );
         let t = track.clone();
@@ -1764,6 +1932,9 @@ pub fn previous_track() {
             crate::platform::media_session::set_playback_state(true).await;
         });
     }
+    drop(state);
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
     mark_queue_dirty();
 }
 /// Set volume (0.0 - 1.0)
@@ -1781,6 +1952,8 @@ pub fn set_volume(volume: f64) {
     let generation = VOLUME_PERSIST_GEN
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
     crate::platform::spawn::spawn_detached(async move {
         crate::platform::timer::sleep_ms(300).await;
         if VOLUME_PERSIST_GEN.load(Ordering::SeqCst) != generation {
@@ -1802,12 +1975,37 @@ pub fn toggle_mute() {
         state.is_muted
     };
     storage::set(STORAGE_KEY_MUTED, &is_muted).ok();
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
 }
-pub fn toggle_loop() {
+#[cfg(feature = "mobile_platform")]
+fn loop_mode_to_exo(mode: LoopMode) -> i32 {
+    match mode {
+        LoopMode::None => 0,  // Player.REPEAT_MODE_OFF
+        LoopMode::Track => 1, // Player.REPEAT_MODE_ONE
+        LoopMode::Queue => 2, // Player.REPEAT_MODE_ALL
+    }
+}
+
+pub fn set_loop_mode(mode: LoopMode) {
     let mut state = MUSIC_PLAYER.write();
-    state.loop_mode = state.loop_mode.next();
+    state.loop_mode = mode;
+    #[cfg(feature = "mobile_platform")]
+    {
+        let exo_mode = loop_mode_to_exo(mode);
+        std::mem::drop(tokio::task::spawn_blocking(move || {
+            let _ = android_media::set_repeat_mode(exo_mode);
+        }));
+    }
     drop(state);
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
     mark_queue_dirty();
+}
+
+pub fn toggle_loop() {
+    let next = MUSIC_PLAYER.peek().loop_mode.next();
+    set_loop_mode(next);
 }
 
 
@@ -1824,22 +2022,110 @@ fn rebuild_shuffle_order(playlist_len: usize, current_index: usize) -> Vec<usize
     ahead
 }
 
-pub fn toggle_shuffle() {
+pub fn set_shuffle_enabled(enabled: bool) {
     let mut state = MUSIC_PLAYER.write();
-    state.shuffle_enabled = !state.shuffle_enabled;
+    state.shuffle_enabled = enabled;
     if state.shuffle_enabled && !state.playlist.is_empty() {
         state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), state.current_index);
     } else {
         state.shuffle_order = Vec::new();
     }
+    #[cfg(feature = "mobile_platform")]
+    {
+        std::mem::drop(tokio::task::spawn_blocking(move || {
+            let _ = android_media::set_shuffle_enabled(enabled);
+        }));
+    }
     drop(state);
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
     mark_queue_dirty();
 }
 
-/// Set current time
-#[cfg(not(feature = "mobile_platform"))]
-pub fn set_current_time(time: f64) {
-    let (prev_time, clip_stop, sleep_mode, markers, duration, skip_outro) = {
+pub fn toggle_shuffle() {
+    let next = !MUSIC_PLAYER.peek().shuffle_enabled;
+    set_shuffle_enabled(next);
+}
+
+#[cfg(feature = "desktop")]
+pub fn sync_mpris_controls() {
+    let (loop_str, shuffle, volume, rate, is_live, duration) = {
+        let s = MUSIC_PLAYER.peek();
+        let loop_str = match s.loop_mode {
+            LoopMode::None => "None",
+            LoopMode::Track => "Track",
+            LoopMode::Queue => "Playlist",
+        };
+        let eff_vol = if s.is_muted { 0.0 } else { s.volume };
+        let eff_rate = effective_playback_speed(s.current_track.as_ref(), s.playback_speed);
+        let is_live = s.current_track.as_ref().is_some_and(|t| t.is_live_stream);
+        (loop_str, s.shuffle_enabled, eff_vol, eff_rate, is_live, s.duration)
+    };
+    crate::platform::mpris::update_playback_controls(
+        loop_str,
+        shuffle,
+        volume,
+        rate,
+        duration > 0.0 && !is_live,
+    );
+}
+
+/// Pure time-boundary outcome shared across Web/Desktop (`set_current_time`)
+/// and Android (`sync_native_playback_snapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackBoundaryAction {
+    None,
+    StopClipPreview,
+    SleepEndOfChapter,
+    SkipOutro,
+}
+
+fn evaluate_playback_boundaries(
+    prev_time: f64,
+    time: f64,
+    duration: f64,
+    clip_stop: Option<f64>,
+    sleep_mode: SleepTimerState,
+    markers: &[PlayerMarker],
+    skip_outro: f64,
+) -> PlaybackBoundaryAction {
+    // 1. Clip / soundbite preview auto-pause
+    if let Some(stop_at) = clip_stop
+        && time.is_finite()
+        && time >= stop_at
+    {
+        return PlaybackBoundaryAction::StopClipPreview;
+    }
+
+    // 2. End-of-chapter sleep timer (visible `toc == true` chapters only!)
+    if sleep_mode == SleepTimerState::EndOfChapter && time > prev_time {
+        let prev_toc = markers
+            .iter()
+            .filter(|m| m.toc && m.start_time <= prev_time + 0.05)
+            .count();
+        let cur_toc = markers
+            .iter()
+            .filter(|m| m.toc && m.start_time <= time + 0.05)
+            .count();
+        if cur_toc > prev_toc && cur_toc > 1 {
+            return PlaybackBoundaryAction::SleepEndOfChapter;
+        }
+    }
+
+    // 3. Per-show skip outro near episode end (boundary-crossing so manual scrubs
+    // into the outro do not auto-skip back out).
+    if skip_outro > 0.0 && duration.is_finite() && duration > skip_outro + 10.0 {
+        let cutoff = duration - skip_outro;
+        if prev_time < cutoff && time >= cutoff {
+            return PlaybackBoundaryAction::SkipOutro;
+        }
+    }
+
+    PlaybackBoundaryAction::None
+}
+
+fn handle_playback_boundaries(prev_time: f64, time: f64) {
+    let (clip_stop, sleep_mode, markers, duration, skip_outro) = {
         let s = MUSIC_PLAYER.peek();
         let skip_outro = s
             .current_track
@@ -1848,7 +2134,6 @@ pub fn set_current_time(time: f64) {
             .map(|t| get_show_prefs(t).skip_outro_secs as f64)
             .unwrap_or(0.0);
         (
-            s.current_time,
             s.clip_stop_at_secs,
             s.sleep_timer,
             if s.sleep_timer == SleepTimerState::EndOfChapter {
@@ -1860,37 +2145,42 @@ pub fn set_current_time(time: f64) {
             skip_outro,
         )
     };
-    *MUSIC_PLAYER.resolve().current_time().write() = time;
-    note_downloads_position(time);
 
-    // Clip / soundbite preview auto-pause
-    if let Some(stop_at) = clip_stop
-        && time >= stop_at
-    {
-        *MUSIC_PLAYER.resolve().clip_stop_at_secs().write() = None;
-        if MUSIC_PLAYER.peek().is_playing {
-            toggle_play();
+    match evaluate_playback_boundaries(
+        prev_time,
+        time,
+        duration,
+        clip_stop,
+        sleep_mode,
+        &markers,
+        skip_outro,
+    ) {
+        PlaybackBoundaryAction::None => {}
+        PlaybackBoundaryAction::StopClipPreview => {
+            *MUSIC_PLAYER.resolve().clip_stop_at_secs().write() = None;
+            if MUSIC_PLAYER.peek().is_playing {
+                toggle_play();
+            }
         }
-        return;
-    }
-
-    // End-of-chapter sleep timer check
-    if sleep_mode == SleepTimerState::EndOfChapter && !markers.is_empty() && time > prev_time {
-        let prev_idx = markers.partition_point(|m| m.start_time <= prev_time + 0.05);
-        let cur_idx = markers.partition_point(|m| m.start_time <= time + 0.05);
-        if cur_idx > prev_idx && cur_idx > 1 {
+        PlaybackBoundaryAction::SleepEndOfChapter => {
             cancel_sleep_timer();
             if MUSIC_PLAYER.peek().is_playing {
                 toggle_play();
             }
-            return;
+        }
+        PlaybackBoundaryAction::SkipOutro => {
+            next_track();
         }
     }
+}
 
-    // Per-show skip outro near episode end
-    if skip_outro > 0.0 && duration.is_finite() && duration > skip_outro + 10.0 && time >= duration - skip_outro {
-        next_track();
-    }
+/// Set current time
+#[cfg(not(feature = "mobile_platform"))]
+pub fn set_current_time(time: f64) {
+    let prev_time = *MUSIC_PLAYER.resolve().current_time().peek();
+    *MUSIC_PLAYER.resolve().current_time().write() = time;
+    note_downloads_position(time);
+    handle_playback_boundaries(prev_time, time);
 }
 
 /// Feed the current track position into the continue-listening store
@@ -1927,6 +2217,7 @@ pub fn seek_to(time: f64) {
         state.playback_error = Some(format!("Android playback failed: {}", e));
     }
     drop(state);
+    crate::platform::mpris::notify_seeked(time);
     #[cfg(feature = "web")]
     spawn(async move {
         let script = format!(
@@ -1947,6 +2238,8 @@ pub fn seek_to(time: f64) {
 #[cfg(not(feature = "mobile_platform"))]
 pub fn set_duration(duration: f64) {
     *MUSIC_PLAYER.resolve().duration().write() = duration;
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
 }
 fn apply_close_player_state(state: &mut MusicPlayerState) {
     state.is_visible = false;
@@ -2224,6 +2517,8 @@ pub fn set_playback_speed(speed: f64) {
         }
     }
     storage::set(STORAGE_KEY_PLAYBACK_SPEED, &speed).ok();
+    #[cfg(feature = "desktop")]
+    sync_mpris_controls();
     log::debug!("Playback speed set to {}x", speed);
 }
 /// Skip forward by specified seconds (for podcasts)
@@ -2470,11 +2765,26 @@ pub(crate) fn plan_snapshot_writes(
 pub fn sync_native_playback_snapshot(snapshot: AndroidPlaybackSnapshot) {
     let store = MUSIC_PLAYER.resolve();
     let prev_index = *store.current_index().peek();
+    let prev_time = *store.current_time().peek();
+    let mut track_changed = false;
     if !store.playlist().peek().is_empty() && snapshot.current_index < store.playlist().peek().len()
         && prev_index != snapshot.current_index {
+        track_changed = true;
         *store.current_index().write() = snapshot.current_index;
         let track = store.playlist().peek().get(snapshot.current_index).cloned();
         *store.current_track().write() = track;
+        {
+            let mut state = MUSIC_PLAYER.write();
+            state.active_markers_track_id = None;
+            state.active_markers.clear();
+            state.clip_stop_at_secs = None;
+        }
+        // Enforce `SleepTimerState::EndOfTrack` on ExoPlayer auto-transitions.
+        if MUSIC_PLAYER.peek().sleep_timer == SleepTimerState::EndOfTrack {
+            cancel_sleep_timer();
+            *store.is_playing().write() = false;
+            let _ = android_media::pause();
+        }
     }
     let observed = ObservedPlayback {
         is_playing: snapshot.is_playing,
@@ -2537,6 +2847,11 @@ pub fn sync_native_playback_snapshot(snapshot: AndroidPlaybackSnapshot) {
             *store.is_buffering().write() = false;
         }
         try_next_stream_mobile();
+    }
+    // Enforce clip preview stop, EndOfChapter sleep timer, and boundary-crossing skip_outro
+    // on Android native ExoPlayer snapshots as well (Section 3.4a).
+    if !track_changed && snapshot.is_playing && snapshot.current_time.is_finite() {
+        handle_playback_boundaries(prev_time, snapshot.current_time);
     }
     // Continue-listening: persist position (throttled) for non-live tracks only,
     // and mirror into Android Auto browse cache on Play Store builds.
@@ -2666,8 +2981,9 @@ mod init_guard_tests {
         );
         assert!(state.stop_at_end);
 
-        // Starting a subsequent regular music track resets stop_at_end to false
-        // so advancing past the last track in LoopMode::None wraps instead of closing.
+        // Starting a subsequent regular music track resets stop_at_end to false.
+        // In LoopMode::None advancing past the last track pauses at queue end
+        // without wrapping or hiding the player; LoopMode::Queue wraps to index 0.
         let m1 = dummy_track("music-1");
         let m2 = dummy_track("music-2");
         let music_stop = resolve_stop_at_end(&m2, None);
@@ -2685,13 +3001,27 @@ mod init_guard_tests {
         assert!(!state.stop_at_end);
         assert_eq!(
             advance_next_track_state(&mut state),
+            NextTrackTransition::PausedAtEnd
+        );
+        assert!(state.is_visible);
+        assert!(!state.is_playing);
+        assert_eq!(
+            state.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("music-2")
+        );
+
+        state.loop_mode = LoopMode::Queue;
+        assert_eq!(
+            advance_next_track_state(&mut state),
             NextTrackTransition::AdvanceTo(0)
         );
         assert!(state.is_visible);
+        assert!(state.is_playing);
         assert_eq!(
             state.current_track.as_ref().map(|t| t.id.as_str()),
             Some("music-1")
         );
+        state.loop_mode = LoopMode::None;
 
         // Closing the player after scripture playback also clears stop_at_end.
         apply_track_start_state(
@@ -2726,5 +3056,99 @@ mod init_guard_tests {
         assert!(!state.is_visible);
         assert!(state.current_track.is_none());
         assert!(!state.stop_at_end);
+    }
+
+    #[test]
+    fn playback_boundaries_handle_clip_silent_toc_chapters_and_outro_crossing() {
+        let markers = vec![
+            PlayerMarker {
+                start_time: 0.0,
+                end_time: None,
+                title: "Intro".into(),
+                img: Some("https://img.example/intro.jpg".into()),
+                url: None,
+                is_verse: false,
+                toc: true,
+            },
+            PlayerMarker {
+                start_time: 30.0,
+                end_time: Some(45.0),
+                title: "Silent Sponsor".into(),
+                img: Some("https://img.example/sponsor.jpg".into()),
+                url: Some("https://sponsor.example".into()),
+                is_verse: false,
+                toc: false,
+            },
+            PlayerMarker {
+                start_time: 60.0,
+                end_time: None,
+                title: "Main Topic".into(),
+                img: None,
+                url: None,
+                is_verse: false,
+                toc: true,
+            },
+        ];
+
+        // Silent `toc: false` chapter drives active artwork during [30, 45), then yields back to Intro at 50s.
+        assert_eq!(
+            active_marker_at(&markers, 35.0).map(|m| m.title.as_str()),
+            Some("Silent Sponsor")
+        );
+        assert_eq!(
+            active_marker_at(&markers, 50.0).map(|m| m.title.as_str()),
+            Some("Intro")
+        );
+
+        // Entering a `toc: false` silent chapter must NOT trigger EndOfChapter sleep timer.
+        assert_eq!(
+            evaluate_playback_boundaries(
+                29.0,
+                31.0,
+                300.0,
+                None,
+                SleepTimerState::EndOfChapter,
+                &markers,
+                0.0,
+            ),
+            PlaybackBoundaryAction::None
+        );
+        // Crossing into the next `toc: true` chapter DOES trigger EndOfChapter sleep timer.
+        assert_eq!(
+            evaluate_playback_boundaries(
+                59.0,
+                60.5,
+                300.0,
+                None,
+                SleepTimerState::EndOfChapter,
+                &markers,
+                0.0,
+            ),
+            PlaybackBoundaryAction::SleepEndOfChapter
+        );
+
+        // Skip-outro fires only when crossing `duration - skip_outro` from below.
+        assert_eq!(
+            evaluate_playback_boundaries(269.0, 270.5, 300.0, None, SleepTimerState::Off, &[], 30.0),
+            PlaybackBoundaryAction::SkipOutro
+        );
+        assert_eq!(
+            evaluate_playback_boundaries(275.0, 276.0, 300.0, None, SleepTimerState::Off, &[], 30.0),
+            PlaybackBoundaryAction::None
+        );
+
+        // Clip preview auto-stop takes priority.
+        assert_eq!(
+            evaluate_playback_boundaries(
+                44.0,
+                45.2,
+                300.0,
+                Some(45.0),
+                SleepTimerState::Off,
+                &[],
+                0.0,
+            ),
+            PlaybackBoundaryAction::StopClipPreview
+        );
     }
 }

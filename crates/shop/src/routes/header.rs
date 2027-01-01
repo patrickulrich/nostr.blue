@@ -27,6 +27,7 @@ use crate::stores::map_store::MapLayer;
 use crate::stores::{profiles, shop_store};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::{tr, tr_plural};
 use nostr::prelude::ToBech32;
 use nostrblue_protocol::nip99_commerce::{
     format_sats_exact, partition_checkout_batches, CartLaneItem, CheckoutAssetKey, FulfillmentLane,
@@ -159,6 +160,8 @@ pub fn ShopHeader(
     #[props(default)] on_toggle_wot: Option<EventHandler<()>>,
     #[props(default)] around_me_label: Option<String>,
     #[props(default)] on_select_geohash: Option<EventHandler<Option<(String, String)>>>,
+    #[props(default)] geohash_precision: Option<usize>,
+    #[props(default)] on_select_precision: Option<EventHandler<usize>>,
     #[props(default)] initial_search: String,
     #[props(default)] on_search_change: Option<EventHandler<String>>,
     #[props(default)] back_to: Option<NavigationTarget>,
@@ -226,7 +229,7 @@ pub fn ShopHeader(
         let on_sel = on_select_geohash;
         spawn(async move {
             match crate::platform::geolocation::get_current_position().await {
-                Ok((lat, lon)) => match geohash::encode(geohash::Coord { x: lon, y: lat }, 4) {
+                Ok((lat, lon)) => match geohash::encode(geohash::Coord { x: lon, y: lat }, 6) {
                     Ok(gh) => {
                         let label =
                             nostrblue_services_api::geocoding::reverse_geocode_city(lat, lon)
@@ -294,7 +297,8 @@ pub fn ShopHeader(
                         button {
                             r#type: "button",
                             class: "relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-muted/60 hover:bg-accent text-foreground transition cursor-pointer",
-                            aria_label: "Open shopping cart",
+                            aria_label: "{tr(\"marketplace.cart\")}",
+                            title: "{tr(\"marketplace.cart\")}",
                             onclick: move |_| shop_store::open_cart_drawer(),
                             ShoppingBagIcon { class: "w-4 h-4" }
                             if cart_count > 0 {
@@ -547,7 +551,7 @@ pub fn ShopHeader(
                                                                 r#type: "button",
                                                                 class: "w-full text-left px-2.5 py-1.5 hover:bg-accent transition cursor-pointer",
                                                                 onclick: move |_| {
-                                                                    if let Ok(gh) = geohash::encode(geohash::Coord { x: lon, y: lat }, 4) {
+                                                                    if let Ok(gh) = geohash::encode(geohash::Coord { x: lon, y: lat }, 6) {
                                                                         geo_popover_open.set(false);
                                                                         city_query.set(String::new());
                                                                         city_results.set(Vec::new());
@@ -589,6 +593,28 @@ pub fn ShopHeader(
                                             "Apply"
                                         }
                                     }
+                                    if around_me_label.is_some()
+                                        && let Some(on_prec) = on_select_precision
+                                    {
+                                        div { class: "space-y-1.5",
+                                            span { class: "text-[11px] font-semibold text-muted-foreground", "Search Radius" }
+                                            div { class: "grid grid-cols-3 gap-1.5",
+                                                for (prec, lbl) in [(5usize, "~5 km"), (4usize, "~20 km"), (3usize, "~150 km")] {
+                                                    button {
+                                                        key: "hdr-prec-{prec}",
+                                                        r#type: "button",
+                                                        class: if geohash_precision.unwrap_or(4) == prec {
+                                                            "py-1 rounded-lg text-[11px] font-semibold bg-primary text-primary-foreground cursor-pointer"
+                                                        } else {
+                                                            "py-1 rounded-lg text-[11px] font-medium border border-border bg-background hover:bg-accent cursor-pointer"
+                                                        },
+                                                        onclick: move |_| on_prec.call(prec),
+                                                        "{lbl}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Link {
                                         to: map_route.clone(),
                                         onclick: move |_| geo_popover_open.set(false),
@@ -613,7 +639,8 @@ pub fn ShopHeader(
                     button {
                         r#type: "button",
                         class: "relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-muted/60 hover:bg-accent text-foreground transition cursor-pointer",
-                        aria_label: "Open shopping cart",
+                        aria_label: "{tr(\"marketplace.cart\")}",
+                        title: "{tr(\"marketplace.cart\")}",
                         onclick: move |_| shop_store::open_cart_drawer(),
                         ShoppingBagIcon { class: "w-4 h-4" }
                         if cart_count > 0 {
@@ -639,42 +666,42 @@ pub fn ShopHeader(
                 ShopNavPill {
                     to: crate::route_paths::shop_home(),
                     active: active_tab == ShopHubTab::Discover,
-                    label: "Discover",
+                    label: "Discover".to_string(),
                     badge: None,
                     icon: rsx! { CompassIcon { class: "w-3.5 h-3.5" } },
                 }
                 ShopNavPill {
                     to: crate::route_paths::shop_merchants(),
                     active: active_tab == ShopHubTab::Merchants,
-                    label: "Merchants",
+                    label: "Merchants".to_string(),
                     badge: None,
                     icon: rsx! { UsersIcon { class: "w-3.5 h-3.5" } },
                 }
                 ShopNavPill {
                     to: crate::route_paths::shop_events(),
                     active: active_tab == ShopHubTab::Events,
-                    label: "Events",
+                    label: "Events".to_string(),
                     badge: None,
                     icon: rsx! { CalendarDaysIcon { class: "w-3.5 h-3.5" } },
                 }
                 ShopNavPill {
                     to: crate::route_paths::shop_collections(),
                     active: active_tab == ShopHubTab::Collections,
-                    label: "Collections",
+                    label: "Collections".to_string(),
                     badge: None,
                     icon: rsx! { GlobeIcon { class: "w-3.5 h-3.5" } },
                 }
                 ShopNavPill {
                     to: crate::route_paths::shop_orders(),
                     active: active_tab == ShopHubTab::Orders,
-                    label: "Orders",
+                    label: tr("marketplace.orders"),
                     badge: (active_buyer_orders > 0).then_some(active_buyer_orders),
                     icon: rsx! { CheckIcon { class: "w-3.5 h-3.5" } },
                 }
                 ShopNavPill {
                     to: crate::route_paths::shop_merchant(),
                     active: active_tab == ShopHubTab::Seller,
-                    label: "Seller Studio",
+                    label: "Seller Studio".to_string(),
                     badge: (active_seller_orders > 0).then_some(active_seller_orders),
                     icon: rsx! { SettingsIcon { class: "w-3.5 h-3.5" } },
                 }
@@ -719,7 +746,12 @@ fn ShopOverflowMenu(
                         to: crate::route_paths::shop_merchant(),
                         onclick: move |_| open.set(false),
                         class: "flex items-center justify-between px-3.5 py-2 hover:bg-accent transition",
-                        span { "Seller Studio" }
+                        div { class: "flex items-center gap-1.5",
+                            span { "Seller Studio" }
+                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-muted text-muted-foreground",
+                                {tr("marketplace.sell")}
+                            }
+                        }
                         if active_seller_orders > 0 {
                             span { class: "text-xs font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 tabular-nums",
                                 "{active_seller_orders}"
@@ -767,7 +799,7 @@ fn ShopOverflowMenu(
 fn ShopNavPill(
     to: crate::route_paths::RoutePath,
     active: bool,
-    label: &'static str,
+    label: String,
     badge: Option<usize>,
     icon: Element,
 ) -> Element {
@@ -861,7 +893,7 @@ pub fn ShopCartSheet() -> Element {
                     button {
                         r#type: "button",
                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
-                        aria_label: "Close cart",
+                        aria_label: "{tr(\"common.close\")}",
                         onclick: move |_| shop_store::close_cart_drawer(),
                         CloseIcon { class: "w-4 h-4" }
                     }
@@ -897,7 +929,12 @@ pub fn ShopCartSheet() -> Element {
                                         class: "rounded-xl border border-border/80 bg-background/70 p-3 space-y-2.5",
                                         div { class: "flex items-center justify-between text-xs font-semibold text-muted-foreground pb-1.5 border-b border-border/50",
                                             span { class: "truncate", "{merchant_name}" }
-                                            span { "{merchant_items.len()} item(s)" }
+                                            span {
+                                                {
+                                                    let count = merchant_items.len();
+                                                    tr_plural("marketplace.items", count as u64, &[("count", &count.to_string())])
+                                                }
+                                            }
                                         }
                                         for item in merchant_items.iter() {
                                             {
@@ -1029,7 +1066,7 @@ pub fn ShopCartSheet() -> Element {
                                     shop_store::close_cart_drawer();
                                     navigator.push(crate::route_paths::shop_checkout());
                                 },
-                                "Checkout"
+                                {tr("marketplace.checkout")}
                             }
                         }
                     }

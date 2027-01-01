@@ -58,6 +58,10 @@ pub mod bolts1346_constants {
 
     /// BOLT12 `invreq_metadata` TLV type (implied first omitted position in compact payer proofs).
     pub const TLV_INVREQ_METADATA: u64 = 0;
+    /// BOLT12 `offer_chains` TLV type (sequence of 32-byte genesis chain hashes).
+    pub const TLV_OFFER_CHAINS: u64 = 2;
+    /// BOLT12 `invreq_chain` TLV type (32-byte genesis chain hash; omitted for Bitcoin mainnet).
+    pub const TLV_INVREQ_CHAIN: u64 = 80;
     /// BOLT12 `invreq_payer_id` TLV type (33-byte compressed secp256k1 pubkey).
     pub const TLV_INVREQ_PAYER_ID: u64 = 88;
     /// BOLT12 `invreq_payer_note` TLV type (UTF-8 payer note carrying `nostr:nipB1:<intent_id>`).
@@ -97,6 +101,14 @@ pub mod bolts1346_constants {
     #[inline]
     pub const fn is_invoice_signable_tlv(tlv_type: u64) -> bool {
         tlv_type < SIGNATURE_TLV_START || tlv_type >= EXPERIMENTAL_TLV_START
+    }
+
+    /// Whether `tlv_type` belongs to the BOLT12 offer TLV ranges (`1..80` or
+    /// `1_000_000_000..2_000_000_000`).
+    #[inline]
+    pub const fn is_offer_tlv(tlv_type: u64) -> bool {
+        (tlv_type >= 1 && tlv_type < TLV_INVREQ_CHAIN)
+            || (tlv_type >= EXPERIMENTAL_TLV_START && tlv_type < 2_000_000_000)
     }
 
     /// Whether `tlv_type` participates in the `payer_proof` Merkle tree signed by `proof_signature` (TLV 241).
@@ -772,6 +784,11 @@ pub struct VerifiedBolt12Proof {
     pub invoice_merkle_root: [u8; 32],
     pub payer_proof_merkle_root: [u8; 32],
     pub has_invoice_paths: bool,
+    /// Disclosed BOLT12 offer TLVs (`1..80` and `1_000_000_000..2_000_000_000`)
+    /// carried inside the signed invoice as `(tlv_type, full_encoded_tlv_bytes)`.
+    pub disclosed_offer_tlvs: Vec<(u64, Vec<u8>)>,
+    /// Validated minimally-renumbered `proof_omitted_tlvs` (TLV 249) from the proof.
+    pub omitted_tlvs: Vec<u64>,
 }
 
 /// Cryptographically verified NIP-B1 `kind:9736` BOLT12 Zap.
@@ -788,8 +805,11 @@ pub struct VerifiedBolt12Zap {
     pub target_coordinate: Option<String>,
     pub comment: String,
     pub offer: String,
-    /// True iff the decoded offer carries `offer_issuer_id` directly (not blinded
-    /// `offer_paths`) and `offer.issuer_id == Some(proof.invoice_node_id)`.
+    /// Cryptographic binding of `invoice_node_id` to `offer`:
+    /// - If `offer.issuer_id == Some(pk)`, requires `invoice_node_id == pk` (even when `offer_paths` is present).
+    /// - Else requires `invoice_node_id` in `offer.path_terminal_node_ids` (`last_hop.blinded_node_id`).
+    ///
+    /// Always `true` on `Ok(...)` because verification fails closed when unbound.
     pub offer_crypto_bound: bool,
     pub created_at: u64,
 }
@@ -823,6 +843,8 @@ impl Bolt12ProofVerifier {
         let mut proof_missing_hashes: Vec<[u8; 32]> = Vec::new();
         let mut proof_leaf_hashes: Option<Vec<[u8; 32]>> = None;
         let mut proof_omitted_tlvs: Vec<u64> = Vec::new();
+        let mut disclosed_offer_tlvs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut has_invreq_chain = false;
 
         let mut invoice_signable: Vec<RawTlvRecord<'_>> = Vec::new();
         let mut payer_proof_signable: Vec<RawTlvRecord<'_>> = Vec::new();
@@ -831,12 +853,41 @@ impl Bolt12ProofVerifier {
             if is_invoice_signable_tlv(rec.tlv_type) {
                 invoice_signable.push(*rec);
             }
+            if is_offer_tlv(rec.tlv_type) {
+                disclosed_offer_tlvs.push((rec.tlv_type, rec.raw_bytes.to_vec()));
+            }
             if is_payer_proof_signable_tlv(rec.tlv_type) {
                 payer_proof_signable.push(*rec);
             }
             match rec.tlv_type {
                 TLV_INVREQ_METADATA => {
                     // Arbitrary payer metadata bytes (usually omitted in compact proofs).
+                }
+                TLV_OFFER_CHAINS => {
+                    if rec.value.is_empty() || !rec.value.len().is_multiple_of(32) {
+                        return Err("Invalid offer_chains (TLV 2) length in BOLT12 proof".to_string());
+                    }
+                    if !rec
+                        .value
+                        .as_chunks::<32>()
+                        .0
+                        .contains(&bolt12::BITCOIN_MAINNET_CHAIN_HASH)
+                    {
+                        return Err(
+                            "BOLT12 proof offer_chains (TLV 2) does not support Bitcoin mainnet"
+                                .to_string(),
+                        );
+                    }
+                }
+                TLV_INVREQ_CHAIN => {
+                    if rec.value.len() != 32
+                        || rec.value != bolt12::BITCOIN_MAINNET_CHAIN_HASH.as_slice()
+                    {
+                        return Err(
+                            "BOLT12 proof invreq_chain (TLV 80) is not Bitcoin mainnet".to_string(),
+                        );
+                    }
+                    has_invreq_chain = true;
                 }
                 TLV_INVREQ_PAYER_ID => {
                     if rec.value.len() != 33 || SecpPublicKey::from_slice(rec.value).is_err() {
@@ -961,6 +1012,28 @@ impl Bolt12ProofVerifier {
             proof_leaf_hashes.as_deref(),
         )?;
 
+        // Under `lightning/bolts#1346` minimal renumbering, omitting a non-mainnet
+        // `invreq_chain` (TLV 80) places a synthetic omitted slot strictly in
+        // `(max_disclosed_offer_tlv_or_0)..88`. Forbid any omitted slot in that
+        // gap whenever TLV 80 is not explicitly disclosed as Bitcoin mainnet.
+        if !has_invreq_chain {
+            let max_offer_tlv_below_80 = disclosed_offer_tlvs
+                .iter()
+                .map(|(t, _)| *t)
+                .filter(|&t| t < TLV_INVREQ_CHAIN)
+                .max()
+                .unwrap_or(0);
+            if proof_omitted_tlvs
+                .iter()
+                .any(|&m| m > max_offer_tlv_below_80 && m < TLV_INVREQ_PAYER_ID)
+            {
+                return Err(
+                    "BOLT12 proof omits a TLV slot between offer TLVs and invreq_payer_id (TLV 88), which could conceal a non-mainnet invreq_chain (TLV 80)"
+                        .to_string(),
+                );
+            }
+        }
+
         // 3. Verify invoice BIP-340 Schnorr signature against `invoice_node_id`.
         verify_bolt12_schnorr(
             &invoice_node_id,
@@ -995,7 +1068,84 @@ impl Bolt12ProofVerifier {
             invoice_merkle_root,
             payer_proof_merkle_root,
             has_invoice_paths,
+            disclosed_offer_tlvs,
+            omitted_tlvs: proof_omitted_tlvs,
         })
+    }
+
+    /// Cryptographically bind a verified `lnp1…` payer proof to `canonical_offer`:
+    /// 1. Decodes `canonical_offer` for Bitcoin mainnet and parses its exact TLV stream.
+    /// 2. Requires every offer TLV (`1..80`, `1_000_000_000..2_000_000_000`) to be disclosed
+    ///    verbatim inside the signed invoice (`proof.disclosed_offer_tlvs == expected_offer_tlvs`).
+    /// 3. Forbids any omitted TLV slot in `1..80` and in `(max_offer_tlv_or_0)..88` (mathematically
+    ///    preventing both offer-TLV redaction and concealed non-mainnet `invreq_chain` TLV 80
+    ///    under `lightning/bolts#1346` minimal renumbering).
+    /// 4. Enforces BOLT12 `invoice_node_id` binding fail-closed:
+    ///    - If `offer.issuer_id == Some(pk)`, requires `proof.invoice_node_id == pk`
+    ///      (even when `offer_paths` is also present).
+    ///    - Otherwise requires `!offer.path_terminal_node_ids.is_empty()` and
+    ///      `offer.path_terminal_node_ids.contains(&proof.invoice_node_id)`.
+    pub fn verify_proof_bound_to_offer(
+        proof: &VerifiedBolt12Proof,
+        canonical_offer: &str,
+    ) -> Result<(), String> {
+        use bolts1346_constants::{is_offer_tlv, TLV_INVREQ_CHAIN, TLV_INVREQ_PAYER_ID};
+
+        let offer_summary = bolt12::decode_mainnet_bolt12_offer(canonical_offer)
+            .map_err(|e| format!("Failed to decode mainnet BOLT12 offer: {e}"))?;
+        let offer_bytes = decode_bolt12_bech32_with_hrp(canonical_offer, "lno")
+            .map_err(|e| format!("Failed to decode BOLT12 offer bech32: {e}"))?;
+        let offer_records = parse_tlv_stream(&offer_bytes)?;
+
+        let expected_offer_tlvs: Vec<(u64, Vec<u8>)> = offer_records
+            .iter()
+            .filter(|rec| is_offer_tlv(rec.tlv_type))
+            .map(|rec| (rec.tlv_type, rec.raw_bytes.to_vec()))
+            .collect();
+
+        if proof.disclosed_offer_tlvs != expected_offer_tlvs {
+            return Err(
+                "BOLT12 proof must disclose all intent offer TLVs (1..80, 1e9..2e9) verbatim without alteration or omission"
+                    .to_string(),
+            );
+        }
+
+        let max_offer_tlv_or_0 = expected_offer_tlvs
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|&t| t < TLV_INVREQ_CHAIN)
+            .max()
+            .unwrap_or(0);
+
+        // Forbid ANY omitted slot in `1..80` (offer TLV range) or `(max_offer_tlv_or_0)..88`
+        // (gap between offer TLVs and `invreq_payer_id` where omitted `invreq_chain` TLV 80
+        // would land under minimal renumbering).
+        if proof.omitted_tlvs.iter().any(|&m| {
+            (1..TLV_INVREQ_CHAIN).contains(&m)
+                || (max_offer_tlv_or_0..TLV_INVREQ_PAYER_ID).contains(&m)
+        }) {
+            return Err(
+                "BOLT12 proof contains a forbidden omitted TLV slot in offer/chain range (1..88)"
+                    .to_string(),
+            );
+        }
+
+        let offer_crypto_bound = if let Some(issuer_pk) = offer_summary.issuer_id {
+            proof.invoice_node_id == issuer_pk
+        } else {
+            !offer_summary.path_terminal_node_ids.is_empty()
+                && offer_summary
+                    .path_terminal_node_ids
+                    .contains(&proof.invoice_node_id)
+        };
+        if !offer_crypto_bound {
+            return Err(
+                "BOLT12 proof invoice_node_id is not cryptographically bound to offer issuer_id or offer_paths terminal blinded_node_id"
+                    .to_string(),
+            );
+        }
+
+        Ok(())
     }
 
     /// Fail-closed verification of a NIP-B1 `kind:9736` BOLT12 Zap event.
@@ -1113,12 +1263,10 @@ impl Bolt12ProofVerifier {
             ));
         }
 
-        // Evaluate cryptographic offer binding (`offer.issuer_id` without blinded paths).
-        let offer_summary = bolt12::decode_mainnet_bolt12_offer(&intent.offer)
-            .map_err(|e| format!("Failed to decode BOLT12 offer: {e}"))?;
-        let offer_crypto_bound = offer_summary.issuer_id.is_some()
-            && !offer_summary.has_paths
-            && offer_summary.issuer_id == Some(proof.invoice_node_id);
+        // Fail-closed cryptographic binding of the signed invoice to `intent.offer`:
+        // verbatim offer TLV disclosure, zero omitted slots in 1..88, mainnet chain,
+        // and `invoice_node_id` bound to `offer_issuer_id` or `offer_paths` terminal hop.
+        Self::verify_proof_bound_to_offer(&proof, &intent.offer)?;
 
         Ok(VerifiedBolt12Zap {
             event_id: event.id.to_hex(),
@@ -1130,7 +1278,7 @@ impl Bolt12ProofVerifier {
             target_coordinate: intent.target_coordinate,
             comment: intent.comment,
             offer: intent.offer,
-            offer_crypto_bound,
+            offer_crypto_bound: true,
             created_at: event.created_at.as_secs(),
         })
     }
@@ -1169,6 +1317,8 @@ pub fn build_bolt12_zap_event_builder(
             proof.invoice_amount_msat, intent.amount_msats
         ));
     }
+    Bolt12ProofVerifier::verify_proof_bound_to_offer(&proof, &intent.offer)
+        .map_err(|e| format!("Refusing to build kind:9736: {e}"))?;
 
     let proof_bytes =
         decode_bolt12_bech32_with_hrp(proof_lnp, bolts1346_constants::HRP_PAYER_PROOF)
@@ -1227,21 +1377,56 @@ mod tests {
         (kp, pk)
     }
 
-    fn build_offer_lno(issuer_id: Option<[u8; 33]>, with_paths: bool, amount_msat: Option<u64>) -> String {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&make_tlv(2, &BITCOIN_MAINNET_CHAIN_HASH).1);
+    fn build_valid_blinded_path(terminal_pk: [u8; 33]) -> Vec<u8> {
+        let (_, intro_pk) = keypair_from_byte(0x51);
+        let (_, blinding_pt) = keypair_from_byte(0x52);
+        let mut out = Vec::new();
+        out.extend_from_slice(&intro_pk);
+        out.extend_from_slice(&blinding_pt);
+        out.push(1u8); // num_hops = 1
+        out.extend_from_slice(&terminal_pk);
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        out
+    }
+
+    fn build_offer_tlvs(
+        issuer_id: Option<[u8; 33]>,
+        blinded_terminal_pk: Option<[u8; 33]>,
+        amount_msat: Option<u64>,
+        chains: Option<&[u8]>,
+    ) -> Vec<(u64, Vec<u8>)> {
+        let mut tlvs = Vec::new();
+        let chain_bytes = chains.unwrap_or(&BITCOIN_MAINNET_CHAIN_HASH);
+        tlvs.push(make_tlv(2, chain_bytes));
         if let Some(msat) = amount_msat {
-            payload.extend_from_slice(&make_tlv(8, &encode_tu64(msat)).1);
-            payload.extend_from_slice(&make_tlv(10, b"BOLT12 zap offer").1);
-        } else {
-            payload.extend_from_slice(&make_tlv(10, b"BOLT12 zap offer").1);
+            tlvs.push(make_tlv(8, &encode_tu64(msat)));
         }
-        if with_paths {
-            payload.extend_from_slice(&make_tlv(16, &[0xaa; 33]).1);
+        tlvs.push(make_tlv(10, b"BOLT12 zap offer"));
+        if let Some(term_pk) = blinded_terminal_pk {
+            let path = build_valid_blinded_path(term_pk);
+            tlvs.push(make_tlv(16, &path));
         }
         if let Some(pk) = issuer_id {
-            payload.extend_from_slice(&make_tlv(22, &pk).1);
+            tlvs.push(make_tlv(22, &pk));
         }
+        tlvs
+    }
+
+    fn build_offer_lno(
+        issuer_id: Option<[u8; 33]>,
+        with_paths: bool,
+        amount_msat: Option<u64>,
+    ) -> String {
+        let (_, default_term_pk) = keypair_from_byte(0x22);
+        let term = with_paths.then_some(default_term_pk);
+        let tlvs = build_offer_tlvs(issuer_id, term, amount_msat, None);
+        let payload: Vec<u8> = tlvs.into_iter().flat_map(|(_, b)| b).collect();
+        encode_bolt12_bech32_with_hrp("lno", &payload)
+    }
+
+    fn build_offer_lno_from_tlvs(tlvs: &[(u64, Vec<u8>)]) -> String {
+        let payload: Vec<u8> = tlvs.iter().flat_map(|(_, b)| b.iter().copied()).collect();
         encode_bolt12_bech32_with_hrp("lno", &payload)
     }
 
@@ -1272,6 +1457,10 @@ mod tests {
         payer_note: String,
         amount_msat: u64,
         preimage: [u8; 32],
+        /// Offer TLVs (`1..80`, `1e9..2e9`) disclosed verbatim in the signed invoice.
+        offer_tlvs: Vec<(u64, Vec<u8>)>,
+        /// Optional explicit `invreq_chain` (TLV 80): `(chain_bytes, omit_in_proof)`.
+        invreq_chain: Option<(Vec<u8>, bool)>,
         /// Optional override for `proof_omitted_tlvs` (defaults to minimally renumbered omitted list).
         override_omitted_tlvs: Option<Vec<u64>>,
         /// Optional extra omitted invoice TLV before `invreq_payer_id` (simulates omitted offer TLV).
@@ -1290,6 +1479,7 @@ mod tests {
 
     impl Default for SyntheticProofConfig {
         fn default() -> Self {
+            let (_, payee_pk) = keypair_from_byte(0x22);
             Self {
                 payer_seed: 0x11,
                 payee_seed: 0x22,
@@ -1297,8 +1487,10 @@ mod tests {
                     .to_string(),
                 amount_msat: 21_000,
                 preimage: [0x42; 32],
+                offer_tlvs: build_offer_tlvs(Some(payee_pk), None, None, None),
+                invreq_chain: None,
                 override_omitted_tlvs: None,
-                include_omitted_offer_tlv: true,
+                include_omitted_offer_tlv: false,
                 include_omitted_mid_tlv: true,
                 tamper_preimage: false,
                 tamper_invoice_sig: false,
@@ -1324,10 +1516,17 @@ mod tests {
         // TLV 0: invreq_metadata (always omitted in compact proofs)
         let (t0, b0) = make_tlv(TLV_INVREQ_METADATA, &[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]);
         full_tlvs.push((t0, b0, true));
+        for (t, raw) in &cfg.offer_tlvs {
+            full_tlvs.push((*t, raw.clone(), false));
+        }
         if cfg.include_omitted_offer_tlv {
-            // TLV 10: offer_description (omitted -> minimally renumbers to 1)
-            let (t, b) = make_tlv(10, b"hidden description");
+            // Omitted offer TLV (e.g., TLV 18 `offer_issuer` -> minimally renumbers into 1..80).
+            let (t, b) = make_tlv(18, b"hidden issuer");
             full_tlvs.push((t, b, true));
+        }
+        if let Some((ref chain_bytes, omit_chain)) = cfg.invreq_chain {
+            let (t80, b80) = make_tlv(TLV_INVREQ_CHAIN, chain_bytes);
+            full_tlvs.push((t80, b80, omit_chain));
         }
         let (t88, b88) = make_tlv(TLV_INVREQ_PAYER_ID, &payer_pk);
         full_tlvs.push((t88, b88, false));
@@ -1346,6 +1545,7 @@ mod tests {
         full_tlvs.push((t170, b170, false));
         let (t176, b176) = make_tlv(TLV_INVOICE_NODE_ID, &payee_pk);
         full_tlvs.push((t176, b176, false));
+        full_tlvs.sort_by_key(|(t, _, _)| *t);
 
         // Compute full invoice Merkle leaves + nonces using real TLV 0 bytes.
         let first_tlv_bytes = &full_tlvs[0].1;
@@ -1595,8 +1795,13 @@ mod tests {
         let payer_nostr = Keys::generate();
         let recipient_nostr = Keys::generate();
         let (_, payee_pk) = keypair_from_byte(0x22);
-        let direct_offer = build_offer_lno(Some(payee_pk), false, None);
-        let blinded_offer = build_offer_lno(Some(payee_pk), true, None);
+        let (_, blinded_terminal_pk) = keypair_from_byte(0x33);
+        let direct_offer_tlvs = build_offer_tlvs(Some(payee_pk), None, None, None);
+        let direct_offer = build_offer_lno_from_tlvs(&direct_offer_tlvs);
+        let hybrid_offer_tlvs = build_offer_tlvs(Some(payee_pk), Some(blinded_terminal_pk), None, None);
+        let hybrid_offer = build_offer_lno_from_tlvs(&hybrid_offer_tlvs);
+        let blinded_only_tlvs = build_offer_tlvs(None, Some(blinded_terminal_pk), None, None);
+        let blinded_only_offer = build_offer_lno_from_tlvs(&blinded_only_tlvs);
         let target_eid = EventId::from_byte_array([0x55; 32]);
 
         // 1. Public zap against direct issuer_id offer -> offer_crypto_bound == true, payer_pubkey == Some(...)
@@ -1619,6 +1824,7 @@ mod tests {
         let proof_lnp = build_synthetic_lnp1(&SyntheticProofConfig {
             payer_note: expected_payer_note(&intent_ev.id.to_hex()),
             amount_msat: 21_000,
+            offer_tlvs: direct_offer_tlvs,
             ..Default::default()
         });
 
@@ -1646,12 +1852,59 @@ mod tests {
         assert_eq!(verified.offer, direct_offer);
         assert!(verified.offer_crypto_bound);
 
-        // 2. Anonymous zap against blinded-path offer -> payer_pubkey == None, offer_crypto_bound == false
+        // 2. Hybrid offer (`offer_issuer_id` + `offer_paths`): MUST bind to `offer_issuer_id`,
+        //    NOT to the blinded path terminal key!
+        let hybrid_intent = build_bolt12_zap_intent_builder(&Bolt12ZapIntentParams {
+            recipient_pubkey: recipient_nostr.public_key(),
+            amount_msats: 30_000,
+            offer: hybrid_offer.clone(),
+            zap_id: generate_zap_id().unwrap(),
+            target_event_id: None,
+            target_coordinate: None,
+            target_kind: None,
+            comment: "hybrid".to_string(),
+            relays: vec![],
+        })
+        .unwrap()
+        .custom_created_at(Timestamp::from(1_700_000_002))
+        .finalize(&payer_nostr)
+        .unwrap();
+
+        let hybrid_ok_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+            payee_seed: 0x22, // matches offer.issuer_id
+            payer_note: expected_payer_note(&hybrid_intent.id.to_hex()),
+            amount_msat: 30_000,
+            preimage: [0x61; 32],
+            offer_tlvs: hybrid_offer_tlvs.clone(),
+            ..Default::default()
+        });
+        let hybrid_zap = build_bolt12_zap_event_builder(&hybrid_intent, &hybrid_ok_proof, false)
+            .expect("hybrid offer signed by issuer_id succeeds")
+            .custom_created_at(Timestamp::from(1_700_000_002))
+            .finalize(&payer_nostr)
+            .unwrap();
+        assert!(verify_bolt12_zap_event(&hybrid_zap).expect("verifies hybrid").offer_crypto_bound);
+
+        let hybrid_wrong_signer = build_synthetic_lnp1(&SyntheticProofConfig {
+            payee_seed: 0x33, // blinded terminal pk != issuer_id
+            payer_note: expected_payer_note(&hybrid_intent.id.to_hex()),
+            amount_msat: 30_000,
+            preimage: [0x62; 32],
+            offer_tlvs: hybrid_offer_tlvs,
+            ..Default::default()
+        });
+        assert!(
+            build_bolt12_zap_event_builder(&hybrid_intent, &hybrid_wrong_signer, false).is_err(),
+            "hybrid offer MUST fail closed when invoice_node_id != offer.issuer_id"
+        );
+
+        // 3. Anonymous zap against blinded-path-only offer (`issuer_id == None`, `offer_paths` present):
+        //    succeeds when `invoice_node_id == last_hop.blinded_node_id`, fails closed for any other key!
         let anon_keys = Keys::generate();
         let anon_intent = build_bolt12_zap_intent_builder(&Bolt12ZapIntentParams {
             recipient_pubkey: recipient_nostr.public_key(),
             amount_msats: 50_000,
-            offer: blinded_offer.clone(),
+            offer: blinded_only_offer.clone(),
             zap_id: generate_zap_id().unwrap(),
             target_event_id: None,
             target_coordinate: None,
@@ -1664,44 +1917,52 @@ mod tests {
         .finalize(&anon_keys)
         .unwrap();
 
-        let anon_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+        let anon_proof_ok = build_synthetic_lnp1(&SyntheticProofConfig {
+            payee_seed: 0x33, // matches blinded_terminal_pk
             payer_note: expected_payer_note(&anon_intent.id.to_hex()),
             amount_msat: 50_000,
             preimage: [0x77; 32],
+            offer_tlvs: blinded_only_tlvs.clone(),
             ..Default::default()
         });
-
-        let anon_zap_ev = build_bolt12_zap_event_builder(&anon_intent, &anon_proof, true)
-            .expect("builds anonymous kind:9736")
+        let anon_zap_ev = build_bolt12_zap_event_builder(&anon_intent, &anon_proof_ok, true)
+            .expect("builds anonymous kind:9736 bound to blinded path terminal hop")
             .custom_created_at(Timestamp::from(1_700_000_004))
             .finalize(&anon_keys)
             .unwrap();
 
         let verified_anon = verify_bolt12_zap_event(&anon_zap_ev).expect("verifies anon kind:9736");
         assert_eq!(verified_anon.payer_pubkey, None);
-        assert!(!verified_anon.offer_crypto_bound);
+        assert!(verified_anon.offer_crypto_bound);
         assert_eq!(verified_anon.amount_msats, 50_000);
-        assert_eq!(verified_anon.offer, blinded_offer);
+        assert_eq!(verified_anon.offer, blinded_only_offer);
+
+        let anon_proof_forged_key = build_synthetic_lnp1(&SyntheticProofConfig {
+            payee_seed: 0x44, // unrelated attacker node key
+            payer_note: expected_payer_note(&anon_intent.id.to_hex()),
+            amount_msat: 50_000,
+            preimage: [0x78; 32],
+            offer_tlvs: blinded_only_tlvs,
+            ..Default::default()
+        });
+        assert!(
+            build_bolt12_zap_event_builder(&anon_intent, &anon_proof_forged_key, true).is_err(),
+            "blinded-path-only offer MUST fail closed when invoice_node_id is not a path terminal node id"
+        );
     }
 
     #[test]
     fn verifier_rejects_omission_and_crypto_tampering() {
         // 1. Type 0 in `proof_omitted_tlvs` MUST be rejected.
         let type0_proof = build_synthetic_lnp1(&SyntheticProofConfig {
-            override_omitted_tlvs: Some(vec![0, 1, 90]),
+            override_omitted_tlvs: Some(vec![0, 90]),
             ..Default::default()
         });
         assert!(Bolt12ProofVerifier::verify_proof(&type0_proof).is_err());
 
-        // 2. Non-minimal renumbering (e.g., 10 instead of 1, or 160 instead of 90) MUST be rejected.
-        let non_minimal_proof = build_synthetic_lnp1(&SyntheticProofConfig {
-            override_omitted_tlvs: Some(vec![10, 90]),
-            ..Default::default()
-        });
-        assert!(Bolt12ProofVerifier::verify_proof(&non_minimal_proof).is_err());
-
+        // 2. Non-minimal renumbering (e.g., 160 instead of 90) MUST be rejected.
         let non_minimal_mid = build_synthetic_lnp1(&SyntheticProofConfig {
-            override_omitted_tlvs: Some(vec![1, 160]),
+            override_omitted_tlvs: Some(vec![160]),
             ..Default::default()
         });
         assert!(Bolt12ProofVerifier::verify_proof(&non_minimal_mid).is_err());
@@ -1733,6 +1994,102 @@ mod tests {
             ..Default::default()
         });
         assert!(Bolt12ProofVerifier::verify_proof(&extra_missing).is_err());
+    }
+
+    #[test]
+    fn verifier_enforces_mainnet_chain_tlvs_and_forbids_tlv249_concealment() {
+        let payer = Keys::generate();
+        let recipient = Keys::generate();
+        let (_, payee_pk) = keypair_from_byte(0x22);
+        let offer_tlvs = build_offer_tlvs(Some(payee_pk), None, None, None);
+        let offer = build_offer_lno_from_tlvs(&offer_tlvs);
+
+        let intent_ev = build_bolt12_zap_intent_builder(&Bolt12ZapIntentParams {
+            recipient_pubkey: recipient.public_key(),
+            amount_msats: 21_000,
+            offer: offer.clone(),
+            zap_id: generate_zap_id().unwrap(),
+            target_event_id: None,
+            target_coordinate: None,
+            target_kind: None,
+            comment: "chain test".to_string(),
+            relays: vec![],
+        })
+        .unwrap()
+        .custom_created_at(Timestamp::from(1_700_000_020))
+        .finalize(&payer)
+        .unwrap();
+        let note = expected_payer_note(&intent_ev.id.to_hex());
+
+        // 1. Explicit mainnet `invreq_chain` (TLV 80) is accepted.
+        let explicit_mainnet_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+            payer_note: note.clone(),
+            amount_msat: 21_000,
+            offer_tlvs: offer_tlvs.clone(),
+            invreq_chain: Some((BITCOIN_MAINNET_CHAIN_HASH.to_vec(), false)),
+            ..Default::default()
+        });
+        let mainnet_zap = build_bolt12_zap_event_builder(&intent_ev, &explicit_mainnet_proof, false)
+            .expect("explicit mainnet invreq_chain accepted")
+            .finalize(&payer)
+            .unwrap();
+        assert!(verify_bolt12_zap_event(&mainnet_zap).is_ok());
+
+        // 2. Non-mainnet `invreq_chain` (TLV 80) disclosed MUST be rejected.
+        let testnet_chain = [0x43u8; 32];
+        let testnet_invreq_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+            payer_note: note.clone(),
+            amount_msat: 21_000,
+            offer_tlvs: offer_tlvs.clone(),
+            invreq_chain: Some((testnet_chain.to_vec(), false)),
+            ..Default::default()
+        });
+        assert!(Bolt12ProofVerifier::verify_proof(&testnet_invreq_proof).is_err());
+
+        // 3. Concealed/omitted non-mainnet `invreq_chain` (TLV 80 omitted -> minimally
+        //    renumbers to 23 inside `(max_offer_tlv=22)..88`) MUST be rejected!
+        let concealed_testnet_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+            payer_note: note.clone(),
+            amount_msat: 21_000,
+            offer_tlvs: offer_tlvs.clone(),
+            invreq_chain: Some((testnet_chain.to_vec(), true)),
+            ..Default::default()
+        });
+        assert!(Bolt12ProofVerifier::verify_proof(&concealed_testnet_proof).is_err());
+
+        // 4. Non-mainnet `offer_chains` (TLV 2) inside proof MUST be rejected.
+        let testnet_offer_tlvs = build_offer_tlvs(Some(payee_pk), None, None, Some(&testnet_chain));
+        let testnet_offer_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+            payer_note: note.clone(),
+            amount_msat: 21_000,
+            offer_tlvs: testnet_offer_tlvs,
+            ..Default::default()
+        });
+        assert!(Bolt12ProofVerifier::verify_proof(&testnet_offer_proof).is_err());
+
+        // 5. Omitting an offer TLV in `1..80` (even when `invreq_chain` is explicitly mainnet)
+        //    MUST fail closed in `verify_proof_bound_to_offer` / `verify_bolt12_zap_event`!
+        let omitted_offer_tlv_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+            payer_note: note.clone(),
+            amount_msat: 21_000,
+            offer_tlvs: offer_tlvs.clone(),
+            invreq_chain: Some((BITCOIN_MAINNET_CHAIN_HASH.to_vec(), false)),
+            include_omitted_offer_tlv: true,
+            ..Default::default()
+        });
+        assert!(build_bolt12_zap_event_builder(&intent_ev, &omitted_offer_tlv_proof, false).is_err());
+
+        // 6. Disclosing a DIFFERENT offer's TLVs (e.g., different description on same node key)
+        //    MUST fail closed (prevents cross-offer substitution)!
+        let mut wrong_offer_tlvs = offer_tlvs;
+        wrong_offer_tlvs[1] = make_tlv(10, b"different offer description");
+        let substituted_offer_proof = build_synthetic_lnp1(&SyntheticProofConfig {
+            payer_note: note,
+            amount_msat: 21_000,
+            offer_tlvs: wrong_offer_tlvs,
+            ..Default::default()
+        });
+        assert!(build_bolt12_zap_event_builder(&intent_ev, &substituted_offer_proof, false).is_err());
     }
 
     #[test]

@@ -51,7 +51,7 @@ use crate::stores::{nostr_client, relay};
 /// The localStorage keys of the legacy global NIP-78 & device-global stores.
 /// They are global (not per-account), so the next login must not read the
 /// previous user's values from them before its own have loaded (`D9`).
-const LEGACY_NIP78_CACHE_KEYS: [&str; 21] = [
+const LEGACY_NIP78_CACHE_KEYS: [&str; 27] = [
     "nostr_blue_settings",
     "nostr_blue_sidebar_prefs",
     "nostr_blue_reaction_prefs",
@@ -73,6 +73,12 @@ const LEGACY_NIP78_CACHE_KEYS: [&str; 21] = [
     "nostr_blue_search_history",
     "nostr_blue_mention_mru",
     "nostr_blue_recent_emojis",
+    "nostr_blue_places_location",
+    "nostr_blue_places_city",
+    "nostr_blue_places_location:guest",
+    "nostr_blue_places_city:guest",
+    "nostr_blue_pow_difficulty",
+    "nostr.blue/article_progress/anon",
 ];
 
 /// Reset every account-scoped in-memory signal and static to its logged-out
@@ -236,6 +242,7 @@ fn reset_account_signals() {
     // undelivered change was reconciled — and resolved its base — under the
     // next account that logged in.
     crate::stores::replaceable_publish::clear_account_state();
+    nostrblue_core::stores::list_backup_guard::clear_account_state();
     // Session-scoped relay hints, interaction cache, event entity cache, and dynamically approved AUTH relays.
     relay::hint_index::clear_for_session();
     relay::nip11_info::clear_nip77_cache();
@@ -258,6 +265,7 @@ fn reset_account_signals() {
     crate::stores::social::lists_store::clear_lists_state();
     crate::stores::social::user_status_store::reset_user_statuses();
     crate::stores::pow_queue::reset();
+    crate::stores::publish_queue::signing::reset_default_pow_difficulty();
     crate::stores::privacy_lock::reset_in_memory_session_locks();
     *crate::services::push_notifications::PUSH_RUNTIME_STATUS.write() = Default::default();
     crate::services::brainstorm::clear_caches();
@@ -274,6 +282,9 @@ fn reset_account_signals() {
     // Relay coverage map (pubkey → relays) and the account's relay lists.
     relay::coverage::clear_coverage();
     reset_relay_list_signals();
+    // Refresh admission_policy mirrors synchronously so AUTH_APPROVED_RELAYS
+    // and BLOCKED_RELAYS_MIRROR never stay stale across vault lock or teardown (`P2-08`).
+    crate::services::admission_policy::refresh_relay_mirrors();
     // Blossom: the kind-10063 server list, media listing, URI resolution caches, and BUD-07 payment prompts/proofs.
     crate::stores::blossom_store::clear_in_memory_state();
     crate::stores::media::blossom_uri::clear_caches();
@@ -284,6 +295,7 @@ fn reset_account_signals() {
         feature = "cashu",
         feature = "scruple",
         feature = "bch",
+        feature = "btc",
         feature = "spark"
     ))]
     crate::stores::clink_store::reset_clink_memory();
@@ -392,7 +404,6 @@ fn reset_per_account_content() {
     crate::stores::social::unified_messages::reset();
     crate::stores::onboarding::reset();
     crate::routes::home::types::reset_home_feed_session();
-    crate::routes::photos::loader::reset_photos_feed_session();
     // Root-crate stores mutated from `main.wasm` (`UserPrefsBlob`, `Explore`,
     // `PinSaveButton`, `ShareIntake`, rich-content cards) must always reset on
     // logout even when their deferred `extras_split` chunk never mounted.
@@ -423,8 +434,10 @@ fn reset_per_account_content() {
 /// (a nest viewer that outlives the logout must not keep running its room
 /// tasks under the signed-out state; its own unmount reset is idempotent).
 fn reset_caches() {
+    use crate::stores::entity_store::EntityStoreExt;
     crate::stores::map_store::clear();
     crate::stores::dms::clear_caches();
+    crate::stores::social::ots_store::OTS_VERDICT_STORE.resolve().clear_entries();
     crate::stores::ui::search_results_cache::invalidate_all();
     crate::stores::profiles::clear_cache();
     crate::services::payments::lnurl::clear_lnurl_pubkey_cache();
@@ -576,6 +589,10 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
         format!("nostr_blue_group_admins_v2_{pk_lower}"),
         format!("nostrblue_nip_oa_att_v1:{pk_lower}"),
         format!("nostr_blue_bch_verified_tips_{pk_lower}"),
+        format!("nostr.blue/article_progress/{pubkey}"),
+        format!("nostr.blue/article_progress/{pk_lower}"),
+        format!("nostr_blue_places_location:{pk_lower}"),
+        format!("nostr_blue_places_city:{pk_lower}"),
     ] {
         let _ = crate::platform::storage::delete(&key);
     }
@@ -590,7 +607,6 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
             format!("nostr_blue_scruple_pending_tips_{pk_lower}"),
             format!("nostr_blue_scruple_restore_commit_{pk_lower}"),
             format!("wallet_balances_v1/{pk_lower}"),
-            format!("clink_debits_v1/{pk_lower}"),
             format!("clink_offer_payees_v1/{pk_lower}"),
         ] {
             let _ = crate::platform::storage::delete(&key);
@@ -761,6 +777,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/stores/event_cache.rs", "DELETED_EVENTS", "crates/core/src/stores/event_cache.rs"),
     ("crates/core/src/stores/event_cache.rs", "NOTES", "crates/core/src/stores/event_cache.rs"),
     ("crates/core/src/stores/event_cache.rs", "VANISHED_AUTHORS", "crates/core/src/stores/event_cache.rs"),
+    ("crates/core/src/stores/list_backup_guard.rs", "LIST_BACKUP_VERSION", "crates/core/src/stores/list_backup_guard.rs"),
+    ("crates/core/src/stores/list_backup_guard.rs", "LIST_CONFLICT_ALERTS", "crates/core/src/stores/list_backup_guard.rs"),
     ("crates/core/src/stores/media/blossom_payment.rs", "ANSWERED_PROMPTS", "crates/core/src/stores/media/blossom_payment.rs"),
     ("crates/core/src/stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROMPT", "crates/core/src/stores/media/blossom_payment.rs"),
     ("crates/core/src/stores/media/blossom_store/inventory.rs", "LAST_FETCH_TIME", "crates/core/src/stores/media/blossom_store/mod.rs"),
@@ -952,6 +970,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_LOADING", "stores/social/spaces_inbox_bridge.rs"),
     ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_REVISION", "stores/social/spaces_inbox_bridge.rs"),
     ("stores/social/nest_room_store.rs", "NEST_ROOM", "stores/social/nest_room_store.rs"),
+    ("stores/social/ots_store.rs", "OTS_VERDICT_STORE", "stores/account_reset.rs"),
     ("crates/mostro-ui/src/stores/p2p_store.rs", "P2P_ORDERS_CACHE", "crates/mostro-ui/src/stores/p2p_store.rs"),
     ("crates/mostro-ui/src/stores/p2p_store.rs", "P2P_ORDERS_VERSION", "crates/mostro-ui/src/stores/p2p_store.rs"),
     ("crates/core/src/stores/social/agent_attestation_store.rs", "HELD_AGENT_ATTESTATION", "crates/core/src/stores/social/agent_attestation_store.rs"),
@@ -1069,6 +1088,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
 #[cfg(test)]
 const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/core/src/lifecycle.rs", "ACTIVE_MARMOT_WORKSPACE"),
+    ("crates/core/src/lifecycle.rs", "FUNDS_KEY_GENERATION"),
     ("crates/core/src/lifecycle.rs", "OPTIMISTIC_FEED_REV"),
     ("crates/shared-ui/src/components/media/lightbox.rs", "VIEWPORT_KNOWN"),
     ("crates/shared-ui/src/components/media/lightbox.rs", "VIEWPORT_SIZE"),
@@ -1139,6 +1159,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/core/src/stores/relay/health.rs", "RELAY_HEALTH"),
     ("crates/core/src/stores/relay/nip11_info.rs", "NIP11_INFO"),
     ("crates/core/src/stores/relay/nip65/mod.rs", "LOCAL_RELAYS"),
+    ("services/sync.rs", "USER_SYNC_DIRECTION"),
     ("crates/core/src/stores/relay/signals.rs", "RELAY_CONNECTED"),
     ("crates/core/src/stores/relay/signals.rs", "RELAY_POOL"),
     ("crates/core/src/stores/relay/suggestions.rs", "RELAY_SUGGESTIONS"),
@@ -1160,7 +1181,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/social/nest_room_store.rs", "HEARTBEAT_TASK"),
     ("stores/social/nest_room_store.rs", "JWT_REFRESH_TASK"),
     ("stores/social/nest_room_store.rs", "LEVEL_POLL_TASK"),
-    ("stores/social/ots_store.rs", "OTS_VERDICT_STORE"),
     ("crates/social-spaces/src/stores/topic_store/mod.rs", "DISCOVERED_TOPICS"),
     ("crates/social-spaces/src/stores/topic_store/mod.rs", "LOADING_SUBSCRIPTIONS"),
     ("crates/social-spaces/src/stores/topic_store/mod.rs", "TOPIC_METADATA_CACHE"),
@@ -1585,6 +1605,11 @@ mod tests {
             "replaceable_publish::REBASED_MUTATIONS, LAST_PUBLISHED, MUTATION_LOCKS",
             crate::stores::replaceable_publish::account_state_test_hooks::seed,
             crate::stores::replaceable_publish::account_state_test_hooks::is_empty,
+        ),
+        (
+            "list_backup_guard::IN_MEMORY_STATE, LIST_CONFLICT_ALERTS, LIST_BACKUP_VERSION",
+            nostrblue_core::stores::list_backup_guard::account_state_test_hooks::seed,
+            nostrblue_core::stores::list_backup_guard::account_state_test_hooks::is_empty,
         ),
         (
             "settings_store::SETTINGS, SETTINGS_STATE; sidebar_store::SIDEBAR_ITEMS, SIDEBAR_SLOT_COUNT, SIDEBAR_STATE; reactions_store::PREFERRED_REACTIONS, REACTIONS_STATE; p2p_settings::MOSTRO_SETTINGS, MOSTRO_SETTINGS_STATE; notifications::UNREAD_COUNT, NOTIFICATIONS_CHECKED_AT, LAST_PUBLISHED_AT",
@@ -2308,6 +2333,8 @@ mod tests {
                 value: 1,
                 stored_at: 1,
                 unit: "sat".to_string(),
+                preimages: Vec::new(),
+                require_dleq: true,
             },
         );
         let wait_keys = Keys::generate();
@@ -3543,6 +3570,9 @@ mod tests {
         let _lnurl = crate::services::payments::lnurl::LNURL_CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _dms = crate::stores::social::dms::DM_STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // GlobalSignal and `Store` access need a Dioxus runtime and a current
         // scope. The dom must outlive the guard: it owns the runtime.
         let vdom = VirtualDom::new(|| rsx! { div {} });
@@ -3604,6 +3634,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _lnurl = crate::services::payments::lnurl::LNURL_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _dms = crate::stores::social::dms::DM_STORE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 

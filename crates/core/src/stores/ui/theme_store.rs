@@ -95,21 +95,24 @@ pub fn set_theme_internal(theme: Theme) {
 pub fn set_theme(theme: Theme) {
     set_theme_internal(theme);
     use crate::stores::settings_store;
-    dioxus::prelude::spawn(async move {
-        settings_store::update_theme(theme).await;
-    });
+    if dioxus::core::Runtime::try_current().is_some() {
+        dioxus::core::spawn_forever(async move {
+            settings_store::update_theme(theme).await;
+        });
+    }
 }
 /// Apply theme to document (and Android system bars / WebView)
 pub fn apply_theme() {
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         use web_sys::window;
         if let Some(win) = window()
             && let Some(document) = win.document()
             && let Some(root) = document.document_element()
         {
-            let class = if is_dark_mode_peek() { "dark" } else { "" };
-            root.set_attribute("class", class).ok();
+            let _ = root
+                .class_list()
+                .toggle_with_force("dark", is_dark_mode_peek());
         }
     }
     #[cfg(feature = "native")]
@@ -121,29 +124,41 @@ pub fn apply_theme() {
                 log::debug!("Android system bars theme sync deferred: {}", e);
             }
         }
-        dioxus::prelude::spawn(async move {
-            // Re-read the latest theme right before evaluating JS so rapid
-            // back-to-back startup calls (`init_theme` + `UserPrefsBlob::apply`)
-            // can never apply an older theme out of order.
-            let latest_dark = is_dark_mode_peek();
-            let class = if latest_dark { "dark" } else { "" };
-            let color_scheme = if latest_dark { "dark" } else { "light" };
-            let js = format!(
-                "document.documentElement.setAttribute('class', {}); document.documentElement.style.colorScheme = {};",
-                crate::platform::editor_dom::js_string_literal(class),
-                crate::platform::editor_dom::js_string_literal(color_scheme)
-            );
-            if let Err(e) = dioxus::prelude::document::eval(&js).await {
-                log::warn!("Failed to apply theme on native: {:?}", e);
-            }
-        });
+        if let Some(rt) = dioxus::core::Runtime::try_current()
+            && rt
+                .consume_context_from_scope::<std::rc::Rc<dyn dioxus::document::Document>>(
+                    dioxus::core::ScopeId::ROOT,
+                )
+                .is_some()
+        {
+            dioxus::core::spawn_forever(async move {
+                // Re-read the latest theme right before evaluating JS so rapid
+                // back-to-back startup calls (`init_theme` + `UserPrefsBlob::apply`)
+                // can never apply an older theme out of order.
+                let latest_dark = is_dark_mode_peek();
+                let color_scheme = if latest_dark { "dark" } else { "light" };
+                let js = format!(
+                    "document.documentElement.classList.toggle('dark', {}); document.documentElement.style.colorScheme = {};",
+                    if latest_dark { "true" } else { "false" },
+                    crate::platform::editor_dom::js_string_literal(color_scheme)
+                );
+                if let Err(e) = dioxus::prelude::document::eval(&js).await {
+                    log::warn!("Failed to apply theme on native: {:?}", e);
+                }
+            });
+        }
     }
 }
 
 /// Non-reactive dark-mode check safe for async tasks and event handlers.
+#[cfg(any(
+    all(feature = "web", target_arch = "wasm32"),
+    feature = "native",
+    test
+))]
 fn is_dark_mode_peek() -> bool {
     let theme = *THEME.peek();
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     let system_dark = {
         use web_sys::window;
         window()
@@ -152,7 +167,7 @@ fn is_dark_mode_peek() -> bool {
     };
     #[cfg(feature = "native")]
     let system_dark = *SYSTEM_THEME_IS_DARK.peek();
-    #[cfg(not(any(feature = "web", feature = "native")))]
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "native")))]
     let system_dark = false;
     resolve_dark_mode(theme, system_dark)
 }
@@ -160,7 +175,7 @@ fn is_dark_mode_peek() -> bool {
 /// Check if dark mode is active (reactive when called during render).
 pub fn is_dark_mode() -> bool {
     let theme = *THEME.read();
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     let system_dark = {
         use web_sys::window;
         window()
@@ -169,7 +184,7 @@ pub fn is_dark_mode() -> bool {
     };
     #[cfg(feature = "native")]
     let system_dark = *SYSTEM_THEME_IS_DARK.read();
-    #[cfg(not(any(feature = "web", feature = "native")))]
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "native")))]
     let system_dark = false;
     resolve_dark_mode(theme, system_dark)
 }
@@ -259,5 +274,16 @@ mod tests {
         assert!(resolve_dark_mode(Theme::Dark, false));
         assert!(resolve_dark_mode(Theme::System, true));
         assert!(!resolve_dark_mode(Theme::System, false));
+    }
+
+    #[test]
+    fn apply_theme_and_dark_mode_peek_do_not_panic_on_host_targets() {
+        fn app() -> Element {
+            apply_theme();
+            let _ = is_dark_mode_peek();
+            rsx! {}
+        }
+        let mut dom = VirtualDom::new(app);
+        dom.rebuild_in_place();
     }
 }

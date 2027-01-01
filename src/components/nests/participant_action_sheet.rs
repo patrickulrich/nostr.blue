@@ -59,6 +59,7 @@ pub fn ParticipantActionSheet(props: ParticipantActionSheetProps) -> Element {
     let mut show_zap_modal = use_signal(|| false);
     let mut show_report_modal = use_signal(|| false);
     let mut show_trust_sheet = use_signal(|| false);
+    let empty_ore = use_signal(|| None);
 
     let initial_vol = NEST_ROOM
         .resolve()
@@ -350,16 +351,11 @@ pub fn ParticipantActionSheet(props: ParticipantActionSheetProps) -> Element {
         }
 
         if *show_trust_sheet.read() {
-            {
-                let empty_ore = use_signal(|| None);
-                rsx! {
-                    ProfileTrustSheet {
-                        open: show_trust_sheet,
-                        pubkey_hex: target_pk.clone(),
-                        display_name: display_name.clone(),
-                        ore_stats: empty_ore,
-                    }
-                }
+            ProfileTrustSheet {
+                open: show_trust_sheet,
+                pubkey_hex: target_pk.clone(),
+                display_name: display_name.clone(),
+                ore_stats: empty_ore,
             }
         }
     }

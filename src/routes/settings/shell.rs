@@ -21,6 +21,7 @@ use crate::components::{
 };
 use crate::routes::Route;
 use crate::stores::social::wot_store;
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, profiles, relay, settings_store};
 use crate::utils::format::{format_npub_short, truncate_pubkey};
 use dioxus::prelude::*;
@@ -54,7 +55,7 @@ pub fn SettingsSyncBadge() -> Element {
     if *settings_store::SETTINGS_LOADING.read() {
         return rsx! {
             SettingsStatusPill {
-                label: "Syncing".to_string(),
+                label: tr("settings.syncing"),
                 tone: SettingsTone::Primary,
             }
         };
@@ -63,7 +64,7 @@ pub fn SettingsSyncBadge() -> Element {
         return rsx! {
             span { title: "{err}",
                 SettingsStatusPill {
-                    label: "Sync error".to_string(),
+                    label: tr("settings.sync_failed"),
                     tone: SettingsTone::Destructive,
                 }
             }
@@ -71,7 +72,7 @@ pub fn SettingsSyncBadge() -> Element {
     }
     rsx! {
         SettingsStatusPill {
-            label: "Encrypted · NIP-78".to_string(),
+            label: tr("settings.synced_nip78"),
             tone: SettingsTone::Emerald,
         }
     }
@@ -118,6 +119,15 @@ fn settings_search_empty_hint() -> &'static str {
     }
 }
 
+fn localized_category_short_title(category: SettingsCategory) -> String {
+    match category {
+        SettingsCategory::Account => tr("settings.account"),
+        SettingsCategory::Notifications => tr("settings.notifications"),
+        SettingsCategory::Payments => tr("settings.payments"),
+        _ => category.short_title().to_string(),
+    }
+}
+
 /// Compute a short live status badge for a category tile/rail item.
 pub(super) fn live_category_badge(category: SettingsCategory) -> Option<(String, SettingsTone)> {
     let settings = settings_store::SETTINGS.read().clone();
@@ -132,11 +142,11 @@ pub(super) fn live_category_badge(category: SettingsCategory) -> Option<(String,
         }
         SettingsCategory::Appearance => {
             let label = match *crate::stores::theme_store::THEME.read() {
-                crate::stores::theme_store::Theme::Light => "Light",
-                crate::stores::theme_store::Theme::Dark => "Dark",
-                crate::stores::theme_store::Theme::System => "Auto",
+                crate::stores::theme_store::Theme::Light => tr("settings.theme_light"),
+                crate::stores::theme_store::Theme::Dark => tr("settings.theme_dark"),
+                crate::stores::theme_store::Theme::System => tr("settings.units_auto"),
             };
-            Some((label.to_string(), SettingsTone::Neutral))
+            Some((label, SettingsTone::Neutral))
         }
         SettingsCategory::Notifications => {
             let os_on = settings_store::load_device_os_alerts_enabled();
@@ -244,7 +254,7 @@ pub fn SettingsSearchResults(
                             rsx! {
                                 button {
                                     r#type: "button",
-                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition cursor-pointer",
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer",
                                     onclick: move |_| {
                                         use crate::stores::ai_chat_seed_store::{
                                             open_quick_ai, AiContextKind, AiContextPayload,
@@ -328,7 +338,7 @@ pub fn SettingsSearchResults(
                                             }
                                             if locked {
                                                 span { class: "px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 text-[10px] font-medium",
-                                                    "Sign in"
+                                                    "{tr(\"common.sign_in\")}"
                                                 }
                                             }
                                         }
@@ -436,9 +446,9 @@ pub fn SettingsShell(
                                 SettingsIcon { class: "w-4 h-4".to_string() }
                             }
                             if is_hub_root {
-                                h1 { class: "text-base font-bold tracking-tight", "Settings" }
+                                h1 { class: "text-base font-bold tracking-tight", "{tr(\"settings.title\")}" }
                             } else {
-                                span { class: "text-base font-bold tracking-tight", "Settings" }
+                                span { class: "text-base font-bold tracking-tight", "{tr(\"settings.title\")}" }
                             }
                         }
                         if !is_hub_root {
@@ -454,6 +464,7 @@ pub fn SettingsShell(
                         SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
                         input {
                             r#type: "search",
+                            aria_label: "{tr(\"common.search\")}",
                             class: "w-full pl-9 pr-8 py-1.5 rounded-full bg-muted/65 border border-border/70 text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 focus:bg-background transition",
                             placeholder: "Search settings, NIPs, relays, WoT...",
                             value: "{search_query}",
@@ -530,7 +541,7 @@ pub fn SettingsShell(
                                         class: "{item_cls}",
                                         div { class: "flex items-center gap-2.5 min-w-0",
                                             {render_category_icon(cat, "w-4 h-4 shrink-0")}
-                                            span { class: "truncate", "{cat.short_title()}" }
+                                            span { class: "truncate", "{localized_category_short_title(cat)}" }
                                         }
                                         if let Some((b_label, _b_tone)) = badge {
                                             span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-muted/80 text-muted-foreground shrink-0 tabular-nums",

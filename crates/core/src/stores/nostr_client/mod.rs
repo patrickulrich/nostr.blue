@@ -92,7 +92,7 @@ pub use articles::{
 };
 pub use contacts::{
     fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch,
-    follow_users_batch_with_hints, is_following,
+    follow_users_batch_with_hints, get_cached_contact_pubkeys, is_following,
     is_following_cached, unfollow_user, warm_contacts_cache,
     FollowedAuthors,
 };
@@ -116,8 +116,10 @@ pub use fetching::{
     fetch_profile_events_targeted_for, fetch_radio_events, fetch_radio_events_multi,
     fetch_radio_events_split, fetch_radio_events_targeted_only, fetch_radio_search_events,
     fetch_nest_events,
-    fetch_topic_events, parse_metadata_content, query_db, query_db_multi, query_db_with_client,
-    sync_filter_with_relays_deduped, sync_filter_with_relays_provenance, RelayPageOutcome,
+    fetch_topic_events, filter_uploadable_negentropy_items, parse_metadata_content, query_db,
+    query_db_multi, query_db_with_client, send_presigned_events_to_pool_relay,
+    sync_filter_with_relays_deduped, sync_filter_with_relays_provenance,
+    sync_filter_with_relays_with_direction, DedupedSyncReport, RelayPageOutcome,
     RelaySyncProvenance,
 };
 #[cfg(feature = "nests")]
@@ -1516,38 +1518,13 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
     notify_readiness_gates();
     #[cfg(feature = "native")]
     {
-        if crate::stores::ndb::get_ndb().is_some() {
-            if let Err(e) = crate::stores::ndb::start_ndb_worker() {
-                log::error!("Failed to start NdbWorker: {}", e);
-            }
-            crate::stores::ndb::start_ndb_event_processor();
-            spawn_forever(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    let mut ids = {
-                        let mut guard = crate::stores::ndb::unknown_ids::UNKNOWN_IDS.lock().unwrap_or_else(|e| e.into_inner());
-                        std::mem::take(&mut *guard)
-                    };
-                    if !ids.is_empty() {
-                        let _ = ids.process_queued_events().await;
-                        if ids.ready_to_send()
-                            && let Some(c) = crate::stores::nostr_client::get_client() {
-                                let _ = ids.send_and_clear(&c).await;
-                            }
-                    }
-                    {
-                        let mut guard = crate::stores::ndb::unknown_ids::UNKNOWN_IDS.lock().unwrap_or_else(|e| e.into_inner());
-                        std::mem::swap(&mut *guard, &mut ids);
-                    }
-                }
-            });
+        if crate::stores::ndb::get_ndb().is_some()
+            && let Err(e) = crate::stores::ndb::start_ndb_worker()
+        {
+            log::error!("Failed to start NdbWorker: {}", e);
         }
     }
-    relay::health::start_monitor_sync();
-    relay::start_health_poll(client.clone());
-    // The admission policy runs on SDK relay threads: keep its relay mirrors
-    // in sync with the reactive relay configuration.
-    crate::services::admission_policy::spawn_relay_mirror_sync();
+    ensure_vdom_background_loops(client.clone());
     crate::stores::notification_dispatcher::NotificationDispatcher::init(client.clone());
     if let Some(dispatcher) = crate::stores::notification_dispatcher::NotificationDispatcher::instance() {
         dispatcher.start_listener();
@@ -1555,6 +1532,100 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
     crate::stores::eose_tracker::EoseTracker::init(client.clone());
     log::info!("Nostr client initialized with relays ready");
     Ok(client)
+}
+
+/// Start the native 3s `UNKNOWN_IDS` drain pump on the active Dioxus
+/// `VirtualDom` runtime with a generation-checked `AtomicU64` RAII `Drop` latch.
+///
+/// NOTE: `UnknownIds::send_and_clear()` calls `profiles::queue_profile_request`
+/// (`PROFILE_REQUEST_QUEUE: GlobalSignal`) and `nostr_client::fetch`
+/// (`wait_for_user_relays`, reading `CLIENT_INITIALIZED` / `HAS_SIGNER` /
+/// `USER_RELAYS_APPLIED` / `AUTH_RESTORING` `GlobalSignal`s), so it MUST execute
+/// on the Dioxus `VirtualDom` runtime (not a raw `tokio::spawn` thread, where
+/// `GlobalSignal` access panics). Its RAII `Drop` guard resets the latch when
+/// `VirtualDom::drop` tears down on Android Activity recreation so
+/// [`ensure_vdom_background_loops`] restarts it cleanly (`W3-P1-03`).
+#[cfg(feature = "native")]
+fn start_unknown_ids_pump() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNKNOWN_IDS_NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    static UNKNOWN_IDS_RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+
+    struct UnknownIdsPumpGuard(u64);
+    impl Drop for UnknownIdsPumpGuard {
+        fn drop(&mut self) {
+            let _ = UNKNOWN_IDS_RUNNING_GEN.compare_exchange(
+                self.0,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let mut my_gen = UNKNOWN_IDS_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if my_gen == 0 {
+        my_gen = UNKNOWN_IDS_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if UNKNOWN_IDS_RUNNING_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let guard = UnknownIdsPumpGuard(my_gen);
+    crate::platform::spawn::spawn_forever_catch_unwind("ndb_unknown_ids_pump", async move {
+        let _guard = guard;
+        loop {
+            crate::platform::timer::sleep(std::time::Duration::from_secs(3)).await;
+            let mut ids = {
+                let mut lock = crate::stores::ndb::unknown_ids::UNKNOWN_IDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *lock)
+            };
+            if !ids.is_empty() {
+                let _ = ids.process_queued_events().await;
+                if ids.ready_to_send()
+                    && let Some(c) = crate::stores::nostr_client::get_client()
+                {
+                    let _ = ids.send_and_clear(&c).await;
+                }
+            }
+            {
+                let mut lock = crate::stores::ndb::unknown_ids::UNKNOWN_IDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::swap(&mut *lock, &mut ids);
+            }
+        }
+    });
+}
+
+/// Idempotently ensure all `VirtualDom`-scoped background loops are running on
+/// the current Dioxus runtime (`W3-P1-03`).
+///
+/// Called both at the end of [`initialize_client`] and on Android Activity /
+/// `VirtualDom` recreation when `get_client()` already returns `Some(...)`
+/// (re-hydration path). Each loop owns a generation-checked `AtomicU64` RAII
+/// `Drop` latch so `VirtualDom::drop` cancels and releases the old instance and
+/// the recreated `VirtualDom` restarts it cleanly without duplicating
+/// process-lifetime OS threads (such as `NotificationDispatcher`).
+pub fn ensure_vdom_background_loops(client: std::sync::Arc<Client>) {
+    #[cfg(feature = "native")]
+    if crate::stores::ndb::get_ndb().is_some() {
+        crate::stores::ndb::start_ndb_event_processor();
+        start_unknown_ids_pump();
+    }
+    relay::health::start_monitor_sync();
+    relay::start_health_poll(client);
+    // The admission policy runs on SDK relay threads: keep its relay mirrors
+    // in sync with the reactive relay configuration.
+    crate::services::admission_policy::spawn_relay_mirror_sync();
+    if *HAS_SIGNER.peek() {
+        crate::stores::publish_queue::processor::start_publish_queue_processor();
+    }
 }
 
 /// Check if the client has a signer attached

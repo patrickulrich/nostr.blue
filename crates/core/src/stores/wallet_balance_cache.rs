@@ -97,6 +97,10 @@ pub fn update_spark_sats(sats: u64) {
     update_field(|s| s.spark_sats = Some(sats));
 }
 
+pub fn clear_spark_sats() {
+    update_field(|s| s.spark_sats = None);
+}
+
 fn sanitize_other_cashu_units(raw: BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     let mut clean = BTreeMap::new();
     for (unit, amount) in raw {

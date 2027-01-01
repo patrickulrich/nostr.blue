@@ -9,6 +9,7 @@ use super::ClinkOfferPaySheet;
 use crate::components::icons::BoltIcon;
 use crate::components::wallet_shared::truncate_middle;
 use crate::components::CopyButton;
+use crate::stores::ui::i18n::tr;
 
 #[component]
 pub fn ClinkOfferCard(offer_bech32: String) -> Element {
@@ -49,7 +50,7 @@ pub fn ClinkOfferCard(offer_bech32: String) -> Element {
             div { class: "flex items-center gap-1.5 shrink-0",
                 CopyButton {
                     value: offer_bech32.clone(),
-                    label: Some("Copy".to_string()),
+                    label: Some(tr("common.copy")),
                 }
                 if parsed.is_some() {
                     button {

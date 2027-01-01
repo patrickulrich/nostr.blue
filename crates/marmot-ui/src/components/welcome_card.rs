@@ -3,7 +3,9 @@
 //! media or link previews prior to acceptance).
 
 use dioxus::prelude::*;
-use nostrblue_core::lifecycle::{MARMOT_GROUPS, PendingMarmotWelcome, marmot_ui_port};
+use nostrblue_core::lifecycle::{
+    MarmotAcceptWelcomeOutcome, PendingMarmotWelcome, marmot_ui_port,
+};
 use nostrblue_core::stores::{media::blossom_store, profiles, social::wot_store};
 use nostrblue_icons::{AlertTriangleIcon, CheckIcon, ShieldIcon, SpinnerIcon, XIcon};
 use nostrblue_protocol::format::truncate_pubkey;
@@ -37,19 +39,12 @@ pub fn WelcomeInviteCard(
     {
         trusted_servers.push(blossom_store::DEFAULT_SERVER.to_string());
     }
-    if welcome.is_rejoin {
-        for g in MARMOT_GROUPS.read().iter() {
-            if g.mls_group_id_hex
-                .eq_ignore_ascii_case(&welcome.info.mls_group_id_hex)
-                && !g.pending_confirmation
-            {
-                for ep in &g.blossom_endpoints {
-                    if !trusted_servers.iter().any(|s| s.eq_ignore_ascii_case(ep)) {
-                        trusted_servers.push(ep.clone());
-                    }
-                }
-                break;
-            }
+    // W2-P1-12: Auto-trust predecessor Blossom endpoints strictly for verified
+    // `ReInit` Welcomes whose local predecessor is already accepted — NEVER
+    // trust claimed group Blossom endpoints for unverified Rejoin Welcomes.
+    for ep in &welcome.reinit_predecessor_blossom_endpoints {
+        if !ep.trim().is_empty() && !trusted_servers.iter().any(|s| s.eq_ignore_ascii_case(ep)) {
+            trusted_servers.push(ep.clone());
         }
     }
     let untrusted_hosts = if welcome.requires_ratchet_tree_fetch {
@@ -161,6 +156,7 @@ pub fn WelcomeInviteCard(
                             return;
                         }
                         let wid = wid_accept.clone();
+                        let consented = *consent_untrusted_hosts.peek();
                         let toast = toast;
                         busy.set(true);
                         spawn(async move {
@@ -168,8 +164,8 @@ pub fn WelcomeInviteCard(
                                 busy.set(false);
                                 return;
                             };
-                            match port.accept_welcome(wid).await {
-                                Ok(summary) => {
+                            match port.accept_welcome(wid, consented).await {
+                                Ok(MarmotAcceptWelcomeOutcome::Joined(summary)) => {
                                     toast.success(
                                         format!("Joined {}", if summary.name.is_empty() { "encrypted chat" } else { &summary.name }),
                                         ToastOptions::new(),
@@ -177,6 +173,13 @@ pub fn WelcomeInviteCard(
                                     if let Some(cb) = on_accepted {
                                         cb.call(summary.mls_group_id_hex);
                                     }
+                                }
+                                Ok(MarmotAcceptWelcomeOutcome::RejoinOfferCreated { .. }) => {
+                                    toast.info(
+                                        "Verified rejoin offer for an active group — tap Accept again to confirm replacing your local branch."
+                                            .to_string(),
+                                        ToastOptions::new(),
+                                    );
                                 }
                                 Err(e) => {
                                     toast.error(format!("Accept failed: {e}"), ToastOptions::new());

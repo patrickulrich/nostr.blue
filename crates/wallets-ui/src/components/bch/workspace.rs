@@ -11,6 +11,7 @@ use crate::components::icons::RefreshIcon;
 use crate::stores::bch::{
     self, BchDisplayUnit, BchWalletStatus, BchWalletStoreStoreExt, BCH_WALLET,
 };
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, nostr_client, onboarding};
 
 /// Active tab inside [`BchWalletWorkspace`].
@@ -48,6 +49,15 @@ impl BchWalletTab {
             Self::Transfer => "Send & Receive",
             Self::Activity => "Coins & Activity",
             Self::Settings => "Settings",
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Home => tr("nav.home"),
+            Self::Transfer => format!("{} & {}", tr("wallets.send"), tr("wallets.receive")),
+            Self::Activity => tr("wallets.activity"),
+            Self::Settings => tr("nav.settings"),
         }
     }
 }
@@ -220,7 +230,7 @@ pub fn BchWalletWorkspace(
                                         "px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent -mb-px transition whitespace-nowrap cursor-pointer"
                                     },
                                     onclick: move |_| switch_tab(t),
-                                    "{t.label()}"
+                                    {t.display_label()}
                                 }
                             }
                         }

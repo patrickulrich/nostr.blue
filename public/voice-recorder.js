@@ -350,21 +350,36 @@ class VoiceRecorderManager {
             const shifted = this._linearResample(stretched, monoInput.length, cfg.jitter);
 
             // Step 3: Formant-shaping EQ via OfflineAudioContext (disguises vocal tract resonance)
-            const shaped = await this._applyFormantEq(shifted, targetRate, cfg);
+            const shapedBuffer = await this._applyFormantEq(shifted, targetRate, cfg);
             if (isStale()) {
                 return { success: false, error: 'Recording cancelled' };
             }
+            const shaped = shapedBuffer.getChannelData(0);
 
-            // Step 4: Encode compact 16kHz mono 16-bit PCM WAV + re-extract NIP-92 waveform
-            const wavBytes = this._encodeMonoWav16(shaped, targetRate);
+            // Step 4: Re-encode anonymized AudioBuffer to compact Opus/WebM (or MP4) via
+            // AudioContext.createMediaStreamDestination() + MediaRecorder, with automatic
+            // 16 kHz mono WAV fallback when MediaRecorder / stream capture is unavailable.
             const newWaveform = this.extractWaveformFromSamples(shaped, 100);
+            let encodedBytes = null;
+            let encodedMime = 'audio/wav';
+            const compressed = await this._reencodeBufferToCompressed(shapedBuffer, isStale);
+            if (isStale()) {
+                return { success: false, error: 'Recording cancelled' };
+            }
+            if (compressed && compressed.bytes && compressed.bytes.length > 0) {
+                encodedBytes = compressed.bytes;
+                encodedMime = compressed.mimeType;
+            } else {
+                encodedBytes = this._encodeMonoWav16(shaped, targetRate);
+                encodedMime = 'audio/wav';
+            }
 
             if (isStale()) {
                 return { success: false, error: 'Recording cancelled' };
             }
-            this._swapPreviewUrl(data, r, wavBytes, 'audio/wav');
-            r.bytes = wavBytes;
-            r.mimeType = 'audio/wav';
+            this._swapPreviewUrl(data, r, encodedBytes, encodedMime);
+            r.bytes = encodedBytes;
+            r.mimeType = encodedMime;
             r.waveform = newWaveform;
             r.preset = normalizedPreset;
             return this.getStatus(recorderId);
@@ -538,8 +553,170 @@ class VoiceRecorderManager {
         comp.connect(ctx.destination);
 
         src.start(0);
-        const rendered = await ctx.startRendering();
-        return rendered.getChannelData(0);
+        return await ctx.startRendering();
+    }
+
+    /**
+     * Re-encode a rendered `AudioBuffer` into compact Opus/WebM (or MP4/Opus-Ogg)
+     * using `AudioContext.createMediaStreamDestination()` + `MediaRecorder`.
+     * Returns `{ bytes, mimeType }` on success, or `null` to trigger WAV fallback
+     * on browsers/WebViews lacking `MediaRecorder` or stream capture support.
+     */
+    async _reencodeBufferToCompressed(audioBuffer, isStale) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx || typeof MediaRecorder === 'undefined') {
+            return null;
+        }
+        const preferredMimes = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/mp4',
+            'audio/ogg;codecs=opus',
+        ];
+        let selectedMime = '';
+        if (typeof MediaRecorder.isTypeSupported === 'function') {
+            for (const mime of preferredMimes) {
+                try {
+                    if (MediaRecorder.isTypeSupported(mime)) {
+                        selectedMime = mime;
+                        break;
+                    }
+                } catch (_) {}
+            }
+        }
+        if (!selectedMime) {
+            return null;
+        }
+
+        let ctx = null;
+        let dest = null;
+        let src = null;
+        let recorder = null;
+        let staleTimer = null;
+        let tailTimer = null;
+        let watchdogTimer = null;
+
+        const cleanup = () => {
+            if (staleTimer) { clearInterval(staleTimer); staleTimer = null; }
+            if (tailTimer) { clearTimeout(tailTimer); tailTimer = null; }
+            if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
+            if (src) {
+                try { src.onended = null; src.stop(); } catch (_) {}
+                try { src.disconnect(); } catch (_) {}
+                src = null;
+            }
+            if (dest && dest.stream) {
+                try { dest.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+            }
+            if (ctx) {
+                try { ctx.close().catch(() => {}); } catch (_) {}
+                ctx = null;
+            }
+        };
+
+        try {
+            ctx = new AudioCtx();
+            if (typeof ctx.createMediaStreamDestination !== 'function') {
+                cleanup();
+                return null;
+            }
+            if (ctx.state === 'suspended') {
+                await ctx.resume().catch(() => {});
+            }
+            if (ctx.state !== 'running' || (isStale && isStale())) {
+                cleanup();
+                return null;
+            }
+
+            dest = ctx.createMediaStreamDestination();
+            const playBuf = ctx.createBuffer(
+                audioBuffer.numberOfChannels,
+                audioBuffer.length,
+                audioBuffer.sampleRate
+            );
+            for (let ch = 0; ch < audioBuffer.numberOfChannels; ch++) {
+                playBuf.copyToChannel(audioBuffer.getChannelData(ch), ch);
+            }
+            src = ctx.createBufferSource();
+            src.buffer = playBuf;
+            src.connect(dest);
+
+            try {
+                recorder = new MediaRecorder(dest.stream, {
+                    mimeType: selectedMime,
+                    audioBitsPerSecond: 32000,
+                });
+            } catch (_) {
+                recorder = new MediaRecorder(dest.stream, { mimeType: selectedMime });
+            }
+            const actualMime = recorder.mimeType || selectedMime;
+            const chunks = [];
+
+            const encoded = await new Promise((resolve) => {
+                let finished = false;
+                const finish = (val) => {
+                    if (finished) return;
+                    finished = true;
+                    cleanup();
+                    resolve(val);
+                };
+
+                recorder.ondataavailable = (ev) => {
+                    if (ev.data && ev.data.size > 0) {
+                        chunks.push(ev.data);
+                    }
+                };
+                recorder.onerror = () => finish(null);
+                recorder.onstop = async () => {
+                    if (isStale && isStale()) {
+                        finish(null);
+                        return;
+                    }
+                    try {
+                        const blob = new Blob(chunks, { type: actualMime });
+                        if (blob.size === 0) {
+                            finish(null);
+                            return;
+                        }
+                        const bytes = new Uint8Array(await blob.arrayBuffer());
+                        finish({ bytes, mimeType: actualMime });
+                    } catch (_) {
+                        finish(null);
+                    }
+                };
+
+                const stopRecorder = () => {
+                    if (recorder && recorder.state !== 'inactive') {
+                        try { recorder.stop(); } catch (_) { finish(null); }
+                    } else {
+                        finish(null);
+                    }
+                };
+
+                src.onended = () => {
+                    // Brief tail lets the Opus packetizer flush final buffered frames.
+                    tailTimer = setTimeout(stopRecorder, 100);
+                };
+
+                staleTimer = setInterval(() => {
+                    if (isStale && isStale()) {
+                        stopRecorder();
+                    }
+                }, 150);
+
+                const maxWaitMs = Math.ceil(audioBuffer.duration * 1000) + 3000;
+                watchdogTimer = setTimeout(stopRecorder, maxWaitMs);
+
+                recorder.start(100);
+                src.start(0);
+            });
+
+            return encoded;
+        } catch (err) {
+            console.warn('[VoiceRecorder] Opus/WebM re-encode unavailable, falling back to WAV:', err);
+            cleanup();
+            return null;
+        }
     }
 
     _encodeMonoWav16(samples, sampleRate) {

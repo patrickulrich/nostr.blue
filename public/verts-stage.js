@@ -17,6 +17,7 @@
   const MAX_WEB_CACHE_ENTRIES = 12;
   const MAX_MEM_FALLBACK_BYTES = 16 * 1024 * 1024;
   const MAX_MEM_FALLBACK_ENTRIES = 2;
+  const MAX_AUTH_BLOB_BYTES = 32 * 1024 * 1024;
   const STALL_IDLE_ABORT_MS = 8000;
   const PER_CLIP_TIMEOUT_MS = 20000;
   const STALE_INTERVAL_MS = 250;
@@ -272,20 +273,27 @@
       touchStartX: 0,
       touchStartMs: 0,
       dragY: 0,
+      rawDragY: 0,
       isVerticalDrag: false,
       holdTimer: null,
       pinchStartDist: 0,
       pinchTriggered: false,
+      // Slot activation generation guards
+      slotGen: new Map(), // domId -> monotonic number
+      activeGen: 0,
       // Web prefetch state
       prefetchQueue: [],
       prefetchAbort: null,
       prefetchInFlightUrl: null,
       prefetchInFlightBytes: 0,
+      prefetchLoopGen: 0,
+      prefetchLoopActive: false,
       prefetchPaused: false,
       prefetchMaxClipBytes: 12 * 1024 * 1024,
       prefetchCooldowns: new Map(), // url -> untilMs
       slotObjectUrls: new Map(), // remoteUrl -> blobUrl (<= 2 live)
       authObjectUrls: new Map(), // domId -> blobUrl
+      authAbortControllers: new Map(), // domId -> AbortController
       // Bound DOM listener cleanup
       cleanups: [],
       activeVideoListeners: null,
@@ -545,12 +553,13 @@
 
     function trySyncPlayDom(domId, muted) {
       const el = getVideo(domId);
-      if (!el) return;
+      if (!el || state.disposed) return;
       try {
         el.muted = Boolean(muted);
         const p = el.play();
         if (p && typeof p.catch === 'function') {
           p.catch((err) => {
+            if (state.disposed) return;
             if (err && err.name === 'NotAllowedError' && !el.muted) {
               el.muted = true;
               try {
@@ -566,25 +575,47 @@
 
     async function configureSlot(cmd) {
       const domId = cmd.domId;
-      if (!domId) return;
+      if (!domId || state.disposed) return;
+
+      const mySlotGen = (state.slotGen.get(domId) || 0) + 1;
+      state.slotGen.set(domId, mySlotGen);
+      let myActiveGen = state.activeGen;
       if (cmd.isActive) {
+        myActiveGen = ++state.activeGen;
         state.activeDomId = domId;
         state.userPaused = false;
         bindActiveVideoListeners(domId);
+      } else if (state.activeDomId === domId) {
+        state.activeGen += 1;
+        state.activeDomId = '';
+        detachActiveVideoListeners();
       }
+
+      const isStale = () =>
+        state.disposed ||
+        state.slotGen.get(domId) !== mySlotGen ||
+        (cmd.isActive &&
+          (state.activeGen !== myActiveGen || state.activeDomId !== domId));
+
       const el = getVideo(domId);
       if (!el) {
         if (cmd.isActive) {
           // Wait one animation frame in case Dioxus just committed the `<video>`.
           await new Promise((r) => requestAnimationFrame(r));
+          if (isStale()) return;
         }
       }
       const video = getVideo(domId);
-      if (!video) return;
+      if (!video || isStale()) return;
       if (cmd.isActive) {
         bindActiveVideoListeners(domId);
       }
-      if (!cmd.isHls && window.hlsManager && typeof window.hlsManager.detach === 'function') {
+      if (
+        cmd.isHls === false &&
+        !cmd.preserveHls &&
+        window.hlsManager &&
+        typeof window.hlsManager.detach === 'function'
+      ) {
         window.hlsManager.detach(domId);
       }
       if (typeof cmd.muted === 'boolean') {
@@ -613,14 +644,36 @@
         }
         try {
           await video.play();
+          if (isStale()) {
+            try {
+              video.pause();
+              video.muted = true;
+            } catch (_) {}
+            return;
+          }
           safeEmit({ type: 'play_outcome', domId, outcome: 'playing' });
         } catch (err) {
+          if (isStale()) {
+            try {
+              video.pause();
+              video.muted = true;
+            } catch (_) {}
+            return;
+          }
           if (err && err.name === 'NotAllowedError' && !video.muted) {
             video.muted = true;
             try {
               await video.play();
+              if (isStale()) {
+                try {
+                  video.pause();
+                  video.muted = true;
+                } catch (_) {}
+                return;
+              }
               safeEmit({ type: 'play_outcome', domId, outcome: 'muted-autoplay' });
             } catch (_) {
+              if (isStale()) return;
               safeEmit({ type: 'play_outcome', domId, outcome: 'blocked' });
             }
           } else if (err && err.name === 'AbortError') {
@@ -646,6 +699,8 @@
     }
 
     function abortInFlightPrefetch() {
+      state.prefetchLoopGen += 1;
+      state.prefetchLoopActive = false;
       if (state.prefetchAbort) {
         try {
           state.prefetchAbort.abort();
@@ -657,127 +712,155 @@
     }
 
     async function runPrefetchLoop() {
-      if (state.disposed || state.prefetchPaused || state.prefetchInFlightUrl) return;
-      while (
-        !state.disposed &&
-        !state.prefetchPaused &&
-        state.prefetchQueue.length > 0
-      ) {
-        const job = state.prefetchQueue.shift();
-        if (!job || !job.url) continue;
-        const url = job.url;
-        const maxBytes = job.maxBytes || state.prefetchMaxClipBytes;
-        const orig = originOf(url);
-        if (orig && nonCorsOrigins.has(orig)) continue;
-        const coolUntil = state.prefetchCooldowns.get(url) || 0;
-        if (coolUntil > Date.now()) continue;
-        if (await hasCachedUrl(url)) {
-          if (job.materializeSlot) {
-            await materializeSlotObjectUrl(url);
+      if (state.disposed || state.prefetchPaused || state.prefetchLoopActive) return;
+      const myGen = ++state.prefetchLoopGen;
+      state.prefetchLoopActive = true;
+      const isStale = () => state.disposed || state.prefetchLoopGen !== myGen;
+      try {
+        while (
+          !isStale() &&
+          !state.prefetchPaused &&
+          state.prefetchQueue.length > 0
+        ) {
+          const job = state.prefetchQueue.shift();
+          if (!job || !job.url) continue;
+          const url = job.url;
+          const maxBytes = job.maxBytes || state.prefetchMaxClipBytes;
+          const orig = originOf(url);
+          if (orig && nonCorsOrigins.has(orig)) continue;
+          const coolUntil = state.prefetchCooldowns.get(url) || 0;
+          if (coolUntil > Date.now()) continue;
+          const cached = await hasCachedUrl(url);
+          if (isStale()) return;
+          if (cached) {
+            if (job.materializeSlot) {
+              await materializeSlotObjectUrl(url, true);
+              if (isStale()) return;
+            }
+            continue;
           }
-          continue;
+
+          const ctrl = new AbortController();
+          state.prefetchAbort = ctrl;
+          state.prefetchInFlightUrl = url;
+          state.prefetchInFlightBytes = 0;
+
+          let stallTimer = null;
+          let totalTimer = null;
+          const armStall = () => {
+            if (stallTimer) clearTimeout(stallTimer);
+            stallTimer = setTimeout(() => ctrl.abort(), STALL_IDLE_ABORT_MS);
+          };
+          totalTimer = setTimeout(() => ctrl.abort(), PER_CLIP_TIMEOUT_MS);
+          armStall();
+
+          const startedAt = performance.now();
+          let shouldMaterialize = false;
+          try {
+            const resp = await fetch(url, {
+              method: 'GET',
+              mode: 'cors',
+              credentials: 'omit',
+              signal: ctrl.signal,
+            });
+            if (isStale()) return;
+            if (!resp.ok) {
+              state.prefetchCooldowns.set(url, Date.now() + 60_000);
+              continue;
+            }
+            const cc = (resp.headers.get('Cache-Control') || '').toLowerCase();
+            if (cc.includes('no-store')) continue;
+            const cl = parseInt(resp.headers.get('Content-Length') || '0', 10);
+            if (Number.isFinite(cl) && cl > maxBytes) {
+              continue;
+            }
+            const ct = resp.headers.get('Content-Type') || 'video/mp4';
+            if (!resp.body || !resp.body.getReader) {
+              const blob = await resp.blob();
+              if (isStale() || ctrl.signal.aborted) return;
+              if (blob.size <= maxBytes) {
+                const ok = await storePrefetchedBlob(url, blob, ct);
+                if (isStale() || ctrl.signal.aborted) return;
+                if (ok) {
+                  const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+                  if (blob.size >= 65536) {
+                    safeEmit({ type: 'prefetch_metric', bytes: blob.size, elapsedMs });
+                  }
+                  shouldMaterialize = Boolean(job.materializeSlot);
+                }
+              }
+            } else {
+              const reader = resp.body.getReader();
+              const chunks = [];
+              let received = 0;
+              let oversized = false;
+              while (true) {
+                const step = await reader.read();
+                if (isStale() || ctrl.signal.aborted) {
+                  try {
+                    reader.cancel();
+                  } catch (_) {}
+                  return;
+                }
+                if (step.done) break;
+                if (step.value && step.value.byteLength > 0) {
+                  armStall();
+                  received += step.value.byteLength;
+                  state.prefetchInFlightBytes = received;
+                  if (received > maxBytes) {
+                    oversized = true;
+                    ctrl.abort();
+                    try {
+                      reader.cancel();
+                    } catch (_) {}
+                    break;
+                  }
+                  chunks.push(step.value);
+                }
+              }
+              if (!oversized && received > 0 && !ctrl.signal.aborted && !isStale()) {
+                const blob = new Blob(chunks, { type: ct });
+                const ok = await storePrefetchedBlob(url, blob, ct);
+                if (isStale() || ctrl.signal.aborted) return;
+                if (ok) {
+                  const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+                  if (received >= 65536) {
+                    safeEmit({ type: 'prefetch_metric', bytes: received, elapsedMs });
+                  }
+                  shouldMaterialize = Boolean(job.materializeSlot);
+                }
+              }
+            }
+          } catch (err) {
+            if (isStale()) return;
+            if (err && err.name === 'TypeError' && !ctrl.signal.aborted) {
+              // Likely a non-CORS origin — remember for the session so we never retry-spam.
+              if (orig) nonCorsOrigins.add(orig);
+            }
+          } finally {
+            if (stallTimer) clearTimeout(stallTimer);
+            if (totalTimer) clearTimeout(totalTimer);
+            if (state.prefetchAbort === ctrl) {
+              state.prefetchAbort = null;
+              state.prefetchInFlightUrl = null;
+              state.prefetchInFlightBytes = 0;
+            }
+          }
+
+          // Clear in-flight state before materializing so fresh lookahead never self-deadlocks.
+          if (shouldMaterialize && !ctrl.signal.aborted && !isStale()) {
+            await materializeSlotObjectUrl(url, true);
+            if (isStale()) return;
+          }
         }
-
-        const ctrl = new AbortController();
-        state.prefetchAbort = ctrl;
-        state.prefetchInFlightUrl = url;
-        state.prefetchInFlightBytes = 0;
-
-        let stallTimer = null;
-        let totalTimer = null;
-        const armStall = () => {
-          if (stallTimer) clearTimeout(stallTimer);
-          stallTimer = setTimeout(() => ctrl.abort(), STALL_IDLE_ABORT_MS);
-        };
-        totalTimer = setTimeout(() => ctrl.abort(), PER_CLIP_TIMEOUT_MS);
-        armStall();
-
-        const startedAt = performance.now();
-        try {
-          const resp = await fetch(url, {
-            method: 'GET',
-            mode: 'cors',
-            credentials: 'omit',
-            signal: ctrl.signal,
-          });
-          if (!resp.ok) {
-            state.prefetchCooldowns.set(url, Date.now() + 60_000);
-            continue;
-          }
-          const cc = (resp.headers.get('Cache-Control') || '').toLowerCase();
-          if (cc.includes('no-store')) continue;
-          const cl = parseInt(resp.headers.get('Content-Length') || '0', 10);
-          if (Number.isFinite(cl) && cl > maxBytes) {
-            continue;
-          }
-          const ct = resp.headers.get('Content-Type') || 'video/mp4';
-          if (!resp.body || !resp.body.getReader) {
-            const blob = await resp.blob();
-            if (blob.size <= maxBytes) {
-              const ok = await storePrefetchedBlob(url, blob, ct);
-              if (ok) {
-                const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
-                if (blob.size >= 65536) {
-                  safeEmit({ type: 'prefetch_metric', bytes: blob.size, elapsedMs });
-                }
-                if (job.materializeSlot) {
-                  await materializeSlotObjectUrl(url);
-                }
-              }
-            }
-            continue;
-          }
-
-          const reader = resp.body.getReader();
-          const chunks = [];
-          let received = 0;
-          let oversized = false;
-          while (true) {
-            const step = await reader.read();
-            if (step.done) break;
-            if (step.value && step.value.byteLength > 0) {
-              armStall();
-              received += step.value.byteLength;
-              state.prefetchInFlightBytes = received;
-              if (received > maxBytes) {
-                oversized = true;
-                ctrl.abort();
-                break;
-              }
-              chunks.push(step.value);
-            }
-          }
-          if (!oversized && received > 0 && !ctrl.signal.aborted) {
-            const blob = new Blob(chunks, { type: ct });
-            const ok = await storePrefetchedBlob(url, blob, ct);
-            if (ok) {
-              const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
-              if (received >= 65536) {
-                safeEmit({ type: 'prefetch_metric', bytes: received, elapsedMs });
-              }
-              if (job.materializeSlot) {
-                await materializeSlotObjectUrl(url);
-              }
-            }
-          }
-        } catch (err) {
-          if (err && err.name === 'TypeError' && !ctrl.signal.aborted) {
-            // Likely a non-CORS origin — remember for the session so we never retry-spam.
-            if (orig) nonCorsOrigins.add(orig);
-          }
-        } finally {
-          if (stallTimer) clearTimeout(stallTimer);
-          if (totalTimer) clearTimeout(totalTimer);
-          if (state.prefetchAbort === ctrl) {
-            state.prefetchAbort = null;
-            state.prefetchInFlightUrl = null;
-            state.prefetchInFlightBytes = 0;
-          }
+      } finally {
+        if (state.prefetchLoopGen === myGen) {
+          state.prefetchLoopActive = false;
         }
       }
     }
 
-    async function materializeSlotObjectUrl(url) {
+    async function materializeSlotObjectUrl(url, skipCoalesce) {
       if (!url || state.disposed) return;
       if (state.slotObjectUrls.has(url)) {
         safeEmit({
@@ -787,13 +870,14 @@
         });
         return;
       }
-      // Coalesce if this URL is currently mid-prefetch.
-      if (state.prefetchInFlightUrl === url) {
+      // Coalesce if this URL is currently mid-prefetch (external callers only).
+      if (!skipCoalesce && state.prefetchInFlightUrl === url) {
         const graceMs = state.prefetchInFlightBytes < 384 * 1024 ? 350 : 900;
         const deadline = Date.now() + graceMs;
         while (state.prefetchInFlightUrl === url && Date.now() < deadline && !state.disposed) {
           await new Promise((r) => setTimeout(r, 40));
         }
+        if (state.disposed) return;
         if (state.prefetchInFlightUrl === url) {
           abortInFlightPrefetch();
           return;
@@ -801,6 +885,14 @@
       }
       const blob = await getCachedBlob(url);
       if (!blob || state.disposed) return;
+      if (state.slotObjectUrls.has(url)) {
+        safeEmit({
+          type: 'slot_object_url',
+          url,
+          objectUrl: state.slotObjectUrls.get(url),
+        });
+        return;
+      }
       // Keep at most 2 live slot Object URLs to bound Web/Safari memory.
       while (state.slotObjectUrls.size >= 2) {
         const firstKey = state.slotObjectUrls.keys().next().value;
@@ -809,6 +901,7 @@
         try {
           URL.revokeObjectURL(oldObj);
         } catch (_) {}
+        safeEmit({ type: 'slot_blob_revoked', url: firstKey, blobUrl: oldObj });
       }
       const objUrl = URL.createObjectURL(blob);
       state.slotObjectUrls.set(url, objUrl);
@@ -872,7 +965,15 @@
     }
 
     async function fetchAuthorizedBlob(reqId, domId, url, authHeader) {
+      if (state.disposed) return;
+      const prevCtrl = state.authAbortControllers.get(domId);
+      if (prevCtrl) {
+        try {
+          prevCtrl.abort();
+        } catch (_) {}
+      }
       const ctrl = new AbortController();
+      state.authAbortControllers.set(domId, ctrl);
       const timer = setTimeout(() => ctrl.abort(), 20000);
       try {
         const resp = await fetch(url, {
@@ -883,6 +984,7 @@
           headers: { Authorization: authHeader },
           signal: ctrl.signal,
         });
+        if (state.disposed || ctrl.signal.aborted) return;
         if (!resp.ok) {
           safeEmit({
             type: 'auth_blob_result',
@@ -893,7 +995,68 @@
           });
           return;
         }
-        const blob = await resp.blob();
+        const cl = parseInt(resp.headers.get('Content-Length') || '0', 10);
+        if (Number.isFinite(cl) && cl > MAX_AUTH_BLOB_BYTES) {
+          ctrl.abort();
+          safeEmit({
+            type: 'auth_blob_result',
+            reqId,
+            domId,
+            objectUrl: null,
+            error: 'Authorized video exceeds 32 MiB direct buffer limit',
+          });
+          return;
+        }
+        const ct = resp.headers.get('Content-Type') || 'video/mp4';
+        let blob;
+        if (resp.body && typeof resp.body.getReader === 'function') {
+          const reader = resp.body.getReader();
+          const chunks = [];
+          let received = 0;
+          while (true) {
+            const step = await reader.read();
+            if (state.disposed || ctrl.signal.aborted) {
+              try {
+                reader.cancel();
+              } catch (_) {}
+              return;
+            }
+            if (step.done) break;
+            if (step.value && step.value.byteLength > 0) {
+              received += step.value.byteLength;
+              if (received > MAX_AUTH_BLOB_BYTES) {
+                ctrl.abort();
+                try {
+                  reader.cancel();
+                } catch (_) {}
+                safeEmit({
+                  type: 'auth_blob_result',
+                  reqId,
+                  domId,
+                  objectUrl: null,
+                  error: 'Authorized video exceeds 32 MiB direct buffer limit',
+                });
+                return;
+              }
+              chunks.push(step.value);
+            }
+          }
+          blob = new Blob(chunks, { type: ct });
+        } else {
+          blob = await resp.blob();
+          if (state.disposed || ctrl.signal.aborted) return;
+          if (blob.size > MAX_AUTH_BLOB_BYTES) {
+            safeEmit({
+              type: 'auth_blob_result',
+              reqId,
+              domId,
+              objectUrl: null,
+              error: 'Authorized video exceeds 32 MiB direct buffer limit',
+            });
+            return;
+          }
+        }
+        if (state.disposed || ctrl.signal.aborted) return;
         const prev = state.authObjectUrls.get(domId);
         if (prev) {
           try {
@@ -901,6 +1064,12 @@
           } catch (_) {}
         }
         const objUrl = URL.createObjectURL(blob);
+        if (state.disposed || ctrl.signal.aborted) {
+          try {
+            URL.revokeObjectURL(objUrl);
+          } catch (_) {}
+          return;
+        }
         state.authObjectUrls.set(domId, objUrl);
         safeEmit({
           type: 'auth_blob_result',
@@ -910,6 +1079,7 @@
           error: null,
         });
       } catch (err) {
+        if (state.disposed || ctrl.signal.aborted) return;
         safeEmit({
           type: 'auth_blob_result',
           reqId,
@@ -919,6 +1089,9 @@
         });
       } finally {
         clearTimeout(timer);
+        if (state.authAbortControllers.get(domId) === ctrl) {
+          state.authAbortControllers.delete(domId);
+        }
       }
     }
 
@@ -988,6 +1161,28 @@
         state.cleanups.push(() => conn.removeEventListener('change', emitNetworkInfo));
       }
 
+      const desktopMq =
+        window.matchMedia && typeof window.matchMedia === 'function'
+          ? window.matchMedia('(min-width: 1024px)')
+          : null;
+      const emitViewport = () => {
+        try {
+          safeEmit({
+            type: 'viewport_change',
+            isDesktop: Boolean(desktopMq ? desktopMq.matches : window.innerWidth >= 1024),
+          });
+        } catch (_) {}
+      };
+      if (desktopMq) {
+        if (typeof desktopMq.addEventListener === 'function') {
+          desktopMq.addEventListener('change', emitViewport);
+          state.cleanups.push(() => desktopMq.removeEventListener('change', emitViewport));
+        } else if (typeof desktopMq.addListener === 'function') {
+          desktopMq.addListener(emitViewport);
+          state.cleanups.push(() => desktopMq.removeListener(emitViewport));
+        }
+      }
+
       if (container) {
         const onTouchStart = (e) => {
           if (state.modalOpen || isNoSwipeTarget(e.target)) {
@@ -1008,6 +1203,7 @@
           state.touchStartX = t.clientX;
           state.touchStartMs = Date.now();
           state.dragY = 0;
+          state.rawDragY = 0;
           state.isVerticalDrag = false;
 
           clearHoldTimer();
@@ -1047,6 +1243,7 @@
           }
           if (!state.isVerticalDrag) return;
           if (e.cancelable) e.preventDefault();
+          state.rawDragY = dy;
           const atEdge = (state.atTop && dy > 0) || (state.atBottom && dy < 0);
           state.dragY = atEdge ? dy * 0.28 : Math.max(-280, Math.min(280, dy));
           applySlotTransforms(state.dragY, false);
@@ -1063,8 +1260,10 @@
           state.touchTracking = false;
 
           const dy = state.dragY;
+          const rawDy = state.rawDragY;
           const wasDrag = state.isVerticalDrag;
           state.dragY = 0;
+          state.rawDragY = 0;
           state.isVerticalDrag = false;
           if (!wasDrag) return;
 
@@ -1072,24 +1271,22 @@
           const velocity = Math.abs(dy) / dt;
           applySlotTransforms(0, true);
 
-          if (dy <= -64 || (dy <= -32 && velocity >= 0.45)) {
+          if (state.atTop && rawDy >= 82) {
+            safeEmit({ type: 'pull_refresh' });
+          } else if (dy <= -64 || (dy <= -32 && velocity >= 0.45)) {
             if (state.nextDomId) {
               const curEl = getVideo(state.activeDomId);
               const muted = curEl ? curEl.muted : false;
               trySyncPlayDom(state.nextDomId, muted);
             }
             safeEmit({ type: 'swipe_step', delta: 1 });
-          } else if (dy >= 64 || (dy >= 32 && velocity >= 0.45)) {
-            if (state.atTop && dy >= 82) {
-              safeEmit({ type: 'pull_refresh' });
-            } else {
-              if (state.prevDomId) {
-                const curEl = getVideo(state.activeDomId);
-                const muted = curEl ? curEl.muted : false;
-                trySyncPlayDom(state.prevDomId, muted);
-              }
-              safeEmit({ type: 'swipe_step', delta: -1 });
+          } else if (!state.atTop && (dy >= 64 || (dy >= 32 && velocity >= 0.45))) {
+            if (state.prevDomId) {
+              const curEl = getVideo(state.activeDomId);
+              const muted = curEl ? curEl.muted : false;
+              trySyncPlayDom(state.prevDomId, muted);
             }
+            safeEmit({ type: 'swipe_step', delta: -1 });
           }
         };
 
@@ -1099,6 +1296,7 @@
           endHoldPeek();
           state.touchTracking = false;
           state.dragY = 0;
+          state.rawDragY = 0;
           state.isVerticalDrag = false;
           applySlotTransforms(0, true);
         };
@@ -1117,23 +1315,43 @@
 
       startStaleWatchdog();
       emitNetworkInfo();
+      emitViewport();
       onFocusIn();
+    }
+
+    function clearMediaSession() {
+      try {
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.metadata = null;
+          navigator.mediaSession.playbackState = 'none';
+          for (const action of ['play', 'pause', 'nexttrack', 'previoustrack']) {
+            try {
+              navigator.mediaSession.setActionHandler(action, null);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
     }
 
     function handleCommand(cmd) {
       if (!cmd || state.disposed) return;
       switch (cmd.cmd) {
-        case 'set_stage_meta':
+        case 'set_stage_meta': {
+          const prevActive = state.activeDomId;
           state.activeDomId = cmd.activeDomId || '';
           state.nextDomId = cmd.nextDomId || '';
           state.prevDomId = cmd.prevDomId || '';
           state.atTop = Boolean(cmd.atTop);
           state.atBottom = Boolean(cmd.atBottom);
           state.modalOpen = Boolean(cmd.modalOpen);
+          if (state.activeDomId !== prevActive) {
+            state.activeGen += 1;
+          }
           if (state.activeDomId) {
             bindActiveVideoListeners(state.activeDomId);
           }
           break;
+        }
         case 'configure_slot':
           configureSlot(cmd);
           break;
@@ -1239,6 +1457,7 @@
                   URL.revokeObjectURL(obj);
                 } catch (_) {}
                 state.slotObjectUrls.delete(u);
+                safeEmit({ type: 'slot_blob_revoked', url: u, blobUrl: obj });
               }
             }
           } else {
@@ -1285,17 +1504,7 @@
           } catch (_) {}
           break;
         case 'clear_media_session':
-          try {
-            if ('mediaSession' in navigator) {
-              navigator.mediaSession.metadata = null;
-              navigator.mediaSession.playbackState = 'none';
-              for (const action of ['play', 'pause', 'nexttrack', 'previoustrack']) {
-                try {
-                  navigator.mediaSession.setActionHandler(action, null);
-                } catch (_) {}
-              }
-            }
-          } catch (_) {}
+          clearMediaSession();
           break;
         case 'dispose':
           disposeInstance(state.id);
@@ -1308,6 +1517,8 @@
     function destroy() {
       if (state.disposed) return;
       state.disposed = true;
+      state.activeGen += 1;
+      state.slotGen.clear();
       clearHoldTimer();
       detachActiveVideoListeners();
       if (state.staleTimer !== null) {
@@ -1315,6 +1526,12 @@
         state.staleTimer = null;
       }
       abortInFlightPrefetch();
+      for (const ctrl of state.authAbortControllers.values()) {
+        try {
+          ctrl.abort();
+        } catch (_) {}
+      }
+      state.authAbortControllers.clear();
       for (const fn of state.cleanups) {
         try {
           fn();
@@ -1334,12 +1551,7 @@
       }
       state.authObjectUrls.clear();
       state.cuesByDomId.clear();
-      try {
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.metadata = null;
-          navigator.mediaSession.playbackState = 'none';
-        }
-      } catch (_) {}
+      clearMediaSession();
     }
 
     attachStageListeners();

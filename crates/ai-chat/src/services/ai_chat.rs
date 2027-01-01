@@ -36,6 +36,11 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamOptions {
+    pub include_usage: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: String,
@@ -44,6 +49,8 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<ToolDefinition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +70,7 @@ impl ChatCompletionRequest {
             messages,
             tools,
             stream: None,
+            stream_options: None,
             plugins: None,
             provider: None,
             pii_redaction: None,
@@ -110,9 +118,121 @@ pub struct ChatImageUrl {
     pub url: String,
 }
 
+/// Normalized token usage metadata across OpenAI-compatible and Anthropic dialects.
+///
+/// Dialect invariant:
+/// - OpenAI / OpenRouter / DeepSeek / Routstr `prompt_tokens` already includes cached tokens.
+/// - Anthropic `input_tokens` excludes `cache_read_input_tokens` and `cache_creation_input_tokens`,
+///   so normalized `prompt_tokens = input_tokens + cache_read_input_tokens + cache_creation_input_tokens`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    /// Parse an OpenAI / OpenRouter / DeepSeek / Routstr `usage` JSON object.
+    /// Treats `prompt_tokens` as already inclusive of any cached prompt tokens.
+    pub fn from_openai_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let prompt_raw = obj
+            .get("prompt_tokens")
+            .or_else(|| obj.get("input_tokens"))
+            .and_then(Value::as_u64);
+        let completion_raw = obj
+            .get("completion_tokens")
+            .or_else(|| obj.get("output_tokens"))
+            .and_then(Value::as_u64);
+        let total_raw = obj.get("total_tokens").and_then(Value::as_u64);
+        if prompt_raw.is_none() && completion_raw.is_none() && total_raw.is_none() {
+            return None;
+        }
+        let prompt_tokens = prompt_raw.unwrap_or(0);
+        let completion_tokens = completion_raw.unwrap_or(0);
+        let total_tokens =
+            total_raw.unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+        let cached_tokens = obj
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| obj.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            .filter(|&n| n > 0);
+        let cache_creation_tokens = obj
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        Some(Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cached_tokens,
+            cache_creation_tokens,
+        })
+    }
+
+    /// Normalize Anthropic usage fields (`input_tokens` excludes cache tokens,
+    /// so total prompt tokens = `input + cache_read + cache_creation`).
+    pub fn from_anthropic_parts(
+        input_tokens: u64,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+        output_tokens: u64,
+    ) -> Self {
+        let prompt_tokens = input_tokens
+            .saturating_add(cache_read_input_tokens)
+            .saturating_add(cache_creation_input_tokens);
+        let total_tokens = prompt_tokens.saturating_add(output_tokens);
+        Self {
+            prompt_tokens,
+            completion_tokens: output_tokens,
+            total_tokens,
+            cached_tokens: (cache_read_input_tokens > 0).then_some(cache_read_input_tokens),
+            cache_creation_tokens: (cache_creation_input_tokens > 0)
+                .then_some(cache_creation_input_tokens),
+        }
+    }
+}
+
+/// Optional provider response metadata headers (`x-routstr-request-id` and
+/// optional `x-cashu` refund token, both CORS-exposed by Routstr).
+///
+/// Manual `Debug` redacts `cashu_refund_token` so bearer ecash never leaks into logs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProviderResponseMeta {
+    pub routstr_request_id: Option<String>,
+    pub cashu_refund_token: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderResponseMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderResponseMeta")
+            .field("routstr_request_id", &self.routstr_request_id)
+            .field(
+                "cashu_refund_token",
+                &self.cashu_refund_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+fn deserialize_openai_usage<'de, D>(deserializer: D) -> Result<Option<TokenUsage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    Ok(opt.as_ref().and_then(TokenUsage::from_openai_value))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionResponse {
     pub choices: Vec<ChatCompletionChoice>,
+    #[serde(default, deserialize_with = "deserialize_openai_usage")]
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -189,6 +309,8 @@ pub enum StreamDelta {
 pub struct StreamedChatCompletion {
     pub response: ChatCompletionResponse,
     pub reasoning: Option<String>,
+    pub usage: Option<TokenUsage>,
+    pub response_meta: ProviderResponseMeta,
     pub cancelled: bool,
 }
 
@@ -244,9 +366,23 @@ struct AnthropicToolDef {
     input_schema: Value,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AnthropicWireUsage {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct AnthropicMessagesResponse {
     content: Vec<AnthropicContentBlock>,
+    #[serde(default)]
+    usage: Option<AnthropicWireUsage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -545,10 +681,28 @@ fn parse_anthropic_response(response: AnthropicMessagesResponse) -> ChatCompleti
         tool_calls,
     };
 
+    let usage = response.usage.and_then(|u| {
+        if u.input_tokens.is_none()
+            && u.output_tokens.is_none()
+            && u.cache_read_input_tokens.is_none()
+            && u.cache_creation_input_tokens.is_none()
+        {
+            None
+        } else {
+            Some(TokenUsage::from_anthropic_parts(
+                u.input_tokens.unwrap_or(0),
+                u.cache_read_input_tokens.unwrap_or(0),
+                u.cache_creation_input_tokens.unwrap_or(0),
+                u.output_tokens.unwrap_or(0),
+            ))
+        }
+    });
+
     ChatCompletionResponse {
         choices: vec![ChatCompletionChoice {
             message: assistant_message,
         }],
+        usage,
     }
 }
 
@@ -570,6 +724,7 @@ pub struct ChatModel {
     pub supports_image_input: bool,
     pub supports_reasoning: bool,
     pub context_length: Option<u32>,
+    pub max_completion_tokens: Option<u32>,
     pub total_cost: Option<f64>,
     pub prompt_cost_per_million: Option<f64>,
     pub completion_cost_per_million: Option<f64>,
@@ -577,6 +732,20 @@ pub struct ChatModel {
 }
 
 impl ChatModel {
+    /// Compute effective input token budget (`context_length - max_completion_tokens`,
+    /// capping completion headroom at half the context window so small models retain
+    /// input room).
+    pub fn effective_input_token_budget(&self) -> usize {
+        const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
+        const DEFAULT_COMPLETION_HEADROOM: u32 = 4_096;
+        const MIN_INPUT_BUDGET: u32 = 1_024;
+        let ctx = self.context_length.unwrap_or(DEFAULT_CONTEXT_TOKENS);
+        let headroom = self
+            .max_completion_tokens
+            .unwrap_or(DEFAULT_COMPLETION_HEADROOM)
+            .min(ctx / 2);
+        ctx.saturating_sub(headroom).max(MIN_INPUT_BUDGET) as usize
+    }
     pub fn formatted_price_badge(&self) -> Option<String> {
         match self.pricing_unit {
             ModelPricingUnit::Free => Some("FREE".to_string()),
@@ -643,6 +812,14 @@ struct WireModelArchitecture {
     output_modalities: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct WireTopProvider {
+    #[serde(default)]
+    context_length: Option<u32>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct WireModel {
     id: String,
@@ -667,6 +844,10 @@ struct WireModel {
     context_length: Option<u32>,
     #[serde(default)]
     context_window: Option<u32>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    top_provider: Option<WireTopProvider>,
     #[serde(default)]
     pricing: Option<Value>,
     #[serde(default)]
@@ -700,6 +881,7 @@ fn default_model_entry(model_id: &str) -> ChatModel {
         supports_image_input: false,
         supports_reasoning: model_id_looks_reasoning(model_id),
         context_length: None,
+        max_completion_tokens: None,
         total_cost: None,
         prompt_cost_per_million: None,
         completion_cost_per_million: None,
@@ -767,12 +949,52 @@ pub async fn test_provider_connection(provider: &AiProviderConfig) -> Result<usi
     Ok(models.len())
 }
 
-pub async fn send_chat_message(
+fn extract_reqwest_response_meta(headers: &reqwest::header::HeaderMap) -> ProviderResponseMeta {
+    let routstr_request_id = headers
+        .get("x-routstr-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cashu_refund_token = headers
+        .get("x-cashu")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    ProviderResponseMeta {
+        routstr_request_id,
+        cashu_refund_token,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn extract_wasm_response_meta(headers: &web_sys::Headers) -> ProviderResponseMeta {
+    let routstr_request_id = headers
+        .get("x-routstr-request-id")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cashu_refund_token = headers
+        .get("x-cashu")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    ProviderResponseMeta {
+        routstr_request_id,
+        cashu_refund_token,
+    }
+}
+
+async fn send_chat_message_with_meta(
     provider: &AiProviderConfig,
     request: &ChatCompletionRequest,
-) -> Result<ChatCompletionResponse, String> {
+) -> Result<(ChatCompletionResponse, ProviderResponseMeta), String> {
     if provider.provider_kind == AiProviderKind::Anthropic {
-        return send_anthropic_chat_message(provider, request).await;
+        let resp = send_anthropic_chat_message(provider, request).await?;
+        return Ok((resp, ProviderResponseMeta::default()));
     }
 
     let url = format!("{}/chat/completions", provider.base_url);
@@ -786,23 +1008,35 @@ pub async fn send_chat_message(
         return Err(format!("Chat request failed ({}): {}", status, body));
     }
 
+    let meta = extract_reqwest_response_meta(response.headers());
     let body = read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "chat response").await?;
-    serde_json::from_str(&body).map_err(|e| {
+    let parsed = serde_json::from_str(&body).map_err(|e| {
         format!(
             "Failed to parse chat response: {}. Body preview: {}",
             e,
             preview_body(&body)
         )
-    })
+    })?;
+    Ok((parsed, meta))
+}
+
+pub async fn send_chat_message(
+    provider: &AiProviderConfig,
+    request: &ChatCompletionRequest,
+) -> Result<ChatCompletionResponse, String> {
+    send_chat_message_with_meta(provider, request)
+        .await
+        .map(|(resp, _)| resp)
 }
 
 /// Send a streaming chat completion request across Web WASM and Native
 /// Desktop/Mobile, emitting text/reasoning/tool deltas as they arrive and
 /// supporting immediate abort via [`StreamCancelHandle`].
 ///
-/// Automatically falls back to non-streaming JSON parsing if the upstream
-/// server returns `application/json` instead of `text/event-stream`, or rejects
-/// `stream: true`.
+/// Automatically attaches `stream_options: { include_usage: true }` for
+/// OpenAI-compatible endpoints (falling back cleanly without `stream_options`
+/// if an upstream rejects it), and falls back to non-streaming JSON parsing if
+/// the upstream server returns `application/json` or rejects `stream: true`.
 pub async fn send_chat_message_stream<F>(
     provider: &AiProviderConfig,
     request: &ChatCompletionRequest,
@@ -814,44 +1048,84 @@ where
 {
     validate_provider_base_url(&provider.base_url)?;
 
-    let mut streaming_req = request.clone();
-    streaming_req.stream = Some(true);
-
-    let (url, body_bytes, is_anthropic) = if provider.provider_kind == AiProviderKind::Anthropic {
-        let anthropic_req = convert_to_anthropic_request(&streaming_req);
-        let bytes = serde_json::to_vec(&anthropic_req)
-            .map_err(|e| format!("Failed to serialize Anthropic streaming request: {e}"))?;
-        (format!("{}/messages", provider.base_url), bytes, true)
-    } else {
-        let bytes = serde_json::to_vec(&streaming_req)
-            .map_err(|e| format!("Failed to serialize streaming chat request: {e}"))?;
-        (
-            format!("{}/chat/completions", provider.base_url),
-            bytes,
-            false,
-        )
-    };
-
+    let is_anthropic = provider.provider_kind == AiProviderKind::Anthropic;
     let headers = build_provider_headers(provider, true)?;
 
+    let build_stream_payload = |include_stream_options: bool| -> Result<(String, Vec<u8>), String> {
+        let mut streaming_req = request.clone();
+        streaming_req.stream = Some(true);
+        streaming_req.stream_options = if !is_anthropic && include_stream_options {
+            Some(StreamOptions {
+                include_usage: true,
+            })
+        } else {
+            None
+        };
+        if is_anthropic {
+            let anthropic_req = convert_to_anthropic_request(&streaming_req);
+            let bytes = serde_json::to_vec(&anthropic_req)
+                .map_err(|e| format!("Failed to serialize Anthropic streaming request: {e}"))?;
+            Ok((format!("{}/messages", provider.base_url), bytes))
+        } else {
+            let bytes = serde_json::to_vec(&streaming_req)
+                .map_err(|e| format!("Failed to serialize streaming chat request: {e}"))?;
+            Ok((format!("{}/chat/completions", provider.base_url), bytes))
+        }
+    };
+
+    let (url, body_bytes) = build_stream_payload(true)?;
+
     #[cfg(not(target_arch = "wasm32"))]
-    let stream_res =
+    let mut stream_res =
         stream_native_sse(&url, &headers, body_bytes, is_anthropic, cancel, &mut on_delta).await;
 
     #[cfg(target_arch = "wasm32")]
-    let stream_res =
+    let mut stream_res =
         stream_wasm_sse(&url, &headers, body_bytes, is_anthropic, cancel, &mut on_delta).await;
+
+    if !is_anthropic
+        && let Err(ref err) = stream_res
+        && err.starts_with("RETRY_WITHOUT_STREAM_OPTIONS:")
+    {
+        let (retry_url, retry_bytes) = build_stream_payload(false)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            stream_res = stream_native_sse(
+                &retry_url,
+                &headers,
+                retry_bytes,
+                false,
+                cancel,
+                &mut on_delta,
+            )
+            .await;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            stream_res = stream_wasm_sse(
+                &retry_url,
+                &headers,
+                retry_bytes,
+                false,
+                cancel,
+                &mut on_delta,
+            )
+            .await;
+        }
+    }
 
     match stream_res {
         Ok(res) => Ok(res),
         Err(err) if err.starts_with("FALLBACK_NON_STREAM:") => {
             let mut non_stream = request.clone();
             non_stream.stream = None;
-            let resp = send_chat_message(provider, &non_stream).await?;
+            non_stream.stream_options = None;
+            let (resp, response_meta) = send_chat_message_with_meta(provider, &non_stream).await?;
             let reasoning = resp
                 .choices
                 .first()
                 .and_then(|c| c.message.reasoning_content.clone());
+            let usage = resp.usage.clone();
             if let Some(ref r) = reasoning
                 && !r.is_empty()
             {
@@ -879,6 +1153,8 @@ where
             Ok(StreamedChatCompletion {
                 response: resp,
                 reasoning,
+                usage,
+                response_meta,
                 cancelled: false,
             })
         }
@@ -924,14 +1200,19 @@ where
     if !response.status().is_success() {
         let status = response.status();
         let err_body = read_error_body(response).await;
-        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
-            && err_body.to_ascii_lowercase().contains("stream")
-        {
-            return Err(format!("FALLBACK_NON_STREAM:{status}"));
+        let lower = err_body.to_ascii_lowercase();
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) {
+            if lower.contains("stream_options") || lower.contains("include_usage") {
+                return Err(format!("RETRY_WITHOUT_STREAM_OPTIONS:{status}"));
+            }
+            if lower.contains("stream") {
+                return Err(format!("FALLBACK_NON_STREAM:{status}"));
+            }
         }
         return Err(format!("Chat request failed ({status}): {err_body}"));
     }
 
+    let response_meta = extract_reqwest_response_meta(response.headers());
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -941,7 +1222,7 @@ where
 
     if content_type.contains("application/json") && !content_type.contains("event-stream") {
         let raw = read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "chat response").await?;
-        return parse_non_streaming_fallback_body(&raw, is_anthropic, on_delta);
+        return parse_non_streaming_fallback_body(&raw, is_anthropic, response_meta, on_delta);
     }
 
     let mut parser = SseStreamAccumulator::new(is_anthropic);
@@ -991,7 +1272,7 @@ where
     }
     parser.finish(on_delta);
 
-    Ok(parser.into_completion(cancelled))
+    Ok(parser.into_completion_with_meta(cancelled, response_meta))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1077,8 +1358,14 @@ where
                 .unwrap_or_default(),
             Err(_) => String::new(),
         };
-        if (status == 400 || status == 422) && text.to_ascii_lowercase().contains("stream") {
-            return Err(format!("FALLBACK_NON_STREAM:{status}"));
+        let lower = text.to_ascii_lowercase();
+        if status == 400 || status == 422 {
+            if lower.contains("stream_options") || lower.contains("include_usage") {
+                return Err(format!("RETRY_WITHOUT_STREAM_OPTIONS:{status}"));
+            }
+            if lower.contains("stream") {
+                return Err(format!("FALLBACK_NON_STREAM:{status}"));
+            }
         }
         return Err(format!(
             "Chat request failed ({status}): {}",
@@ -1086,6 +1373,7 @@ where
         ));
     }
 
+    let response_meta = extract_wasm_response_meta(&response.headers());
     let content_type = response
         .headers()
         .get("content-type")
@@ -1112,7 +1400,7 @@ where
         if text.len() > MAX_CHAT_RESPONSE_BYTES {
             return Err("Response exceeded maximum allowed size".to_string());
         }
-        return parse_non_streaming_fallback_body(&text, is_anthropic, on_delta);
+        return parse_non_streaming_fallback_body(&text, is_anthropic, response_meta, on_delta);
     }
 
     let Some(body_stream) = response.body() else {
@@ -1130,7 +1418,7 @@ where
     loop {
         if *aborted_flag.borrow() {
             let _ = reader.cancel();
-            return Ok(parser.into_completion(true));
+            return Ok(parser.into_completion_with_meta(true, response_meta));
         }
         let read_res = match crate::platform::future::with_timeout_ms(
             JsFuture::from(reader.read()),
@@ -1141,7 +1429,7 @@ where
             Ok(Ok(v)) => v,
             Ok(Err(err)) => {
                 if *aborted_flag.borrow() {
-                    return Ok(parser.into_completion(true));
+                    return Ok(parser.into_completion_with_meta(true, response_meta));
                 }
                 if parser.has_any_output() {
                     break;
@@ -1189,7 +1477,7 @@ where
         parser.push_str(&text, on_delta);
     }
     parser.finish(on_delta);
-    Ok(parser.into_completion(*aborted_flag.borrow()))
+    Ok(parser.into_completion_with_meta(*aborted_flag.borrow(), response_meta))
 }
 
 fn empty_cancelled_completion() -> StreamedChatCompletion {
@@ -1202,8 +1490,11 @@ fn empty_cancelled_completion() -> StreamedChatCompletion {
                     tool_calls: Vec::new(),
                 },
             }],
+            usage: None,
         },
         reasoning: None,
+        usage: None,
+        response_meta: ProviderResponseMeta::default(),
         cancelled: true,
     }
 }
@@ -1211,6 +1502,7 @@ fn empty_cancelled_completion() -> StreamedChatCompletion {
 fn parse_non_streaming_fallback_body<F>(
     body: &str,
     is_anthropic: bool,
+    response_meta: ProviderResponseMeta,
     on_delta: &mut F,
 ) -> Result<StreamedChatCompletion, String>
 where
@@ -1228,6 +1520,7 @@ where
         .choices
         .first()
         .and_then(|c| c.message.reasoning_content.clone());
+    let usage = response.usage.clone();
     if let Some(ref r) = reasoning
         && !r.is_empty()
     {
@@ -1253,6 +1546,8 @@ where
     Ok(StreamedChatCompletion {
         response,
         reasoning,
+        usage,
+        response_meta,
         cancelled: false,
     })
 }
@@ -1285,6 +1580,11 @@ pub(crate) struct SseStreamAccumulator {
     text: String,
     reasoning: String,
     tool_calls: std::collections::BTreeMap<usize, ToolCall>,
+    openai_usage: Option<TokenUsage>,
+    anthropic_input_tokens: Option<u64>,
+    anthropic_cache_read_tokens: u64,
+    anthropic_cache_creation_tokens: u64,
+    anthropic_output_tokens: Option<u64>,
 }
 
 impl SseStreamAccumulator {
@@ -1297,6 +1597,11 @@ impl SseStreamAccumulator {
             text: String::new(),
             reasoning: String::new(),
             tool_calls: std::collections::BTreeMap::new(),
+            openai_usage: None,
+            anthropic_input_tokens: None,
+            anthropic_cache_read_tokens: 0,
+            anthropic_cache_creation_tokens: 0,
+            anthropic_output_tokens: None,
         }
     }
 
@@ -1382,6 +1687,14 @@ impl SseStreamAccumulator {
     where
         F: FnMut(StreamDelta),
     {
+        // OpenAI / OpenRouter / Routstr emit `usage` on the final SSE chunk
+        // with `choices: []` when `stream_options.include_usage == true`.
+        if let Some(usage_val) = value.get("usage").filter(|v| v.is_object())
+            && let Some(parsed_usage) = TokenUsage::from_openai_value(usage_val)
+        {
+            self.openai_usage = Some(parsed_usage);
+        }
+
         let Some(choice) = value
             .get("choices")
             .and_then(Value::as_array)
@@ -1453,6 +1766,50 @@ impl SseStreamAccumulator {
             .or_else(|| value.get("type").and_then(Value::as_str))
             .unwrap_or("");
         match kind {
+            "message_start" => {
+                if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
+                    if let Some(inp) = usage.get("input_tokens").and_then(Value::as_u64) {
+                        self.anthropic_input_tokens = Some(inp);
+                    }
+                    if let Some(cr) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                    {
+                        self.anthropic_cache_read_tokens = cr;
+                    }
+                    if let Some(cc) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                    {
+                        self.anthropic_cache_creation_tokens = cc;
+                    }
+                    if let Some(out) = usage.get("output_tokens").and_then(Value::as_u64) {
+                        self.anthropic_output_tokens = Some(out);
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(usage) = value.get("usage") {
+                    if let Some(out) = usage.get("output_tokens").and_then(Value::as_u64) {
+                        self.anthropic_output_tokens = Some(out);
+                    }
+                    if let Some(inp) = usage.get("input_tokens").and_then(Value::as_u64) {
+                        self.anthropic_input_tokens = Some(inp);
+                    }
+                    if let Some(cr) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                    {
+                        self.anthropic_cache_read_tokens = cr;
+                    }
+                    if let Some(cc) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                    {
+                        self.anthropic_cache_creation_tokens = cc;
+                    }
+                }
+            }
             "content_block_start" => {
                 let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(block) = value.get("content_block")
@@ -1520,7 +1877,16 @@ impl SseStreamAccumulator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn into_completion(self, cancelled: bool) -> StreamedChatCompletion {
+        self.into_completion_with_meta(cancelled, ProviderResponseMeta::default())
+    }
+
+    pub(crate) fn into_completion_with_meta(
+        self,
+        cancelled: bool,
+        response_meta: ProviderResponseMeta,
+    ) -> StreamedChatCompletion {
         let tool_calls: Vec<ToolCall> = self
             .tool_calls
             .into_values()
@@ -1532,6 +1898,24 @@ impl SseStreamAccumulator {
         } else {
             Some(AssistantContent::Text(self.text))
         };
+        let usage = if self.is_anthropic {
+            if self.anthropic_input_tokens.is_some()
+                || self.anthropic_output_tokens.is_some()
+                || self.anthropic_cache_read_tokens > 0
+                || self.anthropic_cache_creation_tokens > 0
+            {
+                Some(TokenUsage::from_anthropic_parts(
+                    self.anthropic_input_tokens.unwrap_or(0),
+                    self.anthropic_cache_read_tokens,
+                    self.anthropic_cache_creation_tokens,
+                    self.anthropic_output_tokens.unwrap_or(0),
+                ))
+            } else {
+                None
+            }
+        } else {
+            self.openai_usage
+        };
         StreamedChatCompletion {
             response: ChatCompletionResponse {
                 choices: vec![ChatCompletionChoice {
@@ -1541,8 +1925,11 @@ impl SseStreamAccumulator {
                         tool_calls,
                     },
                 }],
+                usage: usage.clone(),
             },
             reasoning,
+            usage,
+            response_meta,
             cancelled,
         }
     }
@@ -1611,6 +1998,7 @@ async fn fetch_anthropic_models(
         .into_iter()
         .map(|model| {
             let supports_reasoning = model_id_looks_reasoning(&model.id);
+            let max_completion_tokens = Some(anthropic_max_tokens_for_model(&model.id));
             ChatModel {
                 name: if model.display_name.trim().is_empty() {
                     model.id.clone()
@@ -1628,6 +2016,7 @@ async fn fetch_anthropic_models(
                     .unwrap_or(false),
                 supports_reasoning,
                 context_length: Some(200_000),
+                max_completion_tokens,
                 total_cost: None,
                 prompt_cost_per_million: None,
                 completion_cost_per_million: None,
@@ -1678,7 +2067,17 @@ async fn fetch_models_from_endpoint(
             let kind = model_kind(provider, endpoint, &model).unwrap_or(ChatModelKind::Chat);
             let supports_image_input = model_supports_image_input(&model);
             let supports_reasoning = model_supports_reasoning(&model);
-            let context_length = model.context_length.or(model.context_window);
+            let context_length = model
+                .top_provider
+                .as_ref()
+                .and_then(|tp| tp.context_length)
+                .or(model.context_length)
+                .or(model.context_window);
+            let max_completion_tokens = model
+                .top_provider
+                .as_ref()
+                .and_then(|tp| tp.max_completion_tokens)
+                .or(model.max_completion_tokens);
             let pricing = parse_model_pricing(model.pricing.as_ref(), model.sats_pricing.as_ref());
             ChatModel {
                 name: if model.name.trim().is_empty() {
@@ -1692,6 +2091,7 @@ async fn fetch_models_from_endpoint(
                 supports_image_input,
                 supports_reasoning,
                 context_length,
+                max_completion_tokens,
                 total_cost: pricing.total_cost,
                 prompt_cost_per_million: pricing.prompt_per_million,
                 completion_cost_per_million: pricing.completion_per_million,
@@ -1726,6 +2126,9 @@ fn sort_and_dedup_models(models: &mut Vec<ChatModel>) {
                 }
                 if existing.context_length.is_none() {
                     existing.context_length = model.context_length;
+                }
+                if existing.max_completion_tokens.is_none() {
+                    existing.max_completion_tokens = model.max_completion_tokens;
                 }
                 if !existing.supports_image_input && model.supports_image_input {
                     existing.supports_image_input = true;
@@ -2160,6 +2563,10 @@ fn build_provider_headers(
                 headers.push(("x-api-key".to_string(), trimmed.to_string()));
             }
             headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+            headers.push((
+                "anthropic-dangerous-direct-browser-access".to_string(),
+                "true".to_string(),
+            ));
         }
     }
     if has_json_body {
@@ -2479,6 +2886,7 @@ mod tests {
                 supports_image_input: false,
                 supports_reasoning: false,
                 context_length: None,
+                max_completion_tokens: None,
                 total_cost: None,
                 prompt_cost_per_million: None,
                 completion_cost_per_million: None,
@@ -2492,6 +2900,7 @@ mod tests {
                 supports_image_input: false,
                 supports_reasoning: false,
                 context_length: None,
+                max_completion_tokens: None,
                 total_cost: None,
                 prompt_cost_per_million: None,
                 completion_cost_per_million: None,
@@ -2526,6 +2935,8 @@ mod tests {
                 supported_parameters: None,
                 context_length: None,
                 context_window: None,
+                max_completion_tokens: None,
+                top_provider: None,
                 pricing: None,
                 sats_pricing: None,
             }
@@ -2545,6 +2956,8 @@ mod tests {
                 supported_parameters: None,
                 context_length: None,
                 context_window: None,
+                max_completion_tokens: None,
+                top_provider: None,
                 pricing: None,
                 sats_pricing: None,
             }
@@ -2685,6 +3098,9 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
+        assert!(headers.iter().any(|(k, v)| {
+            k == "anthropic-dangerous-direct-browser-access" && v == "true"
+        }));
     }
 
     #[test]
@@ -2769,5 +3185,154 @@ mod tests {
         assert!(model_supports_image_input(&parsed.data[1]));
         assert!(!model_supports_image_input(&parsed.data[2]));
         assert!(!model_supports_image_input(&parsed.data[3]));
+    }
+
+    #[test]
+    fn anthropic_direct_browser_access_header_is_only_sent_for_x_api_key() {
+        let openai = AiProviderConfig {
+            id: "openai".to_string(),
+            name: "OpenAI".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            provider_kind: AiProviderKind::OpenAiCompatible,
+            auth: ProviderAuth::BearerToken("sk-test".to_string()),
+            is_builtin: false,
+            default_model: None,
+        };
+        let openai_headers = build_provider_headers(&openai, true).unwrap();
+        assert!(!openai_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("anthropic-dangerous-direct-browser-access")));
+
+        let anthropic = AiProviderConfig {
+            id: "anthropic".to_string(),
+            name: "Anthropic".to_string(),
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            provider_kind: AiProviderKind::Anthropic,
+            auth: ProviderAuth::XApiKey("sk-ant-test".to_string()),
+            is_builtin: false,
+            default_model: None,
+        };
+        let anthropic_headers = build_provider_headers(&anthropic, true).unwrap();
+        assert!(anthropic_headers.iter().any(|(k, v)| {
+            k == "anthropic-dangerous-direct-browser-access" && v == "true"
+        }));
+    }
+
+    #[test]
+    fn normalizes_openai_and_anthropic_usage_across_streaming_and_non_streaming() {
+        // 1. OpenAI non-streaming: prompt_tokens (1000) ALREADY includes cached_tokens (600).
+        let openai_body = r#"{
+            "choices": [{"message": {"content": "Hi"}}],
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 250,
+                "total_tokens": 1250,
+                "prompt_tokens_details": {"cached_tokens": 600}
+            }
+        }"#;
+        let parsed: ChatCompletionResponse = serde_json::from_str(openai_body).unwrap();
+        let u = parsed.usage.expect("openai non-streaming usage");
+        assert_eq!(u.prompt_tokens, 1000);
+        assert_eq!(u.completion_tokens, 250);
+        assert_eq!(u.total_tokens, 1250);
+        assert_eq!(u.cached_tokens, Some(600));
+
+        // 2. OpenAI streaming: final empty-choices SSE chunk carries usage.
+        let mut openai_acc = SseStreamAccumulator::new(false);
+        let mut deltas = Vec::new();
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":420,\"completion_tokens\":80,\"total_tokens\":500,\"prompt_cache_hit_tokens\":100}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        openai_acc.push_str(openai_sse, &mut |d| deltas.push(d));
+        openai_acc.finish(&mut |d| deltas.push(d));
+        let openai_done = openai_acc.into_completion(false);
+        let ou = openai_done.usage.expect("openai streaming usage");
+        assert_eq!(ou.prompt_tokens, 420);
+        assert_eq!(ou.completion_tokens, 80);
+        assert_eq!(ou.total_tokens, 500);
+        assert_eq!(ou.cached_tokens, Some(100));
+
+        // 3. Anthropic streaming: message_start carries input+cache tokens, message_delta carries output_tokens.
+        // Dialect invariant: Anthropic prompt_tokens = input_tokens + cache_read + cache_creation.
+        let mut anth_acc = SseStreamAccumulator::new(true);
+        let anth_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":200,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":75}}\n\n"
+        );
+        anth_acc.push_str(anth_sse, &mut |_| {});
+        anth_acc.finish(&mut |_| {});
+        let anth_done = anth_acc.into_completion(false);
+        let au = anth_done.usage.expect("anthropic streaming usage");
+        assert_eq!(au.prompt_tokens, 800);
+        assert_eq!(au.completion_tokens, 75);
+        assert_eq!(au.total_tokens, 875);
+        assert_eq!(au.cached_tokens, Some(500));
+        assert_eq!(au.cache_creation_tokens, Some(100));
+
+        // 4. Anthropic non-streaming normalization matches streaming invariant.
+        let anth_resp: AnthropicMessagesResponse = serde_json::from_str(
+            r#"{
+                "content": [{"type": "text", "text": "OK"}],
+                "usage": {
+                    "input_tokens": 300,
+                    "cache_read_input_tokens": 400,
+                    "cache_creation_input_tokens": 50,
+                    "output_tokens": 90
+                }
+            }"#,
+        )
+        .unwrap();
+        let converted = parse_anthropic_response(anth_resp);
+        let cu = converted.usage.expect("anthropic non-streaming usage");
+        assert_eq!(cu.prompt_tokens, 750);
+        assert_eq!(cu.completion_tokens, 90);
+        assert_eq!(cu.total_tokens, 840);
+        assert_eq!(cu.cached_tokens, Some(400));
+        assert_eq!(cu.cache_creation_tokens, Some(50));
+    }
+
+    #[test]
+    fn chat_model_effective_budget_uses_top_provider_and_redacts_cashu_meta() {
+        let m = ChatModel {
+            id: "test/model".to_string(),
+            name: "Test".to_string(),
+            description: String::new(),
+            kind: ChatModelKind::Chat,
+            supports_image_input: false,
+            supports_reasoning: false,
+            context_length: Some(32_000),
+            max_completion_tokens: Some(8_000),
+            total_cost: None,
+            prompt_cost_per_million: None,
+            completion_cost_per_million: None,
+            pricing_unit: ModelPricingUnit::Unknown,
+        };
+        assert_eq!(m.effective_input_token_budget(), 24_000);
+
+        let meta = ProviderResponseMeta {
+            routstr_request_id: Some("req-123".to_string()),
+            cashu_refund_token: Some("cashuAsecretrefundtoken".to_string()),
+        };
+        let dbg = format!("{meta:?}");
+        assert!(dbg.contains("req-123"));
+        assert!(!dbg.contains("cashuAsecretrefundtoken"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Verify stream_options serialization omits when None and emits include_usage when Some.
+        let mut req = ChatCompletionRequest::new("gpt-4o".to_string(), vec![], None);
+        let without = serde_json::to_string(&req).unwrap();
+        assert!(!without.contains("stream_options"));
+        req.stream = Some(true);
+        req.stream_options = Some(StreamOptions {
+            include_usage: true,
+        });
+        let with = serde_json::to_string(&req).unwrap();
+        assert!(with.contains(r#""stream_options":{"include_usage":true}"#));
     }
 }

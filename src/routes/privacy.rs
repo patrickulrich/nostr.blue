@@ -2,6 +2,26 @@ use crate::components::icons::ArrowLeftIcon;
 use crate::components::PublishQueueIndicator;
 use crate::routes::Route;
 use dioxus::prelude::*;
+
+#[cfg(feature = "cashu")]
+const LOCAL_CASHU_PRIVACY_ITEM: Option<&str> = Some(
+    "Cashu wallet data and related local state; on web this uses browser storage such as IndexedDB, and on native builds wallet data uses a native database",
+);
+#[cfg(not(feature = "cashu"))]
+const LOCAL_CASHU_PRIVACY_ITEM: Option<&str> = None;
+
+#[cfg(feature = "cashu")]
+const NOSTR_CASHU_PRIVACY_ITEM: Option<&str> = Some(
+    "If you use Cashu wallet features, nostr.blue publishes encrypted wallet state events (NIP-60 kinds 7374, 7375, 7376) and deletion events to your relays — all encrypted with NIP-44 before publishing",
+);
+#[cfg(not(feature = "cashu"))]
+const NOSTR_CASHU_PRIVACY_ITEM: Option<&str> = None;
+
+#[cfg(feature = "cashu")]
+const WALLET_SERVICES_PRIVACY_COPY: &str = "WebLN wallets, Nostr Wallet Connect (NWC) wallets, LNURL endpoints, zap receivers, and Cashu mints if you use payments or wallet features. NWC wallet URIs you save are stored locally with restricted permissions. When you use zap features, your signer creates zap request events that are sent to relays and LNURL endpoints.";
+#[cfg(not(feature = "cashu"))]
+const WALLET_SERVICES_PRIVACY_COPY: &str = "WebLN wallets, Nostr Wallet Connect (NWC) wallets, LNURL endpoints, and zap receivers if you use payments or wallet features. NWC wallet URIs you save are stored locally with restricted permissions. When you use zap features, your signer creates zap request events that are sent to relays and LNURL endpoints.";
+
 #[component]
 pub fn Privacy() -> Element {
     rsx! {
@@ -59,7 +79,9 @@ pub fn Privacy() -> Element {
                         li { "If you sign in with an nsec, nostr.blue stores an encrypted `ncryptsec` locally after you protect it with a password" }
                         li { "Your public key, login method, relay preferences, theme, sidebar settings, and other app preferences" }
                         li { "Notification state and other optional settings that may also be synced to Nostr using NIP-78 if you enable those features" }
-                        li { "Cashu wallet data and related local state; on web this uses browser storage such as IndexedDB, and on native builds wallet data uses a native database" }
+                        if let Some(copy) = LOCAL_CASHU_PRIVACY_ITEM {
+                            li { "{copy}" }
+                        }
                         li { "AI provider settings, API keys, and AI chat history when you use AI features" }
                         li { "Cached content, offline/service-worker assets on web, and other local performance caches" }
                         li { "On native builds, some settings are stored in local app files, and saved NWC wallet URIs may be written to a restricted local file" }
@@ -205,7 +227,9 @@ pub fn Privacy() -> Element {
                         li { "Your public key is associated with events you publish" }
                         li { "Relays and other clients may copy, cache, index, or mirror data you publish" }
                         li { "If you enable NIP-78 sync, some app settings such as notification read state or preferences may be published to your relays" }
-                        li { "If you use Cashu wallet features, nostr.blue publishes encrypted wallet state events (NIP-60 kinds 7374, 7375, 7376) and deletion events to your relays — all encrypted with NIP-44 before publishing" }
+                        if let Some(copy) = NOSTR_CASHU_PRIVACY_ITEM {
+                            li { "{copy}" }
+                        }
                     }
                     p {
                         "Direct messages and other encrypted events are not published as public plaintext, but they still travel through relays and depend on the privacy properties of the relays and signer methods you use."
@@ -225,7 +249,7 @@ pub fn Privacy() -> Element {
                         }
                         li {
                             strong { "Lightning And Wallet Services: " }
-                            "WebLN wallets, Nostr Wallet Connect (NWC) wallets, LNURL endpoints, zap receivers, and Cashu mints if you use payments or wallet features. NWC wallet URIs you save are stored locally with restricted permissions. When you use zap features, your signer creates zap request events that are sent to relays and LNURL endpoints."
+                            "{WALLET_SERVICES_PRIVACY_COPY}"
                         }
                         li {
                             strong { "Signer Apps And Extensions: " }
@@ -360,6 +384,27 @@ pub fn Privacy() -> Element {
                 }
             }
         }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cashu_privacy_copy_respects_cashu_feature_gate() {
+        #[cfg(feature = "cashu")]
+        {
+            assert!(LOCAL_CASHU_PRIVACY_ITEM.is_some());
+            assert!(NOSTR_CASHU_PRIVACY_ITEM.is_some());
+            assert!(WALLET_SERVICES_PRIVACY_COPY.contains("Cashu mints"));
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            assert!(LOCAL_CASHU_PRIVACY_ITEM.is_none());
+            assert!(NOSTR_CASHU_PRIVACY_ITEM.is_none());
+            assert!(!WALLET_SERVICES_PRIVACY_COPY.contains("Cashu"));
         }
     }
 }

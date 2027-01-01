@@ -53,6 +53,7 @@ VERTICAL_PATTERNS = [
     ("faith / scripture", r"(::faith\b|::bible\b|::quran\b|::scripture|Bible|Quran|Faith|Scripture)"),
     ("sqlite / nostr-sqlite", r"(sqlite|fts5|rtree|yy_reduce|whereLoop|resolveExpr|selectExpander|vdbe|btree|pager)"),
     ("bch wallet", r"(::bch\b|nostrblue_bch|Bch|bitcoincash)"),
+    ("btc wallet", r"(::btc\b|nostrblue_btc|BtcWallet|BtcHub|bip84|bip352|nip_bc|esplora)"),
     ("spark wallet", r"(::spark\b|nostrblue_spark|Spark)"),
     ("weather", r"(nostrblue_weather|::weather\b|Weather)"),
 ]
@@ -227,7 +228,11 @@ def main() -> None:
         root = Path("target/dx/nostrblue/release/web/public")
         cands = [
             p for p in root.rglob("*.wasm")
-            if not any(part in p.parts for part in ("scruple-sdk", "spark-sdk", "cashu-sdk", "marmot-sdk", "bch-sdk", "qr-sdk"))
+            if not any(
+                part in p.parts
+                for part in ("scruple-sdk", "spark-sdk", "cashu-sdk", "marmot-sdk", "bch-sdk", "btc-sdk", "qr-sdk")
+            )
+            and not p.name.startswith(("module_", "chunk_"))
         ] if root.is_dir() else []
         if cands:
             opt_path = max(cands, key=lambda p: p.stat().st_mtime)

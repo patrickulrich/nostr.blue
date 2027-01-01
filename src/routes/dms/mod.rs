@@ -22,8 +22,8 @@ mod sidebar;
 
 use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, ExternalLinkIcon, LayersIcon,
-    LockIcon, MailIcon, MessageCircleIcon, PenSquareIcon, RefreshIcon, SearchIcon, SettingsIcon,
-    ShieldIcon, SpinnerIcon, UsersIcon, XIcon,
+    LockIcon, MailIcon, MessageCircleIcon, PenSquareIcon, PhoneCallIcon, RefreshIcon, SearchIcon,
+    SettingsIcon, ShieldIcon, SpinnerIcon, UsersIcon, XIcon,
 };
 use crate::components::{ClientInitializing, LoginModal, PublishQueueIndicator, ReportModal};
 use crate::hooks::{FileSpec, PickedFile};
@@ -32,6 +32,7 @@ use crate::routes::Route;
 use crate::stores::dms::LastDmSyncStoreStoreExt;
 use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::social::{marmot_store, spaces_inbox_bridge};
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, dms, nostr_client, profiles};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
@@ -46,7 +47,7 @@ use nostrblue_ui::toast::{ToastOptions, consume_toast};
 use std::collections::{HashMap, HashSet};
 
 use conversation_view::ConversationView;
-use modals::{DmHistoryStatusModal, NewDMComposer};
+use modals::{CallHistorySheet, DmHistoryStatusModal, NewDMComposer};
 use new_conversation_sheet::NewConversationSheet;
 use sidebar::UnifiedChatListItem;
 
@@ -115,6 +116,14 @@ async fn decrypt_previews_sequentially(
     let my_pk_hex = session_pubkey.as_deref().unwrap_or_default();
     let is_local_signer = crate::stores::signer::is_active_signer_local();
     let conversations = dms::get_conversations_sorted();
+    // W2-P1-14: Purge stale cached previews for conversations that disappeared
+    // or whose messages have all expired.
+    let active_keys: HashSet<String> = conversations
+        .iter()
+        .filter(|c| !c.messages.is_empty())
+        .map(|c| c.pubkey.clone())
+        .collect();
+    previews.write().retain(|k, _| active_keys.contains(k));
     for conversation in &conversations {
         if auth_store::AUTH_STATE.peek().pubkey != session_pubkey {
             log::info!("Auth session changed, aborting DM preview decryption");
@@ -150,9 +159,7 @@ async fn decrypt_previews_sequentially(
                 }
             }
         } else {
-            previews
-                .write()
-                .insert(pubkey, "No recent messages loaded".to_string());
+            previews.write().remove(&pubkey);
         }
     }
 }
@@ -297,8 +304,10 @@ pub fn DMs() -> Element {
     let mut decrypting = use_signal(|| false);
     let mut show_login_modal = use_signal(|| false);
     let mut show_history_modal = use_signal(|| false);
+    let mut show_call_history = use_signal(|| false);
     let mut report_target = use_signal(|| None::<ReportTarget>);
     let mut welcome_busy = use_signal(|| false);
+    let mut welcome_consent_hosts = use_signal(|| false);
     let mut jump_to_msg = use_signal(|| Option::<(String, nostr::prelude::EventId)>::None);
 
     // Close login modal automatically once authentication succeeds.
@@ -343,6 +352,7 @@ pub fn DMs() -> Element {
         };
         owned_dm_conv.set(active_dm.clone());
         owned_mls_group.set(active_mls.clone());
+        welcome_consent_hosts.set(false);
         *dms::ACTIVE_DM_CONVERSATION.write() = active_dm;
         *marmot_store::ACTIVE_MLS_GROUP.write() = active_mls;
     });
@@ -424,13 +434,24 @@ pub fn DMs() -> Element {
         },
     ));
 
-    // Refresh sidebar previews and batch-prefetch peer profiles whenever conversations change.
+    // Refresh sidebar previews and batch-prefetch peer `kind: 0` display names
+    // from configured Nostr relays/indexers whenever conversations change.
+    // Unaccepted Requests remain under the `W2-P1-13` zero-direct-HTTP privacy
+    // wall (`sidebar.rs` and `conversation_view.rs` suppress remote avatar
+    // `<img>` loads, NIP-05 HTTPS fetches, custom emoji `<img>`, and media
+    // auto-decryption until explicit acceptance).
     let convo_revision: u64 = *dms::CONVERSATIONS_REVISION.read();
     use_effect(use_reactive(&convo_revision, move |rev| {
         if rev == 0 || !auth_store::AUTH_STATE.peek().is_authenticated {
             return;
         }
         let all_convos = dms::get_conversations_sorted();
+        let active_keys: HashSet<String> = all_convos
+            .iter()
+            .filter(|c| !c.messages.is_empty())
+            .map(|c| c.pubkey.clone())
+            .collect();
+        previews.write().retain(|k, _| active_keys.contains(k));
         let mut peer_pks: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for c in &all_convos {
@@ -566,7 +587,7 @@ pub fn DMs() -> Element {
                     }
                     MailIcon { class: "w-5 h-5 text-blue-500 shrink-0".to_string() }
                     h1 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground truncate",
-                        "Messages"
+                        "{tr(\"nav.messages\")}"
                     }
                     if total_unread > 0 {
                         span { class: "px-2 py-0.5 rounded-full bg-blue-500 text-white text-[11px] font-bold shrink-0",
@@ -602,6 +623,14 @@ pub fn DMs() -> Element {
                                 },
                             }
                         }
+                        button {
+                            r#type: "button",
+                            aria_label: "{tr(\"dms.call_history\")}",
+                            title: "{tr(\"dms.call_history\")}",
+                            class: "p-2 rounded-full border border-border/80 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                            onclick: move |_| show_call_history.set(true),
+                            PhoneCallIcon { class: "w-4 h-4".to_string() }
+                        }
                         Link {
                             to: Route::SettingsMessages {},
                             title: "Messaging & protocol settings",
@@ -611,8 +640,8 @@ pub fn DMs() -> Element {
                         }
                         button {
                             r#type: "button",
-                            aria_label: "New conversation",
-                            title: "New conversation",
+                            aria_label: "{tr(\"dms.new_message\")}",
+                            title: "{tr(\"dms.new_message\")}",
                             class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 transition cursor-pointer",
                             onclick: move |_| show_new_chooser.set(true),
                             PenSquareIcon { class: "w-3.5 h-3.5".to_string() }
@@ -708,7 +737,7 @@ pub fn DMs() -> Element {
                             r#type: "button",
                             class: "px-5 py-2.5 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-semibold transition cursor-pointer",
                             onclick: move |_| show_login_modal.set(true),
-                            "Sign In"
+                            "{tr(\"common.sign_in\")}"
                         }
                     }
                 }
@@ -745,7 +774,7 @@ pub fn DMs() -> Element {
                                 class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-destructive text-white text-xs font-semibold cursor-pointer",
                                 onclick: move |_| refresh_all.call(()),
                                 RefreshIcon { class: "w-3.5 h-3.5".to_string() }
-                                "Retry"
+                                "{tr(\"common.retry\")}"
                             }
                         }
                     }
@@ -951,7 +980,7 @@ pub fn DMs() -> Element {
                 input {
                     r#type: "text",
                     aria_label: "Search conversations and decrypted messages",
-                    placeholder: "Search chats & decrypted messages…",
+                    placeholder: "{tr(\"dms.search_placeholder\")}",
                     value: "{search_query}",
                     class: "w-full pl-9 pr-8 py-1.5 rounded-full bg-muted/55 border border-border/70 text-xs sm:text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
                     oninput: move |e| search_query.set(e.value()),
@@ -969,22 +998,25 @@ pub fn DMs() -> Element {
 
             // Known | Requests | Archived tabs
             div { class: "flex items-center gap-1 overflow-x-auto scrollbar-none",
-                for (bucket_val, label, badge_count, highlight_unread) in [
+                for (bucket_val, bucket_key, label, badge_count, highlight_unread) in [
                     (
                         UnifiedChatBucket::Known,
-                        "Known",
+                        "known",
+                        tr("dms.known"),
                         if known_unread > 0 { known_unread as usize } else { known_count },
                         known_unread > 0,
                     ),
                     (
                         UnifiedChatBucket::Requests,
-                        "Requests",
+                        "requests",
+                        tr("dms.requests"),
                         if requests_unread > 0 { requests_unread as usize } else { requests_count },
                         requests_unread > 0,
                     ),
                     (
                         UnifiedChatBucket::Archived,
-                        "Archived",
+                        "archived",
+                        tr("dms.archived"),
                         archived_count,
                         false,
                     ),
@@ -993,7 +1025,7 @@ pub fn DMs() -> Element {
                         let active = current_bucket == bucket_val;
                         rsx! {
                             button {
-                                key: "dmbucket-{label}",
+                                key: "dmbucket-{bucket_key}",
                                 r#type: "button",
                                 class: if active {
                                     "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold whitespace-nowrap transition cursor-pointer"
@@ -1303,6 +1335,44 @@ pub fn DMs() -> Element {
                                 {
                                     let wid_accept = w.wrap_event_id.clone();
                                     let wid_decline = w.wrap_event_id.clone();
+                                    // W2-P1-12: Unified `0xF2E1` untrusted Blossom host
+                                    // consent matching `WelcomeInviteCard` — auto-trusts
+                                    // ONLY user/deployment servers + accepted ReInit
+                                    // predecessor endpoints, NEVER claimed group endpoints.
+                                    let mut trusted_servers =
+                                        crate::stores::blossom_store::get_servers();
+                                    if !trusted_servers.iter().any(|s| {
+                                        s.eq_ignore_ascii_case(
+                                            crate::stores::blossom_store::DEFAULT_SERVER,
+                                        )
+                                    }) {
+                                        trusted_servers.push(
+                                            crate::stores::blossom_store::DEFAULT_SERVER
+                                                .to_string(),
+                                        );
+                                    }
+                                    for ep in &w.reinit_predecessor_blossom_endpoints {
+                                        if !ep.trim().is_empty()
+                                            && !trusted_servers
+                                                .iter()
+                                                .any(|s| s.eq_ignore_ascii_case(ep))
+                                        {
+                                            trusted_servers.push(ep.clone());
+                                        }
+                                    }
+                                    let untrusted_hosts = if w.requires_ratchet_tree_fetch {
+                                        nostrblue_protocol::marmot_types::untrusted_ratchet_tree_hosts(
+                                            &w.info.ratchet_tree_urls,
+                                            &trusted_servers,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let needs_host_consent = !untrusted_hosts.is_empty();
+                                    let untrusted_hosts_label = untrusted_hosts.join(", ");
+                                    let has_host_consent = *welcome_consent_hosts.read();
+                                    let accept_blocked_by_consent =
+                                        needs_host_consent && !has_host_consent;
                                     let inviter_name = if w.sender_pubkey_hex.is_empty() {
                                         "Unknown sender".to_string()
                                     } else {
@@ -1349,32 +1419,70 @@ pub fn DMs() -> Element {
                                                             }
                                                         }
                                                     }
+                                                    if !w.info.group_description.trim().is_empty() {
+                                                        p { class: "text-xs text-muted-foreground line-clamp-3",
+                                                            "{w.info.group_description}"
+                                                        }
+                                                    }
                                                     p { class: "text-[11px] text-muted-foreground",
                                                         "Media and link previews stay blocked until you accept this invitation."
+                                                    }
+                                                }
+                                                if needs_host_consent {
+                                                    div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2 text-left",
+                                                        div { class: "flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300",
+                                                            AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                                            p { class: "leading-snug",
+                                                                "Joining this group requires downloading its encrypted key tree from an untrusted server: "
+                                                                span { class: "font-mono font-semibold", "{untrusted_hosts_label}" }
+                                                                ". Connecting reveals your IP address to that host."
+                                                            }
+                                                        }
+                                                        label { class: "flex items-start gap-2 text-[11px] text-foreground cursor-pointer select-none",
+                                                            input {
+                                                                r#type: "checkbox",
+                                                                checked: has_host_consent,
+                                                                class: "mt-0.5 rounded border-border accent-primary cursor-pointer",
+                                                                onchange: move |e| welcome_consent_hosts.set(e.checked()),
+                                                            }
+                                                            span { "I trust fetching the external key tree from the server(s) above" }
+                                                        }
                                                     }
                                                 }
                                                 div { class: "flex items-center justify-center gap-2 pt-2",
                                                     button {
                                                         r#type: "button",
-                                                        disabled: *welcome_busy.read(),
+                                                        disabled: *welcome_busy.read() || accept_blocked_by_consent,
                                                         class: "px-4 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
                                                         onclick: move |_| {
-                                                            if *welcome_busy.peek() {
+                                                            if *welcome_busy.peek()
+                                                                || (needs_host_consent
+                                                                    && !*welcome_consent_hosts.peek())
+                                                            {
                                                                 return;
                                                             }
                                                             let wid_c = wid_accept.clone();
+                                                            let consented = *welcome_consent_hosts.peek();
                                                             let toast_c = toast;
                                                             welcome_busy.set(true);
                                                             spawn(async move {
                                                                 let res = if let Some(port) =
                                                                     nostrblue_core::lifecycle::marmot_ui_port()
                                                                 {
-                                                                    port.accept_welcome(wid_c).await
+                                                                    port.accept_welcome(wid_c, consented).await
                                                                 } else {
-                                                                    marmot_store::accept_welcome(&wid_c).await
+                                                                    marmot_store::accept_welcome_with_consent(
+                                                                        &wid_c,
+                                                                        consented,
+                                                                    )
+                                                                    .await
                                                                 };
                                                                 match res {
-                                                                    Ok(summary) => {
+                                                                    Ok(
+                                                                        nostrblue_core::lifecycle::MarmotAcceptWelcomeOutcome::Joined(
+                                                                            summary,
+                                                                        ),
+                                                                    ) => {
                                                                         active_bucket.set(UnifiedChatBucket::Known);
                                                                         selected_chat.set(Some(UnifiedChatId::Marmot(
                                                                             summary.mls_group_id_hex.to_ascii_lowercase(),
@@ -1388,6 +1496,17 @@ pub fn DMs() -> Element {
                                                                                     &summary.name
                                                                                 }
                                                                             ),
+                                                                            ToastOptions::new(),
+                                                                        );
+                                                                    }
+                                                                    Ok(
+                                                                        nostrblue_core::lifecycle::MarmotAcceptWelcomeOutcome::RejoinOfferCreated {
+                                                                            ..
+                                                                        },
+                                                                    ) => {
+                                                                        toast_c.info(
+                                                                            "Verified rejoin offer for an active group — tap Accept & Join again to confirm replacing your local branch."
+                                                                                .to_string(),
                                                                             ToastOptions::new(),
                                                                         );
                                                                     }
@@ -1621,6 +1740,12 @@ pub fn DMs() -> Element {
                     refresh_all.call(());
                 },
                 on_close: move |_| show_history_modal.set(false),
+            }
+        }
+
+        if *show_call_history.read() {
+            CallHistorySheet {
+                on_close: move |_| show_call_history.set(false),
             }
         }
 

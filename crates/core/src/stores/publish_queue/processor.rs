@@ -5,9 +5,10 @@ use super::types::{
 use super::PUBLISH_QUEUE;
 use dioxus::prelude::*;
 
+/// Monotonic generation counter for publish queue processor instances.
+static PROCESSOR_NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Active processor generation (`0` = not running; non-zero = active generation).
 static PROCESSOR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PROCESSOR_RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 static PROCESSING_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -487,51 +488,97 @@ impl Drop for ProcessingGuard {
         use std::sync::atomic::Ordering;
         PROCESSING_LOCK.store(false, Ordering::SeqCst);
         notify_queue_state_changed();
+        // If new events arrived while this pass held `PROCESSING_LOCK` (e.g.,
+        // onboarding batch publishing 10002/10050/10063 concurrently), re-wake
+        // the background processor immediately instead of waiting on backoff.
+        if !std::thread::panicking() && dioxus::core::Runtime::try_current().is_some() {
+            let has_due = PUBLISH_QUEUE
+                .resolve()
+                .events()
+                .try_peek()
+                .map(|events| {
+                    let now = crate::platform::timestamp::now_secs();
+                    events.iter().any(|e| match e.status {
+                        QueueEventStatus::Pending => match e.last_retry_at {
+                            Some(last) if e.retry_count > 0 => {
+                                now >= last.saturating_add(retry_backoff_secs(e.retry_count))
+                            }
+                            _ => true,
+                        },
+                        _ => false,
+                    })
+                })
+                .unwrap_or(false);
+            if has_due {
+                notify_queue();
+            }
+        }
         log::debug!("ProcessingGuard dropped, lock released");
+    }
+}
+
+struct ProcessorRunningGuard(u64);
+
+impl Drop for ProcessorRunningGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let _ = PROCESSOR_GEN.compare_exchange(
+            self.0,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 }
 
 pub fn start_publish_queue_processor() {
     use std::sync::atomic::Ordering;
-    if PROCESSOR_RUNNING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+    let mut my_gen = PROCESSOR_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if my_gen == 0 {
+        my_gen = PROCESSOR_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if PROCESSOR_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         log::debug!("Publish queue processor already running");
         return;
     }
-    let my_gen = PROCESSOR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let guard = ProcessorRunningGuard(my_gen);
     // Event-driven loop on every platform: runs a pass immediately, then sleeps
     // until either `notify_queue()` wakes it (on enqueue / connectivity change)
     // or the earliest retry backoff / idle watchdog expires.
-    dioxus::core::spawn_forever(async move {
-        use futures::FutureExt;
-        loop {
-            if !PROCESSOR_RUNNING.load(Ordering::SeqCst)
-                || PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen
-            {
-                log::info!("Publish queue processor (gen {my_gen}) stopped");
-                break;
+    // The RAII `ProcessorRunningGuard` guarantees `VirtualDom::drop` (e.g. on
+    // Android Activity recreation) releases `PROCESSOR_GEN` so the recreated
+    // `VirtualDom` restarts the processor cleanly (`W3-P1-03`).
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "publish_queue_processor",
+        async move {
+            use futures::FutureExt;
+            let _guard = guard;
+            loop {
+                if PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen {
+                    log::info!("Publish queue processor (gen {my_gen}) stopped");
+                    break;
+                }
+                if let Err(e) = process_once_guarded().await {
+                    log::error!("Publish queue processor error: {}", e);
+                }
+                if PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen {
+                    log::info!("Publish queue processor (gen {my_gen}) stopped");
+                    break;
+                }
+                let delay_ms = next_wakeup_delay_ms();
+                let notified = QUEUE_NOTIFY.notified().fuse();
+                let timer = crate::platform::timer::sleep_ms(delay_ms).fuse();
+                futures::pin_mut!(notified, timer);
+                futures::select! {
+                    _ = notified => {}
+                    _ = timer => {}
+                }
             }
-            if let Err(e) = process_once_guarded().await {
-                log::error!("Publish queue processor error: {}", e);
-            }
-            if !PROCESSOR_RUNNING.load(Ordering::SeqCst)
-                || PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen
-            {
-                log::info!("Publish queue processor (gen {my_gen}) stopped");
-                break;
-            }
-            let delay_ms = next_wakeup_delay_ms();
-            let notified = QUEUE_NOTIFY.notified().fuse();
-            let timer = crate::platform::timer::sleep_ms(delay_ms).fuse();
-            futures::pin_mut!(notified, timer);
-            futures::select! {
-                _ = notified => {}
-                _ = timer => {}
-            }
-        }
-    });
+        },
+    );
     log::info!("Started event-driven publish queue processor (gen {my_gen})");
 }
 
@@ -1657,9 +1704,8 @@ pub async fn deque(id: &str) {
 
 pub fn stop_processor() {
     use std::sync::atomic::Ordering;
-    PROCESSOR_GEN.fetch_add(1, Ordering::SeqCst);
-    PROCESSOR_RUNNING.store(false, Ordering::SeqCst);
-    notify_queue();
+    PROCESSOR_GEN.store(0, Ordering::SeqCst);
+    QUEUE_NOTIFY.notify_waiters();
 }
 
 #[cfg(test)]

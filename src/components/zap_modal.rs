@@ -204,32 +204,39 @@ fn zap_sent(toast: &Toasts, via: &str) {
     );
 }
 
+enum NwcZapResult {
+    Paid,
+    Failed,
+    Ambiguous(String),
+    Refused(String),
+}
+
 /// Pay with the connected Nostr wallet, after checking the invoice once more
-/// at the pay site. `Ok(true)`: sent. `Ok(false)`: the wallet failed, so the
-/// caller goes on to the next way to pay. `Err`: the invoice was refused,
-/// which ends every attempt.
+/// at the pay site.
 async fn zap_with_nwc(
     invoice: &str,
     amount_msats: u64,
     zap_request_json: Option<&str>,
     toast: Toasts,
     mut loading: Signal<bool>,
-) -> Result<bool, String> {
-    check_zap_invoice(invoice, amount_msats, zap_request_json)?;
+) -> NwcZapResult {
+    if let Err(e) = check_zap_invoice(invoice, amount_msats, zap_request_json) {
+        return NwcZapResult::Refused(e);
+    }
     match nwc_store::pay_invoice_verified(invoice.to_string()).await {
         nwc_store::NwcPayOutcome::Paid { .. } => {
             log::info!("NWC payment successful");
             loading.set(false);
             zap_sent(&toast, "Nostr Wallet Connect");
-            Ok(true)
+            NwcZapResult::Paid
         }
         nwc_store::NwcPayOutcome::Ambiguous(msg) => {
             loading.set(false);
-            Err(msg)
+            NwcZapResult::Ambiguous(msg)
         }
         nwc_store::NwcPayOutcome::Failed(e) => {
             log::warn!("NWC payment failed (safe to fall back): {}", e);
-            Ok(false)
+            NwcZapResult::Failed
         }
     }
 }
@@ -423,27 +430,39 @@ pub struct ZapModalProps {
 }
 #[component]
 pub fn ZapModal(props: ZapModalProps) -> Element {
-    #[cfg(any(
-        feature = "cashu",
-        feature = "scruple",
-        feature = "bch",
-        feature = "spark"
-    ))]
-    {
-        rsx! { crate::routes::wallets_split::ZapModalLazy { inner: props } }
-    }
-    #[cfg(not(any(
-        feature = "cashu",
-        feature = "scruple",
-        feature = "bch",
-        feature = "spark"
-    )))]
-    {
-        ZapModalInner(props)
+    let on_close = props.on_close;
+    rsx! {
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("Zap".to_string()),
+            on_cancel: Some(on_close),
+            {
+                #[cfg(any(
+                    feature = "cashu",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                ))]
+                {
+                    rsx! { crate::routes::wallets_split::ZapModalLazy { inner: props } }
+                }
+                #[cfg(not(any(
+                    feature = "cashu",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                )))]
+                {
+                    rsx! { ZapModalInner { inner: props } }
+                }
+            }
+        }
     }
 }
 
-pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
+#[component]
+pub(crate) fn ZapModalInner(inner: ZapModalProps) -> Element {
+    let props = inner;
     let open = use_signal(|| true);
     let initial_presets = crate::services::payments::quick_zap::current_zap_presets();
     let default_first_preset = crate::services::payments::quick_zap::default_quick_zap_amount();
@@ -474,6 +493,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     });
     let zap_visibility = use_signal(|| default_visibility);
     let mut loading = use_signal(|| false);
+    let mut lightning_ambiguous_locked = use_signal(|| false);
+    let mut bolt12_ambiguous_locked = use_signal(|| false);
+    #[cfg(feature = "btc")]
+    let mut onchain_ambiguous_locked = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut invoice = use_signal(|| None::<String>);
     let mut split_invoices = use_signal(Vec::<SplitInvoiceLeg>::new);
@@ -556,12 +579,14 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                     .is_some()
             }
         };
+    let mut user_selected_tab = use_signal(|| false);
     let mut bch_mode = use_signal(move || {
         (!props.lightning_only && props.initial_asset == Some(PaymentAsset::BchSats))
             || initial_bch_only_active
     });
     let mut bch_amount_sats = use_signal(|| 5_000u64);
     let mut bch_custom_input = use_signal(String::new);
+    let mut bch_custom_error = use_signal(|| None::<String>);
     let mut bch_in_bch = use_signal(|| false);
     #[cfg(feature = "bch")]
     let mut bch_recipient_info = use_signal(|| None::<bch::BchRecipientInfo>);
@@ -629,6 +654,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     {
         let recipient_pubkey = props.recipient_pubkey.clone();
         let lightning_only = props.lightning_only;
+        let initial_asset_is_none = props.initial_asset.is_none();
         use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
             let ver = bolt12_fetch_guard.bump();
             if lightning_only {
@@ -649,8 +675,29 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                 if bolt12_fetch_guard.current() != ver {
                     return;
                 }
+                let has_fetched = !fetched.is_empty();
                 bolt12_offers.set(fetched);
                 selected_bolt12_idx.set(0);
+                let user_picked = *user_selected_tab.peek();
+                let on_default_empty_ln = {
+                    let b12 = *bolt12_mode.peek();
+                    let bch_on = *bch_mode.peek();
+                    let l1 = *onchain_btc_mode.peek();
+                    let payto = selected_payto.peek().is_some();
+                    #[cfg(feature = "scruple")]
+                    let scr = *scruple_mode.peek();
+                    #[cfg(not(feature = "scruple"))]
+                    let scr = false;
+                    !b12 && !bch_on && !l1 && !payto && !scr
+                };
+                if has_fetched
+                    && has_no_initial_lightning
+                    && initial_asset_is_none
+                    && !user_picked
+                    && on_default_empty_ln
+                {
+                    bolt12_mode.set(true);
+                }
             });
         }));
     }
@@ -765,6 +812,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     {
         let recipient_pubkey = props.recipient_pubkey.clone();
         let lightning_only = props.lightning_only;
+        let initial_asset_is_none = props.initial_asset.is_none();
         use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
             let ver = bch_addr_guard.bump();
             if lightning_only {
@@ -781,8 +829,32 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                 if bch_addr_guard.current() != ver {
                     return;
                 }
+                let has_bch_addr = res
+                    .as_ref()
+                    .and_then(|i| i.primary_address())
+                    .is_some();
                 bch_recipient_info.set(res);
                 bch_loading_addr.set(false);
+                let user_picked = *user_selected_tab.peek();
+                let on_default_empty_ln = {
+                    let b12 = *bolt12_mode.peek();
+                    let bch_on = *bch_mode.peek();
+                    let l1 = *onchain_btc_mode.peek();
+                    let payto = selected_payto.peek().is_some();
+                    #[cfg(feature = "scruple")]
+                    let scr = *scruple_mode.peek();
+                    #[cfg(not(feature = "scruple"))]
+                    let scr = false;
+                    !b12 && !bch_on && !l1 && !payto && !scr
+                };
+                if has_bch_addr
+                    && has_no_initial_lightning
+                    && initial_asset_is_none
+                    && !user_picked
+                    && on_default_empty_ln
+                {
+                    bch_mode.set(true);
+                }
             });
         }));
     }
@@ -914,6 +986,9 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     #[cfg(feature = "bch")]
     let event_id_for_bch = props.event_id.clone();
     let handle_zap = move |_| {
+        if *lightning_ambiguous_locked.peek() {
+            return;
+        }
         let recipient_pubkey_str = props.recipient_pubkey.clone();
         let mut lud16 = props.lud16.clone();
         let mut lud06 = props.lud06.clone();
@@ -1681,8 +1756,11 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     return;
                                 }
                                 CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                                    // NEVER fall through on ambiguous Lightning settlement!
-                                    error_msg.set(Some(reason));
+                                    // NEVER fall through or allow one-click retry on ambiguous Lightning settlement!
+                                    lightning_ambiguous_locked.set(true);
+                                    error_msg.set(Some(format!(
+                                        "Payment status uncertain — do NOT retry before checking your wallet: {reason}"
+                                    )));
                                     loading.set(false);
                                     return;
                                 }
@@ -1731,7 +1809,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     return;
                                 }
                                 CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                                    error_msg.set(Some(reason));
+                                    lightning_ambiguous_locked.set(true);
+                                    error_msg.set(Some(format!(
+                                        "Payment status uncertain — do NOT retry before checking your Cashu wallet: {reason}"
+                                    )));
                                     loading.set(false);
                                     return;
                                 }
@@ -1756,11 +1837,11 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                             )
                             .await
                             {
-                                Ok(true) => {
+                                NwcZapResult::Paid => {
                                     notify_success();
                                     return;
                                 }
-                                Ok(false) => {
+                                NwcZapResult::Failed => {
                                     if is_forced {
                                         error_msg.set(Some(
                                             "NWC payment failed. You can retry or pay the invoice below."
@@ -1771,7 +1852,15 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                         return;
                                     }
                                 }
-                                Err(e) => {
+                                NwcZapResult::Ambiguous(msg) => {
+                                    lightning_ambiguous_locked.set(true);
+                                    error_msg.set(Some(format!(
+                                        "Payment status uncertain — do NOT retry before checking your NWC wallet: {msg}"
+                                    )));
+                                    loading.set(false);
+                                    return;
+                                }
+                                NwcZapResult::Refused(e) => {
                                     error_msg.set(Some(format!("Refusing to pay: {e}")));
                                     loading.set(false);
                                     return;
@@ -1811,7 +1900,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     return;
                                 }
                                 CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                                    error_msg.set(Some(reason));
+                                    lightning_ambiguous_locked.set(true);
+                                    error_msg.set(Some(format!(
+                                        "Payment status uncertain — do NOT retry before checking your CLINK wallet: {reason}"
+                                    )));
                                     loading.set(false);
                                     return;
                                 }
@@ -2253,6 +2345,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                             },
                                             r#type: "button",
                                             onclick: move |_| {
+                                                user_selected_tab.set(true);
                                                 selected_payto.set(None);
                                                 #[cfg(feature = "scruple")]
                                                 scruple_mode.set(false);
@@ -2271,6 +2364,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 },
                                                 r#type: "button",
                                                 onclick: move |_| {
+                                                    user_selected_tab.set(true);
                                                     selected_payto.set(None);
                                                     #[cfg(feature = "scruple")]
                                                     scruple_mode.set(false);
@@ -2292,6 +2386,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 },
                                                 r#type: "button",
                                                 onclick: move |_| {
+                                                    user_selected_tab.set(true);
                                                     selected_payto.set(None);
                                                     #[cfg(feature = "scruple")]
                                                     scruple_mode.set(false);
@@ -2317,6 +2412,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 },
                                                 r#type: "button",
                                                 onclick: move |_| {
+                                                    user_selected_tab.set(true);
                                                     selected_payto.set(None);
                                                     bch_mode.set(false);
                                                     bolt12_mode.set(false);
@@ -2339,6 +2435,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 },
                                                 r#type: "button",
                                                 onclick: move |_| {
+                                                    user_selected_tab.set(true);
                                                     selected_payto.set(None);
                                                     #[cfg(feature = "scruple")]
                                                     scruple_mode.set(false);
@@ -2369,6 +2466,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                         },
                                                         r#type: "button",
                                                         onclick: move |_| {
+                                                            user_selected_tab.set(true);
                                                             #[cfg(feature = "scruple")]
                                                             scruple_mode.set(false);
                                                             bch_mode.set(false);
@@ -2582,10 +2680,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 }
                                                 button {
                                                     r#type: "button",
-                                                    disabled: *bolt12_sending.read() || effective_sats == 0,
+                                                    disabled: *bolt12_sending.read() || *bolt12_ambiguous_locked.read() || effective_sats == 0,
                                                     class: "w-full bg-amber-600 hover:bg-amber-700 text-white px-4 py-2.5 rounded-lg font-medium text-sm transition disabled:opacity-50 cursor-pointer",
                                                     onclick: move |_| {
-                                                        if *bolt12_sending.peek() {
+                                                        if *bolt12_sending.peek() || *bolt12_ambiguous_locked.peek() {
                                                             return;
                                                         }
                                                         let offer_val = offer_for_nwc.clone();
@@ -2658,6 +2756,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                                     );
                                                                 }
                                                                 Ok(nwc_store::Bolt12ZapExecutionOutcome::Ambiguous { reason }) => {
+                                                                    bolt12_ambiguous_locked.set(true);
                                                                     bolt12_sending.set(false);
                                                                     bolt12_error.set(Some(format!(
                                                                         "Payment status uncertain — do NOT retry before checking your NWC wallet: {reason}"
@@ -2670,7 +2769,9 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                             }
                                                         });
                                                     },
-                                                    if *bolt12_sending.read() {
+                                                    if *bolt12_ambiguous_locked.read() {
+                                                        "Payment status uncertain — check wallet"
+                                                    } else if *bolt12_sending.read() {
                                                         "⚡ Paying BOLT12 via NWC…"
                                                     } else {
                                                         "⚡ Zap {effective_sats} sats via NWC BOLT12"
@@ -2695,10 +2796,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                         div { class: "rounded-lg border border-border bg-muted/30 p-3 space-y-2",
                                                             button {
                                                                 r#type: "button",
-                                                                disabled: *bolt12_sending.read() || effective_sats == 0,
+                                                                disabled: *bolt12_sending.read() || *bolt12_ambiguous_locked.read() || effective_sats == 0,
                                                                 class: "w-full bg-secondary hover:bg-secondary/80 text-secondary-foreground px-4 py-2 rounded-lg font-medium text-xs transition disabled:opacity-50 cursor-pointer",
                                                                 onclick: move |_| {
-                                                                    if *bolt12_sending.peek() {
+                                                                    if *bolt12_sending.peek() || *bolt12_ambiguous_locked.peek() {
                                                                         return;
                                                                     }
                                                                     let port_c = port.clone();
@@ -2708,10 +2809,23 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                                     bolt12_notice.set(None);
                                                                     spawn(async move {
                                                                         match port_c.pay_bolt12_non_zap(off, amount_msat_c).await {
-                                                                            Ok((_, paid_sats)) => {
+                                                                            Ok(receipt) => {
                                                                                 bolt12_sending.set(false);
+                                                                                let paid_sats = if receipt.amount_sats > 0 {
+                                                                                    receipt.amount_sats
+                                                                                } else {
+                                                                                    effective_sats
+                                                                                };
+                                                                                let toast_title = if receipt.fee_paid_sats > 0 {
+                                                                                    format!(
+                                                                                        "Paid {paid_sats} sats via Cashu BOLT12 (+{} sat fee)",
+                                                                                        receipt.fee_paid_sats
+                                                                                    )
+                                                                                } else {
+                                                                                    format!("Paid {paid_sats} sats via Cashu BOLT12")
+                                                                                };
                                                                                 toast_b12_cashu.success(
-                                                                                    format!("Paid {paid_sats} sats via Cashu BOLT12"),
+                                                                                    toast_title,
                                                                                     ToastOptions::new()
                                                                                         .description("Private BOLT12 payment — no public zap receipt")
                                                                                         .duration(Duration::from_secs(3))
@@ -2720,6 +2834,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                                                 notify_success();
                                                                             }
                                                                             Err(e) => {
+                                                                                let lower = e.to_ascii_lowercase();
+                                                                                if lower.contains("ambiguous") || lower.contains("uncertain") || lower.contains("in-flight") || lower.contains("in flight") {
+                                                                                    bolt12_ambiguous_locked.set(true);
+                                                                                }
                                                                                 bolt12_sending.set(false);
                                                                                 bolt12_error.set(Some(e));
                                                                             }
@@ -3154,17 +3272,17 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                             div { class: "flex gap-2 pt-1",
                                                                 button {
                                                                     r#type: "button",
-                                                                    disabled: *onchain_sending.read(),
-                                                                    class: "px-3 py-2 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium cursor-pointer",
+                                                                    disabled: *onchain_sending.read() || *onchain_ambiguous_locked.read(),
+                                                                    class: "px-3 py-2 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium cursor-pointer disabled:opacity-50",
                                                                     onclick: move |_| onchain_preview.set(None),
                                                                     "Edit"
                                                                 }
                                                                 button {
                                                                     r#type: "button",
-                                                                    disabled: *onchain_sending.read(),
+                                                                    disabled: *onchain_sending.read() || *onchain_ambiguous_locked.read(),
                                                                     class: "flex-1 px-4 py-2 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold transition disabled:opacity-50 cursor-pointer",
                                                                     onclick: move |_| {
-                                                                        if *onchain_sending.peek() {
+                                                                        if *onchain_sending.peek() || *onchain_ambiguous_locked.peek() {
                                                                             return;
                                                                         }
                                                                         let Some(port) = port_for_send.clone() else {
@@ -3210,6 +3328,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                                     {
                                                                         Ok(outcome) => {
                                                                             if outcome.ambiguous {
+                                                                                onchain_ambiguous_locked.set(true);
                                                                                 onchain_sending.set(false);
                                                                                 onchain_error.set(Some(format!(
                                                                                     "Broadcast outcome ambiguous for tx {}. Check your wallet/mempool before retrying.",
@@ -3598,18 +3717,47 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                     let next = !prev;
                                                     let cur_text = bch_custom_input.peek().clone();
                                                     if !cur_text.trim().is_empty() {
-                                                        let parsed = if prev {
-                                                            parse_bch_to_sats(&cur_text).ok()
+                                                        let parsed_prev = if prev {
+                                                            parse_bch_to_sats(&cur_text).ok().filter(|&s| s > 0)
                                                         } else {
-                                                            cur_text.trim().replace(',', "").parse::<u64>().ok()
+                                                            cur_text
+                                                                .trim()
+                                                                .replace(',', "")
+                                                                .parse::<u64>()
+                                                                .ok()
+                                                                .filter(|&s| s > 0)
                                                         };
-                                                        if let Some(s) = parsed {
+                                                        if let Some(s) = parsed_prev {
                                                             let converted = if next {
                                                                 nostrblue_protocol::bch_tips::format_bch_number_plain(s)
                                                             } else {
                                                                 s.to_string()
                                                             };
                                                             bch_custom_input.set(converted);
+                                                            bch_amount_sats.set(s);
+                                                            bch_custom_error.set(None);
+                                                        } else {
+                                                            let parsed_next = if next {
+                                                                parse_bch_to_sats(&cur_text).ok().filter(|&s| s > 0)
+                                                            } else {
+                                                                cur_text
+                                                                    .trim()
+                                                                    .replace(',', "")
+                                                                    .parse::<u64>()
+                                                                    .ok()
+                                                                    .filter(|&s| s > 0)
+                                                            };
+                                                            if let Some(s) = parsed_next {
+                                                                bch_amount_sats.set(s);
+                                                                bch_custom_error.set(None);
+                                                            } else {
+                                                                bch_amount_sats.set(0);
+                                                                bch_custom_error.set(Some(if next {
+                                                                    "Enter a valid BCH amount (e.g. 0.001).".to_string()
+                                                                } else {
+                                                                    "Enter a whole number of sats (min 546).".to_string()
+                                                                }));
+                                                            }
                                                         }
                                                     }
                                                     bch_in_bch.set(next);
@@ -3648,6 +3796,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                                 onclick: move |_| {
                                                                     bch_amount_sats.set(est_sats);
                                                                     bch_custom_input.set(String::new());
+                                                                    bch_custom_error.set(None);
                                                                     #[cfg(feature = "bch")]
                                                                     bch_error.set(None);
                                                                 },
@@ -3679,6 +3828,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                                 onclick: move |_| {
                                                                     bch_amount_sats.set(sats);
                                                                     bch_custom_input.set(String::new());
+                                                                    bch_custom_error.set(None);
                                                                     #[cfg(feature = "bch")]
                                                                     bch_error.set(None);
                                                                 },
@@ -3700,15 +3850,38 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 oninput: move |e| {
                                                     let val = e.value();
                                                     bch_custom_input.set(val.clone());
-                                                    let parsed = if *bch_in_bch.peek() {
-                                                        parse_bch_to_sats(&val).ok()
-                                                    } else {
-                                                        val.trim().replace(',', "").parse::<u64>().ok()
-                                                    };
-                                                    if let Some(s) = parsed {
-                                                        bch_amount_sats.set(s);
+                                                    let trimmed = val.trim();
+                                                    if trimmed.is_empty() {
+                                                        bch_amount_sats.set(0);
+                                                        bch_custom_error.set(None);
                                                         #[cfg(feature = "bch")]
                                                         bch_error.set(None);
+                                                        return;
+                                                    }
+                                                    let in_bch = *bch_in_bch.peek();
+                                                    let parsed = if in_bch {
+                                                        parse_bch_to_sats(trimmed)
+                                                    } else {
+                                                        trimmed
+                                                            .replace(',', "")
+                                                            .parse::<u64>()
+                                                            .map_err(|_| "Enter a whole number of sats (min 546).".to_string())
+                                                    };
+                                                    match parsed {
+                                                        Ok(s) if s > 0 => {
+                                                            bch_amount_sats.set(s);
+                                                            bch_custom_error.set(None);
+                                                            #[cfg(feature = "bch")]
+                                                            bch_error.set(None);
+                                                        }
+                                                        Ok(_) => {
+                                                            bch_amount_sats.set(0);
+                                                            bch_custom_error.set(Some("Enter an amount greater than 0.".to_string()));
+                                                        }
+                                                        Err(err) => {
+                                                            bch_amount_sats.set(0);
+                                                            bch_custom_error.set(Some(err));
+                                                        }
                                                     }
                                                 },
                                             }
@@ -3719,7 +3892,9 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 }
                                             }
                                         }
-                                        if cur_sats < BCH_DUST_FLOOR_SATS {
+                                        if let Some(ref err) = *bch_custom_error.read() {
+                                            p { class: "text-[11px] text-destructive", "{err}" }
+                                        } else if cur_sats < BCH_DUST_FLOOR_SATS {
                                             p { class: "text-[11px] text-destructive",
                                                 "Minimum Bitcoin Cash tip is {BCH_DUST_FLOOR_SATS} sats (dust floor)."
                                             }
@@ -3755,6 +3930,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                             };
                                             let can_send_builtin = resolved_bch_addr.is_some()
                                                 && !is_self_tip
+                                                && bch_custom_error.read().is_none()
                                                 && cur_sats >= BCH_DUST_FLOOR_SATS
                                                 && bch_terms_ok
                                                 && (!bch_wallet_ready
@@ -4135,7 +4311,39 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                     r#type: "button",
                                                     class: "text-xs text-primary hover:underline cursor-pointer",
                                                     onclick: move |_| {
-                                                        let next = !*scruple_in_xsl.peek();
+                                                        let prev = *scruple_in_xsl.peek();
+                                                        let next = !prev;
+                                                        let cur_text = scruple_custom_input.peek().clone();
+                                                        if !cur_text.trim().is_empty() {
+                                                            if let Ok(g) = crate::components::scruple::parse_scruple_input_to_grains(&cur_text, prev)
+                                                                && g > 0
+                                                            {
+                                                                let converted = if next {
+                                                                    nostrblue_protocol::scruple_tips::format_xsl_number(g)
+                                                                        .replace(',', "")
+                                                                } else {
+                                                                    g.to_string()
+                                                                };
+                                                                scruple_custom_input.set(converted);
+                                                                scruple_amount_grains.set(g);
+                                                                scruple_error.set(None);
+                                                            } else {
+                                                                match crate::components::scruple::parse_scruple_input_to_grains(&cur_text, next) {
+                                                                    Ok(g) if g > 0 => {
+                                                                        scruple_amount_grains.set(g);
+                                                                        scruple_error.set(None);
+                                                                    }
+                                                                    Ok(_) => {
+                                                                        scruple_amount_grains.set(0);
+                                                                        scruple_error.set(Some("Enter an amount greater than 0.".to_string()));
+                                                                    }
+                                                                    Err(err) => {
+                                                                        scruple_amount_grains.set(0);
+                                                                        scruple_error.set(Some(err));
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                         scruple_in_xsl.set(next);
                                                     },
                                                     if *scruple_in_xsl.read() { "Input: XSL" } else { "Input: grains" }
@@ -4567,9 +4775,11 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         }
                         button {
                             class: "flex-1 bg-yellow-500 text-white px-4 py-2 rounded hover:bg-yellow-600 transition font-medium disabled:opacity-50 disabled:cursor-not-allowed",
-                            disabled: *loading.read() || validate_zap_amount(*zap_amount.read(), props.min_amount, props.max_amount).is_err(),
+                            disabled: *loading.read() || *lightning_ambiguous_locked.read() || validate_zap_amount(*zap_amount.read(), props.min_amount, props.max_amount).is_err(),
                             onclick: handle_zap,
-                            if *loading.read() {
+                            if *lightning_ambiguous_locked.read() {
+                                "Payment status uncertain — check wallet"
+                            } else if *loading.read() {
                                 "⚡ Creating invoice..."
                             } else if *zap_visibility.read() == ZapVisibility::NonZap {
                                 "⚡ Pay {zap_amount} sats"

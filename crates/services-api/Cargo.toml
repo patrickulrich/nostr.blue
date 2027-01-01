@@ -41,7 +41,7 @@ code_hosting = []
 
 [dependencies]
 chrono = { workspace = true, features = ["std", "serde"], optional = true }
-nostrblue-protocol = { path = "../protocol" }
+nostrblue-protocol = { path = "../protocol", default-features = false }
 nostrblue-platform = { path = "../platform", default-features = false }
 base64 = { workspace = true }
 bitcoin_hashes = { workspace = true }

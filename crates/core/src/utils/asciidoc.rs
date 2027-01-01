@@ -12,7 +12,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::djot::{djot_to_plain_text, render_djot_document, DjotRenderOptions};
+use super::djot::{
+    djot_prose_for_citation_scan, djot_to_plain_text, render_djot_document, DjotRenderOptions,
+};
 use super::markdown::{
     render_article_document, sanitize_html, ArticleHeading, ArticleHighlightSpan, ArticleImage,
     ArticleRenderOptions, RenderedArticle,
@@ -328,7 +330,7 @@ pub fn render_document(content: &str, opts: &DocumentRenderOptions<'_>) -> Rende
             stripped = MONO_REGEX.replace_all(&stripped, "").into_owned();
             std::borrow::Cow::Owned(stripped)
         }
-        ContentFormat::Djot => std::borrow::Cow::Borrowed(content),
+        ContentFormat::Djot => std::borrow::Cow::Owned(djot_prose_for_citation_scan(content)),
     };
     let has_cit = opts.enable_citations && has_citations(&citation_scan_source);
     let citation_refs = if has_cit {
@@ -1684,5 +1686,26 @@ mod tests {
         // Forged sentinel strings in prose must NOT interpolate the code block.
         assert_eq!(doc.article.html.matches("secret_code_block").count(), 1);
         assert!(doc.article.html.contains("@@NB_ADOC_0@@"));
+    }
+
+    #[test]
+    fn test_djot_citations_inside_code_blocks_and_verbatim_do_not_leak() {
+        let djot = concat!(
+            "Prose cites [[citation::foot::nevent1prose1234567890]].\n\n",
+            "Inline code `[[citation::foot::nevent1inline123456789]]` stays literal.\n\n",
+            "```djot\n",
+            "[[citation::end::nevent1fenced123456789]]\n",
+            "```\n",
+        );
+        let doc = render_document(
+            djot,
+            &DocumentRenderOptions {
+                format: Some(ContentFormat::Djot),
+                ..Default::default()
+            },
+        );
+        assert_eq!(doc.citation_identifiers, vec!["nevent1prose1234567890"]);
+        assert!(!doc.footnotes_html.contains("nevent1inline123456789"));
+        assert!(!doc.endnotes_html.contains("nevent1fenced123456789"));
     }
 }

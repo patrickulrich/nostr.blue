@@ -480,8 +480,18 @@ pub fn AqiGradientBar(
     #[props(default = "aqi".to_string())] chart_id: String,
 ) -> Element {
     let height = 6.0_f64;
-    let clamped_aqi = aqi.clamp(0.0, max);
-    let dot_x = (clamped_aqi / max.max(0.001)) * width;
+    let safe_max = if max.is_finite() && max > 0.0 { max } else { 1.0 };
+    let clamped_aqi = if aqi.is_finite() {
+        aqi.clamp(0.0, safe_max)
+    } else {
+        0.0
+    };
+    let safe_width = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        100.0
+    };
+    let dot_x = (clamped_aqi / safe_max) * safe_width;
     let dot_y = height / 2.0;
 
     rsx! {
@@ -536,6 +546,52 @@ pub fn MoonPhaseSvg(phase_degrees: f64, #[props(default = 20.0)] size: f64) -> E
     }
 }
 
+fn compute_temp_range_geometry(
+    day_min: f64,
+    day_max: f64,
+    global_min: f64,
+    global_max: f64,
+    current_temp: Option<f64>,
+) -> (f64, f64, Option<f64>) {
+    if !global_min.is_finite() || !global_max.is_finite() {
+        return (0.0, 100.0, None);
+    }
+    let span = (global_max - global_min).max(1.0);
+    if !span.is_finite() {
+        return (0.0, 100.0, None);
+    }
+    let raw_left = if day_min.is_finite() {
+        ((day_min - global_min) / span) * 100.0
+    } else {
+        0.0
+    };
+    let left_pct = if raw_left.is_finite() {
+        raw_left.clamp(0.0, 96.0)
+    } else {
+        0.0
+    };
+    let min_right = (left_pct + 4.0).min(100.0);
+    let raw_right = if day_max.is_finite() {
+        ((day_max - global_min) / span) * 100.0
+    } else {
+        100.0
+    };
+    let right_pct = if raw_right.is_finite() {
+        raw_right.clamp(min_right, 100.0)
+    } else {
+        100.0
+    };
+    let width_pct = (right_pct - left_pct).max(4.0);
+    let dot_pct = current_temp.and_then(|t| {
+        if !t.is_finite() {
+            return None;
+        }
+        let raw_dot = ((t - global_min) / span) * 100.0;
+        raw_dot.is_finite().then(|| raw_dot.clamp(left_pct, right_pct))
+    });
+    (left_pct, width_pct, dot_pct)
+}
+
 /// Global-range-normalized gradient temperature spectrum bar for 10-day forecast rows.
 #[component]
 pub fn TempRangeBar(
@@ -545,11 +601,8 @@ pub fn TempRangeBar(
     global_max: f64,
     #[props(default)] current_temp: Option<f64>,
 ) -> Element {
-    let span = (global_max - global_min).max(1.0);
-    let left_pct = (((day_min - global_min) / span) * 100.0).clamp(0.0, 96.0);
-    let right_pct = (((day_max - global_min) / span) * 100.0).clamp(left_pct + 4.0, 100.0);
-    let width_pct = (right_pct - left_pct).max(4.0);
-    let dot_pct = current_temp.map(|t| (((t - global_min) / span) * 100.0).clamp(left_pct, right_pct));
+    let (left_pct, width_pct, dot_pct) =
+        compute_temp_range_geometry(day_min, day_max, global_min, global_max, current_temp);
 
     rsx! {
         div { class: "relative h-1.5 flex-1 rounded-full bg-muted/80 overflow-visible",
@@ -564,5 +617,33 @@ pub fn TempRangeBar(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_temp_range_geometry;
+
+    #[test]
+    fn temp_range_geometry_handles_nan_and_infinite_inputs_without_panicking() {
+        let (left, width, dot) =
+            compute_temp_range_geometry(f64::NAN, f64::NAN, 0.0, 30.0, Some(f64::NAN));
+        assert!(left.is_finite() && (0.0..=96.0).contains(&left));
+        assert!(width.is_finite() && width >= 4.0);
+        assert!(dot.is_none());
+
+        let (left2, width2, dot2) =
+            compute_temp_range_geometry(10.0, f64::NAN, 0.0, 30.0, Some(15.0));
+        assert!(left2.is_finite() && width2.is_finite());
+        assert!(dot2.is_some_and(|d| d.is_finite()));
+
+        let (left3, width3, dot3) = compute_temp_range_geometry(
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+            f64::INFINITY,
+            Some(20.0),
+        );
+        assert_eq!((left3, width3, dot3), (0.0, 100.0, None));
     }
 }

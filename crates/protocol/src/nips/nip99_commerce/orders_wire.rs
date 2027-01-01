@@ -11,10 +11,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    is_valid_hex_64, normalize_coordinate, parse_coord_parts, KIND_COMMERCE_CHAT,
-    KIND_COMMERCE_ORDER_MESSAGE, KIND_COMMERCE_PAYMENT_RECEIPT, KIND_EVENT_MARKET,
-    KIND_EVENT_MARKET_ASSIGNMENT, KIND_PRODUCT, WIRE_TAG_COMMERCE_EXT, WIRE_TAG_OPENMARKETS,
+    classify_event_market_auth_event, collect_event_deletion_ids_by_target,
+    collect_scoped_auth_deletion_ids_by_target, is_valid_hex_64, normalize_coordinate,
+    parse_coord_parts, parse_event_market_assignment, parse_event_market_roster,
+    reduce_event_market_auth_dag_with_scoped_deletions, EventAssignmentInventory,
+    EventAssignmentState, EventAuthReductionState, EventFulfillmentMethod, EventMarketStatus,
+    KIND_COMMERCE_CHAT, KIND_COMMERCE_ORDER_MESSAGE, KIND_COMMERCE_PAYMENT_RECEIPT,
+    KIND_EVENT_MARKET, KIND_EVENT_MARKET_ASSIGNMENT, KIND_EVENT_MARKET_AUTH, KIND_PRODUCT,
+    WIRE_TAG_COMMERCE_EXT, WIRE_TAG_OPENMARKETS,
 };
+
+/// Maximum distinct signed Nostr events permitted inside an Event Market v2 order's
+/// `evidence` tags (`W1-P1-17`).
+pub const MAX_EVENT_ORDER_EVIDENCE_EVENTS: usize = 64;
 
 /// Returns true if an unwrapped NIP-17 rumor belongs to the marketplace order
 /// / payment receipt protocol (`kind 16` or `kind 17`).
@@ -1348,6 +1357,11 @@ pub fn build_event_order_tags_v2(input: &EventOrderTagsInput) -> Result<Vec<Tag>
             .map_err(|e| format!("Cannot embed unverified evidence event: {e}"))?;
         let eid = ev.id.to_hex().to_ascii_lowercase();
         if seen_evidence.insert(eid.clone()) {
+            if seen_evidence.len() > MAX_EVENT_ORDER_EVIDENCE_EVENTS {
+                return Err(format!(
+                    "Event order evidence exceeds maximum of {MAX_EVENT_ORDER_EVIDENCE_EVENTS} distinct events"
+                ));
+            }
             let json = serde_json::to_string(ev)
                 .map_err(|e| format!("Failed to serialize evidence event: {e}"))?;
             tags.push(Tag::custom("evidence", vec![eid, json]));
@@ -1357,17 +1371,208 @@ pub fn build_event_order_tags_v2(input: &EventOrderTagsInput) -> Result<Vec<Tag>
     Ok(tags)
 }
 
-/// Parse and verify Open Markets v2 Event Market order tags and embedded signed
-/// `evidence` snapshots from a Kind-16 order rumor.
+fn verify_single_exact_d_tag(ev: &Event, expected_d: &str) -> Result<(), String> {
+    let d_tags: Vec<&[String]> = ev
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "d")
+        .map(|t| t.as_slice())
+        .collect();
+    if d_tags.len() != 1 || d_tags[0].len() != 2 || d_tags[0][1] != expected_d {
+        return Err(format!(
+            "Evidence event {} must carry exactly one 2-element 'd' tag matching '{}'",
+            ev.id.to_hex(),
+            expected_d
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_iso_date_yyyy_mm_dd(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let year_ok = b[0..4].iter().all(u8::is_ascii_digit);
+    let month: u8 = match raw[5..7].parse() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let day: u8 = match raw[8..10].parse() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+    year_ok && (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn verify_nip52_occurrence_bounds(occ_ev: &Event, occ_kind: u16) -> Result<(), String> {
+    let start_raw = first_tag_value(&occ_ev.tags, "start")
+        .ok_or("NIP-52 occurrence evidence missing required 'start' tag")?;
+    let start_trim = start_raw.trim();
+    let end_opt = first_tag_value(&occ_ev.tags, "end")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match occ_kind {
+        31923 => {
+            let start_ts = start_trim
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid NIP-52 31923 'start' timestamp '{start_trim}'"))?;
+            if let Some(end_raw) = end_opt {
+                let end_ts = end_raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid NIP-52 31923 'end' timestamp '{end_raw}'"))?;
+                if end_ts < start_ts {
+                    return Err(format!(
+                        "NIP-52 occurrence end ({end_ts}) precedes start ({start_ts})"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        31922 => {
+            if !is_valid_iso_date_yyyy_mm_dd(start_trim) {
+                return Err(format!(
+                    "Invalid NIP-52 31922 'start' date '{start_trim}' (expected YYYY-MM-DD)"
+                ));
+            }
+            if let Some(end_raw) = end_opt {
+                if !is_valid_iso_date_yyyy_mm_dd(&end_raw) {
+                    return Err(format!(
+                        "Invalid NIP-52 31922 'end' date '{end_raw}' (expected YYYY-MM-DD)"
+                    ));
+                }
+                if end_raw.as_str() < start_trim {
+                    return Err(format!(
+                        "NIP-52 date occurrence end ({end_raw}) precedes start ({start_trim})"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("Unsupported NIP-52 occurrence kind {other}")),
+    }
+}
+
+fn verify_product_evidence_event(
+    prod_ev: &Event,
+    expected_merchant: &str,
+    expected_d: &str,
+    fulfillment_mode: &str,
+    verified_evidence: &HashMap<String, Event>,
+) -> Result<(), String> {
+    if prod_ev.kind.as_u16() != KIND_PRODUCT {
+        return Err("Embedded product evidence must be kind 30402".to_string());
+    }
+    if prod_ev.pubkey.to_hex().to_ascii_lowercase() != expected_merchant {
+        return Err("Embedded kind 30402 product author does not match merchant".to_string());
+    }
+    verify_single_exact_d_tag(prod_ev, expected_d)?;
+
+    let type_tag = prod_ev
+        .tags
+        .iter()
+        .find(|t| t.kind() == "type")
+        .map(|t| t.as_slice())
+        .ok_or("Embedded kind 30402 product evidence missing required 'type' tag")?;
+    if type_tag.len() < 3 {
+        return Err(
+            "Embedded kind 30402 product 'type' tag must include [\"type\", kind, format]"
+                .to_string(),
+        );
+    }
+    let prod_type = type_tag[1].trim().to_ascii_lowercase();
+    let format = type_tag[2].trim().to_ascii_lowercase();
+    if !matches!(prod_type.as_str(), "simple" | "variation") {
+        return Err(format!(
+            "Embedded kind 30402 product type '{prod_type}' is not purchasable"
+        ));
+    }
+    match fulfillment_mode {
+        "pickup" | "shipping" => {
+            if format != "physical" {
+                return Err(format!(
+                    "Event Market '{fulfillment_mode}' order requires physical product format (found '{format}')"
+                ));
+            }
+        }
+        "digital" => {
+            if format != "digital" {
+                return Err(format!(
+                    "Event Market 'digital' order requires digital product format (found '{format}')"
+                ));
+            }
+        }
+        other => return Err(format!("Unsupported fulfillment mode '{other}'")),
+    }
+
+    if prod_type == "variation" {
+        let parent_ref = prod_ev
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "a")
+            .filter_map(|t| t.as_slice().get(1))
+            .find_map(|raw| {
+                let (pk, merch, pd) = parse_coord_parts(raw)?;
+                (pk == KIND_PRODUCT && merch == expected_merchant).then_some(pd)
+            })
+            .ok_or("Embedded variation kind 30402 evidence missing merchant parent 'a' tag")?;
+        let parent_ev = verified_evidence
+            .values()
+            .find(|ev| {
+                ev.kind.as_u16() == KIND_PRODUCT
+                    && ev.pubkey.to_hex().to_ascii_lowercase() == expected_merchant
+                    && verify_single_exact_d_tag(ev, &parent_ref).is_ok()
+            })
+            .ok_or("Missing embedded signed kind 30402 variation parent evidence")?;
+        let parent_type = parent_ev
+            .tags
+            .iter()
+            .find(|t| t.kind() == "type")
+            .and_then(|t| t.as_slice().get(1))
+            .map(|s| s.trim().to_ascii_lowercase());
+        if parent_type.as_deref() != Some("variable") {
+            return Err("Embedded variation parent kind 30402 must have type 'variable'".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+/// Parse and cryptographically bind Open Markets v2 Event Market order tags and
+/// embedded signed `evidence` snapshots from a Kind-16 order rumor (`W1-P1-17`).
+///
+/// Enforces complete causal evidence binding:
+/// - Exact `["openmarkets", "event-market-order", "1"]` marker tag
+/// - At most `64` distinct verified embedded evidence events, each with `ev.created_at <= rumor.created_at`
+/// - `30409` roster (`content == ""`, single `["event_market", "2", "open"]`, single `a` tag,
+///   exact `d` tag, organizer authorship, merchant listed via 4-element `merchant` row)
+/// - `31924` calendar schedule (mandatory whenever `30409`'s `a` tag references `31924:`,
+///   organizer-authored, containing `occurrence_coordinate`)
+/// - `31922`/`31923` occurrence (organizer-authored, exact `d` tag, valid `end >= start`)
+/// - `3841` merchant authorization + causal `3841`/`kind:5` ancestry resolving to `Active` tip
+///   matching `auth_grant_event_id`
+/// - `30410` assignments (merchant-authored, exact `d` tag, matching market/occurrence/product,
+///   `state == "active"`, fulfillment method allowed, `ordered_qty <= tracked_qty`)
+/// - `30402` product (and optional variation parent) evidence (merchant-authored, physical format
+///   on pickup/shipping, zero shipping option/cost on pickup orders).
 pub fn parse_event_order_tags(
     rumor: &UnsignedEvent,
 ) -> Result<Option<ParsedEventOrderTags>, String> {
-    let has_marker = rumor.tags.iter().any(|t| {
-        let s = t.as_slice();
-        s.first().map(String::as_str) == Some(WIRE_TAG_OPENMARKETS)
-            && s.get(1).map(String::as_str) == Some("event-market-order")
-    });
-    let mkt_tag = rumor.tags.iter().find(|t| t.kind() == "event_market");
+    let marker_tags: Vec<&[String]> = rumor
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .filter(|s| {
+            s.first().map(String::as_str) == Some(WIRE_TAG_OPENMARKETS)
+                && s.get(1).map(String::as_str) == Some("event-market-order")
+        })
+        .collect();
+    let mkt_tags: Vec<&[String]> = rumor
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "event_market")
+        .map(|t| t.as_slice())
+        .collect();
     let has_other_v2_tag = rumor.tags.iter().any(|t| {
         let s = t.as_slice();
         matches!(
@@ -1375,15 +1580,22 @@ pub fn parse_event_order_tags(
             Some("evidence" | "event_schedule" | "event_auth" | "event_assignment")
         ) || (s.first().map(String::as_str) == Some("event_occurrence") && s.len() >= 3)
     });
-    if !has_marker && mkt_tag.is_none() && !has_other_v2_tag {
+    if marker_tags.is_empty() && mkt_tags.is_empty() && !has_other_v2_tag {
         return Ok(None);
     }
-    if !has_marker {
-        return Err("Missing required openmarkets event-market-order marker tag".to_string());
+    if marker_tags.len() != 1 || marker_tags[0].len() != 3 || marker_tags[0][2] != "1" {
+        return Err(
+            "Event Market order requires exactly one [\"openmarkets\", \"event-market-order\", \"1\"] tag"
+                .to_string(),
+        );
     }
-    let mkt_slice = mkt_tag
-        .map(|t| t.as_slice())
-        .ok_or("Missing required 3-element event_market tag")?;
+    if mkt_tags.len() != 1 {
+        return Err(format!(
+            "Event Market order requires exactly 1 event_market tag, found {}",
+            mkt_tags.len()
+        ));
+    }
+    let mkt_slice = mkt_tags[0];
     if mkt_slice.len() != 3 {
         return Err(format!(
             "event_market tag must have 3 elements, found {}",
@@ -1393,17 +1605,25 @@ pub fn parse_event_order_tags(
     let (mk, m_org, md) = parse_coord_parts(&mkt_slice[1])
         .filter(|(k, _, _)| *k == KIND_EVENT_MARKET)
         .ok_or("Malformed 30409 event_market coordinate")?;
+    let market_coord = format!("{mk}:{m_org}:{md}");
     let market_event_id = mkt_slice[2].trim().to_ascii_lowercase();
     if !is_valid_hex_64(&market_event_id) {
         return Err("Malformed event_market event ID".to_string());
     }
 
-    let occ_slice = rumor
+    let occ_tags: Vec<&[String]> = rumor
         .tags
         .iter()
-        .find(|t| t.kind() == "event_occurrence")
+        .filter(|t| t.kind() == "event_occurrence")
         .map(|t| t.as_slice())
-        .ok_or("Missing required 3-element event_occurrence tag")?;
+        .collect();
+    if occ_tags.len() != 1 {
+        return Err(format!(
+            "Event Market order requires exactly 1 event_occurrence tag, found {}",
+            occ_tags.len()
+        ));
+    }
+    let occ_slice = occ_tags[0];
     if occ_slice.len() != 3 {
         return Err(format!(
             "event_occurrence tag must have 3 elements, found {}",
@@ -1416,53 +1636,64 @@ pub fn parse_event_order_tags(
     if o_org != m_org {
         return Err("event_occurrence organizer does not match event_market organizer".to_string());
     }
+    let occ_coord = format!("{ok}:{o_org}:{od}");
     let occurrence_event_id = occ_slice[2].trim().to_ascii_lowercase();
     if !is_valid_hex_64(&occurrence_event_id) {
         return Err("Malformed event_occurrence event ID".to_string());
     }
 
-    let (schedule_coordinate, schedule_event_id) =
-        if let Some(sched_tag) = rumor.tags.iter().find(|t| t.kind() == "event_schedule") {
-            let ss = sched_tag.as_slice();
-            if ss.len() != 3 {
-                return Err(format!(
-                    "event_schedule tag must have 3 elements, found {}",
-                    ss.len()
-                ));
-            }
-            let (sk, s_org, sd) = parse_coord_parts(&ss[1])
-                .filter(|(k, _, _)| matches!(*k, 31922..=31924))
-                .ok_or("Malformed NIP-52 event_schedule coordinate")?;
-            if s_org != m_org {
-                return Err(
-                    "event_schedule organizer does not match event_market organizer".to_string(),
-                );
-            }
-            let sid = ss[2].trim().to_ascii_lowercase();
-            if !is_valid_hex_64(&sid) {
-                return Err("Malformed event_schedule event ID".to_string());
-            }
-            (Some(format!("{sk}:{s_org}:{sd}")), Some(sid))
-        } else {
-            (None, None)
-        };
+    let sched_tags: Vec<&[String]> = rumor
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "event_schedule")
+        .map(|t| t.as_slice())
+        .collect();
+    if sched_tags.len() > 1 {
+        return Err("Duplicate event_schedule tags on Event Market order".to_string());
+    }
+    let (schedule_coordinate, schedule_event_id) = if let Some(ss) = sched_tags.first().copied() {
+        if ss.len() != 3 {
+            return Err(format!(
+                "event_schedule tag must have 3 elements, found {}",
+                ss.len()
+            ));
+        }
+        let (sk, s_org, sd) = parse_coord_parts(&ss[1])
+            .filter(|(k, _, _)| matches!(*k, 31922..=31924))
+            .ok_or("Malformed NIP-52 event_schedule coordinate")?;
+        if s_org != m_org {
+            return Err(
+                "event_schedule organizer does not match event_market organizer".to_string(),
+            );
+        }
+        let sid = ss[2].trim().to_ascii_lowercase();
+        if !is_valid_hex_64(&sid) {
+            return Err("Malformed event_schedule event ID".to_string());
+        }
+        (Some(format!("{sk}:{s_org}:{sd}")), Some(sid))
+    } else {
+        (None, None)
+    };
 
-    let auth_grant_event_id =
-        if let Some(auth_tag) = rumor.tags.iter().find(|t| t.kind() == "event_auth") {
-            let aid = auth_tag
-                .as_slice()
-                .get(1)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !is_valid_hex_64(&aid) {
-                return Err("Malformed event_auth event ID".to_string());
-            }
-            Some(aid)
-        } else {
-            None
-        };
+    let auth_tags: Vec<&[String]> = rumor
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "event_auth")
+        .map(|t| t.as_slice())
+        .collect();
+    if auth_tags.len() != 1 || auth_tags[0].len() != 2 {
+        return Err(
+            "Event Market v2 order requires exactly one 2-element event_auth tag".to_string(),
+        );
+    }
+    let auth_tip_id = auth_tags[0][1].trim().to_ascii_lowercase();
+    if !is_valid_hex_64(&auth_tip_id) {
+        return Err("Malformed event_auth event ID".to_string());
+    }
 
     let mut assignments = Vec::new();
+    let mut seen_assigned_products: HashSet<String> = HashSet::new();
+    let mut order_merchant_pubkey: Option<String> = None;
     for asg_tag in rumor.tags.iter().filter(|t| t.kind() == "event_assignment") {
         let s = asg_tag.as_slice();
         if s.len() != 4 {
@@ -1480,28 +1711,157 @@ pub fn parse_event_order_tags(
         if a_auth != p_merch {
             return Err("event_assignment author must match product merchant".to_string());
         }
+        if let Some(ref prev_merch) = order_merchant_pubkey {
+            if prev_merch != &p_merch {
+                return Err(
+                    "All event_assignment entries in an order must belong to one merchant"
+                        .to_string(),
+                );
+            }
+        } else {
+            order_merchant_pubkey = Some(p_merch.clone());
+        }
         let aid = s[3].trim().to_ascii_lowercase();
         if !is_valid_hex_64(&aid) {
             return Err("Malformed event_assignment event ID".to_string());
         }
+        let prod_coord = format!("{pk}:{p_merch}:{pd}");
+        if !seen_assigned_products.insert(prod_coord.clone()) {
+            return Err(format!(
+                "Duplicate event_assignment entry for product '{prod_coord}'"
+            ));
+        }
         assignments.push(EventOrderAssignmentRef {
-            product_coordinate: format!("{pk}:{p_merch}:{pd}"),
+            product_coordinate: prod_coord,
             assignment_coordinate: format!("{ak}:{a_auth}:{ad}"),
             assignment_event_id: aid,
         });
+    }
+    if assignments.is_empty() {
+        return Err("Event Market v2 order requires at least one event_assignment tag".to_string());
+    }
+    let merchant_pubkey = order_merchant_pubkey
+        .ok_or("Unable to determine merchant pubkey from event_assignment tags")?;
+
+    // If the order rumor carries a recipient `p` tag, it must match the assigned merchant.
+    if let Some(p_tag) = first_tag_value(&rumor.tags, "p") {
+        let p_norm = p_tag.trim().to_ascii_lowercase();
+        if is_valid_hex_64(&p_norm) && p_norm != merchant_pubkey {
+            return Err(
+                "Event Market order recipient 'p' tag does not match assigned merchant".to_string(),
+            );
+        }
+    }
+
+    // Parse ordered `item` tags and verify exact 1:1 coverage with `event_assignment` entries.
+    let mut ordered_qty_by_product: HashMap<String, u32> = HashMap::new();
+    for item_tag in rumor.tags.iter().filter(|t| t.kind() == "item") {
+        let s = item_tag.as_slice();
+        let raw_coord = s.get(1).ok_or("Malformed item tag missing coordinate")?;
+        let (ik, im, id_tag) = parse_coord_parts(raw_coord)
+            .filter(|(k, _, _)| *k == KIND_PRODUCT)
+            .ok_or("Malformed 30402 coordinate in order item tag")?;
+        if im != merchant_pubkey {
+            return Err("Order item merchant does not match Event Market merchant".to_string());
+        }
+        let qty = s
+            .get(2)
+            .map(|v| v.trim().parse::<u32>())
+            .transpose()
+            .map_err(|_| "Invalid item quantity integer on Event Market order".to_string())?
+            .unwrap_or(1);
+        if qty == 0 {
+            return Err("Order item quantity must be >= 1".to_string());
+        }
+        let norm_item = format!("{ik}:{im}:{id_tag}");
+        let entry = ordered_qty_by_product.entry(norm_item).or_insert(0);
+        *entry = entry
+            .checked_add(qty)
+            .ok_or("Order item quantity overflow")?;
+    }
+    if !ordered_qty_by_product.is_empty() {
+        for prod_coord in ordered_qty_by_product.keys() {
+            if !seen_assigned_products.contains(prod_coord) {
+                return Err(format!(
+                    "Ordered product '{prod_coord}' lacks a matching event_assignment tag"
+                ));
+            }
+        }
+        for prod_coord in &seen_assigned_products {
+            if !ordered_qty_by_product.contains_key(prod_coord) {
+                return Err(format!(
+                    "event_assignment for '{prod_coord}' does not match any ordered item"
+                ));
+            }
+        }
     }
 
     let fulfillment_mode = first_tag_value(&rumor.tags, "fulfillment")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "pickup".to_string());
+    let req_fulfillment_method = EventFulfillmentMethod::from_str_lossy(&fulfillment_mode)
+        .ok_or_else(|| format!("Unsupported Event Market fulfillment mode '{fulfillment_mode}'"))?;
+
+    // Pickup orders MUST carry zero shipping option / zero shipping cost.
+    if fulfillment_mode == "pickup" {
+        if rumor.tags.iter().any(|t| {
+            t.kind() == "shipping"
+                && t.as_slice()
+                    .get(1)
+                    .is_some_and(|v| !v.trim().is_empty())
+        }) {
+            return Err(
+                "Event Market pickup order must not include a 'shipping' option tag".to_string(),
+            );
+        }
+        for ext_tag in rumor
+            .tags
+            .iter()
+            .filter(|t| matches!(t.kind(), "nb_commerce" | WIRE_TAG_COMMERCE_EXT))
+        {
+            if let Some(raw_json) = ext_tag.as_slice().get(3)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json)
+            {
+                let has_nonzero_ship_cost = val
+                    .get("shipping_cost_minor")
+                    .or_else(|| val.get("shippingCost"))
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|c| c > 0);
+                let has_ship_opt = val
+                    .get("shipping_option")
+                    .or_else(|| val.get("shippingOption"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_nonzero_ship_cost || has_ship_opt {
+                    return Err(
+                        "Event Market pickup order must declare zero shipping cost and no shipping option"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
     let claim_ref = first_tag_value(&rumor.tags, "claim")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // Verify all embedded signed evidence events (`<= 64` distinct, `created_at <= rumor.created_at`).
+    let evidence_tags: Vec<&[String]> = rumor
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "evidence")
+        .map(|t| t.as_slice())
+        .collect();
+    if evidence_tags.len() > MAX_EVENT_ORDER_EVIDENCE_EVENTS {
+        return Err(format!(
+            "Event Market order carries {} evidence tags (max {MAX_EVENT_ORDER_EVIDENCE_EVENTS})",
+            evidence_tags.len()
+        ));
+    }
     let mut verified_evidence = HashMap::new();
-    for ev_tag in rumor.tags.iter().filter(|t| t.kind() == "evidence") {
-        let s = ev_tag.as_slice();
+    for s in evidence_tags {
         if s.len() != 3 {
             return Err(format!(
                 "evidence tag must have 3 elements, found {}",
@@ -1509,17 +1869,319 @@ pub fn parse_event_order_tags(
             ));
         }
         let verified = verify_embedded_evidence_event(&s[2], Some(&s[1]))?;
+        if verified.created_at > rumor.created_at {
+            return Err(format!(
+                "Embedded evidence event {} created_at ({}) exceeds order created_at ({})",
+                verified.id.to_hex(),
+                verified.created_at.as_secs(),
+                rumor.created_at.as_secs()
+            ));
+        }
         verified_evidence.insert(verified.id.to_hex().to_ascii_lowercase(), verified);
+        if verified_evidence.len() > MAX_EVENT_ORDER_EVIDENCE_EVENTS {
+            return Err(format!(
+                "Event Market order exceeds maximum of {MAX_EVENT_ORDER_EVIDENCE_EVENTS} distinct evidence events"
+            ));
+        }
+    }
+
+    // 1. Bind `kind 30409` Event Market Roster evidence.
+    let roster_ev = verified_evidence
+        .get(&market_event_id)
+        .ok_or("Missing embedded signed kind 30409 event_market evidence")?;
+    if roster_ev.kind.as_u16() != KIND_EVENT_MARKET {
+        return Err(format!(
+            "Embedded event_market evidence must be kind {KIND_EVENT_MARKET}, got {}",
+            roster_ev.kind.as_u16()
+        ));
+    }
+    if roster_ev.pubkey.to_hex().to_ascii_lowercase() != m_org {
+        return Err("Embedded event_market evidence author does not match organizer".to_string());
+    }
+    verify_single_exact_d_tag(roster_ev, &md)?;
+    if !roster_ev.content.is_empty() {
+        return Err("Embedded kind 30409 event_market content must be empty".to_string());
+    }
+    let roster_em_tags: Vec<&[String]> = roster_ev
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "event_market")
+        .map(|t| t.as_slice())
+        .collect();
+    if roster_em_tags.len() != 1
+        || roster_em_tags[0].len() != 3
+        || roster_em_tags[0][1] != "2"
+        || roster_em_tags[0][2] != "open"
+    {
+        return Err(
+            "Embedded kind 30409 roster must carry exactly one [\"event_market\", \"2\", \"open\"] tag"
+                .to_string(),
+        );
+    }
+    let roster_a_tags: Vec<&[String]> = roster_ev
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "a")
+        .map(|t| t.as_slice())
+        .collect();
+    if roster_a_tags.len() != 1 || roster_a_tags[0].len() < 2 {
+        return Err(
+            "Embedded kind 30409 roster must carry exactly one schedule/occurrence 'a' tag"
+                .to_string(),
+        );
+    }
+    let roster_a_coord = normalize_coordinate(&roster_a_tags[0][1])
+        .ok_or("Embedded kind 30409 roster 'a' tag is malformed")?;
+    let expected_roster_target = schedule_coordinate.as_deref().unwrap_or(&occ_coord);
+    if roster_a_coord != expected_roster_target {
+        return Err(format!(
+            "Embedded kind 30409 roster target '{roster_a_coord}' does not match order schedule/occurrence '{expected_roster_target}'"
+        ));
+    }
+    let roster = parse_event_market_roster(roster_ev)?;
+    if roster.protocol_version < 2 || roster.status != EventMarketStatus::Open {
+        return Err("Embedded kind 30409 roster must be an open v2 Event Market".to_string());
+    }
+    if !roster.merchants.iter().any(|m| m.pubkey == merchant_pubkey) {
+        return Err(
+            "Order merchant is not listed in embedded kind 30409 Event Market roster".to_string(),
+        );
+    }
+
+    // 2. Bind `kind 31924` calendar schedule when `30409` targets a calendar series.
+    if roster_a_coord.starts_with("31924:") {
+        let Some(ref sched_coord) = schedule_coordinate else {
+            return Err(
+                "Event Market series roster (31924:) requires an event_schedule tag".to_string(),
+            );
+        };
+        let Some(ref sched_id) = schedule_event_id else {
+            return Err(
+                "Event Market series roster (31924:) requires an event_schedule event ID"
+                    .to_string(),
+            );
+        };
+        if sched_coord != &roster_a_coord {
+            return Err("event_schedule coordinate does not match roster 31924 target".to_string());
+        }
+        let (_, _, sd) = parse_coord_parts(sched_coord)
+            .filter(|(k, pk, _)| *k == 31924 && pk == &m_org)
+            .ok_or("Malformed 31924 schedule coordinate")?;
+        let sched_ev = verified_evidence
+            .get(sched_id)
+            .ok_or("Missing embedded signed kind 31924 event_schedule evidence")?;
+        if sched_ev.kind.as_u16() != 31924 {
+            return Err(format!(
+                "Embedded event_schedule evidence must be kind 31924, got {}",
+                sched_ev.kind.as_u16()
+            ));
+        }
+        if sched_ev.pubkey.to_hex().to_ascii_lowercase() != m_org {
+            return Err(
+                "Embedded kind 31924 schedule author does not match organizer".to_string(),
+            );
+        }
+        verify_single_exact_d_tag(sched_ev, &sd)?;
+        let sched_contains_occ = sched_ev
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "a")
+            .filter_map(|t| t.as_slice().get(1).and_then(|raw| normalize_coordinate(raw)))
+            .any(|c| c == occ_coord);
+        if !sched_contains_occ {
+            return Err(format!(
+                "Embedded kind 31924 schedule does not reference occurrence '{occ_coord}'"
+            ));
+        }
+    } else {
+        if roster_a_coord != occ_coord {
+            return Err(format!(
+                "Embedded kind 30409 roster occurrence '{roster_a_coord}' does not match '{occ_coord}'"
+            ));
+        }
+        if let Some(ref sc) = schedule_coordinate
+            && sc != &occ_coord
+        {
+            return Err("event_schedule coordinate does not match occurrence".to_string());
+        }
+        if let Some(ref sid) = schedule_event_id
+            && sid != &occurrence_event_id
+        {
+            return Err("event_schedule event ID does not match occurrence event ID".to_string());
+        }
+    }
+
+    // 3. Bind `kind 31922`/`31923` NIP-52 occurrence evidence.
+    let occ_ev = verified_evidence
+        .get(&occurrence_event_id)
+        .ok_or("Missing embedded signed NIP-52 event_occurrence evidence")?;
+    if occ_ev.kind.as_u16() != ok {
+        return Err(format!(
+            "Embedded event_occurrence evidence kind mismatch: expected {ok}, got {}",
+            occ_ev.kind.as_u16()
+        ));
+    }
+    if occ_ev.pubkey.to_hex().to_ascii_lowercase() != m_org {
+        return Err(
+            "Embedded event_occurrence evidence author does not match organizer".to_string(),
+        );
+    }
+    verify_single_exact_d_tag(occ_ev, &od)?;
+    verify_nip52_occurrence_bounds(occ_ev, ok)?;
+
+    // 4. Bind `kind 3841` merchant authorization + causal `3841`/`kind:5` DAG ancestry.
+    let auth_ev = verified_evidence
+        .get(&auth_tip_id)
+        .ok_or("Missing embedded signed kind 3841 event_auth evidence")?;
+    if auth_ev.kind.as_u16() != KIND_EVENT_MARKET_AUTH {
+        return Err(format!(
+            "Embedded event_auth evidence must be kind {KIND_EVENT_MARKET_AUTH}, got {}",
+            auth_ev.kind.as_u16()
+        ));
+    }
+    if auth_ev.pubkey.to_hex().to_ascii_lowercase() != m_org {
+        return Err("Embedded event_auth evidence author does not match organizer".to_string());
+    }
+    let deletion_events: Vec<Event> = verified_evidence
+        .values()
+        .filter(|ev| ev.kind.as_u16() == 5)
+        .cloned()
+        .collect();
+    let deleted_by_target = collect_event_deletion_ids_by_target(
+        &deletion_events,
+        &m_org,
+        Some(KIND_EVENT_MARKET_AUTH),
+    );
+    let scoped_deleted = collect_scoped_auth_deletion_ids_by_target(
+        &deletion_events,
+        &m_org,
+        &market_coord,
+        &merchant_pubkey,
+    );
+    let mut auth_transitions = Vec::new();
+    let mut malformed_auth = Vec::new();
+    for ev in verified_evidence.values() {
+        if ev.kind.as_u16() == KIND_EVENT_MARKET_AUTH
+            && let Some(classified) = classify_event_market_auth_event(ev)
+        {
+            match classified {
+                Ok(t) => auth_transitions.push(t),
+                Err(notice) => malformed_auth.push(notice),
+            }
+        }
+    }
+    let auth_state = reduce_event_market_auth_dag_with_scoped_deletions(
+        &market_coord,
+        &m_org,
+        &merchant_pubkey,
+        &auth_transitions,
+        &deleted_by_target,
+        &scoped_deleted,
+        &malformed_auth,
+    );
+    match auth_state {
+        EventAuthReductionState::Active { ref tip_id, .. } if tip_id == &auth_tip_id => {}
+        EventAuthReductionState::Active { tip_id, .. } => {
+            return Err(format!(
+                "Embedded kind 3841 authorization tip '{tip_id}' does not match event_auth '{auth_tip_id}'"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "Embedded kind 3841 authorization DAG did not resolve to active ({other:?})"
+            ));
+        }
+    }
+
+    // 5. Bind every `kind 30410` assignment AND every `kind 30402` product (plus variation parent).
+    for asg_ref in &assignments {
+        let asg_ev = verified_evidence
+            .get(&asg_ref.assignment_event_id)
+            .ok_or_else(|| {
+                format!(
+                    "Missing embedded signed kind 30410 event_assignment evidence '{}'",
+                    asg_ref.assignment_event_id
+                )
+            })?;
+        let asg = parse_event_market_assignment(asg_ev)?;
+        verify_single_exact_d_tag(asg_ev, &asg.d_tag)?;
+        if asg.coordinate != asg_ref.assignment_coordinate
+            || asg.merchant_pubkey != merchant_pubkey
+            || asg.market_coordinate != market_coord
+            || asg.occurrence_coordinate != occ_coord
+            || asg.product_coordinate != asg_ref.product_coordinate
+        {
+            return Err(format!(
+                "Embedded kind 30410 assignment '{}' binding mismatch",
+                asg_ref.assignment_event_id
+            ));
+        }
+        if asg.state != EventAssignmentState::Active {
+            return Err(format!(
+                "Embedded kind 30410 assignment '{}' is not active",
+                asg_ref.assignment_event_id
+            ));
+        }
+        if !asg.fulfillment_methods.contains(&req_fulfillment_method) {
+            return Err(format!(
+                "Embedded kind 30410 assignment '{}' does not permit '{}' fulfillment",
+                asg_ref.assignment_event_id, fulfillment_mode
+            ));
+        }
+        let ordered_qty = ordered_qty_by_product
+            .get(&asg_ref.product_coordinate)
+            .copied()
+            .unwrap_or(1);
+        if let EventAssignmentInventory::Tracked(tracked_qty) = asg.inventory
+            && (tracked_qty == 0 || ordered_qty > tracked_qty)
+        {
+            return Err(format!(
+                "Ordered quantity ({ordered_qty}) exceeds kind 30410 tracked inventory ({tracked_qty})"
+            ));
+        }
+        if let Some(ref pool) = asg.stock_pool
+            && pool.state.eq_ignore_ascii_case("active")
+        {
+            let remaining = pool.quantity.saturating_sub(pool.imported_quantity);
+            if ordered_qty > remaining {
+                return Err(format!(
+                    "Ordered quantity ({ordered_qty}) exceeds kind 30410 stock pool remaining ({remaining})"
+                ));
+            }
+        }
+
+        let (_, p_merch, pd) = parse_coord_parts(&asg_ref.product_coordinate)
+            .ok_or("Malformed product coordinate in verified assignment")?;
+        let prod_ev = verified_evidence
+            .values()
+            .find(|ev| {
+                ev.kind.as_u16() == KIND_PRODUCT
+                    && ev.pubkey.to_hex().to_ascii_lowercase() == p_merch
+                    && verify_single_exact_d_tag(ev, &pd).is_ok()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Missing embedded signed kind 30402 product evidence for '{}'",
+                    asg_ref.product_coordinate
+                )
+            })?;
+        verify_product_evidence_event(
+            prod_ev,
+            &p_merch,
+            &pd,
+            &fulfillment_mode,
+            &verified_evidence,
+        )?;
     }
 
     Ok(Some(ParsedEventOrderTags {
-        market_coordinate: format!("{mk}:{m_org}:{md}"),
+        market_coordinate: market_coord,
         market_event_id,
-        occurrence_coordinate: format!("{ok}:{o_org}:{od}"),
+        occurrence_coordinate: occ_coord,
         occurrence_event_id,
         schedule_coordinate,
         schedule_event_id,
-        auth_grant_event_id,
+        auth_grant_event_id: Some(auth_tip_id),
         assignments,
         fulfillment_mode,
         claim_ref,
@@ -1858,54 +2520,245 @@ mod tests {
 
     #[test]
     fn test_event_order_tags_v2_and_embedded_evidence_verification() {
+        use super::super::compute_event_assignment_d_tag;
+
         let organizer = Keys::generate();
         let merchant = Keys::generate();
         let buyer = Keys::generate();
         let org_hex = organizer.public_key().to_hex();
         let merch_hex = merchant.public_key().to_hex();
 
+        let mkt_coord = format!("30409:{org_hex}:spring");
+        let sched_coord = format!("31924:{org_hex}:spring-series");
+        let occ_coord = format!("31923:{org_hex}:spring-day1");
+        let prod_coord = format!("30402:{merch_hex}:beans");
+        let asg_d = compute_event_assignment_d_tag(&mkt_coord, &occ_coord, &prod_coord);
+        let asg_coord = format!("30410:{merch_hex}:{asg_d}");
+
         let roster_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
-            .tags([Tag::identifier("spring")])
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("spring"),
+                Tag::custom("event_market", ["2", "open"]),
+                Tag::custom("a", [sched_coord.clone()]),
+                Tag::custom("merchant", [merch_hex.as_str(), "merchant_present", "Booth 1"]),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let sched_ev = EventBuilder::new(Kind::Custom(31924), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("spring-series"),
+                Tag::custom("a", [occ_coord.clone()]),
+            ])
             .finalize(&organizer)
             .unwrap();
         let occ_ev = EventBuilder::new(Kind::Custom(31923), "")
-            .tags([Tag::identifier("spring-day1")])
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("spring-day1"),
+                Tag::custom("start", ["1700001000"]),
+                Tag::custom("end", ["1700010000"]),
+            ])
             .finalize(&organizer)
             .unwrap();
-        let asg_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_ASSIGNMENT), "")
-            .tags([Tag::identifier("d1")])
+        let auth_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-auth", "1"]),
+                Tag::custom("a", [mkt_coord.clone()]),
+                Tag::custom("p", [merch_hex.clone()]),
+                Tag::custom("state", ["active"]),
+                Tag::custom("seq", ["0"]),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let prod_ev = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "Roasted beans")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("beans"),
+                Tag::custom("title", ["Coffee Beans"]),
+                Tag::custom("price", ["10000", "SATS"]),
+                Tag::custom("type", ["simple", "physical"]),
+            ])
             .finalize(&merchant)
             .unwrap();
-        let auth_id = "4".repeat(64);
+        let asg_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_ASSIGNMENT), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier(asg_d.clone()),
+                Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-assignment", "1"]),
+                Tag::custom("a", [mkt_coord.clone()]),
+                Tag::custom("a", [occ_coord.clone()]),
+                Tag::custom("a", [prod_coord.clone()]),
+                Tag::custom("state", ["active"]),
+                Tag::custom("inventory", ["tracked", "3"]),
+                Tag::custom("fulfillment", ["pickup"]),
+            ])
+            .finalize(&merchant)
+            .unwrap();
 
-        let input = EventOrderTagsInput {
-            market_coordinate: format!("30409:{org_hex}:spring"),
+        let base_input = EventOrderTagsInput {
+            market_coordinate: mkt_coord.clone(),
             market_event_id: roster_ev.id.to_hex(),
-            occurrence_coordinate: format!("31923:{org_hex}:spring-day1"),
+            occurrence_coordinate: occ_coord.clone(),
             occurrence_event_id: occ_ev.id.to_hex(),
-            schedule_coordinate: Some(format!("31923:{org_hex}:spring-day1")),
-            schedule_event_id: Some(occ_ev.id.to_hex()),
-            auth_grant_event_id: Some(auth_id.clone()),
+            schedule_coordinate: Some(sched_coord.clone()),
+            schedule_event_id: Some(sched_ev.id.to_hex()),
+            auth_grant_event_id: Some(auth_ev.id.to_hex()),
             assignments: vec![EventOrderAssignmentRef {
-                product_coordinate: format!("30402:{merch_hex}:beans"),
-                assignment_coordinate: format!("30410:{merch_hex}:d1"),
+                product_coordinate: prod_coord.clone(),
+                assignment_coordinate: asg_coord.clone(),
                 assignment_event_id: asg_ev.id.to_hex(),
             }],
             fulfillment_mode: "pickup".into(),
             claim_ref: Some("a".repeat(64)),
-            evidence_events: vec![roster_ev.clone(), occ_ev.clone(), asg_ev.clone()],
+            evidence_events: vec![
+                roster_ev.clone(),
+                sched_ev.clone(),
+                occ_ev.clone(),
+                auth_ev.clone(),
+                asg_ev.clone(),
+                prod_ev.clone(),
+            ],
         };
-        let tags = build_event_order_tags_v2(&input).expect("build v2 event order tags");
+        let mut tags = build_event_order_tags_v2(&base_input).expect("build v2 event order tags");
+        tags.push(Tag::public_key(merchant.public_key()));
+        tags.push(Tag::custom("item", [prod_coord.as_str(), "2"]));
         let rumor = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
-            .tags(tags)
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(tags.clone())
             .finalize_unsigned(buyer.public_key());
         let parsed = parse_event_order_tags(&rumor).unwrap().unwrap();
         assert_eq!(parsed.market_event_id, roster_ev.id.to_hex());
         assert_eq!(parsed.occurrence_event_id, occ_ev.id.to_hex());
-        assert_eq!(parsed.schedule_event_id.as_deref(), Some(occ_ev.id.to_hex().as_str()));
-        assert_eq!(parsed.auth_grant_event_id.as_deref(), Some(auth_id.as_str()));
+        assert_eq!(
+            parsed.schedule_event_id.as_deref(),
+            Some(sched_ev.id.to_hex().as_str())
+        );
+        assert_eq!(
+            parsed.auth_grant_event_id.as_deref(),
+            Some(auth_ev.id.to_hex().as_str())
+        );
         assert_eq!(parsed.assignments.len(), 1);
-        assert_eq!(parsed.verified_evidence.len(), 3);
+        assert_eq!(parsed.verified_evidence.len(), 6);
+
+        // 1. Forged/unrelated dummy evidence (missing bound events) MUST fail closed
+        let mut forged = base_input.clone();
+        let unrelated = EventBuilder::new(Kind::TextNote, "hi")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .finalize(&buyer)
+            .unwrap();
+        forged.evidence_events = vec![unrelated];
+        let mut forged_tags = build_event_order_tags_v2(&forged).unwrap();
+        forged_tags.push(Tag::custom("item", [prod_coord.as_str(), "1"]));
+        let forged_rumor = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(forged_tags)
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&forged_rumor).is_err());
+
+        // 2. Ordered qty > tracked 30410 inventory (4 > 3) MUST fail closed
+        let mut over_qty_tags = build_event_order_tags_v2(&base_input).unwrap();
+        over_qty_tags.push(Tag::custom("item", [prod_coord.as_str(), "4"]));
+        let over_qty_rumor = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(over_qty_tags)
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&over_qty_rumor).is_err());
+
+        // 3. Future-dated evidence (`ev.created_at > order.created_at`) MUST fail closed
+        let early_order = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_699_999_999))
+            .tags(tags.clone())
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&early_order).is_err());
+
+        // 4. Pickup order carrying a `shipping` tag MUST fail closed
+        let mut shipped_pickup_tags = tags.clone();
+        shipped_pickup_tags.push(Tag::custom("shipping", [format!("30406:{merch_hex}:std")]));
+        let shipped_pickup = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(shipped_pickup_tags)
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&shipped_pickup).is_err());
+
+        // 5. Wrong marker version (`"2"`) MUST fail closed
+        let mut bad_ver_tags: Vec<Tag> = tags
+            .iter()
+            .filter(|t| t.kind() != WIRE_TAG_OPENMARKETS)
+            .cloned()
+            .collect();
+        bad_ver_tags.push(Tag::custom(
+            WIRE_TAG_OPENMARKETS,
+            ["event-market-order", "2"],
+        ));
+        let bad_ver = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(bad_ver_tags)
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&bad_ver).is_err());
+
+        // 6. Revoked 3841 causal DAG tip MUST fail closed
+        let revoke_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_100))
+            .tags([
+                Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-auth", "1"]),
+                Tag::custom("a", [mkt_coord.clone()]),
+                Tag::custom("p", [merch_hex.clone()]),
+                Tag::custom("state", ["revoked"]),
+                Tag::custom("seq", ["1"]),
+                Tag::custom("auth_parent", [auth_ev.id.to_hex()]),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let mut revoked_input = base_input.clone();
+        revoked_input.auth_grant_event_id = Some(revoke_ev.id.to_hex());
+        revoked_input.evidence_events.push(revoke_ev);
+        let mut revoked_tags = build_event_order_tags_v2(&revoked_input).unwrap();
+        revoked_tags.push(Tag::custom("item", [prod_coord.as_str(), "1"]));
+        let revoked_rumor = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(revoked_tags)
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&revoked_rumor).is_err());
+
+        // 7. Missing 31924 schedule evidence on series-backed roster MUST fail closed
+        let mut no_sched_input = base_input.clone();
+        no_sched_input.schedule_coordinate = None;
+        no_sched_input.schedule_event_id = None;
+        no_sched_input
+            .evidence_events
+            .retain(|ev| ev.id != sched_ev.id);
+        let mut no_sched_tags = build_event_order_tags_v2(&no_sched_input).unwrap();
+        no_sched_tags.push(Tag::custom("item", [prod_coord.as_str(), "1"]));
+        let no_sched_rumor = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(no_sched_tags)
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&no_sched_rumor).is_err());
+
+        // 8. Digital product on pickup order MUST fail closed
+        let dig_prod_ev = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "E-Book")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("beans"),
+                Tag::custom("title", ["Digital Beans"]),
+                Tag::custom("price", ["10000", "SATS"]),
+                Tag::custom("type", ["simple", "digital"]),
+            ])
+            .finalize(&merchant)
+            .unwrap();
+        let mut dig_input = base_input;
+        dig_input.evidence_events.retain(|ev| ev.id != prod_ev.id);
+        dig_input.evidence_events.push(dig_prod_ev);
+        let mut dig_tags = build_event_order_tags_v2(&dig_input).unwrap();
+        dig_tags.push(Tag::custom("item", [prod_coord.as_str(), "1"]));
+        let dig_rumor = EventBuilder::new(Kind::Custom(KIND_COMMERCE_ORDER_MESSAGE), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .tags(dig_tags)
+            .finalize_unsigned(buyer.public_key());
+        assert!(parse_event_order_tags(&dig_rumor).is_err());
 
         // Mismatched expected event ID MUST fail verification
         let raw_json = serde_json::to_string(&roster_ev).unwrap();

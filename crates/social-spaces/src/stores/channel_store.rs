@@ -154,7 +154,8 @@ pub fn parse_channel_metadata(
         .iter()
         .find(|t| t.kind() == "e")
         .and_then(|t| t.content())
-        .map(|s| s.to_string())?;
+        .and_then(|raw| EventId::from_hex(raw.trim()).ok())
+        .map(|eid| eid.to_hex())?;
 
     let (name, about, picture, relays) = parse_channel_content(&event.content);
     let categories = extract_categories(event);
@@ -225,28 +226,37 @@ fn parse_channel_content(
 }
 
 /// Extract the direct reply target event ID (if any) from a NIP-28 `kind:42`
-/// message's NIP-10 `e` tags, ignoring the channel's own `root` tag.
+/// message's NIP-10 `e` tags, ignoring the channel's own `root` tag and `mention`
+/// tags, and validating 64-hex event IDs.
 pub fn extract_reply_target(event: &Event, channel_id_hex: &str) -> Option<String> {
     // Prefer an explicit `reply` marker
     for tag in event.tags.iter() {
         let s = tag.as_slice();
         if s.first().map(String::as_str) == Some("e")
-            && s.get(3).map(String::as_str) == Some("reply")
-            && let Some(id) = s.get(1)
-            && !id.eq_ignore_ascii_case(channel_id_hex)
+            && s.get(3).is_some_and(|m| m.eq_ignore_ascii_case("reply"))
+            && let Some(raw_id) = s.get(1)
+            && let Ok(eid) = EventId::from_hex(raw_id.trim())
         {
-            return Some(id.clone());
+            let hex = eid.to_hex();
+            if !hex.eq_ignore_ascii_case(channel_id_hex) {
+                return Some(hex);
+            }
         }
     }
-    // Fallback: any second `e` tag that is not the channel root
+    // Fallback: any unmarked `e` tag that is neither the channel `root` nor a `mention`
     for tag in event.tags.iter() {
         let s = tag.as_slice();
         if s.first().map(String::as_str) == Some("e")
-            && s.get(3).map(String::as_str) != Some("root")
-            && let Some(id) = s.get(1)
-            && !id.eq_ignore_ascii_case(channel_id_hex)
+            && !s
+                .get(3)
+                .is_some_and(|m| m.eq_ignore_ascii_case("root") || m.eq_ignore_ascii_case("mention"))
+            && let Some(raw_id) = s.get(1)
+            && let Ok(eid) = EventId::from_hex(raw_id.trim())
         {
-            return Some(id.clone());
+            let hex = eid.to_hex();
+            if !hex.eq_ignore_ascii_case(channel_id_hex) {
+                return Some(hex);
+            }
         }
     }
     None
@@ -979,16 +989,18 @@ pub async fn fetch_channel_moderation_lists() {
             for tag in ev.tags.iter() {
                 if tag.kind() == "e"
                     && let Some(id) = tag.content()
+                    && let Ok(eid) = EventId::from_hex(id.trim())
                 {
-                    hidden.insert(id.to_ascii_lowercase());
+                    hidden.insert(eid.to_hex());
                 }
             }
         } else if ev.kind == Kind::ChannelMuteUser {
             for tag in ev.tags.iter() {
                 if tag.kind() == "p"
                     && let Some(p) = tag.content()
+                    && let Ok(pk) = PublicKey::from_hex(p.trim())
                 {
-                    muted.insert(p.to_ascii_lowercase());
+                    muted.insert(pk.to_hex());
                 }
             }
         }
@@ -1328,6 +1340,35 @@ mod tests {
             extract_reply_target(&ev, &channel_id.to_hex()).as_deref(),
             Some(reply_id.to_hex().as_str())
         );
+    }
+
+    #[test]
+    fn extract_reply_target_excludes_mention_markers_and_malformed_hex() {
+        let keys = Keys::generate();
+        let channel_id = EventId::from_byte_array([1u8; 32]);
+        let mentioned_id = EventId::from_byte_array([2u8; 32]);
+        let mention_only = EventBuilder::new(Kind::ChannelMessage, "See this note")
+            .tag(Tag::parse(["e", &channel_id.to_hex(), "", "root"]).unwrap())
+            .tag(Tag::parse(["e", &mentioned_id.to_hex(), "", "mention"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(extract_reply_target(&mention_only, &channel_id.to_hex()), None);
+
+        let malformed_reply = EventBuilder::new(Kind::ChannelMessage, "bad tag")
+            .tag(Tag::parse(["e", &channel_id.to_hex(), "", "root"]).unwrap())
+            .tag(Tag::parse(["e", "not-64-hex", "", "reply"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            extract_reply_target(&malformed_reply, &channel_id.to_hex()),
+            None
+        );
+
+        let malformed_meta = EventBuilder::new(Kind::ChannelMetadata, r#"{"name":"Bad"}"#)
+            .tag(Tag::parse(["e", "short-hex"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_channel_metadata(&malformed_meta, &keys.public_key().to_hex()).is_none());
     }
 
     #[test]

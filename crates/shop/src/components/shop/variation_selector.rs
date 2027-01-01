@@ -138,9 +138,11 @@ pub fn ProductVariationSelector(
                                         };
                                         let resolved_product = resolved_coord
                                             .and_then(|c| {
-                                                variant_attrs
-                                                    .iter()
-                                                    .find(|(p, _)| p.coordinate.eq_ignore_ascii_case(&c))
+                                                let norm_c = crate::stores::shop_store::normalize_shop_coord(&c);
+                                                variant_attrs.iter().find(|(p, _)| {
+                                                    crate::stores::shop_store::normalize_shop_coord(&p.coordinate)
+                                                        == norm_c
+                                                })
                                             })
                                             .or_else(|| variant_attrs.iter().find(|(_, a)| *a == desired))
                                             .or_else(|| {

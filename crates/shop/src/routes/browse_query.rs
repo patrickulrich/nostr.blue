@@ -78,6 +78,7 @@ pub enum ShopAssetParam {
     Btc,
     Bch,
     Xsl,
+    Fiat,
 }
 
 impl ShopAssetParam {
@@ -87,6 +88,7 @@ impl ShopAssetParam {
             Self::Btc => "btc",
             Self::Bch => "bch",
             Self::Xsl => "xsl",
+            Self::Fiat => "fiat",
         }
     }
 
@@ -96,6 +98,7 @@ impl ShopAssetParam {
             "btc" | "sat" | "sats" => Some(Self::Btc),
             "bch" => Some(Self::Bch),
             "xsl" | "scruple" => Some(Self::Xsl),
+            "fiat" => Some(Self::Fiat),
             _ => None,
         }
     }
@@ -193,7 +196,12 @@ impl ShopBrowseQuery {
         n += self.merchant.len();
         if matches!(
             self.asset,
-            Some(ShopAssetParam::Btc | ShopAssetParam::Bch | ShopAssetParam::Xsl)
+            Some(
+                ShopAssetParam::Btc
+                    | ShopAssetParam::Bch
+                    | ShopAssetParam::Xsl
+                    | ShopAssetParam::Fiat
+            )
         ) {
             n += 1;
         }
@@ -484,5 +492,10 @@ mod tests {
         assert!(query.country.is_none());
         assert!(query.instock);
         assert_eq!(query.sort, Some(ShopSortParam::Rating));
+
+        let fiat_parsed: TestRoute = "/marketplace?asset=fiat".parse().unwrap();
+        let TestRoute::ShopHome { query: fiat_q } = fiat_parsed;
+        assert_eq!(fiat_q.asset, Some(ShopAssetParam::Fiat));
+        assert_eq!(fiat_q.active_filter_count(), 1);
     }
 }

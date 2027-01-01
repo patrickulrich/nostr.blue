@@ -69,6 +69,8 @@ pub fn SettingsNotifications() -> Element {
     let mut device_token_input = use_signal(|| {
         push_notifications::load_device_push_token().unwrap_or_default()
     });
+    let mut mip05_validation_status: Signal<Option<Result<String, String>>> = use_signal(|| None);
+    let mut mip05_validating = use_signal(|| false);
     let mut device_endpoint_error = use_signal(|| Option::<String>::None);
 
     #[cfg(feature = "mobile_platform")]
@@ -698,8 +700,16 @@ pub fn SettingsNotifications() -> Element {
 
                 // Marmot MIP-05 marmot-push-v2 Server KEM Configuration
                 div { class: "space-y-2.5 pt-3 border-t border-border/60",
-                    div { class: "text-xs font-semibold text-foreground",
-                        "Marmot MIP-05 (marmot-push-v2 · X-Wing Post-Quantum KEM)"
+                    div { class: "flex items-center justify-between gap-2 flex-wrap",
+                        div { class: "text-xs font-semibold text-foreground",
+                            "Marmot MIP-05 (marmot-push-v2 · X-Wing Post-Quantum KEM)"
+                        }
+                        span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 text-[10px] font-medium",
+                            "Config saved locally · Token gossip & triggers pending"
+                        }
+                    }
+                    p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                        "Validates your push server's X-Wing (ML-KEM-768 + X25519) public key with a trial HPKE seal and saves the configuration locally. Automated MLS token gossip (kinds 447–449) and encrypted push trigger dispatch (kind 446) are not yet active."
                     }
                     div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                         div { class: "space-y-1",
@@ -773,12 +783,54 @@ pub fn SettingsNotifications() -> Element {
                                 value: "{push_prefs.marmot_push_server_key_id.clone().unwrap_or_default()}",
                                 onchange: move |evt| {
                                     let v = evt.value().trim().to_string();
+                                    mip05_validation_status.set(None);
                                     spawn(async move {
                                         settings_store::update_push_preferences(|p| {
                                             p.marmot_push_server_key_id = (!v.is_empty()).then_some(v);
                                         })
                                         .await;
                                     });
+                                },
+                            }
+                        }
+                    }
+                    div { class: "flex items-center gap-2 flex-wrap pt-1",
+                        button {
+                            r#type: "button",
+                            disabled: *mip05_validating.read(),
+                            class: "px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent disabled:opacity-50 text-xs font-medium text-foreground transition cursor-pointer",
+                            onclick: move |_| {
+                                let p = SETTINGS.peek().push.clone();
+                                mip05_validating.set(true);
+                                spawn(async move {
+                                    let res = crate::stores::social::marmot_store::validate_mip05_server_config(
+                                        p.marmot_push_server_pubkey.as_deref().unwrap_or_default(),
+                                        p.marmot_push_server_kem_pk.as_deref().unwrap_or_default(),
+                                        p.marmot_push_server_key_id.as_deref().unwrap_or_default(),
+                                        p.marmot_push_relay_hint.clone(),
+                                    )
+                                    .await;
+                                    mip05_validation_status.set(Some(res));
+                                    mip05_validating.set(false);
+                                });
+                            },
+                            if *mip05_validating.read() {
+                                "Validating X-Wing KEM…"
+                            } else {
+                                "Validate X-Wing KEM Config"
+                            }
+                        }
+                        if let Some(res) = mip05_validation_status.read().as_ref() {
+                            match res {
+                                Ok(derived_id) => rsx! {
+                                    span { class: "text-xs text-emerald-600 dark:text-emerald-400",
+                                        "X-Wing KEM valid (derived key ID: {derived_id})"
+                                    }
+                                },
+                                Err(err) => rsx! {
+                                    span { class: "text-xs text-destructive",
+                                        "{err}"
+                                    }
                                 },
                             }
                         }

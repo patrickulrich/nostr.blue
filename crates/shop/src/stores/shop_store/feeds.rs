@@ -348,9 +348,18 @@ fn is_newer_product_revision(candidate: &Product, existing: &Product) -> bool {
 }
 
 fn evict_deleted_product_coordinate(coord: &str) {
-    let key = coord.trim().to_ascii_lowercase();
+    let key = super::normalize_shop_coord(coord);
     if dioxus::core::Runtime::try_current().is_some() {
         PRODUCTS_STORE.resolve().remove_entry(&key);
+    }
+    let mut cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let matching_naddrs: Vec<String> = cache
+        .iter()
+        .filter(|(_, p)| super::normalize_shop_coord(&p.coordinate) == key)
+        .map(|(naddr, _)| naddr.clone())
+        .collect();
+    for naddr in matching_naddrs {
+        cache.pop(&naddr);
     }
 }
 
@@ -656,7 +665,7 @@ pub async fn fetch_merchant_catalog_live(pubkey_hex: &str, limit: usize) -> Resu
         }
         if let Ok(p) = parse_product(ev) {
             cache_product(p.clone());
-            let key = p.coordinate.to_ascii_lowercase();
+            let key = super::normalize_shop_coord(&p.coordinate);
             by_coord
                 .entry(key)
                 .and_modify(|prev| {
@@ -696,7 +705,7 @@ pub async fn query_local_fts_products(query: &str, limit: usize) -> Result<Vec<P
         }
         if let Ok(p) = parse_product(&ev) {
             cache_product(p.clone());
-            let key = p.coordinate.to_ascii_lowercase();
+            let key = super::normalize_shop_coord(&p.coordinate);
             by_coord
                 .entry(key)
                 .and_modify(|prev| {
@@ -773,7 +782,7 @@ pub async fn fetch_browse_products_page(
         }
         if let Ok(p) = parse_product(ev) {
             cache_product(p.clone());
-            let key = p.coordinate.to_ascii_lowercase();
+            let key = super::normalize_shop_coord(&p.coordinate);
             by_coord
                 .entry(key)
                 .and_modify(|prev| {
@@ -1118,5 +1127,51 @@ mod tests {
         let caps_ba = parse_merchant_payout_capabilities(&[ev_b, ev_a], None);
         assert_eq!(caps_ab.has_cashu_10019, expected_cashu);
         assert_eq!(caps_ba.has_cashu_10019, expected_cashu);
+    }
+
+    #[test]
+    fn p2_36_evict_deleted_product_coordinate_preserves_mixed_case_d_tag_distinctness() {
+        let keys = Keys::generate();
+        let pk = keys.public_key().to_hex();
+        let ev_upper = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "Upper")
+            .tags([
+                Tag::identifier("WidgetA"),
+                Tag::custom("title", vec!["Widget A"]),
+                Tag::custom("price", vec!["1000", "sats"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let ev_lower = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "Lower")
+            .tags([
+                Tag::identifier("widgeta"),
+                Tag::custom("title", vec!["widget a"]),
+                Tag::custom("price", vec!["2000", "sats"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+
+        let p_upper = parse_product(&ev_upper).expect("parse upper");
+        let p_lower = parse_product(&ev_lower).expect("parse lower");
+        assert_ne!(
+            normalize_shop_coord(&p_upper.coordinate),
+            normalize_shop_coord(&p_lower.coordinate)
+        );
+
+        cache_product(p_upper.clone());
+        cache_product(p_lower.clone());
+        assert!(get_cached_product_by_coord(&p_upper.coordinate).is_some());
+        assert!(get_cached_product_by_coord(&p_lower.coordinate).is_some());
+
+        // Evicting uppercase `WidgetA` (even with uppercase pubkey hex) must evict ONLY `WidgetA`.
+        evict_deleted_product_coordinate(&format!(
+            "{KIND_PRODUCT}:{}:WidgetA",
+            pk.to_ascii_uppercase()
+        ));
+        assert!(get_cached_product_by_coord(&p_upper.coordinate).is_none());
+        assert!(
+            get_cached_product_by_coord(&p_lower.coordinate).is_some(),
+            "distinct lowercase d-tag 'widgeta' must remain cached"
+        );
+        evict_deleted_product_coordinate(&p_lower.coordinate);
     }
 }

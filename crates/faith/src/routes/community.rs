@@ -13,6 +13,7 @@ use crate::stores::social::wot_store;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip84::{self, Highlight, SCRIPTURE_MOOD_TAGS};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr::key::PublicKey;
 
 const PAGE_SIZE: usize = 25;
@@ -213,6 +214,13 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
                             },
                         }
                     }
+                    button {
+                        r#type: "button",
+                        disabled: *feed.loading.read(),
+                        class: "px-3 py-1.5 rounded-full bg-accent hover:bg-accent/80 text-xs font-medium text-foreground transition-colors disabled:opacity-50 cursor-pointer",
+                        onclick: move |_| feed.refresh.call(()),
+                        {tr("common.refresh")}
+                    }
                     FeedTypeDropdown {
                         selected: *effective_scope.read(),
                         align: MenuAlign::Right,
@@ -235,13 +243,13 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
             // Filter Bar: Tradition (when both enabled) + With Reflections + Mood Pills
             div { class: "flex flex-wrap items-center gap-1.5",
                 if show_tradition_filter {
-                    for (t_val, t_label) in [
-                        (TraditionFilter::All, "All Scripture"),
-                        (TraditionFilter::Bible, "Bible"),
-                        (TraditionFilter::Quran, "Quran"),
+                    for (t_val, t_key, t_label) in [
+                        (TraditionFilter::All, "all", "All Scripture".to_string()),
+                        (TraditionFilter::Bible, "bible", tr("faith.bible")),
+                        (TraditionFilter::Quran, "quran", tr("faith.quran")),
                     ] {
                         button {
-                            key: "{t_label}",
+                            key: "{t_key}",
                             r#type: "button",
                             class: if *tradition_filter.read() == t_val {
                                 "px-2.5 py-1 rounded-full text-xs font-semibold transition {active_pill}"
@@ -298,8 +306,14 @@ pub fn FaithCommunityPanel(faith: FaithSettings) -> Element {
 
             // Feed List
             if let Some(err) = feed.error.read().as_ref() {
-                div { class: "text-center py-8 text-destructive text-sm",
-                    "Error loading community reflections: {err}"
+                div { class: "text-center py-8 space-y-3 text-destructive text-sm",
+                    p { "Error loading community reflections: {err}" }
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium cursor-pointer",
+                        onclick: move |_| feed.refresh.call(()),
+                        {tr("common.retry")}
+                    }
                 }
             } else if (*feed.loading.read() || !*feed.settled.read()) && feed.items.read().is_empty() {
                 div { class: "space-y-4",

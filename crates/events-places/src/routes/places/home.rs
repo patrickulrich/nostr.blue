@@ -35,9 +35,6 @@ use nostrblue_protocol::pinboards::BoardDomainId;
 use nostrblue_protocol::places::{visible_geohash_cells, Bounds, Point};
 use nostrblue_services_api::btcmap::{Calendar as BtcMapCalendar, Meetup as BtcMapMeetup};
 
-const PLACES_LOCATION_KEY: &str = "nostr_blue_places_location";
-const PLACES_CITY_KEY: &str = "nostr_blue_places_city";
-
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CachedLocation {
     lat: f64,
@@ -47,21 +44,30 @@ struct CachedLocation {
     state: Option<String>,
 }
 
-fn load_cached_location() -> Option<CachedLocation> {
-    crate::platform::storage::get(PLACES_LOCATION_KEY).ok()
+fn load_cached_location_for(pubkey: Option<&str>) -> Option<CachedLocation> {
+    let key = places_store::places_location_storage_key(pubkey);
+    crate::platform::storage::get(&key).ok()
 }
 
-fn save_cached_location(loc: &CachedLocation) {
-    let _ = crate::platform::storage::set(PLACES_LOCATION_KEY, loc);
+fn save_cached_location(pubkey: Option<&str>, loc: &CachedLocation) {
+    let loc_key = places_store::places_location_storage_key(pubkey);
+    let city_key = places_store::places_city_storage_key(pubkey);
+    let _ = crate::platform::storage::set(&loc_key, loc);
     if let Some(city) = &loc.city {
-        let _ = crate::platform::storage::set(PLACES_CITY_KEY, city);
+        let _ = crate::platform::storage::set(&city_key, city);
+    } else {
+        let _ = crate::platform::storage::delete(&city_key);
     }
+    // Remove legacy unscoped keys so prior builds cannot leave leaked GPS state behind.
+    let _ = crate::platform::storage::delete(places_store::LEGACY_PLACES_LOCATION_KEY);
+    let _ = crate::platform::storage::delete(places_store::LEGACY_PLACES_CITY_KEY);
 }
 
 #[component]
 pub fn PlacesHome() -> Element {
     let mut location = use_signal(|| {
-        load_cached_location().or_else(|| {
+        let active_pk = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone();
+        load_cached_location_for(active_pk.as_deref()).or_else(|| {
             let view = map_store::last_view().filter(|v| v.zoom >= 10.)?;
             Some(CachedLocation {
                 lat: view.center.lat,
@@ -76,6 +82,27 @@ pub fn PlacesHome() -> Element {
     let mut tab = use_signal(|| "Nearby");
     let mut show_place_editor = use_signal(|| false);
     let nav = use_navigator();
+    let mut last_scope = use_signal(|| {
+        places_store::places_storage_scope_for(
+            crate::stores::auth_store::AUTH_STATE.peek().pubkey.as_deref(),
+        )
+    });
+
+    // Reload/reset cached location & city reactively on logout or account switch so a
+    // mounted `/places` view cannot keep displaying the outgoing account's GPS area.
+    use_effect(move || {
+        let active_pk = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
+        let next_scope = places_store::places_storage_scope_for(active_pk.as_deref());
+        if *last_scope.peek() == next_scope {
+            return;
+        }
+        last_scope.set(next_scope);
+        let next_loc = load_cached_location_for(active_pk.as_deref());
+        let has_loc = next_loc.is_some();
+        location.set(next_loc);
+        picker.set(!has_loc);
+        show_place_editor.set(false);
+    });
 
     // Consume one-shot `+ → Place` launcher modal intent.
     use_effect(move || {
@@ -165,11 +192,16 @@ pub fn PlacesHome() -> Element {
             } else if let Some(loc) = location()
                 && let Some(point) = Point::new(loc.lat, loc.lon)
             {
-                for _ in std::iter::once(()) {
-                    Directory {
-                        key: "{loc.lat}/{loc.lon}",
-                        start: point,
-                        city_hint: loc.city.clone(),
+                {
+                    let dir_scope = last_scope.read().clone();
+                    rsx! {
+                        for _ in std::iter::once(()) {
+                            Directory {
+                                key: "{dir_scope}/{loc.lat}/{loc.lon}",
+                                start: point,
+                                city_hint: loc.city.clone(),
+                            }
+                        }
                     }
                 }
             } else {
@@ -206,7 +238,8 @@ pub fn PlacesHome() -> Element {
                             city: l.city,
                             state: l.state,
                         };
-                        save_cached_location(&loc);
+                        let active_pk = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone();
+                        save_cached_location(active_pk.as_deref(), &loc);
                         location.set(Some(loc));
                         picker.set(false);
                         tab.set("Nearby");

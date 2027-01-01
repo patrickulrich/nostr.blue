@@ -24,6 +24,7 @@ use crate::stores::social::group_store::{
     GROUP_VIEW_MODE,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,6 +115,15 @@ pub fn Groups() -> Element {
         },
     ));
 
+    // Selecting a group: on wide desktop (xl: >= 1280px), switches the right split-pane;
+    // on smaller viewports navigates directly to Route::GroupDetail.
+    let handle_select_desktop = use_callback(move |g: Group| {
+        selected_split.set(Some((g.relay_url, g.id)));
+    });
+    let handle_select_mobile = use_callback(move |g: Group| {
+        nav.push(crate::route_paths::group_detail(&(encode_relay_url(&g.relay_url)), &(g.id), None));
+    });
+
     if !client_ready {
         return rsx! { ClientInitializing {} };
     }
@@ -153,15 +163,6 @@ pub fn Groups() -> Element {
 
     let active_split = selected_split.read().clone();
 
-    // Selecting a group: on wide desktop (xl: >= 1280px), switches the right split-pane;
-    // on smaller viewports navigates directly to Route::GroupDetail.
-    let handle_select_desktop = use_callback(move |g: Group| {
-        selected_split.set(Some((g.relay_url, g.id)));
-    });
-    let handle_select_mobile = use_callback(move |g: Group| {
-        nav.push(crate::route_paths::group_detail(&(encode_relay_url(&g.relay_url)), &(g.id), None));
-    });
-
     rsx! {
         div { class: "flex flex-col min-h-dynamic-screen xl:h-dynamic-screen pb-mobile-shell xl:pb-0 bg-background",
             // Unified 52px frosted sticky header (Design System §8A)
@@ -198,7 +199,7 @@ pub fn Groups() -> Element {
                                     "px-2.5 py-1 rounded-full text-muted-foreground hover:text-foreground transition cursor-pointer"
                                 },
                                 onclick: move |_| active_tab.set(GroupsTab::Discover),
-                                "Discover"
+                                {tr("spaces.discover")}
                             }
                         }
 
@@ -314,7 +315,7 @@ pub fn Groups() -> Element {
                                     onclick: move |_| {
                                         refresh_guard.bump();
                                     },
-                                    "Retry"
+                                    {tr("common.retry")}
                                 }
                             }
                         } else if filtered_groups.is_empty() {

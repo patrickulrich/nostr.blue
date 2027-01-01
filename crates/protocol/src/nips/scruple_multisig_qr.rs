@@ -226,8 +226,13 @@ pub fn generate_session_id() -> Result<[u8; 8], MultisigQrError> {
     }
 }
 
-/// Validate a UTF-8 vault or cosigner label (`0..=32` bytes, no ASCII control characters).
+/// Validate a UTF-8 vault or cosigner label (`0..=32` bytes, trimmed, no ASCII control characters).
 pub fn validate_label(label: &str) -> Result<(), MultisigQrError> {
+    if label != label.trim() {
+        return Err(MultisigQrError::InvalidLabel(
+            "label must not have leading or trailing whitespace".into(),
+        ));
+    }
     let bytes = label.as_bytes();
     if bytes.len() > MAX_LABEL_BYTES {
         return Err(MultisigQrError::InvalidLabel(format!(
@@ -244,11 +249,15 @@ pub fn validate_label(label: &str) -> Result<(), MultisigQrError> {
 }
 
 /// Sanitize a user-typed label into a valid `xslms1:` label (strips ASCII control chars,
-/// truncates at a valid UTF-8 char boundary to at most `MAX_LABEL_BYTES` bytes).
+/// trims surrounding whitespace, and truncates at a valid UTF-8 char boundary to at most
+/// `MAX_LABEL_BYTES` bytes).
 pub fn sanitize_label(raw: &str) -> String {
     let mut out = String::new();
-    for ch in raw.trim().chars() {
+    for ch in raw.chars() {
         if (ch as u32) < 0x20 || ch == '\u{7f}' {
+            continue;
+        }
+        if out.is_empty() && ch.is_whitespace() {
             continue;
         }
         if out.len() + ch.len_utf8() > MAX_LABEL_BYTES {
@@ -256,7 +265,7 @@ pub fn sanitize_label(raw: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    out.trim().to_string()
 }
 
 /// Returns `true` iff `ip` is strictly in RFC 1918 private IPv4 space
@@ -649,6 +658,8 @@ pub struct PairingInvite {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingResponse {
+    /// Wire version (`1` = legacy single-key PoP v1; `2` = keypool PoP v2; `3` = metadata-bound PoP v3).
+    pub version: u8,
     pub network: Network,
     pub session_id: [u8; 8],
     pub cosigner_role: CosignerRole,
@@ -1056,6 +1067,17 @@ impl PairingResponse {
     }
 
     pub fn validate_structure(&self) -> Result<(), MultisigQrError> {
+        if self.version != XSLMS_VERSION
+            && self.version != XSLMS_VERSION_POOL
+            && self.version != XSLMS_VERSION_POP_V3
+        {
+            return Err(MultisigQrError::UnsupportedVersion(self.version));
+        }
+        if self.version == XSLMS_VERSION && !self.extra_pubkeys.is_empty() {
+            return Err(MultisigQrError::InvalidParams(
+                "v1 pairing response must not include extra_pubkeys".into(),
+            ));
+        }
         if self.session_id == [0u8; 8] {
             return Err(MultisigQrError::InvalidParams(
                 "response session_id must be non-zero".into(),
@@ -1074,18 +1096,21 @@ impl PairingResponse {
     pub fn encode(&self) -> Result<String, MultisigQrError> {
         self.validate_structure()?;
         let mut body = Vec::with_capacity(302 + self.extra_pubkeys.len() * PK_LEN);
-        body.push(XSLMS_VERSION_POP_V3);
+        body.push(self.version);
         body.push(network_to_wire(self.network));
         body.extend_from_slice(&self.session_id);
         body.push(self.cosigner_role.to_wire());
         write_label(&mut body, &self.cosigner_label)?;
         body.extend_from_slice(&self.cosigner_pubkey);
         body.extend_from_slice(&self.pop_sig);
-        let count = u16::try_from(self.extra_pubkeys.len())
-            .map_err(|_| MultisigQrError::InvalidParams("extra_pubkeys exceeds u16::MAX".into()))?;
-        body.extend_from_slice(&count.to_le_bytes());
-        for pk in &self.extra_pubkeys {
-            body.extend_from_slice(pk);
+        if self.version >= XSLMS_VERSION_POOL {
+            let count = u16::try_from(self.extra_pubkeys.len()).map_err(|_| {
+                MultisigQrError::InvalidParams("extra_pubkeys exceeds u16::MAX".into())
+            })?;
+            body.extend_from_slice(&count.to_le_bytes());
+            for pk in &self.extra_pubkeys {
+                body.extend_from_slice(pk);
+            }
         }
         Ok(wrap_payload(b'r', body))
     }
@@ -1126,6 +1151,7 @@ impl PairingResponse {
         };
         r.ensure_eof()?;
         let resp = Self {
+            version: ver,
             network,
             session_id,
             cosigner_role,
@@ -1600,10 +1626,15 @@ impl CosignRequestWirePayload {
         }
         let network = network_from_wire(r.read_u8()?)?;
 
-        // 1. Multisig descriptors
+        // 1. Multisig descriptors (minimum wire size per descriptor: 2 + PK_LEN bytes)
+        const MIN_DESC_BYTES: usize = 2 + PK_LEN;
         let desc_count = r.read_varint_usize(MAX_TX_IO)?;
-        let mut multisig_descriptors = Vec::with_capacity(desc_count);
-        let mut desc_hashes = Vec::with_capacity(desc_count);
+        let max_possible_descs = r.remaining() / MIN_DESC_BYTES;
+        if desc_count > max_possible_descs {
+            return Err(MultisigQrError::UnexpectedEof);
+        }
+        let mut multisig_descriptors = Vec::with_capacity(desc_count.min(max_possible_descs));
+        let mut desc_hashes = Vec::with_capacity(desc_count.min(max_possible_descs));
         for _ in 0..desc_count {
             let threshold = r.read_u8()?;
             let num_keys = r.read_u8()? as usize;
@@ -1612,7 +1643,11 @@ impl CosignRequestWirePayload {
                     "descriptor key count {num_keys} out of range 1..={MAX_MULTISIG_COSIGNERS}"
                 )));
             }
-            let mut pubkeys = Vec::with_capacity(num_keys);
+            let max_possible_keys = r.remaining() / PK_LEN;
+            if num_keys > max_possible_keys {
+                return Err(MultisigQrError::UnexpectedEof);
+            }
+            let mut pubkeys = Vec::with_capacity(num_keys.min(max_possible_keys));
             for _ in 0..num_keys {
                 pubkeys.push(r.read_array::<PK_LEN>()?);
             }
@@ -1622,9 +1657,14 @@ impl CosignRequestWirePayload {
             desc_hashes.push(h);
         }
 
-        // 2. Spent inputs
+        // 2. Spent inputs (minimum wire size per input: 38 bytes)
+        const MIN_INPUT_BYTES: usize = 38;
         let input_count = r.read_varint_usize(MAX_TX_IO)?;
-        let mut spent_inputs = Vec::with_capacity(input_count);
+        let max_possible_inputs = r.remaining() / MIN_INPUT_BYTES;
+        if input_count > max_possible_inputs {
+            return Err(MultisigQrError::UnexpectedEof);
+        }
+        let mut spent_inputs = Vec::with_capacity(input_count.min(max_possible_inputs));
         for _ in 0..input_count {
             let height = r.read_varint()?;
             let tx_index = r.read_varint_usize(u32::MAX as usize)? as u32;
@@ -1668,9 +1708,14 @@ impl CosignRequestWirePayload {
             });
         }
 
-        // 3. Outputs
+        // 3. Outputs (minimum wire size per output: 3 bytes)
+        const MIN_OUTPUT_BYTES: usize = 3;
         let output_count = r.read_varint_usize(MAX_STANDARD_TX_OUTPUTS)?;
-        let mut outputs = Vec::with_capacity(output_count);
+        let max_possible_outputs = r.remaining() / MIN_OUTPUT_BYTES;
+        if output_count > max_possible_outputs {
+            return Err(MultisigQrError::UnexpectedEof);
+        }
+        let mut outputs = Vec::with_capacity(output_count.min(max_possible_outputs));
         for _ in 0..output_count {
             let mode = r.read_u8()?;
             let (addr_version, addr_hash) = match mode {
@@ -1702,10 +1747,15 @@ impl CosignRequestWirePayload {
             });
         }
 
-        // 4. Signatures
+        // 4. Signatures (minimum wire size per signature: mode 0x01 = 3 + SIG_LEN bytes)
+        const MIN_SIG_BYTES: usize = 3 + SIG_LEN;
         let max_sigs = MAX_TX_IO.saturating_mul(MAX_MULTISIG_COSIGNERS);
         let sig_count = r.read_varint_usize(max_sigs)?;
-        let mut signatures = Vec::with_capacity(sig_count);
+        let max_possible_sigs = r.remaining() / MIN_SIG_BYTES;
+        if sig_count > max_possible_sigs {
+            return Err(MultisigQrError::UnexpectedEof);
+        }
+        let mut signatures = Vec::with_capacity(sig_count.min(max_possible_sigs));
         for _ in 0..sig_count {
             let mode = r.read_u8()?;
             let (addr_hash, pubkey, sig) = match mode {
@@ -2285,6 +2335,7 @@ mod tests {
         );
 
         let resp = PairingResponse {
+            version: XSLMS_VERSION_POP_V3,
             network: Network::Mainnet,
             session_id: session,
             cosigner_role: CosignerRole::Phone,
@@ -2475,5 +2526,110 @@ mod tests {
         // Oversized total chunks rejected.
         let mut asm3 = ChunkedQrAssembler::new();
         assert!(asm3.feed("xslms1:c:dead:1/9999:abc").is_err());
+    }
+
+    /// `W1-P1-15`: `PairingResponse` preserves wire version across v1, v2 (including pool_size == 1),
+    /// and v3, rejects untrimmed labels, and `sanitize_label` always yields a valid trimmed label.
+    #[test]
+    fn pairing_response_preserves_wire_version_v1_v2_v3_and_enforces_trimmed_labels() {
+        let session = [0xaa; 8];
+        let pk = fake_pk(0x42);
+
+        for (ver, extras) in [
+            (XSLMS_VERSION, Vec::new()),
+            (XSLMS_VERSION_POOL, Vec::new()),
+            (XSLMS_VERSION_POOL, vec![fake_pk(0x43)]),
+            (XSLMS_VERSION_POP_V3, Vec::new()),
+            (XSLMS_VERSION_POP_V3, vec![fake_pk(0x44)]),
+        ] {
+            let resp = PairingResponse {
+                version: ver,
+                network: Network::Mainnet,
+                session_id: session,
+                cosigner_role: CosignerRole::Phone,
+                cosigner_label: "Signer".into(),
+                cosigner_pubkey: pk,
+                pop_sig: [0x55; SIG_LEN],
+                extra_pubkeys: extras,
+            };
+            let qr = resp.encode().unwrap();
+            let decoded = match MultisigQrMessage::decode(&qr).unwrap() {
+                MultisigQrMessage::Response(r) => r,
+                other => panic!("expected Response, got {other:?}"),
+            };
+            assert_eq!(decoded.version, ver);
+            assert_eq!(decoded, resp);
+        }
+
+        // v1 with extra_pubkeys MUST be rejected.
+        let bad_v1 = PairingResponse {
+            version: XSLMS_VERSION,
+            network: Network::Mainnet,
+            session_id: session,
+            cosigner_role: CosignerRole::Phone,
+            cosigner_label: "Signer".into(),
+            cosigner_pubkey: pk,
+            pop_sig: [0x55; SIG_LEN],
+            extra_pubkeys: vec![fake_pk(0x45)],
+        };
+        assert!(bad_v1.validate_structure().is_err());
+
+        // Untrimmed labels rejected by `validate_label`.
+        assert!(validate_label(" Leading").is_err());
+        assert!(validate_label("Trailing ").is_err());
+        assert!(validate_label(" Both ").is_err());
+        assert!(validate_label("Valid Label").is_ok());
+
+        // `sanitize_label` strips control bytes and trims even when truncating on a space.
+        let ctrl_padded = "\x01  Phone A \x7f ";
+        let cleaned = sanitize_label(ctrl_padded);
+        assert_eq!(cleaned, "Phone A");
+        assert!(validate_label(&cleaned).is_ok());
+
+        let boundary_space = format!("{} tail", "a".repeat(MAX_LABEL_BYTES - 1));
+        let cleaned_trunc = sanitize_label(&boundary_space);
+        assert_eq!(cleaned_trunc, "a".repeat(MAX_LABEL_BYTES - 1));
+        assert!(validate_label(&cleaned_trunc).is_ok());
+    }
+
+    /// `W1-P1-15`: crafted `xslms1:p:` headers declaring huge counts with short bodies MUST
+    /// fail fast with `UnexpectedEof` without pre-allocating multi-megabyte buffers.
+    #[test]
+    fn cosign_request_decode_caps_allocations_on_crafted_huge_counts() {
+        // Case 1: 0 descs, 0 inputs, 0 outputs, huge sig_count = 16_384 (max_sigs) with 0 trailing bytes.
+        let mut body_sigs = vec![XSLMS_VERSION, network_to_wire(Network::Mainnet), 0, 0, 0];
+        write_varint(&mut body_sigs, (MAX_TX_IO * MAX_MULTISIG_COSIGNERS) as u64);
+        let qr_sigs = wrap_payload(b'p', body_sigs);
+        assert_eq!(
+            MultisigQrMessage::decode(&qr_sigs).unwrap_err(),
+            MultisigQrError::UnexpectedEof
+        );
+
+        // Case 2: huge desc_count = MAX_TX_IO with empty remainder.
+        let mut body_descs = vec![XSLMS_VERSION, network_to_wire(Network::Mainnet)];
+        write_varint(&mut body_descs, MAX_TX_IO as u64);
+        let qr_descs = wrap_payload(b'p', body_descs);
+        assert_eq!(
+            MultisigQrMessage::decode(&qr_descs).unwrap_err(),
+            MultisigQrError::UnexpectedEof
+        );
+
+        // Case 3: 0 descs, huge input_count = MAX_TX_IO with empty remainder.
+        let mut body_inputs = vec![XSLMS_VERSION, network_to_wire(Network::Mainnet), 0];
+        write_varint(&mut body_inputs, MAX_TX_IO as u64);
+        let qr_inputs = wrap_payload(b'p', body_inputs);
+        assert_eq!(
+            MultisigQrMessage::decode(&qr_inputs).unwrap_err(),
+            MultisigQrError::UnexpectedEof
+        );
+
+        // Case 4: 0 descs, 0 inputs, huge output_count = MAX_STANDARD_TX_OUTPUTS with empty remainder.
+        let mut body_outputs = vec![XSLMS_VERSION, network_to_wire(Network::Mainnet), 0, 0];
+        write_varint(&mut body_outputs, MAX_STANDARD_TX_OUTPUTS as u64);
+        let qr_outputs = wrap_payload(b'p', body_outputs);
+        assert_eq!(
+            MultisigQrMessage::decode(&qr_outputs).unwrap_err(),
+            MultisigQrError::UnexpectedEof
+        );
     }
 }

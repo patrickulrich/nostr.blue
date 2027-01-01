@@ -445,21 +445,43 @@ pub(crate) fn configure_desktop_webview_webrtc() {
         static PERMISSION_HANDLER_INSTALLED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if !PERMISSION_HANDLER_INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            use webkit2gtk::glib::object::Cast;
+            use webkit2gtk::UserMediaPermissionRequestExt;
             wk_view.connect_permission_request(|view, req| {
-                let is_media_req = req.is::<UserMediaPermissionRequest>()
-                    || req.is::<DeviceInfoPermissionRequest>();
-                if !is_media_req {
-                    return false;
-                }
                 let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
-                if is_trusted_desktop_media_uri(&uri) {
-                    req.allow();
-                    true
-                } else {
-                    log::warn!("Denied WebKitGTK media permission request from untrusted URI");
-                    req.deny();
-                    true
+                if let Some(media_req) = req.downcast_ref::<UserMediaPermissionRequest>() {
+                    if !is_trusted_desktop_media_uri(&uri) {
+                        log::warn!("Denied WebKitGTK media permission request from untrusted URI");
+                        req.deny();
+                        return true;
+                    }
+                    let wants_audio = media_req.is_for_audio_device();
+                    let wants_video = media_req.is_for_video_device();
+                    let allowed = (wants_audio || wants_video)
+                        && (!wants_audio || crate::platform::webrtc::is_audio_capture_allowed())
+                        && (!wants_video || crate::platform::webrtc::is_video_capture_allowed());
+                    if allowed {
+                        req.allow();
+                    } else {
+                        log::warn!(
+                            "Denied ambient/uninitiated WebKitGTK UserMedia request (audio={wants_audio}, video={wants_video})"
+                        );
+                        req.deny();
+                    }
+                    return true;
                 }
+                if req.is::<DeviceInfoPermissionRequest>() {
+                    if is_trusted_desktop_media_uri(&uri)
+                        && crate::platform::webrtc::is_device_info_allowed()
+                    {
+                        req.allow();
+                    } else {
+                        log::warn!("Denied ambient/untrusted WebKitGTK DeviceInfo permission request");
+                        req.deny();
+                    }
+                    return true;
+                }
+                false
             });
         }
     }
@@ -510,6 +532,115 @@ pub(crate) fn apply_desktop_webview_proxy(proxy_url: Option<&str>) {
     }
 }
 
+#[cfg(feature = "desktop")]
+fn resolve_desktop_bundled_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    if path.contains("..") || path.contains('\\') || path.contains('\0') {
+        return None;
+    }
+    match path {
+        "/vendor/hls.min.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_bytes!("../public/vendor/hls.min.js").as_slice(),
+        )),
+        "/vendor/mermaid.min.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_bytes!("../public/vendor/mermaid.min.js").as_slice(),
+        )),
+        "/pieces/chess/b-black.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/b-black.svg").as_slice(),
+        )),
+        "/pieces/chess/b-white.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/b-white.svg").as_slice(),
+        )),
+        "/pieces/chess/k-black.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/k-black.svg").as_slice(),
+        )),
+        "/pieces/chess/k-white.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/k-white.svg").as_slice(),
+        )),
+        "/pieces/chess/n-black.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/n-black.svg").as_slice(),
+        )),
+        "/pieces/chess/n-white.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/n-white.svg").as_slice(),
+        )),
+        "/pieces/chess/p-black.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/p-black.svg").as_slice(),
+        )),
+        "/pieces/chess/p-white.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/p-white.svg").as_slice(),
+        )),
+        "/pieces/chess/q-black.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/q-black.svg").as_slice(),
+        )),
+        "/pieces/chess/q-white.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/q-white.svg").as_slice(),
+        )),
+        "/pieces/chess/r-black.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/r-black.svg").as_slice(),
+        )),
+        "/pieces/chess/r-white.svg" => Some((
+            "image/svg+xml",
+            include_bytes!("../public/pieces/chess/r-white.svg").as_slice(),
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn respond_desktop_bundled_asset(
+    request: dioxus::desktop::AssetRequest,
+    responder: dioxus::desktop::RequestAsyncResponder,
+) {
+    use dioxus::desktop::wry::http::{Method, Response, StatusCode};
+    use std::borrow::Cow;
+
+    let method = request.method();
+    if *method != Method::GET && *method != Method::HEAD {
+        if let Ok(resp) = Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(Cow::Borrowed(b"Method Not Allowed".as_slice()))
+        {
+            responder.respond(resp);
+        }
+        return;
+    }
+
+    let response = if let Some((mime, bytes)) = resolve_desktop_bundled_asset(request.uri().path()) {
+        let body = if *method == Method::HEAD {
+            Cow::Borrowed(b"".as_slice())
+        } else {
+            Cow::Borrowed(bytes)
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", mime)
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(body)
+    } else {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(Cow::Borrowed(b"Not Found".as_slice()))
+    };
+    if let Ok(resp) = response {
+        responder.respond(resp);
+    }
+}
+
 #[component]
 fn App() -> Element {
     // Hydrate device-local privacy lock state synchronously BEFORE `<Router>`
@@ -517,6 +648,14 @@ fn App() -> Element {
     use_hook(|| {
         stores::privacy_lock::init_privacy_lock_sync();
     });
+    // Register static allowlisted Desktop asset handlers for `/vendor/*`
+    // (`hls.min.js`, `mermaid.min.js`) and `/pieces/chess/*.svg` (zero
+    // filesystem access / path traversal) before `<Router>` mounts.
+    #[cfg(feature = "desktop")]
+    {
+        dioxus::desktop::use_asset_handler("vendor", respond_desktop_bundled_asset);
+        dioxus::desktop::use_asset_handler("pieces", respond_desktop_bundled_asset);
+    }
     // Apply any pre-hydrated desktop WebView proxy synchronously during the
     // initial VirtualDom rebuild (which runs strictly before
     // `wry_queue.send_edits()` mounts `<Router>` or loads external media).
@@ -551,57 +690,6 @@ fn App() -> Element {
         static PROCESS_HOOKS_INIT: std::sync::Once = std::sync::Once::new();
         PROCESS_HOOKS_INIT.call_once(|| {
             stores::nostr_client::set_blossom_servers_provider(stores::blossom_store::get_servers);
-            // Main-thread stall detector: tasks are polled on the event-loop
-            // thread on native, so a slipped heartbeat means the UI was blocked
-            // (frozen interactions) for that long. Gives future freezes a
-            // log-visible duration + timestamp instead of guesswork.
-            //
-            // Two report levels:
-            // - Any single tick slipping >2s logs a WARN immediately with the
-            //   perf breadcrumbs (current/previous op) for attribution.
-            // - Cumulative slip inside a 10s window logs at INFO when >1s total:
-            //   many sub-threshold 300-1500ms slips degrade UX invisibly, so the
-            //   budget view catches what the spike view can't.
-            crate::platform::spawn::spawn_forever_catch_unwind(
-                "main-thread-stall-detector",
-                async move {
-                    const TICK_MS: u64 = 500;
-                    const SPIKE_MS: u64 = 2_000;
-                    const WINDOW_TICKS: u32 = 20; // 10s at 500ms
-                    const WINDOW_BUDGET_MS: u64 = 1_000;
-                    let mut last_tick = universal_time::Instant::now();
-                    let mut window_tick: u32 = 0;
-                    let mut window_slip_ms: u64 = 0;
-                    loop {
-                        crate::platform::timer::sleep_ms(TICK_MS as u32).await;
-                        let elapsed = last_tick.elapsed();
-                        last_tick = universal_time::Instant::now();
-                        let slip_ms =
-                            elapsed.as_millis().saturating_sub(TICK_MS.into()) as u64;
-                        window_slip_ms = window_slip_ms.saturating_add(slip_ms);
-                        if elapsed.as_millis() > SPIKE_MS.into() {
-                            let (open, previous) = crate::platform::perf::snapshot();
-                            log::warn!(
-                                "MAIN THREAD STALL: event loop slipped {}ms — interactions were blocked (open={:?} prev={:?})",
-                                elapsed.as_millis(),
-                                open,
-                                previous
-                            );
-                        }
-                        window_tick += 1;
-                        if window_tick >= WINDOW_TICKS {
-                            if window_slip_ms > WINDOW_BUDGET_MS {
-                                log::info!(
-                                    "EVENT LOOP LAG BUDGET: {}ms slipped in the last 10s window (>10% of wall time)",
-                                    window_slip_ms
-                                );
-                            }
-                            window_tick = 0;
-                            window_slip_ms = 0;
-                        }
-                    }
-                },
-            );
             nostrblue_core::lifecycle::register_main_prefs_sync_hook(|| {
                 crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
                 if crate::stores::auth_store::is_authenticated() {
@@ -619,6 +707,10 @@ fn App() -> Element {
                 }
             });
         });
+
+        // Main-thread stall detector runs per-VirtualDom with a generation-checked
+        // RAII Drop guard so Android Activity recreation cleanly restarts it (`W3-P1-03`).
+        spawn_vdom_stall_detector();
 
         theme_store::init_theme();
         auth_store::init_auth();
@@ -656,11 +748,12 @@ fn App() -> Element {
             let client_ready = if let Some(existing_client) = nostr_client::get_client() {
                 // Process-global client already exists from a previous VirtualDom
                 // (e.g. Android Activity recreated after backgrounding): re-hydrate
-                // this VirtualDom's reactive signals without duplicating background
-                // pollers or tripping `initialize_client()`'s OnceLock.
+                // this VirtualDom's reactive signals AND restart VirtualDom-bound
+                // background loops cleanly without tripping `initialize_client()`'s OnceLock.
                 log::info!("Re-hydrating Nostr client signals for recreated VirtualDom");
-                *nostr_client::NOSTR_CLIENT.write() = Some(existing_client);
+                *nostr_client::NOSTR_CLIENT.write() = Some(existing_client.clone());
                 *nostr_client::CLIENT_INITIALIZED.write() = true;
+                nostr_client::ensure_vdom_background_loops(existing_client);
                 nostr_client::notify_readiness_gates();
                 Ok(())
             } else {
@@ -750,41 +843,155 @@ fn App() -> Element {
             document::Stylesheet { href: css }
         }
         hooks::GlobalInteractionProcessor {}
-        ToastProvider {
-            components::PrivacyLockGate {
-                scope: stores::privacy_lock::LockScope::App,
-                label: Some("nostr.blue".to_string()),
+        AppLockOverlayCleaner {}
+        components::PrivacyLockGate {
+            scope: stores::privacy_lock::LockScope::App,
+            label: Some("nostr.blue".to_string()),
+            ToastProvider {
                 Router::<routes::Route> {}
-            }
-            components::password_modal::PasswordModal {}
-            components::web_vault_modal::WebVaultUnlockModal {}
-            {
-                #[cfg(any(
-                    feature = "cashu",
-                    feature = "mostro",
-                    feature = "scruple",
-                    feature = "bch",
-                    feature = "spark"
-                ))]
+                components::password_modal::PasswordModal {}
+                components::web_vault_modal::WebVaultUnlockModal {}
                 {
-                    rsx! { components::FundsKeyModal {} }
+                    #[cfg(any(
+                        feature = "cashu",
+                        feature = "mostro",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "btc",
+                        feature = "spark"
+                    ))]
+                    {
+                        rsx! { components::FundsKeyModal {} }
+                    }
+                    #[cfg(not(any(
+                        feature = "cashu",
+                        feature = "mostro",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "btc",
+                        feature = "spark"
+                    )))]
+                    {
+                        rsx! {}
+                    }
                 }
-                #[cfg(not(any(
-                    feature = "cashu",
-                    feature = "mostro",
-                    feature = "scruple",
-                    feature = "bch",
-                    feature = "spark"
-                )))]
-                {
-                    rsx! {}
-                }
+                components::nip46_overlay::Nip46Overlay {}
+                components::MediaLightbox {}
+                components::GlobalToastDrainer {}
             }
-            components::nip46_overlay::Nip46Overlay {}
-            components::MediaLightbox {}
-            components::GlobalToastDrainer {}
         }
     }
+}
+
+/// Zero-DOM root watcher that closes open media/shell overlays whenever the
+/// `App` Privacy Lock scope transitions to locked, preventing stale overlays
+/// from persisting or flashing back into view on unlock.
+#[component]
+fn AppLockOverlayCleaner() -> Element {
+    let app_locked =
+        stores::privacy_lock::is_scope_locked_tracked(stores::privacy_lock::LockScope::App);
+    use_effect(use_reactive(&app_locked, move |locked| {
+        if locked {
+            if stores::media::LIGHTBOX_STATE.peek().is_open {
+                stores::media::close_lightbox();
+            }
+            #[cfg(any(
+                feature = "cashu",
+                feature = "mostro",
+                feature = "scruple",
+                feature = "bch",
+                feature = "btc",
+                feature = "spark"
+            ))]
+            if *stores::onboarding::FUNDS_KEY_MODAL_OPEN.peek() {
+                *stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = false;
+            }
+            stores::ui::back_navigation::close_create_launcher();
+            stores::ui::back_navigation::close_account_switcher();
+            if *stores::ui::back_navigation::ALL_APPS_OPEN.peek() {
+                *stores::ui::back_navigation::ALL_APPS_OPEN.write() = false;
+            }
+            if *stores::ui::back_navigation::MOBILE_SIDEBAR_OPEN.peek() {
+                *stores::ui::back_navigation::MOBILE_SIDEBAR_OPEN.write() = false;
+            }
+            if *stores::ui::back_navigation::MOBILE_SEARCH_OPEN.peek() {
+                *stores::ui::back_navigation::MOBILE_SEARCH_OPEN.write() = false;
+            }
+        }
+    }));
+    rsx! {}
+}
+
+/// Spawn the main-thread stall detector bound to the active `VirtualDom` with
+/// a generation-checked `AtomicU64` RAII `Drop` guard so Android Activity
+/// recreation cleanly restarts it (`W3-P1-03`).
+fn spawn_vdom_stall_detector() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STALL_DETECTOR_NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    static STALL_DETECTOR_RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+
+    let my_gen = STALL_DETECTOR_NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if STALL_DETECTOR_RUNNING_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    struct StallDetectorGuard(u64);
+    impl Drop for StallDetectorGuard {
+        fn drop(&mut self) {
+            let _ = STALL_DETECTOR_RUNNING_GEN.compare_exchange(
+                self.0,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let guard = StallDetectorGuard(my_gen);
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "main-thread-stall-detector",
+        async move {
+            let _guard = guard;
+            const TICK_MS: u64 = 500;
+            const SPIKE_MS: u64 = 2_000;
+            const WINDOW_TICKS: u32 = 20; // 10s at 500ms
+            const WINDOW_BUDGET_MS: u64 = 1_000;
+            let mut last_tick = universal_time::Instant::now();
+            let mut window_tick: u32 = 0;
+            let mut window_slip_ms: u64 = 0;
+            loop {
+                crate::platform::timer::sleep_ms(TICK_MS as u32).await;
+                let elapsed = last_tick.elapsed();
+                last_tick = universal_time::Instant::now();
+                let slip_ms = elapsed.as_millis().saturating_sub(TICK_MS.into()) as u64;
+                window_slip_ms = window_slip_ms.saturating_add(slip_ms);
+                if elapsed.as_millis() > SPIKE_MS.into() {
+                    let (open, previous) = crate::platform::perf::snapshot();
+                    log::warn!(
+                        "MAIN THREAD STALL: event loop slipped {}ms — interactions were blocked (open={:?} prev={:?})",
+                        elapsed.as_millis(),
+                        open,
+                        previous
+                    );
+                }
+                window_tick += 1;
+                if window_tick >= WINDOW_TICKS {
+                    if window_slip_ms > WINDOW_BUDGET_MS {
+                        log::info!(
+                            "EVENT LOOP LAG BUDGET: {}ms slipped in the last 10s window (>10% of wall time)",
+                            window_slip_ms
+                        );
+                    }
+                    window_tick = 0;
+                    window_slip_ms = 0;
+                }
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -804,5 +1011,50 @@ mod desktop_media_origin_tests {
         assert!(!is_trusted_desktop_media_uri("http://localhost@evil.example/"));
         assert!(!is_trusted_desktop_media_uri("https://evil.example/"));
         assert!(!is_trusted_desktop_media_uri(""));
+    }
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod desktop_bundled_asset_tests {
+    use super::resolve_desktop_bundled_asset;
+
+    #[test]
+    fn serves_allowlisted_vendor_and_chess_assets() {
+        for js_path in ["/vendor/hls.min.js", "/vendor/mermaid.min.js"] {
+            let (mime, bytes) =
+                resolve_desktop_bundled_asset(js_path).expect("vendor JS should resolve");
+            assert_eq!(mime, "application/javascript; charset=utf-8");
+            assert!(!bytes.is_empty());
+        }
+
+        for piece in ["b", "k", "n", "p", "q", "r"] {
+            for color in ["black", "white"] {
+                let path = format!("/pieces/chess/{piece}-{color}.svg");
+                let (mime, bytes) =
+                    resolve_desktop_bundled_asset(&path).expect("chess SVG should resolve");
+                assert_eq!(mime, "image/svg+xml");
+                assert!(!bytes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_and_unknown_paths() {
+        for bad in [
+            "",
+            "/",
+            "/vendor/../Cargo.toml",
+            "/vendor/%2e%2e/Cargo.toml",
+            "/vendor\\hls.min.js",
+            "/vendor/unknown.js",
+            "/pieces/chess/../k-white.svg",
+            "/pieces/chess/z-white.svg",
+            "/pieces/chess/k-white.svg\0",
+        ] {
+            assert!(
+                resolve_desktop_bundled_asset(bad).is_none(),
+                "path {bad:?} must be rejected"
+            );
+        }
     }
 }

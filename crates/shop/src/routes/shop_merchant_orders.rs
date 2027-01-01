@@ -14,25 +14,29 @@
 
 use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
-    ArrowLeftIcon, CheckCircleIcon, MailIcon, RefreshIcon, SendIcon, ShieldIcon, ShoppingBagIcon,
-    ZapOutlineIcon,
+    AlertTriangleIcon, ArrowLeftIcon, CameraIcon, CheckCircleIcon, FileIcon, LockIcon, MailIcon,
+    RefreshIcon, SendIcon, ShieldIcon, ShoppingBagIcon, UploadIcon, ZapOutlineIcon,
 };
 use crate::components::shop::OrderStatusBadge;
 use crate::components::{
     flow_kind_badge, order_date, use_shop_orders, CopyButton, OrderDigitalDeliveryCard,
-    OrderInlineChatPanel, OrderListRow, OrderPickupQrCard, OrderSide, OrderTimelineView,
-    PanelErrorBoundary, WotAuthorCue,
+    OrderFlowStepper, OrderInlineChatPanel, OrderListRow, OrderPickupQrCard,
+    OrderReturnRequestBanner, OrderSide, OrderTimelineView, PanelErrorBoundary, WotAuthorCue,
 };
+use crate::hooks::{use_file_picker, use_stale_guard, FileSpec, PickedFile};
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
+use crate::stores::shop_database::{StockAdjustmentDecision, StockDecisionRecord};
+use crate::stores::shop_store::{StockAdjustmentPlan, StockCasSnapshot};
 use crate::stores::{auth_store, nwc_store, profiles, shop_store};
 use crate::utils::format::{format_npub_short, format_sats_with_separator};
 #[cfg(any(feature = "scruple", feature = "bch"))]
 use crate::utils::nip99::OrderPaymentOption;
 use crate::utils::nip99::{
-    extract_product_name_from_coordinate, OrderFlowKind, OrderStatus, SellerOrderQueue,
+    extract_product_name_from_coordinate, OrderFlowKind, OrderStatus, Product, SellerOrderQueue,
     ShippingStatus, ShopOrder,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
@@ -44,6 +48,12 @@ const QUEUE_TABS: [SellerOrderQueue; 6] = [
     SellerOrderQueue::Shipped,
     SellerOrderQueue::Closed,
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DigitalDeliveryMode {
+    EncryptedFile,
+    HttpsLink,
+}
 
 #[component]
 pub fn ShopMerchantOrders() -> Element {
@@ -58,13 +68,19 @@ pub fn ShopMerchantOrders() -> Element {
     let mut carrier = use_signal(String::new);
     let mut tracking_url_input = use_signal(String::new);
     let mut pickup_verify_input = use_signal(String::new);
+    let mut pickup_qr_scanner_open = use_signal(|| false);
     let mut payment_req_input = use_signal(String::new);
     let mut sending_payment_req = use_signal(|| false);
     // Digital delivery form state
+    let mut digital_delivery_mode = use_signal(|| DigitalDeliveryMode::EncryptedFile);
     let mut digital_url = use_signal(String::new);
     let mut digital_license = use_signal(String::new);
     let mut digital_sha256 = use_signal(String::new);
     let mut digital_note = use_signal(String::new);
+    let mut confirm_unpaid_digital = use_signal(|| false);
+    let mut selected_encrypted_file = use_signal(|| Option::<PickedFile>::None);
+    let mut encrypted_file_error = use_signal(|| Option::<String>::None);
+    let encrypted_file_picker = use_file_picker();
 
     #[cfg(feature = "scruple")]
     let mut scruple_verify_busy = use_signal(|| false);
@@ -155,7 +171,7 @@ pub fn ShopMerchantOrders() -> Element {
                             class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-card hover:bg-accent transition cursor-pointer",
                             onclick: move |_| shop_orders.reload.call(()),
                             RefreshIcon { class: "w-3.5 h-3.5" }
-                            if *shop_orders.loading.read() { "Syncing..." } else { "Refresh" }
+                            if *shop_orders.loading.read() { "{tr(\"common.loading\")}" } else { "{tr(\"common.refresh\")}" }
                         }
                     }
 
@@ -243,6 +259,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                         digital_url.set(row_dl_url.clone());
                                                         digital_license.set(row_dl_lic.clone());
                                                         digital_sha256.set(row_dl_sha.clone());
+                                                        confirm_unpaid_digital.set(false);
                                                         #[cfg(feature = "scruple")]
                                                         scruple_verify_status.set(None);
                                                         #[cfg(feature = "bch")]
@@ -325,6 +342,16 @@ pub fn ShopMerchantOrders() -> Element {
                                                         }
                                                     }
 
+                                                    // Flow-aware step timeline & causal reopen indicator
+                                                    OrderFlowStepper { order: order.clone() }
+
+                                                    // Structured Return / Refund / Exchange review banner (merchant Accept/Decline)
+                                                    OrderReturnRequestBanner {
+                                                        order: order.clone(),
+                                                        is_seller_side: true,
+                                                        on_updated: move |_| reload_cb.call(()),
+                                                    }
+
                                                     // Buyer Trust Evidence Card
                                                     div { class: "rounded-2xl border border-border/70 bg-muted/25 p-3.5 space-y-2 text-xs",
                                                         div { class: "flex items-center justify-between gap-2",
@@ -400,6 +427,15 @@ pub fn ShopMerchantOrders() -> Element {
                                                     // Event Pickup Claim Code (for merchant verification at booth)
                                                     OrderPickupQrCard { order: order.clone() }
                                                     OrderDigitalDeliveryCard { order: order.clone() }
+
+                                                    // Seller Order Stock Adjustment Panel (CAS revision check + shortfall + Event Market reservation)
+                                                    if order.status != OrderStatus::Cancelled
+                                                        && (order.status != OrderStatus::Pending
+                                                            || order.paid_at.is_some()
+                                                            || order.payment_verified_at.is_some())
+                                                    {
+                                                        SellerStockAdjustmentPanel { order: order.clone() }
+                                                    }
 
                                                     // ── 1-Click & Manual Invoicing (unpaid Pending orders) ──
                                                     if order.paid_at.is_none() && order.status == OrderStatus::Pending {
@@ -1166,12 +1202,22 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                 p { class: "text-[11px] font-semibold text-emerald-800 dark:text-emerald-200",
                                                                                     "Verify Buyer Pickup QR / Claim Secret Before Handout"
                                                                                 }
-                                                                                input {
-                                                                                    r#type: "text",
-                                                                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
-                                                                                    placeholder: "Scan or paste buyer's pickup QR payload or secret preimage...",
-                                                                                    value: "{pickup_verify_input}",
-                                                                                    oninput: move |e| pickup_verify_input.set(e.value()),
+                                                                                div { class: "flex items-center gap-2",
+                                                                                    input {
+                                                                                        r#type: "text",
+                                                                                        class: "flex-1 min-w-0 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                                                                        placeholder: "Scan or paste buyer's pickup QR payload or secret preimage...",
+                                                                                        value: "{pickup_verify_input}",
+                                                                                        oninput: move |e| pickup_verify_input.set(e.value()),
+                                                                                    }
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        title: "Scan buyer pickup QR with camera",
+                                                                                        class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs font-semibold shrink-0 transition cursor-pointer",
+                                                                                        onclick: move |_| pickup_qr_scanner_open.set(true),
+                                                                                        CameraIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                                        "Scan QR"
+                                                                                    }
                                                                                 }
                                                                             }
                                                                             button {
@@ -1223,65 +1269,245 @@ pub fn ShopMerchantOrders() -> Element {
                                                                 }
                                                             }
                                                         } else if flow == OrderFlowKind::Digital && order.status != OrderStatus::Completed {
-                                                            // Digital Goods Delivery form
+                                                            // Digital Goods Delivery: NIP-17 `kind:15` AES-GCM Encrypted File OR Kind-16 Type-4 HTTPS Link
                                                             {
                                                                 let oid_dig = oid.clone();
+                                                                let oid_enc = oid.clone();
+                                                                let digital_payment_verified = order.payment_verified_at.is_some()
+                                                                    || matches!(order.status, OrderStatus::Confirmed | OrderStatus::Processing);
+                                                                let unpaid_pending = order.status == OrderStatus::Pending && !digital_payment_verified;
+                                                                let current_mode = *digital_delivery_mode.read();
+                                                                let enc_spec = FileSpec {
+                                                                    accept: "*/*",
+                                                                    max_bytes: shop_store::MAX_ORDER_ENCRYPTED_FILE_BYTES,
+                                                                };
+                                                                let on_file_picked = move |res: crate::hooks::FilePicked| {
+                                                                    let mut picked_sig = selected_encrypted_file;
+                                                                    let mut err_sig = encrypted_file_error;
+                                                                    match res {
+                                                                        Ok(file) => {
+                                                                            picked_sig.set(Some(file));
+                                                                            err_sig.set(None);
+                                                                        }
+                                                                        Err(err) => {
+                                                                            err_sig.set(Some(err));
+                                                                        }
+                                                                    }
+                                                                };
+                                                                let on_file_picked_btn = on_file_picked;
                                                                 rsx! {
-                                                                    div { class: "rounded-2xl border border-border/70 bg-background/60 p-3.5 space-y-2.5",
-                                                                        input {
-                                                                            r#type: "url",
-                                                                            class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
-                                                                            placeholder: "Download URL (https://...)",
-                                                                            value: "{digital_url}",
-                                                                            oninput: move |e| digital_url.set(e.value()),
-                                                                        }
-                                                                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
-                                                                            input {
-                                                                                r#type: "text",
-                                                                                class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
-                                                                                placeholder: "License key (optional)",
-                                                                                value: "{digital_license}",
-                                                                                oninput: move |e| digital_license.set(e.value()),
+                                                                    div { class: "rounded-2xl border border-border/70 bg-background/60 p-3.5 space-y-3",
+                                                                        div { class: "flex items-center gap-1.5 p-1 rounded-xl bg-muted/60",
+                                                                            button {
+                                                                                r#type: "button",
+                                                                                class: if current_mode == DigitalDeliveryMode::EncryptedFile {
+                                                                                    "flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-semibold bg-background text-foreground shadow-xs cursor-pointer transition"
+                                                                                } else {
+                                                                                    "flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer transition"
+                                                                                },
+                                                                                onclick: move |_| digital_delivery_mode.set(DigitalDeliveryMode::EncryptedFile),
+                                                                                LockIcon { class: "w-3 h-3" }
+                                                                                "Encrypted File (Kind 15)"
                                                                             }
-                                                                            input {
-                                                                                r#type: "text",
-                                                                                class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
-                                                                                placeholder: "SHA-256 hash (optional)",
-                                                                                value: "{digital_sha256}",
-                                                                                oninput: move |e| digital_sha256.set(e.value()),
+                                                                            button {
+                                                                                r#type: "button",
+                                                                                class: if current_mode == DigitalDeliveryMode::HttpsLink {
+                                                                                    "flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-semibold bg-background text-foreground shadow-xs cursor-pointer transition"
+                                                                                } else {
+                                                                                    "flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer transition"
+                                                                                },
+                                                                                onclick: move |_| digital_delivery_mode.set(DigitalDeliveryMode::HttpsLink),
+                                                                                "HTTPS Link / License"
                                                                             }
                                                                         }
-                                                                        input {
-                                                                            r#type: "text",
-                                                                            class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
-                                                                            placeholder: "Delivery note for buyer (optional)",
-                                                                            value: "{digital_note}",
-                                                                            oninput: move |e| digital_note.set(e.value()),
-                                                                        }
-                                                                        button {
-                                                                            r#type: "button",
-                                                                            disabled: *updating.read() || (digital_url.read().trim().is_empty() && digital_license.read().trim().is_empty()),
-                                                                            class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
-                                                                            onclick: move |_| {
-                                                                                let o = oid_dig.clone();
-                                                                                let t = toast;
-                                                                                let url = { let s = digital_url.read().trim().to_string(); (!s.is_empty()).then_some(s) };
-                                                                                let lic = { let s = digital_license.read().trim().to_string(); (!s.is_empty()).then_some(s) };
-                                                                                let sha = { let s = digital_sha256.read().trim().to_string(); (!s.is_empty()).then_some(s) };
-                                                                                let note = { let s = digital_note.read().trim().to_string(); (!s.is_empty()).then_some(s) };
-                                                                                updating.set(true);
-                                                                                spawn(async move {
-                                                                                    match shop_store::deliver_digital_order(&o, url, lic, sha, note).await {
-                                                                                        Ok(()) => {
-                                                                                            t.success("Digital delivery sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
-                                                                                            reload_cb.call(());
-                                                                                        }
-                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+
+                                                                        if unpaid_pending {
+                                                                            div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2 text-[11px] text-amber-800 dark:text-amber-200",
+                                                                                p { class: "font-semibold",
+                                                                                    "Payment not verified yet (Order is still Pending)"
+                                                                                }
+                                                                                p {
+                                                                                    "Verify buyer payment before releasing encrypted files, download links, or license keys."
+                                                                                }
+                                                                                label { class: "flex items-start gap-2 cursor-pointer",
+                                                                                    input {
+                                                                                        r#type: "checkbox",
+                                                                                        class: "mt-0.5",
+                                                                                        checked: *confirm_unpaid_digital.read(),
+                                                                                        onchange: move |e| confirm_unpaid_digital.set(e.checked()),
                                                                                     }
-                                                                                    updating.set(false);
-                                                                                });
-                                                                            },
-                                                                            "Deliver Digital Goods & Complete"
+                                                                                    span {
+                                                                                        "I confirmed payment externally and want to release digital goods now"
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+
+                                                                        if current_mode == DigitalDeliveryMode::EncryptedFile {
+                                                                            div { class: "space-y-2.5",
+                                                                                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                                                                    "Encrypts your file locally with AES-256-GCM, uploads ciphertext to Blossom over HTTPS, and delivers the decryption key, nonce, and x/ox SHA-256 digests privately via NIP-17 Kind 15."
+                                                                                }
+                                                                                input {
+                                                                                    id: "{encrypted_file_picker.input_id()}",
+                                                                                    r#type: "file",
+                                                                                    class: "hidden",
+                                                                                    onchange: move |_| {
+                                                                                        encrypted_file_picker.take_input(enc_spec, on_file_picked);
+                                                                                    },
+                                                                                }
+                                                                                div { class: "flex flex-wrap items-center gap-2",
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        disabled: *updating.read(),
+                                                                                        class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold cursor-pointer transition",
+                                                                                        onclick: move |_| {
+                                                                                            encrypted_file_picker.pick(enc_spec, on_file_picked_btn);
+                                                                                        },
+                                                                                        UploadIcon { class: "w-3.5 h-3.5" }
+                                                                                        if selected_encrypted_file.read().is_some() {
+                                                                                            "Change File"
+                                                                                        } else {
+                                                                                            "Choose File to Encrypt"
+                                                                                        }
+                                                                                    }
+                                                                                    if let Some(ref picked) = *selected_encrypted_file.read() {
+                                                                                        span { class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-primary/10 text-primary text-[11px] font-medium max-w-full truncate",
+                                                                                            FileIcon { class: "w-3.5 h-3.5 shrink-0" }
+                                                                                            span { class: "truncate", "{picked.name}" }
+                                                                                            span { class: "opacity-75 shrink-0 tabular-nums",
+                                                                                                "({picked.bytes.len()} B)"
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                if let Some(ref err) = *encrypted_file_error.read() {
+                                                                                    p { class: "text-[11px] text-destructive", "{err}" }
+                                                                                }
+                                                                                input {
+                                                                                    r#type: "text",
+                                                                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                                    placeholder: "Delivery note for buyer (optional)",
+                                                                                    value: "{digital_note}",
+                                                                                    oninput: move |e| digital_note.set(e.value()),
+                                                                                }
+                                                                                button {
+                                                                                    r#type: "button",
+                                                                                    disabled: *updating.read()
+                                                                                        || (unpaid_pending && !*confirm_unpaid_digital.read())
+                                                                                        || selected_encrypted_file.read().is_none(),
+                                                                                    class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                                    onclick: move |_| {
+                                                                                        let Some(picked) = selected_encrypted_file.peek().clone() else {
+                                                                                            return;
+                                                                                        };
+                                                                                        let o = oid_enc.clone();
+                                                                                        let t = toast;
+                                                                                        let note = {
+                                                                                            let s = digital_note.peek().trim().to_string();
+                                                                                            (!s.is_empty()).then_some(s)
+                                                                                        };
+                                                                                        let allow_unpaid = unpaid_pending && *confirm_unpaid_digital.peek();
+                                                                                        updating.set(true);
+                                                                                        encrypted_file_error.set(None);
+                                                                                        spawn(async move {
+                                                                                            match shop_store::deliver_encrypted_digital_file(
+                                                                                                &o,
+                                                                                                picked.bytes,
+                                                                                                &picked.name,
+                                                                                                &picked.mime_type,
+                                                                                                note,
+                                                                                                allow_unpaid,
+                                                                                            )
+                                                                                            .await
+                                                                                            {
+                                                                                                Ok(_) => {
+                                                                                                    selected_encrypted_file.set(None);
+                                                                                                    confirm_unpaid_digital.set(false);
+                                                                                                    digital_note.set(String::new());
+                                                                                                    t.success(
+                                                                                                        "Encrypted digital file delivered via NIP-17 Kind 15".to_string(),
+                                                                                                        ToastOptions::new().duration(Duration::from_secs(3)),
+                                                                                                    );
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                Err(e) => {
+                                                                                                    encrypted_file_error.set(Some(e.clone()));
+                                                                                                    t.error(e, ToastOptions::new().duration(Duration::from_secs(4)));
+                                                                                                }
+                                                                                            }
+                                                                                            updating.set(false);
+                                                                                        });
+                                                                                    },
+                                                                                    if *updating.read() {
+                                                                                        "Encrypting & Uploading…"
+                                                                                    } else {
+                                                                                        "Encrypt, Upload & Deliver (Kind 15)"
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        } else {
+                                                                            div { class: "space-y-2.5",
+                                                                                input {
+                                                                                    r#type: "url",
+                                                                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                                    placeholder: "Public HTTPS Download URL (https://...)",
+                                                                                    value: "{digital_url}",
+                                                                                    oninput: move |e| digital_url.set(e.value()),
+                                                                                }
+                                                                                div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                                                                                    input {
+                                                                                        r#type: "text",
+                                                                                        class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                                                                        placeholder: "License key (optional)",
+                                                                                        value: "{digital_license}",
+                                                                                        oninput: move |e| digital_license.set(e.value()),
+                                                                                    }
+                                                                                    input {
+                                                                                        r#type: "text",
+                                                                                        class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                                                                        placeholder: "SHA-256 hash (optional)",
+                                                                                        value: "{digital_sha256}",
+                                                                                        oninput: move |e| digital_sha256.set(e.value()),
+                                                                                    }
+                                                                                }
+                                                                                input {
+                                                                                    r#type: "text",
+                                                                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                                    placeholder: "Delivery note for buyer (optional)",
+                                                                                    value: "{digital_note}",
+                                                                                    oninput: move |e| digital_note.set(e.value()),
+                                                                                }
+                                                                                button {
+                                                                                    r#type: "button",
+                                                                                    disabled: *updating.read()
+                                                                                        || (unpaid_pending && !*confirm_unpaid_digital.read())
+                                                                                        || (digital_url.read().trim().is_empty() && digital_license.read().trim().is_empty()),
+                                                                                    class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                                    onclick: move |_| {
+                                                                                        let o = oid_dig.clone();
+                                                                                        let t = toast;
+                                                                                        let url = { let s = digital_url.peek().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                        let lic = { let s = digital_license.peek().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                        let sha = { let s = digital_sha256.peek().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                        let note = { let s = digital_note.peek().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                        let allow_unpaid = unpaid_pending && *confirm_unpaid_digital.peek();
+                                                                                        updating.set(true);
+                                                                                        spawn(async move {
+                                                                                            match shop_store::deliver_digital_order_with_confirmation(&o, url, lic, sha, note, allow_unpaid).await {
+                                                                                                Ok(()) => {
+                                                                                                    confirm_unpaid_digital.set(false);
+                                                                                                    t.success("Digital delivery sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                            }
+                                                                                            updating.set(false);
+                                                                                        });
+                                                                                    },
+                                                                                    "Deliver Digital Goods & Complete"
+                                                                                }
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
@@ -1313,7 +1539,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                             updating.set(false);
                                                                                         });
                                                                                     },
-                                                                                    "Confirm Order"
+                                                                                    {tr("common.confirm")}
                                                                                 }
                                                                             }
                                                                         }
@@ -1481,6 +1707,362 @@ pub fn ShopMerchantOrders() -> Element {
                                             ShoppingBagIcon { class: "w-9 h-9 mx-auto text-muted-foreground/40" }
                                             p { class: "text-sm font-semibold text-foreground", "Select an order to triage" }
                                             p { "Review buyer trust evidence, send 1-click NWC/Cashu/BCH/Scruple invoices, verify proofs, update tracking, or message buyers privately." }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if *pickup_qr_scanner_open.read() {
+                crate::components::qr_scanner::QrLiveScanner {
+                    hint: "Point the camera at the buyer's Event Market pickup QR code".to_string(),
+                    on_scan: move |decoded: String| {
+                        pickup_qr_scanner_open.set(false);
+                        let trimmed = decoded.trim().to_string();
+                        if !trimmed.is_empty() {
+                            pickup_verify_input.set(trimmed);
+                            toast.success(
+                                "Pickup QR scanned — review and click Verify & Hand Out".to_string(),
+                                ToastOptions::new().duration(Duration::from_secs(3)),
+                            );
+                        }
+                    },
+                    on_close: move |_| pickup_qr_scanner_open.set(false),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StockRowState {
+    product_coord: String,
+    product_title: String,
+    ordered_quantity: u32,
+    live_product: Option<Product>,
+    plan: StockAdjustmentPlan,
+    decision: Option<StockDecisionRecord>,
+}
+
+/// Seller Order Stock Adjustment Panel (`3.14e`):
+/// - Fetches live `kind:30402` product revisions and persisted per-item `StockDecisionRecord`s
+/// - Displays oversell `shortfall = ordered_qty.saturating_sub(current_stock)` warnings
+/// - Displays Event Market tracked-allocation reservation checks (`ordinary_available`)
+/// - Enforces CAS `(event_id, created_at, current_stock)` verification before decrementing stock.
+#[component]
+fn SellerStockAdjustmentPanel(order: ShopOrder) -> Element {
+    let toast = consume_toast();
+    let mut rows = use_signal(Vec::<StockRowState>::new);
+    let mut loading = use_signal(|| true);
+    let mut busy_coord = use_signal(|| Option::<String>::None);
+    let mut panel_error = use_signal(|| Option::<String>::None);
+    let refresh_guard = use_stale_guard();
+    let load_guard = use_stale_guard();
+
+    let nonce_val = refresh_guard.track();
+    use_effect(use_reactive((&order, &nonce_val), move |(ord, _)| {
+        let token = load_guard.bump();
+        loading.set(true);
+        panel_error.set(None);
+        spawn(async move {
+            let decisions = shop_store::load_order_stock_decisions(&ord)
+                .await
+                .unwrap_or_default();
+            let mut next_rows: Vec<StockRowState> = Vec::with_capacity(ord.items.len());
+            for item in &ord.items {
+                let coord = item.product_coordinate.clone();
+                let live_product = match shop_store::fetch_live_product_for_stock(&coord).await {
+                    Ok(p) => p,
+                    Err(_) => shop_store::get_cached_product_by_coord(&coord),
+                };
+                if load_guard.is_stale(token) {
+                    return;
+                }
+                let active_allocs = shop_store::get_cached_active_event_allocations(
+                    &coord,
+                    &ord.merchant_pubkey,
+                );
+                let current_stock = live_product.as_ref().and_then(|p| p.stock);
+                let plan = shop_store::compute_stock_adjustment_plan(
+                    &coord,
+                    item.quantity,
+                    current_stock,
+                    active_allocs,
+                    ord.event_market_coord.is_some(),
+                );
+                let decision = decisions
+                    .iter()
+                    .find(|d| d.product_coord.eq_ignore_ascii_case(&coord))
+                    .cloned();
+                let product_title = live_product
+                    .as_ref()
+                    .map(|p| p.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| extract_product_name_from_coordinate(&coord));
+                next_rows.push(StockRowState {
+                    product_coord: coord,
+                    product_title,
+                    ordered_quantity: item.quantity,
+                    live_product,
+                    plan,
+                    decision,
+                });
+            }
+            if !load_guard.is_stale(token) {
+                rows.set(next_rows);
+                loading.set(false);
+            }
+        });
+    }));
+
+    if order.items.is_empty() {
+        return rsx! {};
+    }
+
+    rsx! {
+        div { class: "rounded-2xl border border-border/80 bg-muted/20 p-4 space-y-3 text-xs",
+            div { class: "flex items-center justify-between gap-2",
+                div { class: "space-y-0.5",
+                    h3 { class: "font-bold text-foreground", "Inventory Stock Adjustment" }
+                    p { class: "text-[11px] text-muted-foreground",
+                        "Verifies live listing revision (CAS) and Event Market reservations before updating Kind 30402 stock."
+                    }
+                }
+                button {
+                    r#type: "button",
+                    disabled: *loading.read(),
+                    class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-[11px] font-semibold disabled:opacity-50 cursor-pointer shrink-0",
+                    onclick: move |_| {
+                        refresh_guard.bump();
+                    },
+                    RefreshIcon { class: "w-3 h-3" }
+                    {tr("common.refresh")}
+                }
+            }
+
+            if let Some(ref err) = *panel_error.read() {
+                div { class: "rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-[11px] text-destructive",
+                    "{err}"
+                }
+            }
+
+            if *loading.read() && rows.read().is_empty() {
+                div { class: "h-16 rounded-xl bg-muted/50 animate-pulse" }
+            } else {
+                div { class: "space-y-2.5",
+                    for row in rows.read().iter() {
+                        {
+                            let coord = row.product_coord.clone();
+                            let is_busy = busy_coord.read().as_deref() == Some(coord.as_str());
+                            let ord_apply = order.clone();
+                            let ord_decline = order.clone();
+                            let ord_unpub = order.clone();
+                            let cas_opt = row.live_product.as_ref().map(StockCasSnapshot::from_product);
+                            let live_ev_id = row.live_product.as_ref().map(|p| p.event_id.clone());
+                            let plan = row.plan.clone();
+                            let qty = row.ordered_quantity;
+                            rsx! {
+                                div {
+                                    key: "stock-row-{row.product_coord}",
+                                    class: "rounded-xl border border-border/70 bg-background p-3 space-y-2",
+                                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                                        div { class: "min-w-0",
+                                            p { class: "font-semibold text-foreground truncate", "{row.product_title}" }
+                                            p { class: "text-[11px] text-muted-foreground tabular-nums",
+                                                "Ordered: ×{qty} · Live stock: "
+                                                match plan.current_stock {
+                                                    Some(s) => format!("{s}"),
+                                                    None if row.live_product.is_some() => "Unlimited".to_string(),
+                                                    None => "Unavailable / Unpublished".to_string(),
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref dec) = row.decision {
+                                            span {
+                                                class: match dec.decision {
+                                                    StockAdjustmentDecision::Applied => "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                                                    StockAdjustmentDecision::Declined => "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-muted text-muted-foreground",
+                                                    StockAdjustmentDecision::Unpublished => "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                                                },
+                                                "{dec.decision.label()}"
+                                            }
+                                        }
+                                    }
+
+                                    // Explicit oversell shortfall warning
+                                    if plan.shortfall > 0 {
+                                        div { class: "rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 flex items-start gap-2 text-[11px] text-destructive",
+                                            AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0 mt-0.5" }
+                                            span {
+                                                "Oversell warning: ordered {qty}, but only {plan.current_stock.unwrap_or(0)} in stock (shortfall of {plan.shortfall} unit(s)). Applying clamps stock to 0."
+                                            }
+                                        }
+                                    }
+
+                                    // Event Market tracked-allocation reservation warning
+                                    if plan.active_event_allocations > 0 {
+                                        div {
+                                            class: if plan.breaches_event_reservation {
+                                                "rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                                            } else {
+                                                "rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+                                            },
+                                            "Event Market reserved: {plan.active_event_allocations} unit(s)"
+                                            if let Some(ord_avail) = plan.ordinary_available {
+                                                " · Ordinary available: {ord_avail}"
+                                            }
+                                            if plan.breaches_event_reservation {
+                                                " — decrementing dips into Event Market reserved units!"
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(ref dec) = row.decision {
+                                        p { class: "text-[11px] text-muted-foreground",
+                                            if let (Some(prev), Some(next)) = (dec.previous_stock, dec.new_stock) {
+                                                "Updated {prev} → {next} on {order_date(dec.decided_at)}"
+                                            } else {
+                                                "Recorded on {order_date(dec.decided_at)}"
+                                            }
+                                            if let Some(ref note) = dec.note {
+                                                " · {note}"
+                                            }
+                                        }
+                                    } else {
+                                        div { class: "flex flex-wrap gap-2 pt-1",
+                                            if let (Some(cas), Some(cur), Some(next)) = (cas_opt, plan.current_stock, plan.next_stock) {
+                                                {
+                                                    let coord_apply = coord.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: is_busy,
+                                                            class: "px-3 py-1.5 rounded-xl text-[11px] font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                if busy_coord.peek().is_some() {
+                                                                    return;
+                                                                }
+                                                                let ord = ord_apply.clone();
+                                                                let c = coord_apply.clone();
+                                                                let expected = cas.clone();
+                                                                let t = toast;
+                                                                busy_coord.set(Some(c.clone()));
+                                                                panel_error.set(None);
+                                                                spawn(async move {
+                                                                    match shop_store::apply_order_item_stock_decrement(&ord, &c, qty, expected).await {
+                                                                        Ok(rec) => {
+                                                                            t.success(
+                                                                                format!(
+                                                                                    "Stock updated ({} → {})",
+                                                                                    rec.previous_stock.unwrap_or(0),
+                                                                                    rec.new_stock.unwrap_or(0)
+                                                                                ),
+                                                                                ToastOptions::new().duration(Duration::from_secs(3)),
+                                                                            );
+                                                                            refresh_guard.bump();
+                                                                        }
+                                                                        Err(e) => {
+                                                                            panel_error.set(Some(e.clone()));
+                                                                            t.error(e, ToastOptions::new().duration(Duration::from_secs(5)));
+                                                                        }
+                                                                    }
+                                                                    busy_coord.set(None);
+                                                                });
+                                                            },
+                                                            if is_busy {
+                                                                "Applying…"
+                                                            } else {
+                                                                "Apply Decrement ({cur} → {next})"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                {
+                                                    let coord_unpub = coord.clone();
+                                                    let ev_unpub = live_ev_id.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: is_busy,
+                                                            class: "px-3 py-1.5 rounded-xl text-[11px] font-semibold border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let ord = ord_unpub.clone();
+                                                                let c = coord_unpub.clone();
+                                                                let ev = ev_unpub.clone();
+                                                                busy_coord.set(Some(c.clone()));
+                                                                panel_error.set(None);
+                                                                spawn(async move {
+                                                                    match shop_store::record_order_stock_decision(
+                                                                        &ord,
+                                                                        &c,
+                                                                        qty,
+                                                                        StockAdjustmentDecision::Unpublished,
+                                                                        None,
+                                                                        None,
+                                                                        0,
+                                                                        ev,
+                                                                        Some("Listing unpublished or unlimited stock".to_string()),
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        Ok(_) => {
+                                                                            refresh_guard.bump();
+                                                                        }
+                                                                        Err(e) => panel_error.set(Some(e)),
+                                                                    }
+                                                                    busy_coord.set(None);
+                                                                });
+                                                            },
+                                                            "Mark Unpublished / Manual"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            {
+                                                let coord_dec = coord.clone();
+                                                let ev_dec = live_ev_id;
+                                                let cur_s = plan.current_stock;
+                                                let sf = plan.shortfall;
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: is_busy,
+                                                        class: "px-3 py-1.5 rounded-xl text-[11px] font-medium border border-border text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let ord = ord_decline.clone();
+                                                            let c = coord_dec.clone();
+                                                            let ev = ev_dec.clone();
+                                                            busy_coord.set(Some(c.clone()));
+                                                            panel_error.set(None);
+                                                            spawn(async move {
+                                                                match shop_store::record_order_stock_decision(
+                                                                    &ord,
+                                                                    &c,
+                                                                    qty,
+                                                                    StockAdjustmentDecision::Declined,
+                                                                    cur_s,
+                                                                    cur_s,
+                                                                    sf,
+                                                                    ev,
+                                                                    Some("Seller declined automatic stock adjustment".to_string()),
+                                                                )
+                                                                .await
+                                                                {
+                                                                    Ok(_) => {
+                                                                        refresh_guard.bump();
+                                                                    }
+                                                                    Err(e) => panel_error.set(Some(e)),
+                                                                }
+                                                                busy_coord.set(None);
+                                                            });
+                                                        },
+                                                        "Decline"
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

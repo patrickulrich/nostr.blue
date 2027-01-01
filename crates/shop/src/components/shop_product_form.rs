@@ -28,6 +28,7 @@ use crate::utils::nip99::{
     Product, ProductImage, ProductShippingAdjustments, ProductType, ProductVisibility,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_protocol::nip99_commerce::{
     is_valid_currency_code, normalize_currency_identity, parse_dimensions_cm,
     shipping_dimension_warnings, validate_amount_for_currency,
@@ -226,11 +227,11 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     let mut weight_allowance_g = use_signal(String::new);
     let mut handling_amount = use_signal(String::new);
 
-    // Digital delivery fields
-    let mut download_url = use_signal(String::new);
-    let mut license_key = use_signal(String::new);
+    // Digital public metadata fields (private download URLs / license keys are NEVER published
+    // on public `kind:30402` listings; they are delivered privately after payment via NIP-17).
     let mut content_hash = use_signal(String::new);
     let mut file_type = use_signal(String::new);
+    let mut legacy_public_digital_secrets = use_signal(|| false);
 
     // Nostr publish options (NIP-36 Content Warning, Relay/Tag inspector)
     let nostr_opts = use_signal(NostrOptionsState::default);
@@ -290,7 +291,8 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             &dim_unit.read(),
             &weight_allowance_g.read(),
             &handling_amount.read(),
-            &download_url.read(),
+            &content_hash.read(),
+            &file_type.read(),
             if *is_digital.read() { "digital" } else { "physical" },
         ])
     });
@@ -378,8 +380,9 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                             handling_amount.set(format!("{}", h.amount));
                         }
                     }
-                    download_url.set(product.download_url.clone().unwrap_or_default());
-                    license_key.set(product.license_key.clone().unwrap_or_default());
+                    legacy_public_digital_secrets.set(
+                        product.download_url.is_some() || product.license_key.is_some(),
+                    );
                     content_hash.set(product.content_hash.clone().unwrap_or_default());
                     file_type.set(product.file_type.clone().unwrap_or_default());
                     if let Some(ref cw) = product.content_warning {
@@ -434,16 +437,18 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             k.parent_product.clone()
         };
         if let Some(p_coord) = parent_coord {
+            let norm_parent = shop_store::normalize_shop_coord(&p_coord);
+            let norm_self = shop_store::normalize_shop_coord(&k.coordinate);
             shop_store::MY_PRODUCTS
                 .read()
                 .iter()
                 .filter(|p| {
-                    p.coordinate.eq_ignore_ascii_case(&p_coord)
+                    shop_store::normalize_shop_coord(&p.coordinate) == norm_parent
                         || p.parent_product
                             .as_deref()
-                            .is_some_and(|pp| pp.eq_ignore_ascii_case(&p_coord))
+                            .is_some_and(|pp| shop_store::normalize_shop_coord(pp) == norm_parent)
                 })
-                .filter(|p| !p.coordinate.eq_ignore_ascii_case(&k.coordinate))
+                .filter(|p| shop_store::normalize_shop_coord(&p.coordinate) != norm_self)
                 .cloned()
                 .collect()
         } else {
@@ -781,8 +786,8 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             weight: weight_opt,
             dimensions: dims_opt,
             shipping_adjustments: adj_opt,
-            download_url: if is_digital_val { opt_str(&download_url) } else { None },
-            license_key: if is_digital_val { opt_str(&license_key) } else { None },
+            download_url: None,
+            license_key: None,
             content_hash: if is_digital_val { opt_str(&content_hash) } else { None },
             file_size: if is_digital_val { file_size } else { None },
             file_type: if is_digital_val { opt_str(&file_type) } else { None },
@@ -872,11 +877,11 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             width: ComposerWidth::Standard,
             back_route: Some(crate::route_paths::shop_merchant().into()),
             submit_label: if editing {
-                "Save Changes".to_string()
+                tr("common.save")
             } else if *has_variations.read() && !variation_rows.read().is_empty() {
-                format!("Publish Family ({} variants)", variation_rows.read().len())
+                format!("{} ({})", tr("common.publish"), variation_rows.read().len())
             } else {
-                "Publish Product".to_string()
+                tr("common.publish")
             },
             submitting_label: if editing {
                 "Saving…".to_string()
@@ -946,8 +951,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                         dim_value.set(String::new());
                                         weight_allowance_g.set(String::new());
                                         handling_amount.set(String::new());
-                                        download_url.set(String::new());
-                                        license_key.set(String::new());
+                                        legacy_public_digital_secrets.set(false);
                                         content_hash.set(String::new());
                                         file_type.set(String::new());
                                         kept.set(Kept::new());
@@ -1303,17 +1307,26 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
 
                     if *is_digital.read() {
                         div { class: "space-y-3 pt-2 border-t border-border/60",
-                            p { class: "text-xs font-semibold text-foreground", "Digital Delivery Details (optional)" }
-                            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
-                                ComposerField { label: "Download URL".to_string(),
-                                    input {
-                                        r#type: "url",
-                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs",
-                                        placeholder: "https://...",
-                                        value: "{download_url}",
-                                        oninput: move |e| download_url.set(e.value()),
+                            p { class: "text-xs font-semibold text-foreground", "Digital Product Metadata (optional)" }
+                            div { class: "rounded-xl border border-primary/25 bg-primary/8 px-3 py-2.5 text-xs text-muted-foreground space-y-1",
+                                p { class: "font-semibold text-foreground",
+                                    "Private fulfillment happens after payment"
+                                }
+                                p {
+                                    "Download links and license keys are never published on public product listings. Deliver them privately to each buyer via encrypted NIP-17 order fulfillment in Seller Orders once payment is verified."
+                                }
+                            }
+                            if *legacy_public_digital_secrets.read() {
+                                div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200 space-y-1",
+                                    p { class: "font-semibold",
+                                        "Legacy Public Download Link / License Key Detected"
+                                    }
+                                    p {
+                                        "This older listing previously published a download URL or license key in plaintext on public Nostr relays. Saving this update will strip those public tags — please rotate or revoke the previously exposed URL and license key immediately."
                                     }
                                 }
+                            }
+                            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                                 ComposerField { label: "File MIME / Format".to_string(),
                                     input {
                                         r#type: "text",
@@ -1323,20 +1336,11 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                         oninput: move |e| file_type.set(e.value()),
                                     }
                                 }
-                                ComposerField { label: "License Key / Notes".to_string(),
-                                    input {
-                                        r#type: "text",
-                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
-                                        placeholder: "Optional license or redemption info",
-                                        value: "{license_key}",
-                                        oninput: move |e| license_key.set(e.value()),
-                                    }
-                                }
                                 ComposerField { label: "SHA-256 Checksum".to_string(),
                                     input {
                                         r#type: "text",
                                         class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
-                                        placeholder: "Optional file hash for buyer verification",
+                                        placeholder: "Optional public file hash for buyer verification",
                                         value: "{content_hash}",
                                         oninput: move |e| content_hash.set(e.value()),
                                     }

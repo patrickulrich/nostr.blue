@@ -231,12 +231,17 @@ test('/publications progressive reader, Reading Flow toggle, book:: search, /cit
   });
   const sectionAddressPath = new URL(page.url()).pathname;
 
-  // Verify /citations hub and /citations/:id detail viewer for seeded NKBIP-03 web citation
+  // Verify /citations hub (now open for logged-out community browsing on Recent)
+  // and /citations/:id detail viewer for seeded NKBIP-03 web citation
   await page.goto(e2ePath('/citations'));
   await expect(page.getByRole('heading', { name: 'Citations' }).first()).toBeVisible({
     timeout: 20_000,
   });
-  await expect(page.getByText('Sign in to manage NKBIP-03 citations').first()).toBeVisible({
+  await expect(page.getByText('E2E Seeded Web Citation', { exact: false }).first()).toBeVisible({
+    timeout: 15_000,
+  });
+  await page.getByRole('button', { name: 'My Citations', exact: true }).click();
+  await expect(page.getByText(/Sign in/i).first()).toBeVisible({
     timeout: 15_000,
   });
 

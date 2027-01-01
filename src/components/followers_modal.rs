@@ -9,7 +9,9 @@ use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowersTab {
@@ -88,6 +90,7 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
     let mut followers_loaded = use_signal(|| 0i64);
     let mut loading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let mut using_relay_fallback = use_signal(|| false);
     let guard = use_stale_guard();
 
     let hex_pubkey = crate::utils::nips::nip19::parse_pubkey(&props.pubkey)
@@ -124,6 +127,7 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
         following_loaded.set(0);
         followers_loaded.set(0);
         error.set(None);
+        using_relay_fallback.set(false);
 
         let hex = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_effect)
             .map(|pk| pk.to_hex())
@@ -145,48 +149,21 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
 
         spawn(async move {
             loading.set(true);
-            let fetch_follows = matches!(tab, FollowersTab::Following);
-            let fetch_followers = matches!(tab, FollowersTab::Followers);
-
-            match social_graph::fetch_social_graph(
-                &hex,
-                if fetch_follows { 100 } else { 0 },
-                0,
-                if fetch_followers { 100 } else { 0 },
-                0,
+            load_social_tab(
+                tab,
+                hex,
+                stamp,
+                guard,
+                following_total,
+                following_loaded,
+                following_entries,
+                followers_total,
+                followers_loaded,
+                followers_entries,
+                using_relay_fallback,
+                error,
             )
-            .await
-            {
-                Ok(response) => {
-                    if guard.is_stale(stamp) {
-                        return;
-                    }
-                    if fetch_follows {
-                        following_total.set(response.follows.count);
-                        following_loaded.set(response.follows.pubkeys.len() as i64);
-                        let entries = resolve_pubkeys(response.follows.pubkeys).await;
-                        if !guard.is_stale(stamp) {
-                            following_entries.set(entries);
-                        }
-                    }
-                    if fetch_followers {
-                        followers_total.set(response.followers.count);
-                        followers_loaded.set(response.followers.pubkeys.len() as i64);
-                        let entries = resolve_pubkeys(response.followers.pubkeys).await;
-                        if !guard.is_stale(stamp) {
-                            followers_entries.set(entries);
-                        }
-                    }
-                }
-                Err(e) => {
-                    if guard.is_stale(stamp) {
-                        return;
-                    }
-                    log::error!("Failed to fetch social graph: {}", e);
-                    error.set(Some("Failed to load data. Please try again.".to_string()));
-                }
-            }
-
+            .await;
             if !guard.is_stale(stamp) {
                 loading.set(false);
             }
@@ -233,7 +210,10 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
         FollowersTab::Following => (*following_total.read(), *following_loaded.read()),
         FollowersTab::Followers => (*followers_total.read(), *followers_loaded.read()),
     };
-    let has_more = !filter_wot && current_loaded > 0 && current_total > current_loaded;
+    let has_more = !filter_wot
+        && !*using_relay_fallback.read()
+        && current_loaded > 0
+        && current_total > current_loaded;
 
     let following_count_str = if *following_total.read() > 0 {
         format!(" ({})", *following_total.read())
@@ -267,31 +247,27 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
                         },
                         onclick: move |_| {
                             active_tab.set(FollowersTab::Following);
-                            if *following_total.read() == 0 && following_entries.read().is_empty() {
+                            if *following_total.peek() == 0 && following_entries.peek().is_empty() {
                                 let stamp = guard.bump();
                                 error.set(None);
                                 let hex = hex_for_following_tab.clone();
                                 loading.set(true);
                                 spawn(async move {
-                                    match social_graph::fetch_social_graph(&hex, 100, 0, 0, 0).await {
-                                        Ok(response) => {
-                                            if guard.is_stale(stamp) {
-                                                return;
-                                            }
-                                            following_total.set(response.follows.count);
-                                            following_loaded.set(response.follows.pubkeys.len() as i64);
-                                            let entries = resolve_pubkeys(response.follows.pubkeys).await;
-                                            if !guard.is_stale(stamp) {
-                                                following_entries.set(entries);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if !guard.is_stale(stamp) {
-                                                log::error!("Failed to fetch following: {}", e);
-                                                error.set(Some("Failed to load following list.".to_string()));
-                                            }
-                                        }
-                                    }
+                                    load_social_tab(
+                                        FollowersTab::Following,
+                                        hex,
+                                        stamp,
+                                        guard,
+                                        following_total,
+                                        following_loaded,
+                                        following_entries,
+                                        followers_total,
+                                        followers_loaded,
+                                        followers_entries,
+                                        using_relay_fallback,
+                                        error,
+                                    )
+                                    .await;
                                     if !guard.is_stale(stamp) {
                                         loading.set(false);
                                     }
@@ -309,31 +285,27 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
                         },
                         onclick: move |_| {
                             active_tab.set(FollowersTab::Followers);
-                            if *followers_total.read() == 0 && followers_entries.read().is_empty() {
+                            if *followers_total.peek() == 0 && followers_entries.peek().is_empty() {
                                 let stamp = guard.bump();
                                 error.set(None);
                                 let hex = hex_for_followers_tab.clone();
                                 loading.set(true);
                                 spawn(async move {
-                                    match social_graph::fetch_social_graph(&hex, 0, 0, 100, 0).await {
-                                        Ok(response) => {
-                                            if guard.is_stale(stamp) {
-                                                return;
-                                            }
-                                            followers_total.set(response.followers.count);
-                                            followers_loaded.set(response.followers.pubkeys.len() as i64);
-                                            let entries = resolve_pubkeys(response.followers.pubkeys).await;
-                                            if !guard.is_stale(stamp) {
-                                                followers_entries.set(entries);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if !guard.is_stale(stamp) {
-                                                log::error!("Failed to fetch followers: {}", e);
-                                                error.set(Some("Failed to load followers list.".to_string()));
-                                            }
-                                        }
-                                    }
+                                    load_social_tab(
+                                        FollowersTab::Followers,
+                                        hex,
+                                        stamp,
+                                        guard,
+                                        following_total,
+                                        following_loaded,
+                                        following_entries,
+                                        followers_total,
+                                        followers_loaded,
+                                        followers_entries,
+                                        using_relay_fallback,
+                                        error,
+                                    )
+                                    .await;
                                     if !guard.is_stale(stamp) {
                                         loading.set(false);
                                     }
@@ -352,29 +324,38 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
                 }
             }
 
-            // WoT Filter Bar ("All" | "Known by you")
-            if wot_active {
-                div { class: "flex items-center gap-2 px-4 py-2.5 border-b border-border/70 bg-muted/20",
-                    button {
-                        r#type: "button",
-                        class: if !filter_wot {
-                            "px-3 py-1 rounded-full text-xs font-semibold bg-primary/15 text-primary transition cursor-pointer"
-                        } else {
-                            "px-3 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
-                        },
-                        onclick: move |_| wot_only.set(false),
-                        "All"
+            // WoT Filter Bar ("All" | "Known by you") & relay fallback cue
+            if wot_active || *using_relay_fallback.read() {
+                div { class: "flex items-center justify-between gap-2 px-4 py-2.5 border-b border-border/70 bg-muted/20 flex-wrap",
+                    if wot_active {
+                        div { class: "flex items-center gap-2",
+                            button {
+                                r#type: "button",
+                                class: if !filter_wot {
+                                    "px-3 py-1 rounded-full text-xs font-semibold bg-primary/15 text-primary transition cursor-pointer"
+                                } else {
+                                    "px-3 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                },
+                                onclick: move |_| wot_only.set(false),
+                                "All"
+                            }
+                            button {
+                                r#type: "button",
+                                class: if filter_wot {
+                                    "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 transition cursor-pointer"
+                                } else {
+                                    "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent border border-transparent transition cursor-pointer"
+                                },
+                                onclick: move |_| wot_only.set(true),
+                                ShieldIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Known by you"
+                            }
+                        }
                     }
-                    button {
-                        r#type: "button",
-                        class: if filter_wot {
-                            "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 transition cursor-pointer"
-                        } else {
-                            "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent border border-transparent transition cursor-pointer"
-                        },
-                        onclick: move |_| wot_only.set(true),
-                        ShieldIcon { class: "w-3.5 h-3.5".to_string() }
-                        "Known by you"
+                    if *using_relay_fallback.read() {
+                        span { class: "text-[11px] text-muted-foreground px-2 py-0.5 rounded-full bg-muted border border-border/60",
+                            "from connected relays"
+                        }
                     }
                 }
             }
@@ -391,48 +372,24 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
                                 let stamp = guard.bump();
                                 error.set(None);
                                 let hex = hex_for_retry.clone();
-                                let tab = *active_tab.read();
+                                let tab = *active_tab.peek();
                                 loading.set(true);
                                 spawn(async move {
-                                    let fetch_follows = matches!(tab, FollowersTab::Following);
-                                    let fetch_followers = matches!(tab, FollowersTab::Followers);
-                                    match social_graph::fetch_social_graph(
-                                        &hex,
-                                        if fetch_follows { 100 } else { 0 },
-                                        0,
-                                        if fetch_followers { 100 } else { 0 },
-                                        0,
+                                    load_social_tab(
+                                        tab,
+                                        hex,
+                                        stamp,
+                                        guard,
+                                        following_total,
+                                        following_loaded,
+                                        following_entries,
+                                        followers_total,
+                                        followers_loaded,
+                                        followers_entries,
+                                        using_relay_fallback,
+                                        error,
                                     )
-                                    .await
-                                    {
-                                        Ok(response) => {
-                                            if guard.is_stale(stamp) {
-                                                return;
-                                            }
-                                            if fetch_follows {
-                                                following_total.set(response.follows.count);
-                                                following_loaded.set(response.follows.pubkeys.len() as i64);
-                                                let entries = resolve_pubkeys(response.follows.pubkeys).await;
-                                                if !guard.is_stale(stamp) {
-                                                    following_entries.set(entries);
-                                                }
-                                            }
-                                            if fetch_followers {
-                                                followers_total.set(response.followers.count);
-                                                followers_loaded.set(response.followers.pubkeys.len() as i64);
-                                                let entries = resolve_pubkeys(response.followers.pubkeys).await;
-                                                if !guard.is_stale(stamp) {
-                                                    followers_entries.set(entries);
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if !guard.is_stale(stamp) {
-                                                log::error!("Retry failed: {}", e);
-                                                error.set(Some("Failed to load data. Please try again.".to_string()));
-                                            }
-                                        }
-                                    }
+                                    .await;
                                     if !guard.is_stale(stamp) {
                                         loading.set(false);
                                     }
@@ -616,7 +573,7 @@ fn UserRow(props: UserRowProps) -> Element {
                 });
             },
             div { class: "w-10 h-10 rounded-full bg-muted shrink-0 overflow-hidden",
-                if let Some(url) = &props.picture {
+                if let Some(url) = props.picture.as_deref().filter(|u| crate::utils::validation::is_valid_http_url(u)) {
                     img { src: "{url}", class: "w-full h-full object-cover", alt: "Profile picture" }
                 } else {
                     div { class: "w-full h-full flex items-center justify-center text-muted-foreground font-bold text-sm",
@@ -679,6 +636,197 @@ fn UserRow(props: UserRowProps) -> Element {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn load_social_tab(
+    tab: FollowersTab,
+    hex: String,
+    stamp: u64,
+    guard: crate::hooks::use_stale_guard::StaleGuard,
+    mut following_total: Signal<i64>,
+    mut following_loaded: Signal<i64>,
+    mut following_entries: Signal<Vec<UserEntry>>,
+    mut followers_total: Signal<i64>,
+    mut followers_loaded: Signal<i64>,
+    mut followers_entries: Signal<Vec<UserEntry>>,
+    mut using_relay_fallback: Signal<bool>,
+    mut error: Signal<Option<String>>,
+) {
+    let fetch_follows = matches!(tab, FollowersTab::Following);
+    let fetch_followers = matches!(tab, FollowersTab::Followers);
+    let proxy_active = crate::platform::http::is_full_proxy_active();
+
+    if !proxy_active {
+        match social_graph::fetch_social_graph(
+            &hex,
+            if fetch_follows { 100 } else { 0 },
+            0,
+            if fetch_followers { 100 } else { 0 },
+            0,
+        )
+        .await
+        {
+            Ok(response) => {
+                if guard.is_stale(stamp) {
+                    return;
+                }
+                using_relay_fallback.set(false);
+                if fetch_follows {
+                    following_total.set(response.follows.count);
+                    following_loaded.set(response.follows.pubkeys.len() as i64);
+                    let entries = resolve_pubkeys(response.follows.pubkeys).await;
+                    if !guard.is_stale(stamp) {
+                        following_entries.set(entries);
+                    }
+                }
+                if fetch_followers {
+                    followers_total.set(response.followers.count);
+                    followers_loaded.set(response.followers.pubkeys.len() as i64);
+                    let entries = resolve_pubkeys(response.followers.pubkeys).await;
+                    if !guard.is_stale(stamp) {
+                        followers_entries.set(entries);
+                    }
+                }
+                return;
+            }
+            Err(e) => {
+                log::warn!("Social graph API unavailable ({e}); falling back to relays");
+            }
+        }
+    }
+
+    if guard.is_stale(stamp) {
+        return;
+    }
+
+    // Relay fallback (used when full proxy/Tor is active or third-party API errors).
+    if fetch_follows {
+        match fetch_following_from_relays(&hex).await {
+            Ok(pubkeys) => {
+                if guard.is_stale(stamp) {
+                    return;
+                }
+                using_relay_fallback.set(true);
+                following_total.set(pubkeys.len() as i64);
+                following_loaded.set(pubkeys.len() as i64);
+                let entries = resolve_pubkeys(pubkeys).await;
+                if !guard.is_stale(stamp) {
+                    following_entries.set(entries);
+                }
+            }
+            Err(e) => {
+                if !guard.is_stale(stamp) {
+                    log::error!("Relay following fallback failed: {}", e);
+                    error.set(Some("Failed to load following list from relays.".to_string()));
+                }
+            }
+        }
+    }
+    if fetch_followers {
+        match fetch_followers_from_relays(&hex).await {
+            Ok((total, pubkeys)) => {
+                if guard.is_stale(stamp) {
+                    return;
+                }
+                using_relay_fallback.set(true);
+                followers_total.set(total);
+                followers_loaded.set(pubkeys.len() as i64);
+                let entries = resolve_pubkeys(pubkeys).await;
+                if !guard.is_stale(stamp) {
+                    followers_entries.set(entries);
+                }
+            }
+            Err(e) => {
+                if !guard.is_stale(stamp) {
+                    log::error!("Relay followers fallback failed: {}", e);
+                    error.set(Some("Failed to load followers from relays.".to_string()));
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_following_from_relays(hex_pubkey: &str) -> Result<Vec<String>, String> {
+    let contacts = nostr_client::fetch_contacts(hex_pubkey.to_string()).await?;
+    let mut seen = HashSet::with_capacity(contacts.len());
+    let mut unique = Vec::with_capacity(contacts.len());
+    for pk in contacts {
+        if let Ok(parsed) = PublicKey::parse(&pk) {
+            let hex = parsed.to_hex();
+            if seen.insert(hex.clone()) {
+                unique.push(hex);
+            }
+        }
+    }
+    Ok(unique)
+}
+
+async fn fetch_followers_from_relays(hex_pubkey: &str) -> Result<(i64, Vec<String>), String> {
+    let target_pk = PublicKey::parse(hex_pubkey).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let filter = Filter::new()
+        .kind(Kind::ContactList)
+        .pubkey(target_pk)
+        .limit(200);
+    let count_filter = Filter::new().kind(Kind::ContactList).pubkey(target_pk);
+
+    let events_fut =
+        nostr_client::fetch_events_from_connected_relays(filter, Duration::from_secs(6));
+    let count_fut = async {
+        let client = nostr_client::get_client()?;
+        let relays = client
+            .relays()
+            .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+            .await;
+        let candidates: Vec<_> = relays
+            .into_iter()
+            .filter(|(url, r)| {
+                r.status() == nostr_sdk::relay::RelayStatus::Connected
+                    && crate::stores::relay::nip11_info::advertises_nip(url.as_str(), 45)
+                        != Some(false)
+            })
+            .take(5)
+            .map(|(_, r)| r)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let results = futures::future::join_all(candidates.into_iter().map(|relay| {
+            let f = count_filter.clone();
+            async move { relay.count_events(f, Duration::from_secs(2)).await.ok() }
+        }))
+        .await;
+        results.into_iter().flatten().max()
+    };
+
+    let (events_res, nip45_count) = tokio::join!(events_fut, count_fut);
+    let events = events_res?;
+
+    // Deduplicate to each follower's newest kind:3 contact list and confirm
+    // `target_pk` is still tagged in it.
+    let mut newest_by_author: HashMap<PublicKey, nostr_sdk::prelude::Event> = HashMap::new();
+    for ev in events {
+        if ev.kind != Kind::ContactList {
+            continue;
+        }
+        let replace = newest_by_author
+            .get(&ev.pubkey)
+            .is_none_or(|prev| (ev.created_at, Reverse(ev.id)) > (prev.created_at, Reverse(prev.id)));
+        if replace {
+            newest_by_author.insert(ev.pubkey, ev);
+        }
+    }
+
+    let mut followers: Vec<String> = newest_by_author
+        .into_values()
+        .filter(|ev| ev.tags.public_keys().any(|pk| pk == target_pk))
+        .map(|ev| ev.pubkey.to_hex())
+        .collect();
+    followers.sort_unstable();
+    followers.dedup();
+
+    let total = nip45_count.unwrap_or(0).max(followers.len()) as i64;
+    Ok((total, followers))
+}
+
 async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
     if pubkeys.is_empty() {
         return Vec::new();
@@ -705,14 +853,14 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
     }
 
     if !uncached.is_empty() {
+        let mut resolved_hexes: HashSet<String> = HashSet::new();
+
         // Keep unsigned HTTP summaries strictly local to this modal's display
         // list — NEVER write them into global `PROFILE_CACHE`, where undated
         // stubs would suppress signed Kind-0 fetches (and strip payment fields
         // like `lud16`/`lud06`/`bch_address`/`clink_offer`) for 24 hours.
-        let batch_size = 500;
-        for chunk in uncached.chunks(batch_size) {
-            let chunk_vec = chunk.to_vec();
-            match social_graph::fetch_profiles_metadata(chunk_vec).await {
+        if !crate::platform::http::is_full_proxy_active() {
+            match social_graph::fetch_profiles_metadata(uncached.clone()).await {
                 Ok(metadata_list) => {
                     for meta in metadata_list {
                         let npub = PublicKey::parse(&meta.pubkey)
@@ -721,9 +869,9 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
                             .unwrap_or_else(|| meta.pubkey.clone());
                         let picture = get_picture_from_metadata(&meta);
                         let display_name = get_display_name_from_metadata(&meta);
-
+                        resolved_hexes.insert(meta.pubkey.clone());
                         entries.push(UserEntry {
-                            pubkey: meta.pubkey.clone(),
+                            pubkey: meta.pubkey,
                             display_name,
                             picture,
                             npub,
@@ -731,26 +879,47 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
                     }
                 }
                 Err(e) => {
-                    log::error!("Failed to fetch profile metadata batch: {}", e);
-                    for pk in chunk {
-                        let npub = PublicKey::parse(pk)
-                            .ok()
-                            .and_then(|p| p.to_bech32().ok())
-                            .unwrap_or_else(|| pk.clone());
-                        entries.push(UserEntry {
-                            pubkey: pk.clone(),
-                            display_name: format_npub_short(pk),
-                            picture: None,
-                            npub,
-                        });
-                    }
+                    log::warn!("Profile metadata API unavailable ({e}); falling back to indexers");
+                }
+            }
+        }
+
+        // Fall back to `stores::profiles` (DB + NIP-65 indexers + outbox) for
+        // any pubkeys not resolved via HTTP (or when full proxy is active).
+        let still_missing: Vec<String> = uncached
+            .iter()
+            .filter(|pk| !resolved_hexes.contains(pk.as_str()))
+            .cloned()
+            .collect();
+        if !still_missing.is_empty() {
+            let fetched_map = profiles::fetch_profiles_batch(still_missing.clone())
+                .await
+                .unwrap_or_default();
+            for pk in still_missing {
+                let npub = PublicKey::parse(&pk)
+                    .ok()
+                    .and_then(|p| p.to_bech32().ok())
+                    .unwrap_or_else(|| pk.clone());
+                if let Some(profile) = fetched_map.get(&pk) {
+                    entries.push(UserEntry {
+                        pubkey: pk,
+                        display_name: get_display_name_from_profile(profile),
+                        picture: profile.picture.clone(),
+                        npub,
+                    });
+                } else {
+                    entries.push(UserEntry {
+                        pubkey: pk.clone(),
+                        display_name: format_npub_short(&pk),
+                        picture: None,
+                        npub,
+                    });
                 }
             }
         }
     }
 
-    let mut pubkey_order: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut pubkey_order: HashMap<String, usize> = HashMap::new();
     for (i, pk) in pubkeys.iter().enumerate() {
         pubkey_order.insert(pk.clone(), i);
     }

@@ -23,6 +23,8 @@ use super::state::{
     CheckoutFormState, CheckoutFormStateStoreExt, CheckoutStep, MerchantPayment,
 };
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, ShieldIcon};
+#[cfg(feature = "cashu")]
+use crate::components::icons::LockIcon;
 use crate::components::{CopyButton, LightningInvoicePanel, QrCodeSvg, WalletRailPicker};
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::services::lnurl;
@@ -308,7 +310,7 @@ fn build_merchant_meta(
     buyer_email: Option<&str>,
     buyer_phone: Option<&str>,
     is_pay_later: bool,
-) -> HashMap<String, shop_store::MerchantCheckoutMeta> {
+) -> HashMap<(String, PaymentAsset), shop_store::MerchantCheckoutMeta> {
     let clean_email = buyer_email
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -354,6 +356,7 @@ fn build_merchant_meta(
             });
             #[allow(clippy::needless_update)]
             let meta = shop_store::MerchantCheckoutMeta {
+                settlement_asset: Some(asset),
                 total_minor,
                 shipping_option: canonical_ship_opt,
                 shipping_cost_minor: p.shipping_cost_minor,
@@ -377,7 +380,7 @@ fn build_merchant_meta(
                 already_submitted: p.order_submitted,
                 ..Default::default()
             };
-            (p.pubkey.clone(), meta)
+            ((p.pubkey.clone(), asset), meta)
         })
         .collect()
 }
@@ -431,7 +434,10 @@ async fn submit_paid_shop_order_detached(
 
     for idx in 0..payments_work.len() {
         let pk = payments_work[idx].pubkey.clone();
-        let meta_entry = full_merchant_meta.get(&pk).cloned().unwrap_or_default();
+        let meta_entry = full_merchant_meta
+            .get(&(pk.clone(), asset))
+            .cloned()
+            .unwrap_or_default();
         if let Some(ref oid) = meta_entry.order_id_override
             && primary_submitted_id.is_none()
         {
@@ -588,6 +594,8 @@ async fn process_merchant_payments_detached(
     buyer_phone: Option<String>,
     buyer_note: Option<String>,
     chosen_rail: String,
+    #[cfg(feature = "cashu")]
+    cashu_escrow_lock_days: Option<u64>,
     merchant_payments: Signal<Vec<MerchantPayment>>,
     current_merchant_idx: Signal<usize>,
     lightning_invoice: Signal<Option<String>>,
@@ -987,7 +995,7 @@ async fn process_merchant_payments_detached(
             return;
         }
 
-        // Direct Cashu P2PK path
+        // Direct Cashu P2PK path (optional NUT-11 P2PK timelocked escrow or standard P2PK)
         #[cfg(feature = "cashu")]
         if chosen_rail == rail_ids::CASHU_DIRECT {
             let Some(ref p2pk) = current.cashu_p2pk else {
@@ -1002,6 +1010,47 @@ async fn process_merchant_payments_detached(
                 try_set(payment_processing, false);
                 return;
             };
+            if let Some(lock_days) = cashu_escrow_lock_days {
+                let per_merchant_oid = shop_store::derive_merchant_order_id(
+                    Some(&claim.order_id),
+                    &claim.order_id,
+                    &current.pubkey,
+                    payments_state.len(),
+                    None,
+                );
+                match shop_store::create_timelocked_cashu_escrow_payment(
+                    &per_merchant_oid,
+                    &current.pubkey,
+                    Some(p2pk),
+                    current.cashu_mints.clone(),
+                    current.amount_sats,
+                    lock_days,
+                )
+                .await
+                {
+                    Ok((token, escrow_rec)) => {
+                        payments_state[idx].paid = true;
+                        payments_state[idx].preimage = Some(token);
+                        payments_state[idx].payment_medium = Some("cashu".to_string());
+                        payments_state[idx].payment_reference = Some(escrow_rec.mint_url);
+                        persist_merchant_receipt_db(&payments_state[idx]).await;
+                        try_set(merchant_payments, payments_state.clone());
+                        continue;
+                    }
+                    Err(reason) => {
+                        release_lock_if_nothing_paid(&payments_state);
+                        try_set(
+                            payment_error,
+                            Some(format!(
+                                "Timelocked Cashu escrow payment to {} failed: {reason}",
+                                current.name
+                            )),
+                        );
+                        try_set(payment_processing, false);
+                        return;
+                    }
+                }
+            }
             let target = PaymentTarget {
                 amount_sats: current.amount_sats,
                 recipient_pubkey: Some(current.pubkey.clone()),
@@ -1205,6 +1254,10 @@ pub fn PaymentStep(
     let mut claim_lock_warning = use_signal(|| None::<String>);
     let order_warning = use_signal(|| None::<String>);
     let pending_order_retry = use_signal(|| false);
+    #[cfg(feature = "cashu")]
+    let mut use_cashu_escrow = use_signal(|| false);
+    #[cfg(feature = "cashu")]
+    let mut cashu_escrow_days = use_signal(|| shop_store::DEFAULT_CASHU_ESCROW_LOCK_DAYS);
 
     let payments_snap = merchant_payments.read().clone();
     let total_sats: u64 = payments_snap.iter().map(|p| p.amount_sats).sum();
@@ -1646,6 +1699,9 @@ pub fn PaymentStep(
                                             try_set(merchant_payments, updated.clone());
                                         }
                                         let resume_idx = if is_org_fee { cur_idx } else { cur_idx + 1 };
+                                        #[cfg(feature = "cashu")]
+                                        let escrow_lock_days = (*use_cashu_escrow.peek())
+                                            .then(|| *cashu_escrow_days.peek());
                                         process_merchant_payments_detached(
                                             resume_idx,
                                             true,
@@ -1657,6 +1713,8 @@ pub fn PaymentStep(
                                             buyer_phone,
                                             buyer_note,
                                             rail,
+                                            #[cfg(feature = "cashu")]
+                                            escrow_lock_days,
                                             merchant_payments,
                                             current_merchant_idx,
                                             lightning_invoice,
@@ -1800,6 +1858,8 @@ pub fn PaymentStep(
                                             buyer_phone,
                                             buyer_note,
                                             rail,
+                                            #[cfg(feature = "cashu")]
+                                            None,
                                             merchant_payments,
                                             current_merchant_idx,
                                             lightning_invoice,
@@ -1922,6 +1982,8 @@ pub fn PaymentStep(
                                             buyer_phone,
                                             buyer_note,
                                             rail,
+                                            #[cfg(feature = "cashu")]
+                                            None,
                                             merchant_payments,
                                             current_merchant_idx,
                                             lightning_invoice,
@@ -1957,8 +2019,78 @@ pub fn PaymentStep(
                         on_select: move |r| form.selected_rail().set(Some(r)),
                     }
                     {
+                        #[cfg(feature = "cashu")]
+                        {
+                            if effective_asset == PaymentAsset::BtcSats
+                                && active_rail.as_deref() == Some(rail_ids::CASHU_DIRECT)
+                            {
+                                let escrow_on = *use_cashu_escrow.read();
+                                let selected_days = *cashu_escrow_days.read();
+                                rsx! {
+                                    div { class: "rounded-xl border border-primary/30 bg-primary/5 p-3.5 space-y-2.5 text-xs",
+                                        label { class: "flex items-start gap-2.5 cursor-pointer",
+                                            input {
+                                                r#type: "checkbox",
+                                                class: "mt-0.5",
+                                                checked: escrow_on,
+                                                onchange: move |e| use_cashu_escrow.set(e.checked()),
+                                            }
+                                            div { class: "space-y-0.5 min-w-0",
+                                                div { class: "flex items-center gap-1.5 font-semibold text-foreground",
+                                                    LockIcon { class: "w-3.5 h-3.5 text-primary shrink-0" }
+                                                    span { "Timelocked Cashu Escrow (NUT-11)" }
+                                                }
+                                                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                                    "Locks proofs to the merchant's P2PK key with your buyer refund key after the locktime expires. Verifies mint NUT-10 + NUT-11 support before locking."
+                                                }
+                                            }
+                                        }
+                                        if escrow_on {
+                                            div { class: "space-y-2 pt-2 border-t border-border/50",
+                                                div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                                    span { class: "text-[11px] font-semibold text-foreground",
+                                                        "Refund Locktime Window"
+                                                    }
+                                                    div { class: "flex items-center gap-1.5 flex-wrap",
+                                                        for days in [3u64, 7, 14, 30] {
+                                                            button {
+                                                                key: "esc-days-{days}",
+                                                                r#type: "button",
+                                                                class: if selected_days == days {
+                                                                    "px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-primary text-primary-foreground cursor-pointer transition"
+                                                                } else {
+                                                                    "px-2.5 py-1 rounded-lg text-[11px] font-medium border border-border bg-background text-foreground hover:bg-accent cursor-pointer transition"
+                                                                },
+                                                                onclick: move |_| cashu_escrow_days.set(days),
+                                                                "{days}d"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                p { class: "text-[11px] text-muted-foreground",
+                                                    "Encrypted reclaim metadata is stored locally so you can reclaim expired proofs from your Orders view if unfulfilled after {selected_days} days."
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                        #[cfg(not(feature = "cashu"))]
+                        {
+                            rsx! {}
+                        }
+                    }
+                    {
                         let chosen = active_rail.clone();
                         let run_items = active_items.clone();
+                        #[cfg(feature = "cashu")]
+                        let escrow_cta_active = chosen.as_deref() == Some(rail_ids::CASHU_DIRECT)
+                            && *use_cashu_escrow.read();
+                        #[cfg(not(feature = "cashu"))]
+                        let escrow_cta_active = false;
                         let pay_disabled = is_processing
                             || ambiguous_payment.read().is_some()
                             || claim_lock_warning.read().is_some()
@@ -2005,6 +2137,9 @@ pub fn PaymentStep(
                                             let n = form.peek().delivery_notes.trim().to_string();
                                             (!n.is_empty()).then_some(n)
                                         };
+                                        #[cfg(feature = "cashu")]
+                                        let escrow_lock_days = (*use_cashu_escrow.peek())
+                                            .then(|| *cashu_escrow_days.peek());
                                         spawn_forever_catch_unwind("shop-checkout-payment", async move {
                                             process_merchant_payments_detached(
                                                 0,
@@ -2017,6 +2152,8 @@ pub fn PaymentStep(
                                                 buyer_phone,
                                                 buyer_note,
                                                 rail,
+                                                #[cfg(feature = "cashu")]
+                                                escrow_lock_days,
                                                 merchant_payments,
                                                 current_merchant_idx,
                                                 lightning_invoice,
@@ -2040,6 +2177,8 @@ pub fn PaymentStep(
                                         "Processing Payment..."
                                     } else if chosen.as_deref() == Some(rail_ids::PAY_LATER) {
                                         "Submit Order (Pay Later)"
+                                    } else if escrow_cta_active {
+                                        "Lock Escrow & Place Order"
                                     } else {
                                         "Pay & Place Order"
                                     }
@@ -2112,7 +2251,10 @@ mod tests {
             Some("  +1-555-0100  "),
             false,
         );
-        let entry = paid_meta.get(&pk_upper).expect("merchant meta present");
+        let entry = paid_meta
+            .get(&(pk_upper.clone(), PaymentAsset::BtcSats))
+            .expect("merchant meta present");
+        assert_eq!(entry.settlement_asset, Some(PaymentAsset::BtcSats));
         assert_eq!(entry.total_minor, Some(12_500));
         assert_eq!(
             entry.shipping_option.as_deref(),
@@ -2133,19 +2275,41 @@ mod tests {
 
         let pay_later_meta = build_merchant_meta(
             PaymentAsset::BtcSats,
-            &[payment],
+            std::slice::from_ref(&payment),
             Some("ord-123456"),
             Some("buyer@example.com"),
             None,
             true,
         );
-        let pl_entry = pay_later_meta.get(&pk_upper).expect("pay later meta");
+        let pl_entry = pay_later_meta
+            .get(&(pk_upper.clone(), PaymentAsset::BtcSats))
+            .expect("pay later meta");
+        assert_eq!(pl_entry.settlement_asset, Some(PaymentAsset::BtcSats));
         assert_eq!(pl_entry.shipping_cost_minor, Some(2_500));
         assert_eq!(pl_entry.buyer_email.as_deref(), Some("buyer@example.com"));
         assert_eq!(pl_entry.buyer_phone, None);
         assert_eq!(pl_entry.payment_method_override, None);
         assert_eq!(pl_entry.payment_reference_override, None);
         assert_eq!(pl_entry.order_id_override.as_deref(), Some("ord-123456"));
+
+        // Fiat-to-BCH Pay Later carries explicit `settlement_asset: Some(BchSats)` and BCH minor units (`P0-18`)
+        let mut bch_payment = payment;
+        bch_payment.asset = PaymentAsset::BchSats;
+        bch_payment.amount_sats = 0;
+        bch_payment.amount_bch_sats = 25_000_000;
+        let bch_pl_meta = build_merchant_meta(
+            PaymentAsset::BchSats,
+            &[bch_payment],
+            Some("ord-bch-1"),
+            None,
+            None,
+            true,
+        );
+        let bch_entry = bch_pl_meta
+            .get(&(pk_upper, PaymentAsset::BchSats))
+            .expect("bch pay later meta");
+        assert_eq!(bch_entry.settlement_asset, Some(PaymentAsset::BchSats));
+        assert_eq!(bch_entry.total_minor, Some(25_000_000));
     }
 
     #[test]
@@ -2208,12 +2372,22 @@ mod tests {
             None,
             false,
         );
-        let oid_a = meta.get(&pk_a).unwrap().order_id_override.as_deref().unwrap();
-        let oid_b = meta.get(&pk_b).unwrap().order_id_override.as_deref().unwrap();
+        let oid_a = meta
+            .get(&(pk_a.clone(), PaymentAsset::BtcSats))
+            .unwrap()
+            .order_id_override
+            .as_deref()
+            .unwrap();
+        let oid_b = meta
+            .get(&(pk_b.clone(), PaymentAsset::BtcSats))
+            .unwrap()
+            .order_id_override
+            .as_deref()
+            .unwrap();
         assert_ne!(oid_a, oid_b);
         assert!(oid_a.starts_with("ord-batch99-"));
         assert!(oid_b.starts_with("ord-batch99-"));
-        assert!(meta.get(&pk_a).unwrap().already_submitted);
-        assert!(!meta.get(&pk_b).unwrap().already_submitted);
+        assert!(meta.get(&(pk_a, PaymentAsset::BtcSats)).unwrap().already_submitted);
+        assert!(!meta.get(&(pk_b, PaymentAsset::BtcSats)).unwrap().already_submitted);
     }
 }

@@ -308,7 +308,7 @@ pub fn Explore(dvm: Option<String>) -> Element {
                     }
                     Link {
                         to: Route::DVM {},
-                        class: "inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium text-blue-500 hover:bg-blue-500/10 shrink-0 transition",
+                        class: "inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-600/10 shrink-0 transition",
                         "All DVMs"
                         ExternalLinkIcon { class: "w-3 h-3".to_string() }
                     }
@@ -411,7 +411,7 @@ pub fn Explore(dvm: Option<String>) -> Element {
                             div { class: "flex items-center justify-center gap-2 pt-1",
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-2 rounded-full bg-blue-500 text-white text-xs font-semibold hover:bg-blue-600 transition cursor-pointer",
+                                    class: "px-4 py-2 rounded-full bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition cursor-pointer",
                                     onclick: move |_| {
                                         dvm_store::clear_feed();
                                         refresh_guard.bump();
@@ -451,7 +451,7 @@ pub fn Explore(dvm: Option<String>) -> Element {
                                 if apply_wot {
                                     button {
                                         r#type: "button",
-                                        class: "px-4 py-2 rounded-full bg-blue-500 text-white text-xs font-semibold hover:bg-blue-600 transition cursor-pointer",
+                                        class: "px-4 py-2 rounded-full bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition cursor-pointer",
                                         onclick: move |_| wot_only.set(false),
                                         "Show All Posts"
                                     }

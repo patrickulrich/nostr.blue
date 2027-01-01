@@ -7,9 +7,12 @@
 //! and Settings.
 
 use dioxus::prelude::*;
-use nostr::nips::nip47::{LookupInvoiceResponse, TransactionState, TransactionType};
-use nostrblue_ui::use_stale_guard;
+use nostr::nips::nip47::{
+    LookupInvoiceRequest, LookupInvoiceResponse, PayInvoiceRequest, TransactionState,
+    TransactionType,
+};
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
+use nostrblue_ui::use_stale_guard;
 use zeroize::Zeroize;
 
 use crate::components::icons::{
@@ -17,31 +20,184 @@ use crate::components::icons::{
     TrashIcon,
 };
 use crate::components::wallet_shared::{
-    format_btc_fiat_reactive, format_relative_timestamp, is_balance_hidden, truncate_middle,
-    AmountAsset, PreSendReviewDetails, PreSendReviewModal, TxReceiptDetails, TxReceiptSheet,
-    WalletAmountInput,
+    format_btc_fiat_reactive, format_relative_timestamp, is_balance_hidden,
+    is_lnurl_or_lightning_address, resolve_lnurl_or_lud16_invoice, truncate_middle, AmountAsset,
+    PreSendReviewDetails, PreSendReviewModal, TxReceiptDetails, TxReceiptSheet, WalletAmountInput,
 };
 use crate::components::{ConfirmModal, CopyButton, QrCodeSvg};
 use crate::stores::nwc_store::{
     self, ConnectionStatus, NwcPayOutcome, NWC_BALANCE, NWC_CONNECTION_GEN, NWC_INFO, NWC_STATUS,
 };
+use crate::stores::ui::i18n::tr;
 use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
 
-fn validate_manual_bolt11_invoice(raw: &str) -> Result<(String, u64), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NwcPayTarget {
+    /// Fixed-amount BOLT11 invoice (`invoice`, `sats`).
+    FixedBolt11 { invoice: String, sats: u64 },
+    /// Amountless BOLT11 invoice paired with an explicit user-entered satoshi amount.
+    AmountlessBolt11 { invoice: String, sats: u64 },
+    /// Lightning Address (`user@domain`) or Bech32 LNURL (`lnurl1…`) requiring LNURL-pay resolution.
+    LnurlOrAddress { target: String, sats: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingNwcPay {
+    invoice: String,
+    /// Present only for amountless BOLT11 invoices (passed via NIP-47 `PayInvoiceRequest.amount`).
+    amount_msats_override: Option<u64>,
+    sats: u64,
+}
+
+fn input_requires_explicit_amount(raw: &str) -> bool {
+    let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw).trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    if is_lnurl_or_lightning_address(cleaned) {
+        return true;
+    }
+    validate_invoice(cleaned, InvoiceExpectation::default())
+        .ok()
+        .is_some_and(|parsed| parsed.amount_milli_satoshis().is_none())
+}
+
+fn validate_manual_bolt11_with_amount(
+    raw: &str,
+    explicit_sats: Option<u64>,
+) -> Result<NwcPayTarget, String> {
     let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw)
         .trim()
         .to_string();
+    if cleaned.is_empty() {
+        return Err("Enter a BOLT11 invoice, Lightning Address, or LNURL.".to_string());
+    }
+    if is_lnurl_or_lightning_address(&cleaned) {
+        let Some(sats) = explicit_sats.filter(|&s| s > 0) else {
+            return Err(
+                "Enter a positive satoshi amount to pay this Lightning Address or LNURL."
+                    .to_string(),
+            );
+        };
+        if sats.checked_mul(1000).is_none() {
+            return Err("Amount is too large.".to_string());
+        }
+        return Ok(NwcPayTarget::LnurlOrAddress {
+            target: cleaned,
+            sats,
+        });
+    }
     let parsed = validate_invoice(&cleaned, InvoiceExpectation::default())?;
-    let Some(msats) = parsed.amount_milli_satoshis() else {
-        return Err("Amountless invoices are not supported here for safety.".to_string());
-    };
-    if msats == 0 || !msats.is_multiple_of(1000) {
+    if let Some(msats) = parsed.amount_milli_satoshis() {
+        if msats == 0 || !msats.is_multiple_of(1000) {
+            return Err(
+                "Invoice must specify a positive whole-satoshi amount (0-msat and sub-satoshi invoices are not supported here)."
+                    .to_string(),
+            );
+        }
+        return Ok(NwcPayTarget::FixedBolt11 {
+            invoice: cleaned,
+            sats: msats / 1000,
+        });
+    }
+    let Some(sats) = explicit_sats.filter(|&s| s > 0) else {
         return Err(
-            "Invoice must specify a positive whole-satoshi amount (0-msat and sub-satoshi invoices are not supported here)."
+            "Amountless invoices require entering an explicit positive satoshi amount for safety."
                 .to_string(),
         );
+    };
+    if sats.checked_mul(1000).is_none() {
+        return Err("Amount is too large.".to_string());
     }
-    Ok((cleaned, msats / 1000))
+    Ok(NwcPayTarget::AmountlessBolt11 {
+        invoice: cleaned,
+        sats,
+    })
+}
+
+#[cfg(test)]
+fn validate_manual_bolt11_invoice(raw: &str) -> Result<(String, u64), String> {
+    match validate_manual_bolt11_with_amount(raw, None)? {
+        NwcPayTarget::FixedBolt11 { invoice, sats } => Ok((invoice, sats)),
+        _ => Err("Amountless invoices require entering an explicit positive satoshi amount for safety.".to_string()),
+    }
+}
+
+async fn pay_nwc_amountless_invoice_verified(
+    invoice: String,
+    amount_msats: u64,
+) -> NwcPayOutcome {
+    let Some(client) = nwc_store::NWC_CLIENT.peek().clone() else {
+        return NwcPayOutcome::Failed("NWC not connected".to_string());
+    };
+    let decoded_payment_hash = invoice
+        .trim()
+        .parse::<lightning_invoice::Bolt11Invoice>()
+        .ok()
+        .map(|inv| inv.payment_hash().to_string());
+    let request = PayInvoiceRequest {
+        id: None,
+        invoice: invoice.clone(),
+        amount: Some(amount_msats),
+    };
+    match client.pay_invoice(request).await {
+        Ok(response) => {
+            let _ = nwc_store::refresh_balance().await;
+            let preimage = (!response.preimage.trim().is_empty()).then_some(response.preimage);
+            NwcPayOutcome::Paid {
+                preimage,
+                fees_paid: response.fees_paid,
+            }
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            log::warn!(
+                "NWC amountless pay_invoice returned error: {err_msg}; reconciling via lookup_invoice"
+            );
+            let lookup_res = client
+                .lookup_invoice(LookupInvoiceRequest {
+                    invoice: Some(invoice),
+                    payment_hash: decoded_payment_hash,
+                })
+                .timeout(std::time::Duration::from_secs(10))
+                .await;
+            match lookup_res {
+                Ok(tx) => {
+                    let settled = matches!(
+                        tx.state,
+                        Some(TransactionState::Settled | TransactionState::Accepted)
+                    ) || tx.settled_at.is_some_and(|t| t.as_secs() > 0)
+                        || tx.preimage.as_deref().is_some_and(|p| !p.trim().is_empty());
+                    if settled {
+                        let _ = nwc_store::refresh_balance().await;
+                        NwcPayOutcome::Paid {
+                            preimage: tx.preimage.filter(|p| !p.trim().is_empty()),
+                            fees_paid: Some(tx.fees_paid),
+                        }
+                    } else if matches!(
+                        tx.state,
+                        Some(TransactionState::Failed | TransactionState::Expired)
+                    ) {
+                        NwcPayOutcome::Failed(err_msg)
+                    } else {
+                        NwcPayOutcome::Ambiguous(format!(
+                            "NWC payment outcome could not be confirmed ({err_msg}). Check your wallet before retrying to avoid double payment."
+                        ))
+                    }
+                }
+                Err(lookup_err) => {
+                    let lookup_msg = lookup_err.to_string().to_ascii_lowercase();
+                    if lookup_msg.contains("not_found") || lookup_msg.contains("not found") {
+                        NwcPayOutcome::Failed(err_msg)
+                    } else {
+                        NwcPayOutcome::Ambiguous(format!(
+                            "NWC payment outcome could not be confirmed ({err_msg}). Check your wallet before retrying to avoid double payment."
+                        ))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Cross-hub prefill intent routed into [`NwcWalletWorkspace`].
@@ -88,6 +244,15 @@ impl NwcWalletTab {
             Self::Settings => "Settings",
         }
     }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Home => tr("nav.home"),
+            Self::Transfer => format!("{} & {}", tr("wallets.send"), tr("wallets.receive")),
+            Self::Activity => tr("wallets.activity"),
+            Self::Settings => tr("nav.settings"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,12 +295,15 @@ pub fn NwcWalletWorkspace(
     // Send state
     let mut transfer_mode_receive = use_signal(|| false);
     let mut invoice_input = use_signal(String::new);
+    let mut send_amount_sats = use_signal(|| Option::<u64>::None);
+    let mut resolving_lnurl = use_signal(|| false);
+    let lnurl_resolve_guard = use_stale_guard();
     let mut send_error = use_signal(|| Option::<String>::None);
     let mut send_success = use_signal(|| Option::<String>::None);
     let mut ambiguous_warning = use_signal(|| Option::<String>::None);
     let mut review_open = use_signal(|| false);
     let mut review_details = use_signal(|| Option::<PreSendReviewDetails>::None);
-    let mut pending_pay_invoice = use_signal(|| Option::<String>::None);
+    let mut pending_pay_invoice = use_signal(|| Option::<PendingNwcPay>::None);
     let mut sending = use_signal(|| false);
 
     // Receive state
@@ -177,6 +345,9 @@ pub fn NwcWalletWorkspace(
         last_conn_state.set(current);
         receive_poll_guard.bump();
         tx_fetch_guard.bump();
+        lnurl_resolve_guard.bump();
+        resolving_lnurl.set(false);
+        send_amount_sats.set(None);
         generated_invoice.set(None);
         receive_settled.set(false);
         receive_error.set(None);
@@ -428,7 +599,7 @@ pub fn NwcWalletWorkspace(
                                 switch_tab(NwcWalletTab::Transfer);
                             },
                             SendIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Pay Invoice"
+                            {tr("wallets.send")}
                         }
                         button {
                             r#type: "button",
@@ -438,7 +609,7 @@ pub fn NwcWalletWorkspace(
                                 switch_tab(NwcWalletTab::Transfer);
                             },
                             DownloadIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Receive Invoice"
+                            {tr("wallets.receive")}
                         }
                     }
                 }
@@ -467,7 +638,7 @@ pub fn NwcWalletWorkspace(
                                         "px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent -mb-px transition whitespace-nowrap cursor-pointer"
                                     },
                                     onclick: move |_| switch_tab(t),
-                                    "{t.label()}"
+                                    {t.display_label()}
                                 }
                             }
                         }
@@ -498,7 +669,7 @@ pub fn NwcWalletWorkspace(
 
                             div { class: "rounded-2xl border border-border bg-card p-4 space-y-3",
                                 div { class: "flex items-center justify-between",
-                                    h4 { class: "text-sm font-semibold text-foreground", "Recent Activity" }
+                                    h4 { class: "text-sm font-semibold text-foreground", {tr("wallets.activity")} }
                                     button {
                                         r#type: "button",
                                         class: "text-xs text-primary hover:underline cursor-pointer",
@@ -507,7 +678,7 @@ pub fn NwcWalletWorkspace(
                                     }
                                 }
                                 if *loading_txs.read() {
-                                    p { class: "text-xs text-muted-foreground", "Loading NWC transactions…" }
+                                    p { class: "text-xs text-muted-foreground", {tr("common.loading")} }
                                 } else if filtered_txs.is_empty() {
                                     p { class: "text-xs text-muted-foreground", "No recent NWC transactions." }
                                 } else {
@@ -598,7 +769,7 @@ pub fn NwcWalletWorkspace(
                                         "px-4 py-1.5 rounded-lg text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
                                     },
                                     onclick: move |_| transfer_mode_receive.set(false),
-                                    "Send (Pay BOLT11)"
+                                    {format!("{} (BOLT11)", tr("wallets.send"))}
                                 }
                                 button {
                                     r#type: "button",
@@ -608,7 +779,7 @@ pub fn NwcWalletWorkspace(
                                         "px-4 py-1.5 rounded-lg text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
                                     },
                                     onclick: move |_| transfer_mode_receive.set(true),
-                                    "Receive (Create Invoice)"
+                                    {format!("{} (Invoice)", tr("wallets.receive"))}
                                 }
                             }
 
@@ -617,12 +788,12 @@ pub fn NwcWalletWorkspace(
                                 div { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
                                     div { class: "space-y-1.5",
                                         label { class: "text-xs font-medium text-muted-foreground",
-                                            "BOLT11 Lightning Invoice"
+                                            "BOLT11 Invoice, Lightning Address, or LNURL"
                                         }
                                         textarea {
                                             rows: "3",
-                                            aria_label: "BOLT11 Lightning invoice",
-                                            placeholder: "lnbc1…",
+                                            aria_label: "BOLT11 invoice, Lightning Address, or LNURL",
+                                            placeholder: "lnbc1…, user@domain.com, or lnurl1…",
                                             value: "{invoice_input}",
                                             class: "w-full rounded-xl border border-border bg-background p-3 text-xs font-mono text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary/40",
                                             oninput: move |evt| {
@@ -630,6 +801,27 @@ pub fn NwcWalletWorkspace(
                                                 send_error.set(None);
                                                 send_success.set(None);
                                             },
+                                        }
+                                    }
+
+                                    if input_requires_explicit_amount(&invoice_input.read()) {
+                                        div { class: "space-y-1.5",
+                                            WalletAmountInput {
+                                                asset: AmountAsset::BtcSats,
+                                                amount_native: send_amount_sats,
+                                                label: if is_lnurl_or_lightning_address(&invoice_input.read()) {
+                                                    "Amount to Send (Lightning Address / LNURL)".to_string()
+                                                } else {
+                                                    "Explicit Amount (Amountless BOLT11 Invoice)".to_string()
+                                                },
+                                            }
+                                            p { class: "text-[11px] text-muted-foreground",
+                                                if is_lnurl_or_lightning_address(&invoice_input.read()) {
+                                                    "We will fetch a fixed-amount BOLT11 invoice from this endpoint before asking you to confirm."
+                                                } else {
+                                                    "This BOLT11 invoice carries no embedded amount. Enter the exact satoshis to pay via NIP-47."
+                                                }
+                                            }
                                         }
                                     }
 
@@ -663,19 +855,31 @@ pub fn NwcWalletWorkspace(
 
                                     button {
                                         r#type: "button",
-                                        disabled: ambiguous_warning.read().is_some() || *sending.read() || invoice_input.read().trim().is_empty(),
+                                        disabled: ambiguous_warning.read().is_some()
+                                            || *sending.read()
+                                            || *resolving_lnurl.read()
+                                            || invoice_input.read().trim().is_empty(),
                                         class: "px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                                         onclick: move |_| {
+                                            if *resolving_lnurl.peek() || *sending.peek() {
+                                                return;
+                                            }
                                             let raw = invoice_input.peek().trim().to_string();
-                                            match validate_manual_bolt11_invoice(&raw) {
-                                                Ok((cleaned, sats)) => {
+                                            let explicit_sats = *send_amount_sats.peek();
+                                            let rail_alias = alias_label.clone();
+                                            match validate_manual_bolt11_with_amount(&raw, explicit_sats) {
+                                                Ok(NwcPayTarget::FixedBolt11 { invoice: cleaned, sats }) => {
                                                     send_error.set(None);
-                                                    pending_pay_invoice.set(Some(cleaned.clone()));
+                                                    pending_pay_invoice.set(Some(PendingNwcPay {
+                                                        invoice: cleaned.clone(),
+                                                        amount_msats_override: None,
+                                                        sats,
+                                                    }));
                                                     review_details.set(Some(PreSendReviewDetails {
                                                         title: "Confirm NWC Payment".to_string(),
                                                         recipient_label: truncate_middle(&cleaned, 18, 12),
                                                         recipient_pubkey: None,
-                                                        rail_label: format!("NWC · {}", alias_label),
+                                                        rail_label: format!("NWC · {}", rail_alias),
                                                         amount_display: format_sats_exact(sats),
                                                         fiat_display: format_btc_fiat_reactive(sats),
                                                         fee_display: Some("Routed by NWC wallet".to_string()),
@@ -686,12 +890,95 @@ pub fn NwcWalletWorkspace(
                                                     }));
                                                     review_open.set(true);
                                                 }
+                                                Ok(NwcPayTarget::AmountlessBolt11 { invoice: cleaned, sats }) => {
+                                                    send_error.set(None);
+                                                    pending_pay_invoice.set(Some(PendingNwcPay {
+                                                        invoice: cleaned.clone(),
+                                                        amount_msats_override: Some(sats.saturating_mul(1000)),
+                                                        sats,
+                                                    }));
+                                                    review_details.set(Some(PreSendReviewDetails {
+                                                        title: "Confirm Amountless NWC Payment".to_string(),
+                                                        recipient_label: truncate_middle(&cleaned, 18, 12),
+                                                        recipient_pubkey: None,
+                                                        rail_label: format!("NWC · {}", rail_alias),
+                                                        amount_display: format_sats_exact(sats),
+                                                        fiat_display: format_btc_fiat_reactive(sats),
+                                                        fee_display: Some("Routed by NWC wallet".to_string()),
+                                                        total_display: format_sats_exact(sats),
+                                                        memo: Some("Explicit amount supplied for amountless BOLT11 invoice".to_string()),
+                                                        warnings: vec![
+                                                            "Amountless invoice: your NWC wallet must support NIP-47 amount override.".to_string(),
+                                                        ],
+                                                        confirm_label: format!("Pay {}", format_sats_exact(sats)),
+                                                    }));
+                                                    review_open.set(true);
+                                                }
+                                                Ok(NwcPayTarget::LnurlOrAddress { target, sats }) => {
+                                                    send_error.set(None);
+                                                    resolving_lnurl.set(true);
+                                                    let stamp = lnurl_resolve_guard.bump();
+                                                    spawn(async move {
+                                                        match resolve_lnurl_or_lud16_invoice(&target, sats).await {
+                                                            Ok(bolt11) => {
+                                                                if lnurl_resolve_guard.is_stale(stamp) {
+                                                                    return;
+                                                                }
+                                                                match validate_manual_bolt11_with_amount(&bolt11, None) {
+                                                                    Ok(NwcPayTarget::FixedBolt11 { invoice: cleaned, sats: inv_sats })
+                                                                        if inv_sats == sats =>
+                                                                    {
+                                                                        pending_pay_invoice.set(Some(PendingNwcPay {
+                                                                            invoice: cleaned,
+                                                                            amount_msats_override: None,
+                                                                            sats: inv_sats,
+                                                                        }));
+                                                                        review_details.set(Some(PreSendReviewDetails {
+                                                                            title: "Confirm NWC Payment".to_string(),
+                                                                            recipient_label: target,
+                                                                            recipient_pubkey: None,
+                                                                            rail_label: format!("NWC · {}", rail_alias),
+                                                                            amount_display: format_sats_exact(inv_sats),
+                                                                            fiat_display: format_btc_fiat_reactive(inv_sats),
+                                                                            fee_display: Some("Routed by NWC wallet".to_string()),
+                                                                            total_display: format_sats_exact(inv_sats),
+                                                                            memo: None,
+                                                                            warnings: vec![],
+                                                                            confirm_label: format!("Pay {}", format_sats_exact(inv_sats)),
+                                                                        }));
+                                                                        review_open.set(true);
+                                                                    }
+                                                                    Ok(_) => {
+                                                                        send_error.set(Some(
+                                                                            "LNURL endpoint returned an invoice whose amount does not match your requested satoshis.".to_string(),
+                                                                        ));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        send_error.set(Some(format!("Invalid invoice returned by LNURL endpoint: {e}")));
+                                                                    }
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                if !lnurl_resolve_guard.is_stale(stamp) {
+                                                                    send_error.set(Some(e));
+                                                                }
+                                                            }
+                                                        }
+                                                        if !lnurl_resolve_guard.is_stale(stamp) {
+                                                            resolving_lnurl.set(false);
+                                                        }
+                                                    });
+                                                }
                                                 Err(e) => {
                                                     send_error.set(Some(e));
                                                 }
                                             }
                                         },
-                                        "Review Payment"
+                                        if *resolving_lnurl.read() {
+                                            "Resolving LNURL…"
+                                        } else {
+                                            "Review Payment"
+                                        }
                                     }
                                 }
                             } else {
@@ -850,7 +1137,7 @@ pub fn NwcWalletWorkspace(
                                             }
                                         });
                                     },
-                                    "Refresh"
+                                    {tr("common.refresh")}
                                 }
                             }
 
@@ -859,7 +1146,7 @@ pub fn NwcWalletWorkspace(
                                     "{err}"
                                 }
                             } else if *loading_txs.read() && filtered_txs.is_empty() {
-                                p { class: "text-xs text-muted-foreground py-4", "Loading NWC transactions…" }
+                                p { class: "text-xs text-muted-foreground py-4", {tr("common.loading")} }
                             } else if filtered_txs.is_empty() {
                                 div { class: "rounded-2xl border border-border bg-card p-6 text-center text-xs text-muted-foreground",
                                     "No matching NWC transactions."
@@ -977,10 +1264,11 @@ pub fn NwcWalletWorkspace(
                     if *sending.peek() || ambiguous_warning.peek().is_some() {
                         return;
                     }
-                    let Some(inv) = pending_pay_invoice.peek().clone() else {
+                    let Some(pending) = pending_pay_invoice.peek().clone() else {
                         return;
                     };
-                    if let Err(e) = validate_manual_bolt11_invoice(&inv) {
+                    let recheck_sats = pending.amount_msats_override.map(|m| m / 1000);
+                    if let Err(e) = validate_manual_bolt11_with_amount(&pending.invoice, recheck_sats) {
                         send_error.set(Some(e));
                         review_open.set(false);
                         return;
@@ -989,10 +1277,20 @@ pub fn NwcWalletWorkspace(
                     send_error.set(None);
                     send_success.set(None);
                     spawn(async move {
-                        match nwc_store::pay_invoice_verified(inv).await {
+                        let outcome = match pending.amount_msats_override {
+                            Some(msats) => {
+                                pay_nwc_amountless_invoice_verified(pending.invoice, msats).await
+                            }
+                            None => nwc_store::pay_invoice_verified(pending.invoice).await,
+                        };
+                        match outcome {
                             NwcPayOutcome::Paid { .. } => {
-                                send_success.set(Some("Lightning invoice paid via NWC!".to_string()));
+                                send_success.set(Some(format!(
+                                    "Paid {} via NWC!",
+                                    format_sats_exact(pending.sats)
+                                )));
                                 invoice_input.set(String::new());
+                                send_amount_sats.set(None);
                                 pending_pay_invoice.set(None);
                                 review_open.set(false);
                             }
@@ -1096,7 +1394,32 @@ mod tests {
         assert!(validate_manual_bolt11_invoice(&fractional_inv).is_err());
 
         let amountless_inv = signed_invoice(None, 0, 3600);
+        // Amountless without explicit amount MUST still fail closed for safety.
         assert!(validate_manual_bolt11_invoice(&amountless_inv).is_err());
+        assert!(validate_manual_bolt11_with_amount(&amountless_inv, None).is_err());
+        assert!(validate_manual_bolt11_with_amount(&amountless_inv, Some(0)).is_err());
+        // Amountless with explicit positive satoshi amount succeeds validation.
+        assert_eq!(
+            validate_manual_bolt11_with_amount(&amountless_inv, Some(250)).expect("explicit sats"),
+            NwcPayTarget::AmountlessBolt11 {
+                invoice: amountless_inv.clone(),
+                sats: 250,
+            }
+        );
+        assert!(input_requires_explicit_amount(&amountless_inv));
+
+        // Lightning Address requires explicit positive satoshi amount.
+        assert!(validate_manual_bolt11_with_amount("alice@example.com", None).is_err());
+        assert!(validate_manual_bolt11_with_amount("alice@example.com", Some(0)).is_err());
+        assert_eq!(
+            validate_manual_bolt11_with_amount("lightning:alice@example.com", Some(1000))
+                .expect("lud16 with amount"),
+            NwcPayTarget::LnurlOrAddress {
+                target: "alice@example.com".to_string(),
+                sats: 1000,
+            }
+        );
+        assert!(input_requires_explicit_amount("alice@example.com"));
 
         let expired_inv = signed_invoice(Some(10_000), -7200, 60);
         assert!(validate_manual_bolt11_invoice(&expired_inv).is_err());

@@ -36,8 +36,44 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const STALL_WATCHDOG_MS: u32 = 8_000;
 const TIME_UPDATE_THROTTLE_MS: u64 = 450;
 const WATCH_SAVE_INTERVAL_MS: u64 = 5_000;
+const MAX_AUTH_BLOB_BYTES: usize = 32 * 1024 * 1024;
 const PROCESSING_BACKOFF_SECS: [u64; 5] = [1, 2, 3, 5, 8];
 const TRANSIENT_BACKOFF_SECS: [u64; 4] = [2, 4, 8, 16];
+
+/// Internal context shared by `VertsPlayer` with descendant `VideoSurface` slots
+/// so recovery remounts, `src` swaps, and HLS candidate failovers propagate to
+/// the external stage bridge without altering `VertsSlotStage` props.
+#[derive(Clone, Copy)]
+pub(crate) struct VertsStageSurfaceContext {
+    pub remount_count: Signal<u64>,
+    pub slot_is_hls: Signal<std::collections::HashMap<String, bool>>,
+}
+
+#[derive(Clone, PartialEq)]
+#[allow(dead_code)] // Fields participate in PartialEq change detection for use_reactive
+struct AttachKey {
+    dom_id: String,
+    identity_key: String,
+    candidate_idx: usize,
+    candidate_url: Option<String>,
+    candidate_is_hls: Option<bool>,
+    active: bool,
+    preload_mode: VideoPreloadMode,
+    mode: VideoSurfaceMode,
+    retry_nonce: u64,
+    local_recovery_count: u32,
+    all_failed: bool,
+    external_bridge: bool,
+    auth_hls_header: Option<String>,
+    auth_blob_url: Option<String>,
+    override_url: Option<String>,
+}
+
+enum AuthBlobFetchError {
+    Oversized,
+    Aborted,
+    Other(String),
+}
 
 /// Typed playback failure classification used to drive smart recovery vs
 /// confirmed-404-only persistent blacklisting.
@@ -165,13 +201,29 @@ async fn probe_candidate_error(
 }
 
 /// Fetch a BUD-11 viewer-authorized progressive video strictly into an ephemeral
-/// in-memory `blob:` Object URL (never written to Cache API or disk).
-async fn fetch_authorized_blob_object_url(url: &str, auth_header: &str) -> Result<String, String> {
+/// in-memory `blob:` Object URL (never written to Cache API or disk), enforcing
+/// a streaming 32 MiB byte cap and tracking the `AbortController` by
+/// `surface_instance` so unmount cleanly aborts in-flight downloads.
+async fn fetch_authorized_blob_object_url(
+    surface_instance: u64,
+    url: &str,
+    auth_header: &str,
+) -> Result<String, AuthBlobFetchError> {
+    let key_json =
+        serde_json::to_string(&surface_instance.to_string()).unwrap_or_else(|_| "\"\"".to_string());
     let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
     let auth_json = serde_json::to_string(auth_header).unwrap_or_else(|_| "\"\"".to_string());
     let script = format!(
         r#"return (async () => {{
+            const MAX_BYTES = {max_bytes};
+            const key = {key};
+            window.__nbAuthBlobCtrls = window.__nbAuthBlobCtrls || new Map();
+            const prevCtrl = window.__nbAuthBlobCtrls.get(key);
+            if (prevCtrl) {{
+                try {{ prevCtrl.abort(); }} catch (_) {{}}
+            }}
             const ctrl = new AbortController();
+            window.__nbAuthBlobCtrls.set(key, ctrl);
             const t = setTimeout(() => ctrl.abort(), 20000);
             try {{
                 const resp = await fetch({url}, {{
@@ -182,37 +234,155 @@ async fn fetch_authorized_blob_object_url(url: &str, auth_header: &str) -> Resul
                     headers: {{ Authorization: {auth} }},
                     signal: ctrl.signal
                 }});
+                if (ctrl.signal.aborted) return {{ ok: false, aborted: true }};
                 if (!resp.ok) return {{ ok: false, error: 'HTTP ' + resp.status }};
-                const blob = await resp.blob();
-                return {{ ok: true, objectUrl: URL.createObjectURL(blob) }};
+                const cl = parseInt(resp.headers.get('Content-Length') || '0', 10);
+                if (Number.isFinite(cl) && cl > MAX_BYTES) {{
+                    ctrl.abort();
+                    return {{ ok: false, oversized: true }};
+                }}
+                const ct = resp.headers.get('Content-Type') || 'video/mp4';
+                let blob;
+                if (resp.body && typeof resp.body.getReader === 'function') {{
+                    const reader = resp.body.getReader();
+                    const chunks = [];
+                    let received = 0;
+                    while (true) {{
+                        const step = await reader.read();
+                        if (ctrl.signal.aborted) {{
+                            try {{ reader.cancel(); }} catch (_) {{}}
+                            return {{ ok: false, aborted: true }};
+                        }}
+                        if (step.done) break;
+                        if (step.value && step.value.byteLength > 0) {{
+                            received += step.value.byteLength;
+                            if (received > MAX_BYTES) {{
+                                ctrl.abort();
+                                try {{ reader.cancel(); }} catch (_) {{}}
+                                return {{ ok: false, oversized: true }};
+                            }}
+                            chunks.push(step.value);
+                        }}
+                    }}
+                    blob = new Blob(chunks, {{ type: ct }});
+                }} else {{
+                    blob = await resp.blob();
+                    if (ctrl.signal.aborted) return {{ ok: false, aborted: true }};
+                    if (blob.size > MAX_BYTES) return {{ ok: false, oversized: true }};
+                }}
+                if (ctrl.signal.aborted || window.__nbAuthBlobCtrls.get(key) !== ctrl) {{
+                    return {{ ok: false, aborted: true }};
+                }}
+                const objUrl = URL.createObjectURL(blob);
+                if (ctrl.signal.aborted || window.__nbAuthBlobCtrls.get(key) !== ctrl) {{
+                    try {{ URL.revokeObjectURL(objUrl); }} catch (_) {{}}
+                    return {{ ok: false, aborted: true }};
+                }}
+                return {{ ok: true, objectUrl: objUrl }};
             }} catch (e) {{
+                if (ctrl.signal.aborted) return {{ ok: false, aborted: true }};
                 return {{ ok: false, error: (e && e.message) ? e.message : 'Authorization fetch failed' }};
             }} finally {{
                 clearTimeout(t);
+                if (window.__nbAuthBlobCtrls && window.__nbAuthBlobCtrls.get(key) === ctrl) {{
+                    window.__nbAuthBlobCtrls.delete(key);
+                }}
             }}
         }})();"#,
+        max_bytes = MAX_AUTH_BLOB_BYTES,
+        key = key_json,
         url = url_json,
         auth = auth_json,
     );
     let val = document::eval(&script)
         .await
-        .map_err(|e| format!("Authorized media fetch failed: {e:?}"))?;
+        .map_err(|e| AuthBlobFetchError::Other(format!("Authorized media fetch failed: {e:?}")))?;
     if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
         && let Some(obj) = val.get("objectUrl").and_then(|v| v.as_str())
     {
         Ok(obj.to_string())
+    } else if val.get("oversized").and_then(|v| v.as_bool()) == Some(true) {
+        Err(AuthBlobFetchError::Oversized)
+    } else if val.get("aborted").and_then(|v| v.as_bool()) == Some(true) {
+        Err(AuthBlobFetchError::Aborted)
     } else {
-        Err(val
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Authorized media fetch failed")
-            .to_string())
+        Err(AuthBlobFetchError::Other(
+            val.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Authorized media fetch failed")
+                .to_string(),
+        ))
     }
+}
+
+/// Synchronously abort any in-flight BUD-11 progressive blob fetch for `surface_instance`.
+fn abort_authorized_blob_fetch(surface_instance: u64) {
+    if dioxus::core::try_consume_context::<std::rc::Rc<dyn dioxus::document::Document>>().is_none()
+    {
+        return;
+    }
+    let key_json =
+        serde_json::to_string(&surface_instance.to_string()).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+        r#"(() => {{
+            const m = window.__nbAuthBlobCtrls;
+            if (m) {{
+                const c = m.get({key});
+                if (c) {{
+                    try {{ c.abort(); }} catch (_) {{}}
+                    m.delete({key});
+                }}
+            }}
+        }})();"#,
+        key = key_json
+    );
+    let _ = document::eval(&script);
+}
+
+/// Compute the canonical same-origin scope allowed to receive a BUD-11
+/// `Authorization` header during HLS sub-request fetching (`hls-manager.js`).
+/// Requires `https://` for clearnet hosts (and permits `.onion` only when a
+/// native Tor/SOCKS5 proxy is active); rejects embedded credentials and
+/// cleartext clearnet `http://`.
+///
+/// Note: `hls.js`'s `xhrSetup` hook is synchronous and therefore supports static
+/// BUD-11 `kind:24242` tokens only; any future per-segment NIP-98 `kind:27235`
+/// HLS signing would require subclassing `Hls.DefaultConfig.loader`.
+fn hls_auth_origin_for_stream(stream_url: &str, allow_onion: bool) -> Option<String> {
+    let trimmed = stream_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let is_onion = crate::platform::http::is_onion_host(&host);
+    if is_onion && !allow_onion {
+        return None;
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_onion && allow_onion => {}
+        _ => return None,
+    }
+    Some(parsed.origin().ascii_serialization())
 }
 
 /// Revoke an ephemeral authorized `blob:` Object URL created in the WebView/browser.
 fn revoke_webview_blob_url(url: &str) {
-    if !url.starts_with("blob:") {
+    if !url.starts_with("blob:")
+        || dioxus::core::try_consume_context::<std::rc::Rc<dyn dioxus::document::Document>>()
+            .is_none()
+    {
         return;
     }
     let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
@@ -582,6 +752,10 @@ pub async fn video_get_snapshot(element_id: &str) -> Option<VideoPlaybackSnapsho
 /// `el.dataset.surfaceInstance` will no longer match `expected_instance`, preventing
 /// a stale async teardown from wiping `src` or destroying the live HLS instance.
 async fn video_detach_scoped(element_id: &str, expected_instance: u64) {
+    if dioxus::core::try_consume_context::<std::rc::Rc<dyn dioxus::document::Document>>().is_none()
+    {
+        return;
+    }
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
     let expected_json = serde_json::to_string(&expected_instance.to_string()).unwrap_or_default();
     let script = format!(
@@ -748,6 +922,10 @@ pub struct VideoSurfaceProps {
     pub on_captions_available: Option<EventHandler<bool>>,
     #[props(default)]
     pub on_captions_resolved: Option<EventHandler<Vec<CaptionTrack>>>,
+    /// Invoked whenever `VideoSurface` remounts `<video>` after recovery or swaps
+    /// its active `src` so an external stage bridge can rebind listeners and play.
+    #[props(default)]
+    pub on_media_remount: Option<EventHandler<()>>,
 }
 
 #[component]
@@ -757,13 +935,29 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     let mut failure_reason = use_signal(|| None::<String>);
     let mut failure_kind: Signal<Option<VideoErrorKind>> = use_signal(|| None);
     let mut confirmed_not_found = use_signal(|| false);
+    let mut saw_auth_or_forbidden = use_signal(|| false);
+    let mut all_failed_notified = use_signal(|| false);
     let mut auto_retry_attempt = use_signal(|| 0usize);
+    let mut local_recovery_count = use_signal(|| 0u32);
+    let mut bypassed_override_url: Signal<Option<String>> = use_signal(|| None);
     let mut auth_blob_url: Signal<Option<String>> = use_signal(|| None);
     let mut auth_hls_header: Signal<Option<String>> = use_signal(|| None);
     let mut auth_loading = use_signal(|| false);
     let mut mirror_candidates: Signal<Vec<PlaybackCandidate>> = use_signal(Vec::new);
     let mut has_first_frame = use_signal(|| false);
     let mut is_playing = use_signal(|| false);
+    let stage_ctx = dioxus::core::try_consume_context::<VertsStageSurfaceContext>();
+    let on_media_remount_cb = props.on_media_remount;
+    let notify_media_remount = move || {
+        if let Some(cb) = on_media_remount_cb {
+            cb.call(());
+        }
+        if let Some(mut ctx) = stage_ctx
+            && let Ok(mut w) = ctx.remount_count.try_write()
+        {
+            *w = w.saturating_add(1);
+        }
+    };
     let mut is_buffering = use_signal(|| false);
     let mut detected_dim = use_signal(|| props.parsed.dimensions);
     let mut resolved_captions: Signal<Vec<CaptionTrack>> =
@@ -792,6 +986,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         prev_reset_key.set(next_key);
         let _ = probe_guard.bump();
         let _ = retry_guard.bump();
+        abort_authorized_blob_fetch(surface_instance);
         let stale_urls = std::mem::take(&mut *caption_object_urls.write());
         for url in stale_urls {
             revoke_object_url(Some(&url));
@@ -801,11 +996,14 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         }
         auth_hls_header.set(None);
         auth_loading.set(false);
+        bypassed_override_url.set(None);
         candidate_idx.set(0);
         all_failed.set(false);
+        all_failed_notified.set(false);
         failure_reason.set(None);
         failure_kind.set(None);
         confirmed_not_found.set(false);
+        saw_auth_or_forbidden.set(false);
         auto_retry_attempt.set(0);
         mirror_candidates.set(Vec::new());
         has_first_frame.set(false);
@@ -928,9 +1126,11 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         },
     ));
 
-    // Teardown on unmount: detach HLS worker, pause video, and revoke caption + auth blob URLs.
+    // Teardown on unmount: abort in-flight BUD-11 fetch, detach HLS worker, pause video,
+    // and revoke caption + auth blob URLs.
     let drop_dom_id = props.video_dom_id.clone();
     use_drop(move || {
+        abort_authorized_blob_fetch(surface_instance);
         if let Ok(mut guard) = caption_object_urls.try_write() {
             let urls = std::mem::take(&mut *guard);
             for url in urls {
@@ -993,6 +1193,21 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     let cur_idx = *candidate_idx.read();
     let current_candidate = candidates.get(cur_idx).cloned();
     let has_candidates = !candidates.is_empty();
+    let hls_fallback_idx = candidates.iter().position(|c| c.is_hls);
+
+    // Scope `override_url` strictly to the primary source URL it was materialized for,
+    // and ignore it once that ephemeral `blob:` has failed `onerror`.
+    let effective_override_url: Option<String> = match (&current_candidate, &props.override_url) {
+        (Some(c), Some(ov))
+            if !c.is_hls
+                && !ov.is_empty()
+                && props.parsed.primary_url.as_deref() == Some(c.url.as_str())
+                && bypassed_override_url.read().as_deref() != Some(ov.as_str()) =>
+        {
+            Some(ov.clone())
+        }
+        _ => None,
+    };
 
     // Helper to execute consent-gated BUD-11 `t=get` authorization for a 401 candidate.
     let mut perform_bud11_authorize = move |url: String, sha256: String, is_hls: bool, persist_host: bool| {
@@ -1021,11 +1236,14 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                     if is_hls {
                         auth_hls_header.set(Some(hdr_str));
                         all_failed.set(false);
+                        all_failed_notified.set(false);
                         failure_kind.set(None);
                         failure_reason.set(None);
                         has_first_frame.set(false);
+                        local_recovery_count.with_mut(|n| *n = n.saturating_add(1));
+                        notify_media_remount();
                     } else {
-                        match fetch_authorized_blob_object_url(&url, &hdr_str).await {
+                        match fetch_authorized_blob_object_url(surface_instance, &url, &hdr_str).await {
                             Ok(obj_url) => {
                                 if probe_guard.is_stale(p_tok) {
                                     revoke_webview_blob_url(&obj_url);
@@ -1034,12 +1252,34 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                                         revoke_webview_blob_url(&old);
                                     }
                                     all_failed.set(false);
+                                    all_failed_notified.set(false);
                                     failure_kind.set(None);
                                     failure_reason.set(None);
                                     has_first_frame.set(false);
+                                    local_recovery_count.with_mut(|n| *n = n.saturating_add(1));
+                                    notify_media_remount();
                                 }
                             }
-                            Err(e) => {
+                            Err(AuthBlobFetchError::Oversized) => {
+                                if let Some(hls_idx) = hls_fallback_idx {
+                                    auth_hls_header.set(Some(hdr_str));
+                                    candidate_idx.set(hls_idx);
+                                    all_failed.set(false);
+                                    all_failed_notified.set(false);
+                                    failure_kind.set(None);
+                                    failure_reason.set(None);
+                                    has_first_frame.set(false);
+                                    local_recovery_count.with_mut(|n| *n = n.saturating_add(1));
+                                    notify_media_remount();
+                                } else {
+                                    failure_reason.set(Some(
+                                        "Authorized video exceeds 32 MiB direct buffer limit."
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                            Err(AuthBlobFetchError::Aborted) => {}
+                            Err(AuthBlobFetchError::Other(e)) => {
                                 failure_reason.set(Some(e));
                             }
                         }
@@ -1061,6 +1301,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     let sha_for_fail = props.parsed.sha256.clone();
     let on_all_failed_cb = props.on_all_failed;
     let active_for_auto_retry = props.active;
+    let mode_for_fail = props.mode;
     let advance_or_fail = move |reason: String| {
         let cur = *candidate_idx.peek();
         let failed_cand = candidates_for_fail.get(cur).cloned();
@@ -1080,7 +1321,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 return;
             }
 
-            // Consent-gated BUD-11 401 handling
+            // Consent-gated BUD-11 401 handling (never treated as 404).
             if let VideoErrorKind::AuthRequired401 {
                 ref url,
                 ref sha256,
@@ -1088,6 +1329,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 ..
             } = err_kind
             {
+                saw_auth_or_forbidden.set(true);
                 let has_signer = *nostr_client::HAS_SIGNER.peek();
                 if has_signer
                     && let Some(ref sha) = *sha256
@@ -1110,6 +1352,10 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 failure_kind.set(Some(err_kind));
                 failure_reason.set(Some("Authorization required to play this media.".to_string()));
                 return;
+            }
+
+            if matches!(err_kind, VideoErrorKind::Forbidden403) {
+                saw_auth_or_forbidden.set(true);
             }
 
             if matches!(err_kind, VideoErrorKind::NotFound404) {
@@ -1137,6 +1383,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 has_first_frame.set(false);
                 is_playing.set(false);
                 candidate_idx.set(cur + 1);
+                notify_media_remount();
                 return;
             }
 
@@ -1159,9 +1406,12 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                             sleep_ms((delay_secs * 1000) as u32).await;
                             if !retry_guard.is_stale(r_tok) {
                                 all_failed.set(false);
+                                all_failed_notified.set(false);
                                 failure_kind.set(None);
                                 has_first_frame.set(false);
                                 candidate_idx.set(0);
+                                local_recovery_count.with_mut(|n| *n = n.saturating_add(1));
+                                notify_media_remount();
                             }
                         });
                         return;
@@ -1186,9 +1436,12 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                             sleep_ms((delay_secs * 1000) as u32).await;
                             if !retry_guard.is_stale(r_tok) {
                                 all_failed.set(false);
+                                all_failed_notified.set(false);
                                 failure_kind.set(None);
                                 has_first_frame.set(false);
                                 candidate_idx.set(0);
+                                local_recovery_count.with_mut(|n| *n = n.saturating_add(1));
+                                notify_media_remount();
                             }
                         });
                         return;
@@ -1207,14 +1460,21 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
             is_buffering.set(false);
             is_playing.set(false);
             all_failed.set(true);
-            let is_404 = *confirmed_not_found.peek();
+            let is_404 = *confirmed_not_found.peek()
+                && matches!(err_kind, VideoErrorKind::NotFound404)
+                && !*saw_auth_or_forbidden.peek();
             failure_kind.set(Some(err_kind));
             failure_reason.set(Some(reason.clone()));
-            // Only persist 7-day broken mark on confirmed HTTP 404/410.
-            if is_404 {
+            // Keep confirmed-404 auto-skip in `ShortLoop` strictly session-only;
+            // persist broken mark only for non-ShortLoop confirmed 404/410 (never 401/403).
+            if is_404 && mode_for_fail != VideoSurfaceMode::ShortLoop {
                 video_store::mark_video_broken(&ident);
             }
-            if let Some(cb) = on_all_failed_cb {
+            let already_notified = *all_failed_notified.peek();
+            if let Some(cb) = on_all_failed_cb
+                && !already_notified
+            {
+                all_failed_notified.set(true);
                 cb.call(if is_404 {
                     format!("404:{reason}")
                 } else {
@@ -1242,19 +1502,26 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     // Deliberately excludes `props.muted` (handled live by the sync effect below)
     // so toggling audio mute never re-attaches HLS or restarts buffering.
     let auth_hls_snap = auth_hls_header.read().clone();
-    let attach_key = (
-        props.video_dom_id.clone(),
-        props.identity_key.clone(),
-        cur_idx,
-        current_candidate.as_ref().map(|c| c.url.clone()),
-        current_candidate.as_ref().map(|c| c.is_hls),
-        props.active,
-        props.preload_mode,
-        props.mode,
-        props.retry_nonce,
-        props.external_bridge,
-        auth_hls_snap,
-    );
+    let auth_blob_snap = auth_blob_url.read().clone();
+    let all_failed_snap = *all_failed.read();
+    let local_recovery_snap = *local_recovery_count.read();
+    let attach_key = AttachKey {
+        dom_id: props.video_dom_id.clone(),
+        identity_key: props.identity_key.clone(),
+        candidate_idx: cur_idx,
+        candidate_url: current_candidate.as_ref().map(|c| c.url.clone()),
+        candidate_is_hls: current_candidate.as_ref().map(|c| c.is_hls),
+        active: props.active,
+        preload_mode: props.preload_mode,
+        mode: props.mode,
+        retry_nonce: props.retry_nonce,
+        local_recovery_count: local_recovery_snap,
+        all_failed: all_failed_snap,
+        external_bridge: props.external_bridge,
+        auth_hls_header: auth_hls_snap.clone(),
+        auth_blob_url: auth_blob_snap.clone(),
+        override_url: effective_override_url.clone(),
+    };
     let muted_for_attach = props.muted;
     let on_autoplay_blocked = props.on_autoplay_blocked;
     let on_quality_levels = props.on_quality_levels;
@@ -1263,8 +1530,37 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     let captions_enabled_prop = props.captions_enabled;
     let disable_native_tracks_prop = props.disable_native_tracks;
     let advance_for_attach = advance_or_fail.clone();
-    use_effect(use_reactive(&attach_key, move |(dom_id, _ident, _idx, url_opt, is_hls_opt, active, preload_mode, mode, _nonce, ext_bridge, hls_auth)| {
+    use_effect(use_reactive(&attach_key, move |key: AttachKey| {
+        let dom_id = key.dom_id;
+        let url_opt = key.candidate_url;
+        let is_hls_opt = key.candidate_is_hls;
+        let active = key.active;
+        let preload_mode = key.preload_mode;
+        let mode = key.mode;
+        let ext_bridge = key.external_bridge;
+        let hls_auth = key.auth_hls_header;
         let muted = muted_for_attach;
+
+        // Report this slot's real active-candidate HLS flag back to `VertsPlayer`
+        // so `ConfigureSlot` never tears down HLS after failover onto an HLS rung.
+        if let Some(mut ctx) = stage_ctx
+            && let Some(cand_hls) = is_hls_opt
+        {
+            let changed = ctx
+                .slot_is_hls
+                .try_peek()
+                .is_ok_and(|m| m.get(&dom_id).copied() != Some(cand_hls));
+            if changed && let Ok(mut m) = ctx.slot_is_hls.try_write() {
+                if m.len() > 24 {
+                    m.clear();
+                }
+                m.insert(dom_id.clone(), cand_hls);
+            }
+        }
+
+        if key.all_failed {
+            return;
+        }
         let Some(url) = url_opt else {
             return;
         };
@@ -1328,19 +1624,28 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 let id_json = serde_json::to_string(&dom_id).unwrap_or_default();
                 let url_json = serde_json::to_string(&url).unwrap_or_default();
                 let mode_json = serde_json::to_string(mode.hls_mode_name()).unwrap_or_default();
-                let auth_json = match hls_auth {
-                    Some(ref h) => serde_json::to_string(h).unwrap_or_else(|_| "null".to_string()),
-                    None => "null".to_string(),
+                let allow_onion = crate::platform::http::is_proxy_active();
+                let scoped_auth = hls_auth.as_ref().and_then(|h| {
+                    hls_auth_origin_for_stream(&url, allow_onion).map(|origin| (h, origin))
+                });
+                let (auth_json, auth_origin_json) = match scoped_auth {
+                    Some((h, origin)) => (
+                        serde_json::to_string(h).unwrap_or_else(|_| "null".to_string()),
+                        serde_json::to_string(&origin).unwrap_or_else(|_| "null".to_string()),
+                    ),
+                    None => ("null".to_string(), "null".to_string()),
                 };
                 let script = format!(
                     r#"return (async () => {{
                         if (!window.hlsManager) return {{ type: 'error', error: 'HLS manager unavailable' }};
-                        return await window.hlsManager.attachToMedia({id}, {url}, {{ mode: {mode}, forceHls: true, authHeader: {auth} }});
+                        return await window.hlsManager.attachToMedia({id}, {url}, {{ mode: {mode}, forceHls: true, authHeader: {auth}, authOrigin: {auth_origin}, allowOnionHttp: {allow_onion} }});
                     }})();"#,
                     id = id_json,
                     url = url_json,
                     mode = mode_json,
                     auth = auth_json,
+                    auth_origin = auth_origin_json,
+                    allow_onion = allow_onion,
                 );
                 let result = document::eval(&script).await;
                 if attach_guard.is_stale(token) {
@@ -1568,15 +1873,23 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         "w-full h-full object-contain relative z-[1]"
     };
 
-    let poster_url = props.parsed.thumbnail.clone();
+    let auth_required_or_pending = *auth_loading.read()
+        || matches!(
+            failure_kind.read().as_ref(),
+            Some(VideoErrorKind::AuthRequired401 { .. })
+        )
+        || auth_blob_snap.is_some()
+        || auth_hls_snap.is_some();
+    let poster_url = (!auth_required_or_pending)
+        .then(|| props.parsed.thumbnail.clone())
+        .flatten();
     let placeholder_data = placeholder_bg();
-    let show_poster_layer = !*has_first_frame.read() && !*all_failed.read();
-    let auth_blob_snap = auth_blob_url.read().clone();
+    let show_poster_layer = !*has_first_frame.read() && !all_failed_snap;
     let direct_src = match (&current_candidate, props.preload_mode) {
         (Some(c), mode) if !c.is_hls && (mode != VideoPreloadMode::MetadataOnly || props.active) => {
             Some(
                 auth_blob_snap
-                    .or_else(|| props.override_url.clone())
+                    .or_else(|| effective_override_url.clone())
                     .unwrap_or_else(|| c.url.clone()),
             )
         }
@@ -1734,12 +2047,16 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                                         let _ = retry_guard.bump();
                                         video_store::unmark_video_broken(&identity_retry);
                                         all_failed.set(false);
+                                        all_failed_notified.set(false);
                                         failure_reason.set(None);
                                         failure_kind.set(None);
                                         confirmed_not_found.set(false);
+                                        saw_auth_or_forbidden.set(false);
                                         auto_retry_attempt.set(0);
                                         has_first_frame.set(false);
                                         candidate_idx.set(0);
+                                        local_recovery_count.with_mut(|n| *n = n.saturating_add(1));
+                                        notify_media_remount();
                                     },
                                     RefreshIcon { class: "w-3.5 h-3.5".to_string() }
                                     span { "Retry" }
@@ -1776,6 +2093,8 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     let on_time_update_cb = props.on_time_update;
     let advance_for_err = advance_or_fail.clone();
     let active_for_err = props.active;
+    let active_override_for_err = effective_override_url.clone();
+    let primary_url_for_err = props.parsed.primary_url.clone();
     let active_for_waiting = props.active;
     let dom_id_wait = props.video_dom_id.clone();
     let advance_for_wait = advance_or_fail;
@@ -1933,9 +2252,24 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                     });
                 },
                 onerror: move |_| {
-                    if active_for_err && !*all_failed.peek() {
-                        advance_for_err("Media element decode or network error".to_string());
+                    if !active_for_err || *all_failed.peek() {
+                        return;
                     }
+                    if auth_blob_url.peek().is_none()
+                        && let Some(ref ov) = active_override_for_err
+                    {
+                        bypassed_override_url.set(Some(ov.clone()));
+                        if let Some(ref remote) = primary_url_for_err {
+                            crate::stores::verts_prefetch::remove_slot_override_if_matches(
+                                remote, ov,
+                            );
+                        }
+                        has_first_frame.set(false);
+                        local_recovery_count.with_mut(|n| *n = n.saturating_add(1));
+                        notify_media_remount();
+                        return;
+                    }
+                    advance_for_err("Media element decode or network error".to_string());
                 },
                 for track in rendered_tracks {
                     track {
@@ -1958,5 +2292,56 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hls_auth_origin_tests {
+    use super::hls_auth_origin_for_stream;
+
+    #[test]
+    fn hls_auth_origin_requires_https_or_proxied_onion_and_rejects_credentials() {
+        assert_eq!(
+            hls_auth_origin_for_stream("https://cdn.example.com:8443/live/master.m3u8", false)
+                .as_deref(),
+            Some("https://cdn.example.com:8443")
+        );
+        assert_eq!(
+            hls_auth_origin_for_stream("https://CDN.Example.COM/live/master.m3u8", false)
+                .as_deref(),
+            Some("https://cdn.example.com")
+        );
+        // Clearnet HTTP must never receive BUD-11 Authorization headers.
+        assert_eq!(
+            hls_auth_origin_for_stream("http://cdn.example.com/live/master.m3u8", false),
+            None
+        );
+        assert_eq!(
+            hls_auth_origin_for_stream("http://cdn.example.com/live/master.m3u8", true),
+            None
+        );
+        // Embedded credentials and control chars are rejected.
+        assert_eq!(
+            hls_auth_origin_for_stream("https://user:pass@cdn.example.com/live.m3u8", false),
+            None
+        );
+        assert_eq!(
+            hls_auth_origin_for_stream("https://cdn.example.com/\r\nmaster.m3u8", false),
+            None
+        );
+        // .onion requires active Tor/SOCKS5 proxy for both http and https.
+        assert_eq!(
+            hls_auth_origin_for_stream("http://example1234567890.onion/master.m3u8", false),
+            None
+        );
+        assert_eq!(
+            hls_auth_origin_for_stream("https://example1234567890.onion/master.m3u8", false),
+            None
+        );
+        assert_eq!(
+            hls_auth_origin_for_stream("http://example1234567890.onion/master.m3u8", true)
+                .as_deref(),
+            Some("http://example1234567890.onion")
+        );
     }
 }

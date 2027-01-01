@@ -4,6 +4,7 @@ use crate::components::icons::{
     AlertTriangleIcon, BchIcon, BoltIcon, CheckCircleIcon, ChevronDownIcon, ChevronUpIcon,
     EditIcon, PlusIcon, XIcon,
 };
+use crate::components::photo_crop_modal::CropPreset;
 use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::{
@@ -12,8 +13,8 @@ use crate::stores::{
 use crate::utils::nips::{nip39, nipa3::PayToTarget};
 use dioxus::prelude::*;
 use nostr::event::{EventBuilder, Kind};
-use nostr::nips::nip39::Identity;
 use nostr::nips::nip01::Metadata;
+use nostr::nips::nip19::ToBech32;
 use nostrblue_protocol::bch_tips::{
     build_legacy_bch_address_tags, normalize_cashaddr, strip_cashaddr_prefix,
 };
@@ -177,7 +178,13 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
     let mut github_proof = use_signal(String::new);
     let mut twitter_proof = use_signal(String::new);
     let mut mastodon_proof = use_signal(String::new);
-    let mut original_identities = use_signal(Vec::<Identity>::new);
+    let mut telegram_proof = use_signal(String::new);
+    let mut telegram_ident = use_signal(|| None::<String>);
+    let mut bluesky_proof = use_signal(String::new);
+    let mut discord_proof = use_signal(String::new);
+    let mut discord_ident = use_signal(|| None::<String>);
+    let mut preserved_identities = use_signal(Vec::<nip39::ExternalIdentityInfo>::new);
+    let mut original_identities = use_signal(Vec::<nip39::ExternalIdentityInfo>::new);
     let mut payto_rows = use_signal(Vec::<PayToEditorRow>::new);
     let mut original_payto = use_signal(Vec::<PayToTarget>::new);
     let mut payto_row_seq = use_signal(|| 0u32);
@@ -215,6 +222,9 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             &github_proof.read(),
             &twitter_proof.read(),
             &mastodon_proof.read(),
+            &telegram_proof.read(),
+            &bluesky_proof.read(),
+            &discord_proof.read(),
             &payto,
         ])
     });
@@ -297,34 +307,58 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             return;
                         }
                         let was_clean = !*unsaved.is_dirty.peek();
-                        let mut parsed_originals: Vec<Identity> = Vec::new();
+                        github_proof.set(String::new());
+                        twitter_proof.set(String::new());
+                        mastodon_proof.set(String::new());
+                        telegram_proof.set(String::new());
+                        telegram_ident.set(None);
+                        bluesky_proof.set(String::new());
+                        discord_proof.set(String::new());
+                        discord_ident.set(None);
+                        let mut preserved: Vec<nip39::ExternalIdentityInfo> = Vec::new();
+                        let mut seen_github = false;
+                        let mut seen_twitter = false;
+                        let mut seen_mastodon = false;
+                        let mut seen_telegram = false;
+                        let mut seen_bluesky = false;
+                        let mut seen_discord = false;
                         for info in &identities {
                             match info.platform.as_str() {
-                                "github" => {
-                                    let url = info.proof_url();
-                                    github_proof.set(url.clone());
-                                    if let Some(id) = nip39::parse_github_proof_url(&url) {
-                                        parsed_originals.push(id);
-                                    }
+                                "github" if !seen_github && info.extra_values.is_empty() => {
+                                    seen_github = true;
+                                    github_proof.set(info.proof_url());
                                 }
-                                "twitter" => {
-                                    let url = info.proof_url();
-                                    twitter_proof.set(url.clone());
-                                    if let Some(id) = nip39::parse_twitter_proof_url(&url) {
-                                        parsed_originals.push(id);
-                                    }
+                                "twitter" if !seen_twitter && info.extra_values.is_empty() => {
+                                    seen_twitter = true;
+                                    twitter_proof.set(info.proof_url());
                                 }
-                                "mastodon" => {
-                                    let url = info.proof_url();
-                                    mastodon_proof.set(url.clone());
-                                    if let Some(id) = nip39::parse_mastodon_proof_url(&url) {
-                                        parsed_originals.push(id);
-                                    }
+                                "mastodon" if !seen_mastodon && info.extra_values.is_empty() => {
+                                    seen_mastodon = true;
+                                    mastodon_proof.set(info.proof_url());
                                 }
-                                _ => {}
+                                "telegram" if !seen_telegram && info.extra_values.is_empty() => {
+                                    seen_telegram = true;
+                                    telegram_ident.set(Some(info.ident.clone()));
+                                    telegram_proof.set(info.proof_url());
+                                }
+                                "bluesky" if !seen_bluesky && info.extra_values.is_empty() => {
+                                    seen_bluesky = true;
+                                    bluesky_proof.set(info.proof_url());
+                                }
+                                "discord" if !seen_discord && info.extra_values.is_empty() => {
+                                    seen_discord = true;
+                                    discord_ident.set(Some(info.ident.clone()));
+                                    discord_proof.set(info.proof_url());
+                                }
+                                _ => {
+                                    // Preserve unknown platforms, duplicate entries, or tags with
+                                    // extra NIP-39 values verbatim so saving never wipes them.
+                                    preserved.push(info.clone());
+                                }
                             }
                         }
-                        original_identities.set(parsed_originals);
+                        preserved_identities.set(preserved);
+                        original_identities.set(identities);
                         if was_clean {
                             unsaved.mark_saved(*content_hash.read());
                         }
@@ -591,47 +625,68 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     original_lud06.set(validated_lud06);
                     original_custom_metadata.set(saved_custom_metadata);
                     let mut identity_errors: Vec<String> = Vec::new();
-                    let mut identities_to_publish: Vec<Identity> = Vec::new();
-                    if !github_proof.read().is_empty() {
-                        match nip39::parse_github_proof_url(&github_proof.read()) {
+                    let mut identities_to_publish: Vec<nip39::ExternalIdentityInfo> =
+                        preserved_identities.peek().clone();
+                    let gh_raw = github_proof.peek().trim().to_string();
+                    if !gh_raw.is_empty() {
+                        match nip39::parse_github_proof_url(&gh_raw) {
                             Some(id) => identities_to_publish.push(id),
-                            None => {
-                                if github_proof.read().trim().starts_with("http") {
-                                    identity_errors.push("Invalid GitHub proof URL".to_string());
+                            None => identity_errors.push("Invalid GitHub proof URL".to_string()),
+                        }
+                    }
+                    let tw_raw = twitter_proof.peek().trim().to_string();
+                    if !tw_raw.is_empty() {
+                        match nip39::parse_twitter_proof_url(&tw_raw) {
+                            Some(id) => identities_to_publish.push(id),
+                            None => identity_errors.push("Invalid X (Twitter) proof URL".to_string()),
+                        }
+                    }
+                    let masto_raw = mastodon_proof.peek().trim().to_string();
+                    if !masto_raw.is_empty() {
+                        match nip39::parse_mastodon_proof_url(&masto_raw) {
+                            Some(id) => identities_to_publish.push(id),
+                            None => identity_errors.push("Invalid Mastodon proof URL".to_string()),
+                        }
+                    }
+                    let tg_raw = telegram_proof.peek().trim().to_string();
+                    if !tg_raw.is_empty() {
+                        let existing_tg = telegram_ident.peek().clone();
+                        match nip39::parse_telegram_proof_url(&tg_raw, existing_tg.as_deref()) {
+                            Some(id) => identities_to_publish.push(id),
+                            None => identity_errors.push("Invalid Telegram proof URL".to_string()),
+                        }
+                    }
+                    let bsky_raw = bluesky_proof.peek().trim().to_string();
+                    if !bsky_raw.is_empty() {
+                        match nip39::parse_bluesky_proof_url(&bsky_raw) {
+                            Some(id) => identities_to_publish.push(id),
+                            None => identity_errors.push("Invalid Bluesky proof URL".to_string()),
+                        }
+                    }
+                    let discord_raw = discord_proof.peek().trim().to_string();
+                    if !discord_raw.is_empty() {
+                        let existing_dc = discord_ident.peek().clone();
+                        match nip39::parse_discord_proof_url(&discord_raw, existing_dc.as_deref()) {
+                            Some(id) => identities_to_publish.push(id),
+                            None => identity_errors.push("Invalid Discord proof URL".to_string()),
+                        }
+                    }
+                    if identity_errors.is_empty() {
+                        let mut current_sorted = identities_to_publish.clone();
+                        current_sorted.sort();
+                        let mut original_sorted = original_identities.peek().clone();
+                        original_sorted.sort();
+                        if current_sorted != original_sorted {
+                            match nip39::publish_external_identities(identities_to_publish.clone())
+                                .await
+                            {
+                                Ok(_) => {
+                                    original_identities.set(identities_to_publish);
                                 }
+                                Err(e) => identity_errors.push(e),
                             }
                         }
                     }
-                    if !twitter_proof.read().is_empty() {
-                        match nip39::parse_twitter_proof_url(&twitter_proof.read()) {
-                            Some(id) => identities_to_publish.push(id),
-                            None => {
-                                if twitter_proof.read().trim().starts_with("http") {
-                                    identity_errors.push("Invalid Twitter proof URL".to_string());
-                                }
-                            }
-                        }
-                    }
-                    if !mastodon_proof.read().is_empty() {
-                        match nip39::parse_mastodon_proof_url(&mastodon_proof.read()) {
-                            Some(id) => identities_to_publish.push(id),
-                            None => {
-                                if mastodon_proof.read().trim().starts_with("http") {
-                                    identity_errors.push("Invalid Mastodon proof URL".to_string());
-                                }
-                            }
-                        }
-                    }
-                    let mut current_sorted = identities_to_publish.clone();
-                    current_sorted.sort();
-                    let mut original_sorted = original_identities.read().clone();
-                    original_sorted.sort();
-                    if current_sorted != original_sorted
-                        && let Err(e) =
-                            nip39::publish_external_identities(identities_to_publish).await
-                        {
-                            identity_errors.push(e);
-                        }
                     // Payment targets (NIP-A3 kind 10133): validate rows,
                     // keep dedicated BCH field synchronized (zero duplicate rows), and publish on change.
                     let mut payto_targets: Vec<PayToTarget> = Vec::new();
@@ -745,18 +800,18 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     if identity_errors.is_empty() {
                         unsaved.mark_saved(*content_hash.peek());
                         success.set(true);
+                        let session = *modal_session.peek();
+                        spawn(async move {
+                            crate::platform::timer::sleep_ms(1500).await;
+                            if *modal_session.peek() != session || !*props.show.peek() {
+                                return;
+                            }
+                            props.show.set(false);
+                            success.set(false);
+                        });
                     } else {
                         error.set(Some(identity_errors.join(", ")));
                     }
-                    let session = *modal_session.read();
-                    spawn(async move {
-                        crate::platform::timer::sleep_ms(1500).await;
-                        if *modal_session.read() != session || !*props.show.read() {
-                            return;
-                        }
-                        props.show.set(false);
-                        success.set(false);
-                    });
                 }
                 Err(e) => {
                     log::error!("Failed to update profile: {}", e);
@@ -863,6 +918,8 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     if *show_picture_uploader.read() || picture.read().is_empty() {
                         MediaUploader {
                             accept: "image/*",
+                            crop_preset: Some(CropPreset::Square),
+                            auto_crop: true,
                             on_upload: handle_picture_uploaded,
                             button_label: "Upload Profile Picture",
                         }
@@ -901,6 +958,8 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     if *show_banner_uploader.read() || banner.read().is_empty() {
                         MediaUploader {
                             accept: "image/*",
+                            crop_preset: Some(CropPreset::Banner),
+                            auto_crop: true,
                             on_upload: handle_banner_uploaded,
                             button_label: "Upload Banner",
                         }
@@ -1579,10 +1638,23 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                 }
                 div { class: "space-y-3",
                     label { class: "block text-sm font-medium text-foreground",
-                        "External Identities"
+                        "External Identities (NIP-39)"
                     }
-                    p { class: "text-xs text-muted-foreground",
-                        "Link your external accounts to verify your identity"
+                    {
+                        let verification_hint = auth_store::get_pubkey()
+                            .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok())
+                            .and_then(|pk| pk.to_bech32().ok())
+                            .map(|npub| nip39::verification_text(&npub));
+                        rsx! {
+                            p { class: "text-xs text-muted-foreground",
+                                "Link external accounts by posting your verification statement and pasting the proof URL below."
+                            }
+                            if let Some(hint) = verification_hint {
+                                p { class: "text-[11px] font-mono text-muted-foreground bg-muted/50 border border-border/60 rounded-lg px-2.5 py-1.5 break-all select-all",
+                                    "{hint}"
+                                }
+                            }
+                        }
                     }
                     div {
                         label { class: "block text-xs text-muted-foreground mb-1",
@@ -1618,6 +1690,47 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             placeholder: "https://<server>/@<user>/<post>",
                             value: "{mastodon_proof}",
                             oninput: move |evt| mastodon_proof.set(evt.value()),
+                        }
+                    }
+                    div {
+                        label { class: "block text-xs text-muted-foreground mb-1",
+                            "Bluesky Proof URL"
+                        }
+                        input {
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            r#type: "url",
+                            placeholder: "https://bsky.app/profile/<handle>/post/<id>",
+                            value: "{bluesky_proof}",
+                            oninput: move |evt| bluesky_proof.set(evt.value()),
+                        }
+                    }
+                    div {
+                        label { class: "block text-xs text-muted-foreground mb-1",
+                            "Telegram Proof URL"
+                        }
+                        input {
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            r#type: "url",
+                            placeholder: "https://t.me/<channel>/<post_id>",
+                            value: "{telegram_proof}",
+                            oninput: move |evt| telegram_proof.set(evt.value()),
+                        }
+                    }
+                    div {
+                        label { class: "block text-xs text-muted-foreground mb-1",
+                            "Discord Proof URL"
+                        }
+                        input {
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            r#type: "url",
+                            placeholder: "https://discord.com/channels/<server>/<channel>/<message>",
+                            value: "{discord_proof}",
+                            oninput: move |evt| discord_proof.set(evt.value()),
+                        }
+                    }
+                    if !preserved_identities.read().is_empty() {
+                        p { class: "text-[11px] text-muted-foreground",
+                            "Preserving {preserved_identities.read().len()} additional NIP-39 identity tag(s) unchanged on save."
                         }
                     }
                 }

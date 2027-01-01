@@ -504,18 +504,80 @@ pub async fn restore_mint_counters(mint_url: &str) -> CashuResult<()> {
     Ok(())
 }
 
-/// Validate a mint URL before it enters the wallet: HTTPS (or exact loopback) + NUT-04 & NUT-05.
-pub async fn validate_mint_for_wallet(mint_url: &str) -> Result<(), String> {
+/// Pure syntactic, SSRF (`is_public_host`), and Tor `.onion` policy check for Cashu mint URLs
+/// (`W1-P1-04`, `P0-31`).
+///
+/// - Rejects embedded credentials, non-HTTP(S) schemes, bare `"onion"`, localhost/loopback,
+///   RFC 1918 private networks, link-local/IMDS, ULA, and internal hostnames.
+/// - Clearnet mints MUST use `https://`.
+/// - `http://*.onion` and `https://*.onion` are permitted strictly when `allow_onion_proxy`
+///   is `true` (native builds with an active Tor/SOCKS5 proxy).
+pub(crate) fn validate_mint_url_policy(
+    mint_url: &str,
+    allow_onion_proxy: bool,
+) -> Result<String, String> {
+    use nostrblue_protocol::validation::is_public_host;
     use url::Url;
-    let mint_url = normalize_mint_url(mint_url);
-    let url = Url::parse(&mint_url).map_err(|e| format!("Invalid URL format: {}", e))?;
-    let is_loopback = matches!(
-        url.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("::1")
-    );
-    if url.scheme() != "https" && !is_loopback {
+
+    let trimmed = mint_url.trim();
+    if trimmed.is_empty() {
+        return Err("Mint URL cannot be empty".to_string());
+    }
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(format!(
+                "Unsupported mint URL scheme '{scheme}': HTTPS is required"
+            ));
+        }
+        let raw_url = Url::parse(trimmed).map_err(|e| format!("Invalid URL format: {}", e))?;
+        if !raw_url.username().is_empty() || raw_url.password().is_some() {
+            return Err("Mint URL must not contain embedded credentials".to_string());
+        }
+    }
+    let normalized = normalize_mint_url(trimmed);
+    let url = Url::parse(&normalized).map_err(|e| format!("Invalid URL format: {}", e))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Mint URL must not contain embedded credentials".to_string());
+    }
+    let host_norm = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    if host_norm.is_empty() || host_norm == "onion" {
+        return Err("Invalid mint host".to_string());
+    }
+    let is_onion = host_norm.ends_with(".onion") && host_norm.len() > ".onion".len();
+    if is_onion {
+        if !allow_onion_proxy {
+            return Err(
+                "Onion (.onion) mint URLs require an active native Tor/SOCKS5 proxy".to_string(),
+            );
+        }
+        if url.scheme() != "http" && url.scheme() != "https" {
+            return Err("Onion mint URL must use HTTP or HTTPS".to_string());
+        }
+    } else if url.scheme() != "https" {
         return Err("Mint URL must use HTTPS".to_string());
     }
+    if !is_public_host(&url) {
+        return Err("Private, loopback, or non-public mint addresses are not allowed".to_string());
+    }
+    Ok(normalized)
+}
+
+/// Validate a mint URL before it enters the wallet: SSRF-safe public HTTPS
+/// (or native proxied `*.onion`) + NUT-04 & NUT-05.
+pub async fn validate_mint_for_wallet(mint_url: &str) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let allow_onion_proxy = matches!(
+        crate::platform::http::active_socks5_proxy(),
+        crate::platform::http::Socks5ProxyTarget::Socks5h { .. }
+            | crate::platform::http::Socks5ProxyTarget::NonSocksProxy
+    );
+    #[cfg(target_arch = "wasm32")]
+    let allow_onion_proxy = false;
+
+    let mint_url = validate_mint_url_policy(mint_url, allow_onion_proxy)?;
     let mint_info = get_mint_info(&mint_url).await?;
     let has_nut4 = mint_info.supported_nuts.contains(&4);
     let has_nut5 = mint_info.supported_nuts.contains(&5);
@@ -1194,6 +1256,59 @@ pub async fn consolidate_all_mints() -> Result<Vec<(String, ConsolidationResult)
     Ok(output)
 }
 
+fn sort_discovered_mints_by_wot(mints: &mut [DiscoveredMint]) {
+    mints.sort_compact_by(|a, b| {
+        b.followed_recommender_count
+            .cmp(&a.followed_recommender_count)
+            .then_with(|| b.recommendation_count.cmp(&a.recommendation_count))
+            .then_with(|| a.url.cmp(&b.url))
+    });
+}
+
+fn upsert_discovered_mint_recommendation(
+    mints_by_url: &mut HashMap<String, DiscoveredMint>,
+    raw_url: &str,
+    recommender: String,
+    content: String,
+    is_followed: bool,
+) {
+    let norm_url = normalize_mint_url(raw_url);
+    if !norm_url.starts_with("http://") && !norm_url.starts_with("https://") {
+        return;
+    }
+    let recommendation = MintRecommendation {
+        recommender: recommender.clone(),
+        content,
+    };
+    if let Some(mint) = mints_by_url.get_mut(&norm_url) {
+        if !mint.recommenders.contains(&recommender) {
+            mint.recommenders.push(recommender);
+            mint.recommendation_count += 1;
+            if is_followed {
+                mint.followed_recommender_count += 1;
+            }
+            mint.recommendations.push(recommendation);
+        }
+    } else {
+        mints_by_url.insert(
+            norm_url.clone(),
+            DiscoveredMint {
+                url: norm_url,
+                name: None,
+                description: None,
+                nuts: None,
+                network: Some("mainnet".to_string()),
+                mint_pubkey: None,
+                author_pubkey: String::new(),
+                recommendation_count: 1,
+                followed_recommender_count: usize::from(is_followed),
+                recommenders: vec![recommender],
+                recommendations: vec![recommendation],
+            },
+        );
+    }
+}
+
 /// Discover mints via NIP-87 announcements and recommendations.
 pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
     log::info!("Discovering mints via NIP-87");
@@ -1231,7 +1346,7 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
     );
     let mut mints_by_url: HashMap<String, DiscoveredMint> = HashMap::new();
     for event in mint_events.iter() {
-        let url = event.tags.iter().find_map(|tag| {
+        let raw_url = event.tags.iter().find_map(|tag| {
             let values: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
             if values.first() == Some(&"u") {
                 values.get(1).map(|s| s.to_string())
@@ -1239,7 +1354,11 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
                 None
             }
         });
-        let Some(url) = url else { continue };
+        let Some(raw_url) = raw_url else { continue };
+        let url = normalize_mint_url(&raw_url);
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
         let mint_pubkey = event.tags.iter().find_map(|tag| {
             let values: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
             if values.first() == Some(&"d") {
@@ -1282,9 +1401,29 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
         } else {
             (None, None)
         };
-        mints_by_url.insert(
-            url.clone(),
-            DiscoveredMint {
+        mints_by_url
+            .entry(url.clone())
+            .and_modify(|existing| {
+                if existing.name.is_none() {
+                    existing.name = name.clone();
+                }
+                if existing.description.is_none() {
+                    existing.description = description.clone();
+                }
+                if existing.nuts.is_none() {
+                    existing.nuts = nuts.clone();
+                }
+                if existing.network.is_none() {
+                    existing.network = network.clone();
+                }
+                if existing.mint_pubkey.is_none() {
+                    existing.mint_pubkey = mint_pubkey.clone();
+                }
+                if existing.author_pubkey.is_empty() {
+                    existing.author_pubkey = event.pubkey.to_hex();
+                }
+            })
+            .or_insert_with(|| DiscoveredMint {
                 url,
                 name,
                 description,
@@ -1293,53 +1432,34 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
                 mint_pubkey,
                 author_pubkey: event.pubkey.to_hex(),
                 recommendation_count: 0,
+                followed_recommender_count: 0,
                 recommenders: Vec::new(),
                 recommendations: Vec::new(),
-            },
-        );
+            });
     }
     for event in recommendation_events.iter() {
         for tag in event.tags.iter() {
             let values: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
             if values.first() == Some(&"u")
-                && let Some(url) = values.get(1)
+                && let Some(raw_url) = values.get(1)
             {
                 let is_cashu = values.get(2).map(|t| *t == "cashu").unwrap_or(true);
-                if is_cashu && url.starts_with("http") {
+                if is_cashu && raw_url.trim().starts_with("http") {
                     let recommender = event.pubkey.to_hex();
-                    let recommendation = MintRecommendation {
-                        recommender: recommender.clone(),
-                        content: event.content.clone(),
-                    };
-                    if let Some(mint) = mints_by_url.get_mut(*url) {
-                        if !mint.recommenders.contains(&recommender) {
-                            mint.recommenders.push(recommender);
-                            mint.recommendation_count += 1;
-                            mint.recommendations.push(recommendation);
-                        }
-                    } else {
-                        mints_by_url.insert(
-                            url.to_string(),
-                            DiscoveredMint {
-                                url: url.to_string(),
-                                name: None,
-                                description: None,
-                                nuts: None,
-                                network: Some("mainnet".to_string()),
-                                mint_pubkey: None,
-                                author_pubkey: String::new(),
-                                recommendation_count: 1,
-                                recommenders: vec![recommender],
-                                recommendations: vec![recommendation],
-                            },
-                        );
-                    }
+                    let is_followed = nostr_client::is_following_cached(&recommender);
+                    upsert_discovered_mint_recommendation(
+                        &mut mints_by_url,
+                        raw_url,
+                        recommender,
+                        event.content.clone(),
+                        is_followed,
+                    );
                 }
             }
         }
     }
     let mut mints: Vec<DiscoveredMint> = mints_by_url.into_values().collect();
-    mints.sort_compact_by_key(|b| std::cmp::Reverse(b.recommendation_count));
+    sort_discovered_mints_by_wot(&mut mints);
     log::info!("Discovered {} unique mints", mints.len());
     Ok(mints)
 }
@@ -1365,6 +1485,62 @@ mod tests {
 
     const KEYSET_ID_V1: &str = "009a1f293253e41e";
     const KEYSET_ID_V2: &str = "01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc035";
+
+    #[test]
+    fn nip87_discovery_normalizes_urls_and_ranks_by_wot_then_count_then_url() {
+        let mut by_url = HashMap::new();
+        // Same mint with and without trailing slash must merge cleanly.
+        upsert_discovered_mint_recommendation(
+            &mut by_url,
+            "https://mint-a.example/",
+            "pk_followed_1".to_string(),
+            "Trusted".to_string(),
+            true,
+        );
+        upsert_discovered_mint_recommendation(
+            &mut by_url,
+            "https://mint-a.example",
+            "pk_other_1".to_string(),
+            "Good".to_string(),
+            false,
+        );
+        // Sybil mint with many unfollowed recommenders must rank BELOW WoT-recommended mint.
+        for i in 0..10 {
+            upsert_discovered_mint_recommendation(
+                &mut by_url,
+                "https://sybil.example/",
+                format!("pk_sybil_{i}"),
+                String::new(),
+                false,
+            );
+        }
+        // Tie-breaker test on URL.
+        upsert_discovered_mint_recommendation(
+            &mut by_url,
+            "https://z-mint.example",
+            "pk_x".to_string(),
+            String::new(),
+            false,
+        );
+        upsert_discovered_mint_recommendation(
+            &mut by_url,
+            "https://a-mint.example",
+            "pk_y".to_string(),
+            String::new(),
+            false,
+        );
+
+        let mut mints: Vec<DiscoveredMint> = by_url.into_values().collect();
+        sort_discovered_mints_by_wot(&mut mints);
+        assert_eq!(mints.len(), 4);
+        assert_eq!(mints[0].url, "https://mint-a.example");
+        assert_eq!(mints[0].followed_recommender_count, 1);
+        assert_eq!(mints[0].recommendation_count, 2);
+        assert_eq!(mints[1].url, "https://sybil.example");
+        assert_eq!(mints[1].recommendation_count, 10);
+        assert_eq!(mints[2].url, "https://a-mint.example");
+        assert_eq!(mints[3].url, "https://z-mint.example");
+    }
 
     #[test]
     fn accepts_keyset_ids_in_cdks_string_form() {
@@ -1407,5 +1583,71 @@ mod tests {
         assert!(!is_valid_keyset_id(""));
         assert!(extract_keyset_id_from_proof(&proof_with_id("")).is_none());
         assert!(extract_keyset_id_from_proof(&proof_with_id("009a1f293253e41z")).is_none());
+    }
+
+    #[test]
+    fn mint_url_policy_enforces_public_hosts_and_proxied_onion_only() {
+        // Public clearnet HTTPS succeeds regardless of proxy mode.
+        assert_eq!(
+            validate_mint_url_policy("https://mint.example.com/", false).unwrap(),
+            "https://mint.example.com"
+        );
+        assert_eq!(
+            validate_mint_url_policy("mint.example.com", false).unwrap(),
+            "https://mint.example.com"
+        );
+        // Clearnet HTTP is rejected.
+        assert!(validate_mint_url_policy("http://mint.example.com", false).is_err());
+        assert!(validate_mint_url_policy("http://mint.example.com", true).is_err());
+        // Non-HTTP(S) schemes and embedded credentials are rejected.
+        assert!(validate_mint_url_policy("ftp://mint.example.com", false).is_err());
+        assert!(validate_mint_url_policy("https://user:pass@mint.example.com", false).is_err());
+
+        // SSRF blocklist: loopback, RFC 1918, link-local/IMDS, IPv6 ULA/loopback, internal TLDs.
+        for ssrf in [
+            "http://localhost:3338",
+            "https://localhost:3338",
+            "http://127.0.0.1:3338",
+            "https://127.0.0.1:3338",
+            "http://[::1]:3338",
+            "https://[::1]:3338",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.10",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fc00::1]",
+            "https://[fe80::1]",
+            "https://mint.local",
+            "https://mint.internal",
+            "https://mint.localhost",
+            "http://onion",
+            "https://onion",
+            "http://.onion",
+        ] {
+            assert!(
+                validate_mint_url_policy(ssrf, false).is_err(),
+                "must reject non-public mint URL (no proxy): {ssrf}"
+            );
+            assert!(
+                validate_mint_url_policy(ssrf, true).is_err(),
+                "must reject non-public mint URL (with proxy): {ssrf}"
+            );
+        }
+
+        // `.onion` mints: blocked without active native Tor/SOCKS5 proxy, allowed with proxy.
+        for onion in [
+            "http://abcdef1234567890.onion",
+            "https://abcdef1234567890.onion",
+            "http://abcdef1234567890.onion:3338/",
+        ] {
+            assert!(
+                validate_mint_url_policy(onion, false).is_err(),
+                "must reject .onion mint without active proxy: {onion}"
+            );
+            assert!(
+                validate_mint_url_policy(onion, true).is_ok(),
+                "must allow .onion mint with active proxy: {onion}"
+            );
+        }
     }
 }

@@ -1,6 +1,8 @@
 package dev.dioxus.main
 
+import android.app.ActivityManager
 import android.app.AlarmManager
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -62,6 +64,67 @@ class NotificationRelayService : Service() {
         private const val WATCHDOG_INTERVAL_MS = 20L * 60L * 1000L
         private const val REDACTED_DM_PREVIEW = "New encrypted message"
 
+        @Volatile
+        private var isForeground: Boolean = false
+
+        @JvmStatic
+        fun isRunningForeground(): Boolean = isForeground
+
+        /**
+         * Safely start [NotificationRelayService], guarding repeated
+         * `startForegroundService()` calls with [isForeground], taking the
+         * `startService()` fast path when the app process is already in
+         * `IMPORTANCE_FOREGROUND`, and catching API 31+
+         * [ForegroundServiceStartNotAllowedException] with a WorkManager fallback.
+         */
+        @JvmStatic
+        fun startServiceSafe(context: Context): Boolean {
+            if (isForeground) {
+                return true
+            }
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, NotificationRelayService::class.java)
+            val inForeground = try {
+                val procInfo = ActivityManager.RunningAppProcessInfo()
+                ActivityManager.getMyMemoryState(procInfo)
+                procInfo.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            } catch (_: Throwable) {
+                false
+            }
+            if (inForeground || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                try {
+                    appCtx.startService(intent)
+                    return true
+                } catch (e: IllegalStateException) {
+                    Log.d(TAG, "Foreground startService fast path fell back to FGS: ${e.message}")
+                } catch (e: Exception) {
+                    Log.w(TAG, "startService failed: ${e.message}")
+                    return false
+                }
+            }
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(intent)
+                } else {
+                    appCtx.startService(intent)
+                }
+                true
+            } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    Log.w(
+                        TAG,
+                        "ForegroundServiceStartNotAllowedException; falling back to WorkManager catch-up: ${e.message}",
+                    )
+                    NotificationCatchUpWorker.enqueueImmediate(appCtx, "fgs_not_allowed")
+                } else {
+                    Log.w(TAG, "startForegroundService failed: ${e.message}")
+                }
+                false
+            }
+        }
+
         @JvmStatic
         fun isBackgroundSyncEnabled(context: Context): Boolean {
             return try {
@@ -89,6 +152,7 @@ class NotificationRelayService : Service() {
                 scheduleNonWakeupWatchdog(context)
             } else {
                 NotificationCatchUpWorker.cancelPeriodic(context)
+                NotificationCatchUpWorker.cancelImmediate(context)
                 cancelWatchdog(context)
             }
         }
@@ -207,10 +271,11 @@ class NotificationRelayService : Service() {
 
             val channelId = if (isMarmotGroup) CHANNEL_MARMOT else CHANNEL_DMS
             val channelType = if (isMarmotGroup) "marmot" else "dm"
+            val genericTitle = if (isMarmotGroup) "Marmot Group" else "Direct Message"
             val displayedTitle = if (locked) {
-                if (isMarmotGroup) "Marmot Group" else "Direct Message"
+                genericTitle
             } else {
-                senderName.ifBlank { if (isMarmotGroup) "Marmot Group" else "Direct Message" }
+                senderName.ifBlank { genericTitle }
             }
             val displayedBody = if (locked) REDACTED_DM_PREVIEW else previewText
 
@@ -223,6 +288,15 @@ class NotificationRelayService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
+            // Redacted lockscreen public version — never exposes sender or body.
+            val publicVersion = NotificationCompat.Builder(appCtx, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_email)
+                .setContentTitle(genericTitle)
+                .setContentText(REDACTED_DM_PREVIEW)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .build()
+
             val builder = NotificationCompat.Builder(appCtx, channelId)
                 .setSmallIcon(android.R.drawable.ic_dialog_email)
                 .setContentTitle(displayedTitle)
@@ -230,13 +304,8 @@ class NotificationRelayService : Service() {
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
-                .setVisibility(
-                    if (locked) {
-                        NotificationCompat.VISIBILITY_PRIVATE
-                    } else {
-                        NotificationCompat.VISIBILITY_PUBLIC
-                    }
-                )
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
                 .setContentIntent(contentPi)
 
             // Mark Read action (safe even when locked — never leaks message contents).
@@ -268,6 +337,8 @@ class NotificationRelayService : Service() {
                     putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
                     putExtra(NotificationActionReceiver.EXTRA_CONVERSATION_ID, conversationId)
                     putExtra(NotificationActionReceiver.EXTRA_CHANNEL_TYPE, channelType)
+                    putExtra(NotificationActionReceiver.EXTRA_SENDER_NAME, displayedTitle)
+                    putExtra(NotificationActionReceiver.EXTRA_DEEP_LINK_ROUTE, targetRoute)
                     if (!eventId.isNullOrBlank()) {
                         putExtra(NotificationActionReceiver.EXTRA_EVENT_ID, eventId)
                     }
@@ -434,8 +505,10 @@ class NotificationRelayService : Service() {
             } else {
                 startForeground(FGS_NOTIFICATION_ID, notification)
             }
+            isForeground = true
             true
         } catch (e: Exception) {
+            isForeground = false
             Log.w(TAG, "Unable to start foreground service: ${e.message}")
             false
         }
@@ -443,6 +516,7 @@ class NotificationRelayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            isForeground = false
             setBackgroundSyncEnabled(this, false)
             stopSelf()
             return START_NOT_STICKY
@@ -468,11 +542,13 @@ class NotificationRelayService : Service() {
 
         try {
             if (!startMinimalForeground()) {
+                isForeground = false
                 stopSelf()
                 return START_NOT_STICKY
             }
 
             if (intent == null && !isBackgroundSyncEnabled(this)) {
+                isForeground = false
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -500,6 +576,7 @@ class NotificationRelayService : Service() {
     }
 
     override fun onDestroy() {
+        isForeground = false
         unregisterNetworkTrigger()
         releaseStartupWakeLock()
         super.onDestroy()

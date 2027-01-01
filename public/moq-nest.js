@@ -268,6 +268,20 @@ window.nestAudioManager = window.nestAudioManager || {
     _moqLoading: null,
     _sharedAudioContext: null,
     _workletBlobUrl: null,
+    _workletRegistered: false,
+
+    async _releaseSharedResources() {
+        const ctx = this._sharedAudioContext;
+        this._sharedAudioContext = null;
+        this._workletRegistered = false;
+        if (this._workletBlobUrl) {
+            try { URL.revokeObjectURL(this._workletBlobUrl); } catch (_) {}
+            this._workletBlobUrl = null;
+        }
+        if (ctx && ctx.state !== 'closed') {
+            try { await ctx.close(); } catch (_) {}
+        }
+    },
 
     _getAudioContext() {
         if (!this._sharedAudioContext || this._sharedAudioContext.state === 'closed') {
@@ -677,6 +691,7 @@ window.nestAudioManager = window.nestAudioManager || {
                     this._workletBlobUrl = URL.createObjectURL(blob);
                 }
                 await captureCtx.audioWorklet.addModule(this._workletBlobUrl);
+                this._workletRegistered = true;
                 if (conn.disconnected || !conn.captureActive || conn.captureGen !== captureGen) {
                     stopCapturePipeline(conn);
                     throw new Error('Disconnected during AudioWorklet setup');
@@ -1177,6 +1192,18 @@ window.nestAudioManager = window.nestAudioManager || {
         if (this.connections.get(publisherId) === conn) {
             this.connections.delete(publisherId);
         }
+        if (this.connections.size === 0) {
+            await this._releaseSharedResources();
+        }
+        return { type: 'success' };
+    },
+
+    async destroy() {
+        const ids = Array.from(this.connections.keys());
+        for (const id of ids) {
+            await this.disconnect(id);
+        }
+        await this._releaseSharedResources();
         return { type: 'success' };
     },
 

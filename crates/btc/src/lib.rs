@@ -68,6 +68,8 @@ pub enum BtcError {
     SilentPayment(String),
     #[error("Esplora transport error: {0}")]
     Transport(String),
+    #[error("Resource not found on Esplora: {0}")]
+    NotFound(String),
     #[error("Broadcast outcome ambiguous for {txid}: {reason}")]
     BroadcastAmbiguous { txid: String, reason: String },
     #[error("Transaction rejected by network: {0}")]
@@ -89,7 +91,7 @@ pub type BtcResult<T> = Result<T, BtcError>;
 pub use esplora::{
     BroadcastOutcome, DiscoveryScanResult, EsploraClient, EsploraHttpTransport, EsploraMerkleProof,
     EsploraTx, EsploraTxStatus, EsploraTxVin, EsploraTxVout, EsploraUtxo, FeeRateEstimates,
-    OnchainZapVerification, DEFAULT_ESPLORA_ENDPOINTS,
+    OnchainZapVerification, TxLookupStatus, DEFAULT_ESPLORA_ENDPOINTS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use esplora::ReqwestEsploraTransport;
@@ -98,9 +100,9 @@ pub use hd::{
     BIP84_CHANGE_CHAIN, BIP84_EXTERNAL_CHAIN, DEFAULT_GAP_LIMIT,
 };
 pub use psbt::{
-    decode_psbt_any, encode_psbt_base64, encode_psbt_hex, finalize_psbt, inspect_and_verify_psbt,
-    sign_psbt, PsbtVerifyPolicy, VerifiedOutputDerivation, VerifiedPsbtInput, VerifiedPsbtOutput,
-    VerifiedPsbtSummary,
+    combine_signed_psbt_with_expected, decode_psbt_any, encode_psbt_base64, encode_psbt_hex,
+    finalize_psbt, inspect_and_verify_psbt, resolve_input_prev_txout, sign_psbt, PsbtVerifyPolicy,
+    VerifiedOutputDerivation, VerifiedPsbtInput, VerifiedPsbtOutput, VerifiedPsbtSummary,
 };
 pub use silent_payments::{
     decode_silent_payment_address, derive_silent_payment_outputs, encode_silent_payment_address,
@@ -113,13 +115,14 @@ pub use taproot::{
 };
 pub use tx::{
     build_cpfp_bump, build_rbf_bump, build_send_plan, build_sweep_plan, build_sweep_tx,
-    dust_floor_for_script, sign_and_finalize_send_plan, BtcUtxo, PlannedOutput, SendPlanPreview,
-    SendRecipient, SignedBtcTx, SpendLockEntry, SpendLockTable, UtxoDerivation, WalletMode,
-    DUST_P2PKH_SATS, DUST_P2SH_SATS, DUST_P2TR_SATS, DUST_P2WPKH_SATS, DUST_P2WSH_SATS,
+    dust_floor_for_script, scan_and_sweep_legacy_mnemonic, sign_and_finalize_send_plan, BtcUtxo,
+    LegacyMnemonicSweepResult, PlannedOutput, SendPlanPreview, SendRecipient, SignedBtcTx,
+    SpendLockEntry, SpendLockTable, UtxoDerivation, WalletMode, DUST_P2PKH_SATS, DUST_P2SH_SATS,
+    DUST_P2TR_SATS, DUST_P2WPKH_SATS, DUST_P2WSH_SATS,
 };
 pub use vault::{
-    open_vault_json, seal_vault_json, BtcTxDirection, BtcTxHistoryEntry, BtcVaultState,
-    BtcVaultStorage,
+    open_nipbc_vault_preserving_metadata, open_vault_json, seal_vault_json, BtcTxDirection,
+    BtcTxHistoryEntry, BtcVaultState, BtcVaultStorage, NipbcVaultLoadOutcome,
 };
 pub use zap_splitter::{
     OnchainZapSplitAllocation, OnchainZapSplitPlan, OnchainZapSplitRecipient, OnchainZapSplitter,

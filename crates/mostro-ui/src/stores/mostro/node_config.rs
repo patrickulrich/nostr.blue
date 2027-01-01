@@ -525,8 +525,17 @@ impl MostroNodeInfo {
             } else if kind == "cashu_mint_url" {
                 let urls = parse_multi_value_tag(tag);
                 for u in urls {
-                    if !info.cashu_mint_urls.iter().any(|e| e == &u) {
-                        info.cashu_mint_urls.push(u);
+                    match nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&u) {
+                        Ok(canon) => {
+                            if !info.cashu_mint_urls.iter().any(|e| e == &canon) {
+                                info.cashu_mint_urls.push(canon);
+                            }
+                        }
+                        Err(reason) => {
+                            log::debug!(
+                                "Ignoring untrusted kind-38385 cashu_mint_url '{u}': {reason}"
+                            );
+                        }
                     }
                 }
                 info.cashu_mint_url = info.cashu_mint_urls.first().cloned();
@@ -824,12 +833,23 @@ impl MostroNodeConfig {
             .max(7200)
     }
 
-    /// All configured Cashu mint URLs (falls back to legacy single `cashu_mint_url`).
+    /// All configured Cashu mint URLs (falls back to legacy single `cashu_mint_url`),
+    /// strictly filtered and canonicalized via `canonicalize_escrow_mint_url`.
     pub fn all_cashu_mint_urls(&self) -> Vec<String> {
-        if !self.cashu_mint_urls.is_empty() {
-            return self.cashu_mint_urls.clone();
+        let raw: Vec<String> = if !self.cashu_mint_urls.is_empty() {
+            self.cashu_mint_urls.clone()
+        } else {
+            self.cashu_mint_url.iter().cloned().collect()
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for u in raw {
+            if let Ok(canon) = nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&u)
+                && !out.iter().any(|e| e == &canon)
+            {
+                out.push(canon);
+            }
         }
-        self.cashu_mint_url.iter().cloned().collect()
+        out
     }
 
     /// Resolve the wire transport (`mostro-core 0.18` speaks protocol v2 NIP-44 direct).
@@ -1113,10 +1133,12 @@ pub fn resolve_daemon_for_trade(
         relays,
         community.map(|c| c.region.to_string()),
     )?;
-    if let Some(ref mint) = trade.cashu_mint_url {
+    if let Some(ref mint) = trade.cashu_mint_url
+        && let Ok(canon) = nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(mint)
+    {
         cfg.escrow_mode = Some("cashu".to_string());
-        cfg.cashu_mint_url = Some(mint.clone());
-        cfg.cashu_mint_urls = vec![mint.clone()];
+        cfg.cashu_mint_url = Some(canon.clone());
+        cfg.cashu_mint_urls = vec![canon];
     }
     record_known_daemon(&cfg);
 
@@ -2099,7 +2121,9 @@ mod tests {
             .tag(
                 Tag::parse([
                     "cashu_mint_url",
-                    "https://mint-a.example",
+                    "HTTPS://Mint-A.Example:443/",
+                    "http://127.0.0.1:3338",
+                    "https://169.254.169.254/latest",
                     "https://mint-b.example",
                 ])
                 .unwrap(),

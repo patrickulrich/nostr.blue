@@ -6,8 +6,33 @@ use crate::routes::Route;
 use crate::stores::{event_cache, nostr_client};
 use crate::utils::build_thread_tree;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, Filter, Kind};
-use std::time::Duration;
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind, SingleLetterTag, Timestamp};
+
+/// Build two separate filters for voice thread replies: lowercase `#e`
+/// (direct NIP-10/NIP-22 parent references) and uppercase `#E` (NIP-22 root
+/// references). Never chain both tags onto a single `Filter` because Nostr
+/// relays AND tag conditions within one filter object.
+fn voice_reply_filters(
+    event_id: EventId,
+    since: Option<Timestamp>,
+    limit: Option<usize>,
+) -> Vec<Filter> {
+    let mut lower_e = Filter::new()
+        .kinds([Kind::VoiceMessageReply, Kind::TextNote, Kind::Comment])
+        .event(event_id);
+    let mut upper_e = Filter::new()
+        .kinds([Kind::VoiceMessageReply, Kind::TextNote, Kind::Comment])
+        .custom_tag(SingleLetterTag::UPPERCASE_E, event_id.to_hex());
+    if let Some(ts) = since {
+        lower_e = lower_e.since(ts);
+        upper_e = upper_e.since(ts);
+    }
+    if let Some(n) = limit {
+        lower_e = lower_e.limit(n);
+        upper_e = upper_e.limit(n);
+    }
+    vec![lower_e, upper_e]
+}
 
 #[component]
 pub fn VoiceViewer(voice_id: String) -> Element {
@@ -38,13 +63,18 @@ pub fn VoiceViewer(voice_id: String) -> Element {
             let stamp = reply_guard.bump();
             loading_replies.set(replies.peek().is_empty());
             spawn(async move {
-                let filter = Filter::new()
-                    .kinds([Kind::VoiceMessageReply, Kind::TextNote, Kind::Comment])
-                    .event(event_id)
-                    .limit(500);
-                let fetched = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
+                let filters = voice_reply_filters(event_id, None, Some(500));
+                let mut fetched = nostr_client::query_db_multi(filters.clone())
                     .await
                     .unwrap_or_default();
+                if let Ok(relay_events) = nostr_client::fetch(
+                    nostr_client::FetchTarget::Auto(filters),
+                    nostr_client::FetchProfile::Std,
+                )
+                .await
+                {
+                    fetched.extend(relay_events);
+                }
                 if reply_guard.is_stale(stamp) {
                     return;
                 }
@@ -70,16 +100,21 @@ pub fn VoiceViewer(voice_id: String) -> Element {
     {
         let voice_id = *root_id.read();
         let reply_since = crate::hooks::use_pinned_since(voice_id);
-        let reply_filter = (relays_ready)
+        let (reply_filter_lower, reply_filter_upper) = (relays_ready)
             .then_some(voice_id)
             .flatten()
             .map(|id| {
-                Filter::new()
-                    .kinds([Kind::TextNote, Kind::VoiceMessageReply, Kind::Comment])
-                    .event(id)
-                    .since(reply_since)
-            });
-        use_relay_subscription(reply_filter, move |event: &nostr::event::Event| {
+                let mut filters = voice_reply_filters(id, Some(reply_since), None).into_iter();
+                (filters.next(), filters.next())
+            })
+            .unwrap_or((None, None));
+        use_relay_subscription(reply_filter_lower, move |event: &nostr::event::Event| {
+            let already_exists = replies.peek().iter().any(|e| e.id == event.id);
+            if !already_exists && !event_cache::is_event_deleted_peek(&event.id, &event.pubkey) {
+                replies.write().push(event.clone());
+            }
+        });
+        use_relay_subscription(reply_filter_upper, move |event: &nostr::event::Event| {
             let already_exists = replies.peek().iter().any(|e| e.id == event.id);
             if !already_exists && !event_cache::is_event_deleted_peek(&event.id, &event.pubkey) {
                 replies.write().push(event.clone());
@@ -186,5 +221,44 @@ fn render_reply_node(node: &crate::utils::thread_tree::ThreadNode) -> Element {
         rsx! {
             ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0 }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::voice_reply_filters;
+    use nostr_sdk::prelude::{
+        EventBuilder, EventId, FinalizeEvent, Keys, Kind, MatchEventOptions, SingleLetterTag, Tag,
+    };
+
+    #[test]
+    fn voice_reply_filters_split_lowercase_e_and_uppercase_e() {
+        let keys = Keys::generate();
+        let root_id = EventId::from_byte_array([0u8; 32]);
+        let other_id = EventId::from_slice(&[1u8; 32]).unwrap();
+
+        let filters = voice_reply_filters(root_id, None, Some(50));
+        assert_eq!(filters.len(), 2);
+
+        let lower_only = EventBuilder::new(Kind::VoiceMessageReply, "https://cdn.example/a.ogg")
+            .tag(Tag::event(root_id))
+            .finalize(&keys)
+            .unwrap();
+        let upper_only = EventBuilder::new(Kind::VoiceMessageReply, "https://cdn.example/b.ogg")
+            .tag(Tag::custom("E", vec![root_id.to_hex()]))
+            .tag(Tag::event(other_id))
+            .finalize(&keys)
+            .unwrap();
+
+        let opts = MatchEventOptions::new();
+        assert!(filters[0].match_event(&lower_only, opts));
+        assert!(!filters[0].match_event(&upper_only, opts));
+        assert!(filters[1].match_event(&upper_only, opts));
+        assert!(!filters[1].match_event(&lower_only, opts));
+        assert!(
+            filters[1]
+                .generic_tags
+                .contains_key(&SingleLetterTag::UPPERCASE_E)
+        );
     }
 }

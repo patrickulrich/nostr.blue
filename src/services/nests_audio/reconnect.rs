@@ -204,17 +204,49 @@ pub async fn disconnect_all_for_proxy() {
     }
 }
 
+/// Outcome of a proactive JWT refresh recycle, distinguishing pre-disconnect
+/// authentication failures (active room stays alive untouched) from post-
+/// disconnect reconnect failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProactiveRecycleOutcome {
+    /// Session was cleanly refreshed (or no longer active).
+    Reconnected,
+    /// Signing/fetching the fresh JWT failed before disconnecting the active
+    /// session, so audio continues undisturbed on the existing JWT.
+    PreAuthFailed(String),
+    /// The old session was disconnected and reconnecting with the fresh JWT
+    /// failed across retries.
+    ReconnectFailed(String),
+}
+
 pub async fn recycle(publisher_id: &str) -> Result<(), String> {
+    match recycle_inner(publisher_id, false).await {
+        ProactiveRecycleOutcome::Reconnected => Ok(()),
+        ProactiveRecycleOutcome::PreAuthFailed(e)
+        | ProactiveRecycleOutcome::ReconnectFailed(e) => Err(e),
+    }
+}
+
+/// Proactive JWT refresh recycle: authenticates and signs a fresh NIP-98 JWT
+/// **before** calling `js_disconnect`, so transient auth/signer/rate-limit
+/// errors never tear down a live audio room 60s before expiry.
+pub async fn recycle_proactive_jwt(publisher_id: &str) -> ProactiveRecycleOutcome {
+    recycle_inner(publisher_id, true).await
+}
+
+async fn recycle_inner(publisher_id: &str, pre_authenticate: bool) -> ProactiveRecycleOutcome {
     if crate::platform::http::is_full_proxy_active() {
         clear(publisher_id);
         let _ = super::js_disconnect(publisher_id).await;
-        return Err("Nests UDP audio disabled while full Tor/SOCKS5 proxy is active".to_string());
+        return ProactiveRecycleOutcome::ReconnectFailed(
+            "Nests UDP audio disabled while full Tor/SOCKS5 proxy is active".to_string(),
+        );
     }
     let recycle_lock = {
         let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(publisher_id) {
             Some(s) if s.cfg.is_some() && s.desired != DesiredState::Off => s.recycle_lock.clone(),
-            _ => return Ok(()),
+            _ => return ProactiveRecycleOutcome::Reconnected,
         }
     };
     let _serial = recycle_lock.lock().await;
@@ -229,18 +261,42 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
                 s.subs.clone(),
                 s.generation,
             ),
-            _ => return Ok(()),
+            _ => return ProactiveRecycleOutcome::Reconnected,
         }
+    };
+
+    // Decide whether to come back as listener or speaker.
+    let want_publish = desired == DesiredState::Speaker && !declined;
+
+    // For proactive JWT refresh, obtain the fresh JWT BEFORE tearing down the
+    // live connection so transient auth or signer failures never kill an active room.
+    let mut prefetched_jwt = if pre_authenticate {
+        match super::authenticate_with_nest(&cfg.auth_url, &cfg.namespace, want_publish).await {
+            Ok(jwt) => {
+                if crate::platform::http::is_full_proxy_active() {
+                    clear(publisher_id);
+                    let _ = super::js_disconnect(publisher_id).await;
+                    return ProactiveRecycleOutcome::ReconnectFailed(
+                        "Nests UDP audio disabled while full Tor/SOCKS5 proxy is active"
+                            .to_string(),
+                    );
+                }
+                if !generation_is_current(publisher_id, expected_gen) {
+                    return ProactiveRecycleOutcome::Reconnected;
+                }
+                Some(jwt)
+            }
+            Err(e) => return ProactiveRecycleOutcome::PreAuthFailed(e),
+        }
+    } else {
+        None
     };
 
     // Tear down the old session.
     let _ = super::js_disconnect(publisher_id).await;
     if !generation_is_current(publisher_id, expected_gen) {
-        return Ok(());
+        return ProactiveRecycleOutcome::Reconnected;
     }
-
-    // Decide whether to come back as listener or speaker.
-    let want_publish = desired == DesiredState::Speaker && !declined;
 
     // Re-join with bounded exponential backoff (1s..16s across >= 60s window).
     let mut last_err = String::new();
@@ -256,20 +312,20 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
                 if crate::platform::http::is_full_proxy_active() {
                     clear(publisher_id);
                     let _ = super::js_disconnect(publisher_id).await;
-                    return Err(
+                    return ProactiveRecycleOutcome::ReconnectFailed(
                         "Nests UDP audio disabled while full Tor/SOCKS5 proxy is active"
                             .to_string(),
                     );
                 }
                 if !generation_is_current(publisher_id, expected_gen) {
                     let _ = super::js_disconnect(publisher_id).await;
-                    return Ok(());
+                    return ProactiveRecycleOutcome::Reconnected;
                 }
             }
         }
         if !generation_is_current(publisher_id, expected_gen) {
             let _ = super::js_disconnect(publisher_id).await;
-            return Ok(());
+            return ProactiveRecycleOutcome::Reconnected;
         }
         if let Err(e) = super::js_init(publisher_id).await {
             last_err = e;
@@ -277,21 +333,26 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
         }
         if !generation_is_current(publisher_id, expected_gen) {
             let _ = super::js_disconnect(publisher_id).await;
-            return Ok(());
+            return ProactiveRecycleOutcome::Reconnected;
         }
-        let jwt = match super::authenticate_with_nest(&cfg.auth_url, &cfg.namespace, want_publish)
-            .await
-        {
-            Ok(j) => j,
-            Err(e) => {
-                last_err = e;
-                let _ = super::js_disconnect(publisher_id).await;
-                continue;
+        let jwt = match prefetched_jwt.take() {
+            Some(j) => j,
+            None => {
+                match super::authenticate_with_nest(&cfg.auth_url, &cfg.namespace, want_publish)
+                    .await
+                {
+                    Ok(j) => j,
+                    Err(e) => {
+                        last_err = e;
+                        let _ = super::js_disconnect(publisher_id).await;
+                        continue;
+                    }
+                }
             }
         };
         if !generation_is_current(publisher_id, expected_gen) {
             let _ = super::js_disconnect(publisher_id).await;
-            return Ok(());
+            return ProactiveRecycleOutcome::Reconnected;
         }
         match super::js_connect(
             publisher_id,
@@ -314,7 +375,7 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
         }
     }
     if !connected {
-        return Err(if last_err.is_empty() {
+        return ProactiveRecycleOutcome::ReconnectFailed(if last_err.is_empty() {
             "Reconnect failed".to_string()
         } else {
             last_err
@@ -322,7 +383,7 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
     }
     if !generation_is_current(publisher_id, expected_gen) {
         let _ = super::js_disconnect(publisher_id).await;
-        return Ok(());
+        return ProactiveRecycleOutcome::Reconnected;
     }
 
     // Re-check declined_publish & generation right before opening microphone.
@@ -335,10 +396,12 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
         })
     };
     if want_publish && still_speaker {
-        super::js_publish_audio(publisher_id).await?;
+        if let Err(e) = super::js_publish_audio(publisher_id).await {
+            return ProactiveRecycleOutcome::ReconnectFailed(e);
+        }
         if !generation_is_current(publisher_id, expected_gen) {
             let _ = super::js_disconnect(publisher_id).await;
-            return Ok(());
+            return ProactiveRecycleOutcome::Reconnected;
         }
     }
 
@@ -346,7 +409,7 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
     for pk in &subs {
         if !generation_is_current(publisher_id, expected_gen) {
             let _ = super::js_disconnect(publisher_id).await;
-            return Ok(());
+            return ProactiveRecycleOutcome::Reconnected;
         }
         let _ = super::js_subscribe_audio(publisher_id, pk).await;
     }
@@ -356,7 +419,7 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
         with_state(publisher_id, |s| s.desired = DesiredState::Listener);
     }
 
-    Ok(())
+    ProactiveRecycleOutcome::Reconnected
 }
 
 #[cfg(test)]

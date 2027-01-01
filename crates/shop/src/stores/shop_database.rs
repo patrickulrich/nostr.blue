@@ -5,15 +5,15 @@
 //! chronological `(created_at, rumor_id)` replay across restarts), crash-recovery payment
 //! receipts (BTC, BCH, and Scruple), and encrypted device-local shopper presets isolated
 //! per account pubkey so PII and payment proofs never leak across accounts on a shared device:
-//! - Web: per-account IndexedDB (`nostr_blue_shop_<pk16>`, `DB_VERSION = 4` with
+//! - Web: per-account IndexedDB (`nostr_blue_shop_<pk16>`, `DB_VERSION = 5` with
 //!   object stores `"shop_orders"`, `"shop_receipts"`, `"shop_presets"` (legacy migration
-//!   only), `"shop_consumed_proofs"`, and `"shop_order_rumors"`), plus WebCrypto AES-GCM-256
-//!   encrypted `platform::secure_storage` (`shop_presets_local_v1:<pk16>`) for device-local
-//!   shopper presets PII.
+//!   only), `"shop_consumed_proofs"`, `"shop_order_rumors"`, and `"shop_stock_decisions"`),
+//!   plus WebCrypto AES-GCM-256 encrypted `platform::secure_storage`
+//!   (`shop_presets_local_v1:<pk16>` and, when `cashu` is enabled, `shop_cashu_escrows_v1:<pk16>`).
 //! - Native Desktop / Android: encrypted at rest via `platform::secure_storage`
 //!   under per-account keys `shop_orders_v2:<pk16>`, `shop_order_rumors_v1:<pk16>`,
-//!   `shop_receipts_v1:<pk16>`, `shop_consumed_proofs_v1:<pk16>`, and
-//!   `shop_presets_local_v1:<pk16>`.
+//!   `shop_receipts_v1:<pk16>`, `shop_consumed_proofs_v1:<pk16>`,
+//!   `shop_stock_decisions_v1:<pk16>`, and `shop_presets_local_v1:<pk16>`.
 
 use nostrblue_protocol::CompactSortExt;
 use crate::stores::auth_store;
@@ -26,7 +26,7 @@ use crate::platform::indexeddb::IdbKvDb;
 #[cfg(target_arch = "wasm32")]
 const DB_NAME_PREFIX: &str = "nostr_blue_shop_";
 #[cfg(target_arch = "wasm32")]
-const DB_VERSION: u32 = 4;
+const DB_VERSION: u32 = 5;
 #[cfg(target_arch = "wasm32")]
 const STORE_SHOP_ORDERS: &str = "shop_orders";
 #[cfg(target_arch = "wasm32")]
@@ -37,8 +37,12 @@ const STORE_SHOP_PRESETS: &str = "shop_presets";
 const STORE_CONSUMED_PROOFS: &str = "shop_consumed_proofs";
 #[cfg(target_arch = "wasm32")]
 const STORE_ORDER_RUMORS: &str = "shop_order_rumors";
+#[cfg(target_arch = "wasm32")]
+const STORE_STOCK_DECISIONS: &str = "shop_stock_decisions";
 
 const PRESETS_BLOB_PREFIX: &str = "shop_presets_local_v1";
+#[cfg(feature = "cashu")]
+const CASHU_ESCROWS_BLOB_PREFIX: &str = "shop_cashu_escrows_v1";
 
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_ORDERS_BLOB_PREFIX: &str = "shop_orders_v2";
@@ -48,6 +52,8 @@ const NATIVE_ORDER_RUMORS_BLOB_PREFIX: &str = "shop_order_rumors_v1";
 const NATIVE_RECEIPTS_BLOB_PREFIX: &str = "shop_receipts_v1";
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_CONSUMED_PROOFS_BLOB_PREFIX: &str = "shop_consumed_proofs_v1";
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_STOCK_DECISIONS_BLOB_PREFIX: &str = "shop_stock_decisions_v1";
 
 const CART_STORAGE_PREFIX: &str = "nostr_blue_shop_cart_v2";
 #[cfg(target_arch = "wasm32")]
@@ -75,6 +81,112 @@ pub fn order_rumor_record_key(order_key: &str, rumor_id: &str) -> String {
         "{}::{}",
         order_key.trim(),
         rumor_id.trim().to_ascii_lowercase()
+    )
+}
+
+/// Merchant's persisted per-item stock adjustment decision for an order line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StockAdjustmentDecision {
+    /// Listing stock was decremented and republished (`kind:30402`).
+    Applied,
+    /// Merchant intentionally declined to adjust listing stock for this item.
+    Declined,
+    /// Listing was unavailable, unlimited, or unpublished when reviewed.
+    Unpublished,
+}
+
+impl StockAdjustmentDecision {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Applied => "Stock Applied",
+            Self::Declined => "Declined",
+            Self::Unpublished => "Unpublished / Manual",
+        }
+    }
+}
+
+/// Persisted per-`(order_key, product_coord)` seller stock adjustment record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StockDecisionRecord {
+    pub order_key: String,
+    pub order_id: String,
+    pub product_coord: String,
+    pub decision: StockAdjustmentDecision,
+    pub ordered_quantity: u32,
+    #[serde(default)]
+    pub previous_stock: Option<u32>,
+    #[serde(default)]
+    pub new_stock: Option<u32>,
+    #[serde(default)]
+    pub shortfall: u32,
+    #[serde(default)]
+    pub listing_event_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub decided_at: u64,
+}
+
+/// Deterministic storage key scoping a stock decision to `(order_key, product_coord)`.
+pub fn stock_decision_record_key(order_key: &str, product_coord: &str) -> String {
+    format!(
+        "{}::{}",
+        order_key.trim(),
+        product_coord.trim().to_ascii_lowercase()
+    )
+}
+
+/// Buyer-local NUT-11 P2PK timelocked Cashu escrow reclaim metadata (persisted encrypted
+/// at rest via `platform::secure_storage` and strictly gated on `feature = "cashu"`).
+#[cfg(feature = "cashu")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CashuEscrowRecord {
+    pub order_id: String,
+    pub merchant_pubkey: String,
+    pub mint_url: String,
+    pub amount_sats: u64,
+    /// Unix timestamp (seconds) after which the buyer's refund pubkey can reclaim proofs.
+    pub locktime: u64,
+    pub created_at: u64,
+    #[serde(default)]
+    pub buyer_refund_pubkey: String,
+    #[serde(default)]
+    pub merchant_p2pk_pubkey: String,
+    /// Locked Cashu V4 token (`cashuB...`) or proof reference needed for expired reclaim.
+    pub token_or_proof_ref: String,
+    #[serde(default)]
+    pub reclaimed: bool,
+    #[serde(default)]
+    pub reclaimed_at: Option<u64>,
+}
+
+#[cfg(feature = "cashu")]
+impl CashuEscrowRecord {
+    /// True once `now_secs` has reached or passed `locktime`.
+    pub fn is_expired_at(&self, now_secs: u64) -> bool {
+        now_secs >= self.locktime
+    }
+
+    /// True when the escrow is expired, has not yet been reclaimed, and retains token/proof material.
+    pub fn can_reclaim_at(&self, now_secs: u64) -> bool {
+        !self.reclaimed
+            && !self.token_or_proof_ref.trim().is_empty()
+            && self.is_expired_at(now_secs)
+    }
+
+    /// Seconds remaining until `locktime` (0 once expired).
+    pub fn seconds_remaining_at(&self, now_secs: u64) -> u64 {
+        self.locktime.saturating_sub(now_secs)
+    }
+}
+
+/// Deterministic storage key scoping a buyer Cashu escrow record to `(order_id, merchant_pubkey)`.
+#[cfg(feature = "cashu")]
+pub fn cashu_escrow_record_key(order_id: &str, merchant_pubkey: &str) -> String {
+    format!(
+        "{}::{}",
+        merchant_pubkey.trim().to_ascii_lowercase(),
+        order_id.trim()
     )
 }
 
@@ -184,6 +296,18 @@ fn active_account_scope() -> Option<String> {
     account_scope_from_str(pk.as_deref())
 }
 
+/// Active account scope identifier (`<pk16>` lowercase hex when logged in, or `"guest"`).
+pub fn current_account_scope() -> String {
+    active_account_scope().unwrap_or_else(|| "guest".to_string())
+}
+
+/// Pure scope-change predicate: returns `true` whenever `SHOP_DB` is closed (`None`)
+/// or currently open for a different account scope than `target_scope` (e.g.
+/// `guest -> <pk16>`, `<pkA> -> <pkB>`, or `<pk16> -> guest`).
+pub fn shop_db_needs_reopen(open_scope: Option<&str>, target_scope: &str) -> bool {
+    open_scope != Some(target_scope)
+}
+
 /// Deterministic per-account cart storage key for an explicit pubkey (or guest when `None`).
 pub fn cart_storage_key_for_account(account: Option<&str>) -> String {
     match account_scope_from_str(account) {
@@ -235,7 +359,7 @@ fn logout_cart_keys_to_delete(account: Option<&str>, last_active_key: Option<Str
     keys
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "cashu"))]
 fn decode_native_blob_map<T: serde::de::DeserializeOwned>(
     blob_key: &str,
     lookup: crate::platform::secure_storage::BlobLookup,
@@ -258,10 +382,13 @@ fn decode_native_blob_map<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Cross-platform per-account orders, rumor log, receipts & encrypted presets database.
+/// Cross-platform per-account orders, rumor log, receipts, stock decisions & encrypted presets database.
 #[derive(Debug)]
 pub struct ShopDatabase {
+    account_scope: String,
     presets_blob_key: String,
+    #[cfg(feature = "cashu")]
+    cashu_escrows_blob_key: String,
     #[cfg(target_arch = "wasm32")]
     db: IdbKvDb,
     #[cfg(not(target_arch = "wasm32"))]
@@ -273,6 +400,8 @@ pub struct ShopDatabase {
     #[cfg(not(target_arch = "wasm32"))]
     consumed_proofs_blob_key: String,
     #[cfg(not(target_arch = "wasm32"))]
+    stock_decisions_blob_key: String,
+    #[cfg(not(target_arch = "wasm32"))]
     orders: tokio::sync::Mutex<std::collections::HashMap<String, ShopOrder>>,
     #[cfg(not(target_arch = "wasm32"))]
     rumors: tokio::sync::Mutex<std::collections::HashMap<String, PersistedOrderRumor>>,
@@ -280,6 +409,8 @@ pub struct ShopDatabase {
     receipts: tokio::sync::Mutex<std::collections::HashMap<String, PersistedShopReceipt>>,
     #[cfg(not(target_arch = "wasm32"))]
     consumed_proofs: tokio::sync::Mutex<std::collections::HashMap<String, String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    stock_decisions: tokio::sync::Mutex<std::collections::HashMap<String, StockDecisionRecord>>,
 }
 
 // IndexedDB's connection on wasm32 is single-threaded; sharing it behind an Arc
@@ -290,9 +421,16 @@ unsafe impl Send for ShopDatabase {}
 unsafe impl Sync for ShopDatabase {}
 
 impl ShopDatabase {
+    /// Account scope (`<pk16>` or `"guest"`) that this database handle was opened for.
+    pub fn account_scope(&self) -> &str {
+        &self.account_scope
+    }
+
     pub async fn new() -> Result<Self, String> {
-        let scope = active_account_scope().unwrap_or_else(|| "guest".to_string());
+        let scope = current_account_scope();
         let presets_blob_key = format!("{PRESETS_BLOB_PREFIX}:{scope}");
+        #[cfg(feature = "cashu")]
+        let cashu_escrows_blob_key = format!("{CASHU_ESCROWS_BLOB_PREFIX}:{scope}");
         #[cfg(target_arch = "wasm32")]
         {
             let db_name = format!("{DB_NAME_PREFIX}{scope}");
@@ -305,6 +443,7 @@ impl ShopDatabase {
                     STORE_SHOP_PRESETS,
                     STORE_CONSUMED_PROOFS,
                     STORE_ORDER_RUMORS,
+                    STORE_STOCK_DECISIONS,
                 ],
                 &[],
             )
@@ -312,7 +451,10 @@ impl ShopDatabase {
             .map_err(|e| format!("Failed to open shop database: {e}"))?;
             log::info!("Shop IndexedDB v{DB_VERSION} initialized for account scope {scope}");
             Ok(Self {
+                account_scope: scope,
                 presets_blob_key,
+                #[cfg(feature = "cashu")]
+                cashu_escrows_blob_key,
                 db,
             })
         }
@@ -323,6 +465,8 @@ impl ShopDatabase {
             let receipts_blob_key = format!("{NATIVE_RECEIPTS_BLOB_PREFIX}:{scope}");
             let consumed_proofs_blob_key =
                 format!("{NATIVE_CONSUMED_PROOFS_BLOB_PREFIX}:{scope}");
+            let stock_decisions_blob_key =
+                format!("{NATIVE_STOCK_DECISIONS_BLOB_PREFIX}:{scope}");
 
             // Fail CLOSED on any secure_storage read error or corrupted JSON so a locked
             // keyring / transient I/O error can NEVER initialize an empty map that would
@@ -372,23 +516,35 @@ impl ShopDatabase {
                     crate::platform::secure_storage::lookup_blob(&consumed_proofs_blob_key).await,
                 )?;
 
+            let stock_decisions_map: std::collections::HashMap<String, StockDecisionRecord> =
+                decode_native_blob_map(
+                    &stock_decisions_blob_key,
+                    crate::platform::secure_storage::lookup_blob(&stock_decisions_blob_key).await,
+                )?;
+
             log::info!(
-                "Shop encrypted native storage initialized for scope {scope} ({} orders, {} rumors, {} receipts, {} consumed proofs)",
+                "Shop encrypted native storage initialized for scope {scope} ({} orders, {} rumors, {} receipts, {} consumed proofs, {} stock decisions)",
                 orders_map.len(),
                 rumors_map.len(),
                 receipts_map.len(),
                 consumed_proofs_map.len(),
+                stock_decisions_map.len(),
             );
             Ok(Self {
+                account_scope: scope,
                 presets_blob_key,
+                #[cfg(feature = "cashu")]
+                cashu_escrows_blob_key,
                 orders_blob_key,
                 rumors_blob_key,
                 receipts_blob_key,
                 consumed_proofs_blob_key,
+                stock_decisions_blob_key,
                 orders: tokio::sync::Mutex::new(orders_map),
                 rumors: tokio::sync::Mutex::new(rumors_map),
                 receipts: tokio::sync::Mutex::new(receipts_map),
                 consumed_proofs: tokio::sync::Mutex::new(consumed_proofs_map),
+                stock_decisions: tokio::sync::Mutex::new(stock_decisions_map),
             })
         }
     }
@@ -872,6 +1028,143 @@ impl ShopDatabase {
             Ok(())
         }
     }
+
+    /// Persist a per-`(order_key, product_coord)` seller stock adjustment decision.
+    pub async fn save_stock_decision(&self, record: &StockDecisionRecord) -> Result<(), String> {
+        let key = stock_decision_record_key(&record.order_key, &record.product_coord);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.db.put_json(STORE_STOCK_DECISIONS, &key, record).await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut guard = self.stock_decisions.lock().await;
+            let mut next = guard.clone();
+            next.insert(key, record.clone());
+            let json = serde_json::to_string(&next)
+                .map_err(|e| format!("Failed to serialize stock decisions: {e}"))?;
+            crate::platform::secure_storage::set_blob(&self.stock_decisions_blob_key, &json)
+                .await?;
+            *guard = next;
+            Ok(())
+        }
+    }
+
+    /// Look up the persisted stock decision for one `(order_key, product_coord)`.
+    pub async fn get_stock_decision(
+        &self,
+        order_key: &str,
+        product_coord: &str,
+    ) -> Result<Option<StockDecisionRecord>, String> {
+        let key = stock_decision_record_key(order_key, product_coord);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.db.get_json(STORE_STOCK_DECISIONS, &key).await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let guard = self.stock_decisions.lock().await;
+            Ok(guard.get(&key).cloned())
+        }
+    }
+
+    /// Load all persisted stock decisions belonging to a scoped `order_key`.
+    pub async fn get_stock_decisions_for_order(
+        &self,
+        order_key: &str,
+    ) -> Result<Vec<StockDecisionRecord>, String> {
+        let target = order_key.trim();
+        let mut list: Vec<StockDecisionRecord> = {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let all: Vec<StockDecisionRecord> =
+                    self.db.get_all_json(STORE_STOCK_DECISIONS).await?;
+                all.into_iter()
+                    .filter(|r| r.order_key.trim() == target)
+                    .collect()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let guard = self.stock_decisions.lock().await;
+                guard
+                    .values()
+                    .filter(|r| r.order_key.trim() == target)
+                    .cloned()
+                    .collect()
+            }
+        };
+        list.sort_compact_by_key(|r| std::cmp::Reverse(r.decided_at));
+        Ok(list)
+    }
+
+    /// Persist a buyer NUT-11 timelocked Cashu escrow reclaim record encrypted at rest
+    /// via `platform::secure_storage` on all platforms.
+    #[cfg(feature = "cashu")]
+    pub async fn save_cashu_escrow(&self, record: &CashuEscrowRecord) -> Result<(), String> {
+        let mut map: std::collections::HashMap<String, CashuEscrowRecord> =
+            decode_native_blob_map(
+                &self.cashu_escrows_blob_key,
+                crate::platform::secure_storage::lookup_blob(&self.cashu_escrows_blob_key).await,
+            )?;
+        let key = cashu_escrow_record_key(&record.order_id, &record.merchant_pubkey);
+        map.insert(key, record.clone());
+        let json = serde_json::to_string(&map)
+            .map_err(|e| format!("Failed to serialize Cashu escrow records: {e}"))?;
+        crate::platform::secure_storage::set_blob(&self.cashu_escrows_blob_key, &json).await
+    }
+
+    /// Look up the buyer's Cashu escrow record for `(order_id, merchant_pubkey)`.
+    #[cfg(feature = "cashu")]
+    pub async fn get_cashu_escrow(
+        &self,
+        order_id: &str,
+        merchant_pubkey: &str,
+    ) -> Result<Option<CashuEscrowRecord>, String> {
+        let map: std::collections::HashMap<String, CashuEscrowRecord> = decode_native_blob_map(
+            &self.cashu_escrows_blob_key,
+            crate::platform::secure_storage::lookup_blob(&self.cashu_escrows_blob_key).await,
+        )?;
+        let key = cashu_escrow_record_key(order_id, merchant_pubkey);
+        Ok(map.get(&key).cloned())
+    }
+
+    /// Load all buyer Cashu escrow records for the active account, newest first.
+    #[cfg(feature = "cashu")]
+    pub async fn get_all_cashu_escrows(&self) -> Result<Vec<CashuEscrowRecord>, String> {
+        let map: std::collections::HashMap<String, CashuEscrowRecord> = decode_native_blob_map(
+            &self.cashu_escrows_blob_key,
+            crate::platform::secure_storage::lookup_blob(&self.cashu_escrows_blob_key).await,
+        )?;
+        let mut list: Vec<CashuEscrowRecord> = map.into_values().collect();
+        list.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
+        Ok(list)
+    }
+
+    /// Mark an expired buyer Cashu escrow record as reclaimed.
+    #[cfg(feature = "cashu")]
+    pub async fn mark_cashu_escrow_reclaimed(
+        &self,
+        order_id: &str,
+        merchant_pubkey: &str,
+        reclaimed_at: u64,
+    ) -> Result<Option<CashuEscrowRecord>, String> {
+        let mut map: std::collections::HashMap<String, CashuEscrowRecord> =
+            decode_native_blob_map(
+                &self.cashu_escrows_blob_key,
+                crate::platform::secure_storage::lookup_blob(&self.cashu_escrows_blob_key).await,
+            )?;
+        let key = cashu_escrow_record_key(order_id, merchant_pubkey);
+        let Some(existing) = map.get_mut(&key) else {
+            return Ok(None);
+        };
+        existing.reclaimed = true;
+        existing.reclaimed_at = Some(reclaimed_at);
+        let updated = existing.clone();
+        let json = serde_json::to_string(&map)
+            .map_err(|e| format!("Failed to serialize Cashu escrow records: {e}"))?;
+        crate::platform::secure_storage::set_blob(&self.cashu_escrows_blob_key, &json).await?;
+        Ok(Some(updated))
+    }
 }
 
 /// Save shopping cart items to per-account local storage.
@@ -1031,5 +1324,76 @@ mod tests {
             BlobLookup::Found("{not valid json".into()),
         );
         assert!(corrupt.is_err());
+    }
+
+    #[test]
+    fn shop_db_scope_reopen_detects_guest_to_login_and_account_switch() {
+        let pk_a = "1111111122222222333333334444444455555555666666667777777788888888";
+        let pk_b = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff0000000011111111";
+        let scope_a = account_scope_from_str(Some(pk_a)).expect("scope a");
+        let scope_b = account_scope_from_str(Some(pk_b)).expect("scope b");
+        assert_eq!(scope_a, "1111111122222222");
+        assert_eq!(scope_b, "aaaaaaaabbbbbbbb");
+
+        // Uninitialized -> must open
+        assert!(shop_db_needs_reopen(None, "guest"));
+        assert!(shop_db_needs_reopen(None, &scope_a));
+        // Guest -> Login transition MUST re-open under authenticated account scope
+        assert!(shop_db_needs_reopen(Some("guest"), &scope_a));
+        // Account A -> Account B switch MUST re-open under Account B scope
+        assert!(shop_db_needs_reopen(Some(&scope_a), &scope_b));
+        // Logout (Account A -> guest) MUST re-open
+        assert!(shop_db_needs_reopen(Some(&scope_a), "guest"));
+        // Matching scope is idempotent (no reopen)
+        assert!(!shop_db_needs_reopen(Some("guest"), "guest"));
+        assert!(!shop_db_needs_reopen(Some(&scope_a), &scope_a));
+    }
+
+    #[test]
+    fn stock_decision_record_key_normalizes_product_coord() {
+        let order_key = composite_order_key("ord-42", "aaaa", "bbbb");
+        let k1 = stock_decision_record_key(&order_key, "30402:BBBB:Widget-1");
+        let k2 = stock_decision_record_key(&order_key, "30402:bbbb:widget-1");
+        assert_eq!(k1, k2);
+        assert!(k1.starts_with(&order_key));
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn cashu_escrow_locktime_expiry_and_reclaim_eligibility() {
+        let mut record = CashuEscrowRecord {
+            order_id: "ord-escrow-1".to_string(),
+            merchant_pubkey: "bbbb".repeat(16),
+            mint_url: "https://mint.example.com".to_string(),
+            amount_sats: 25_000,
+            locktime: 1_750_604_800,
+            created_at: 1_750_000_000,
+            buyer_refund_pubkey: format!("02{}", "aa".repeat(32)),
+            merchant_p2pk_pubkey: format!("02{}", "bb".repeat(32)),
+            token_or_proof_ref: "cashuBo2F0...".to_string(),
+            reclaimed: false,
+            reclaimed_at: None,
+        };
+
+        // Before locktime: active, not expired, not reclaimable.
+        assert!(!record.is_expired_at(1_750_604_799));
+        assert!(!record.can_reclaim_at(1_750_604_799));
+        assert_eq!(record.seconds_remaining_at(1_750_604_700), 100);
+
+        // At locktime: expired and eligible for buyer reclaim.
+        assert!(record.is_expired_at(1_750_604_800));
+        assert!(record.can_reclaim_at(1_750_604_800));
+        assert_eq!(record.seconds_remaining_at(1_750_604_800), 0);
+
+        // After reclaim: no longer eligible for duplicate reclaim.
+        record.reclaimed = true;
+        record.reclaimed_at = Some(1_750_605_000);
+        assert!(record.is_expired_at(1_750_605_000));
+        assert!(!record.can_reclaim_at(1_750_605_000));
+
+        // Empty token ref cannot be reclaimed even when expired.
+        record.reclaimed = false;
+        record.token_or_proof_ref.clear();
+        assert!(!record.can_reclaim_at(1_750_605_000));
     }
 }

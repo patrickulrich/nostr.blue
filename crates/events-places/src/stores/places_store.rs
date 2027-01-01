@@ -14,9 +14,48 @@ pub static BTCMAP_CATALOG_KEY: GlobalSignal<String> = Signal::global(String::new
 pub static BTCMAP_LAST_SYNC_SECS: GlobalSignal<u64> = Signal::global(|| 0);
 pub static VIEWPORT: GlobalSignal<Option<(f64, f64, f64)>> = Signal::global(|| None);
 
-/// Reset account-scoped Places viewport coordinates on logout.
+pub const LEGACY_PLACES_LOCATION_KEY: &str = "nostr_blue_places_location";
+pub const LEGACY_PLACES_CITY_KEY: &str = "nostr_blue_places_city";
+
+/// Canonical storage scope for `/places` cached location keys (`{pk_lower}` or `"guest"`).
+pub fn places_storage_scope_for(pubkey: Option<&str>) -> String {
+    pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "guest".to_string())
+}
+
+pub fn places_location_storage_key(pubkey: Option<&str>) -> String {
+    format!(
+        "{LEGACY_PLACES_LOCATION_KEY}:{}",
+        places_storage_scope_for(pubkey)
+    )
+}
+
+pub fn places_city_storage_key(pubkey: Option<&str>) -> String {
+    format!(
+        "{LEGACY_PLACES_CITY_KEY}:{}",
+        places_storage_scope_for(pubkey)
+    )
+}
+
+/// Reset account-scoped Places viewport coordinates and persisted location/city keys on logout.
 pub fn reset_account_state() {
-    *VIEWPORT.write() = None;
+    if dioxus::core::Runtime::try_current().is_some() {
+        let active_pk = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone();
+        if let Some(ref pk) = active_pk {
+            let _ = crate::platform::storage::delete(&places_location_storage_key(Some(pk)));
+            let _ = crate::platform::storage::delete(&places_city_storage_key(Some(pk)));
+        }
+        *VIEWPORT.write() = None;
+    }
+    // Always wipe guest-scoped and legacy unscoped location/city keys so GPS
+    // coordinates cannot leak across Guest <-> Account or Account A -> Account B.
+    let _ = crate::platform::storage::delete(&places_location_storage_key(None));
+    let _ = crate::platform::storage::delete(&places_city_storage_key(None));
+    let _ = crate::platform::storage::delete(LEGACY_PLACES_LOCATION_KEY);
+    let _ = crate::platform::storage::delete(LEGACY_PLACES_CITY_KEY);
 }
 static FETCHED_GEOHASHES_CACHE: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));

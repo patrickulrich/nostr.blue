@@ -8,6 +8,7 @@ use crate::components::icons::{
     ArrowUpIcon, BoltIcon, ChevronDownIcon, QrCodeIcon, ShieldIcon,
 };
 use crate::stores::spark::{SparkKeySource, SparkWalletStoreStoreExt, SPARK_WALLET};
+use crate::stores::ui::i18n::tr;
 
 #[component]
 pub fn SparkBalanceHero(
@@ -117,14 +118,14 @@ pub fn SparkBalanceHero(
                     class: "inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs sm:text-sm font-semibold transition cursor-pointer",
                     onclick: move |_| on_prefill.call(SparkPrefillAction::SendTo(None)),
                     ArrowUpIcon { class: "w-4 h-4".to_string() }
-                    "Send"
+                    {tr("wallets.send")}
                 }
                 button {
                     r#type: "button",
                     class: "inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs sm:text-sm font-semibold transition cursor-pointer",
                     onclick: move |_| on_prefill.call(SparkPrefillAction::Receive),
                     ChevronDownIcon { class: "w-4 h-4 text-orange-500".to_string() }
-                    "Receive"
+                    {tr("wallets.receive")}
                 }
                 button {
                     r#type: "button",

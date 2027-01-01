@@ -109,6 +109,23 @@ pub fn ReadAloudButton(
         return rsx! {};
     }
 
+    rsx! {
+        ReadAloudButtonInner {
+            text,
+            title,
+            compact,
+            class,
+        }
+    }
+}
+
+#[component]
+fn ReadAloudButtonInner(
+    text: String,
+    title: Option<String>,
+    compact: bool,
+    class: Option<String>,
+) -> Element {
     let mut is_speaking = use_signal(|| false);
     let mut owned_utterance = use_signal(|| Option::<u64>::None);
     let speak_guard = use_stale_guard();

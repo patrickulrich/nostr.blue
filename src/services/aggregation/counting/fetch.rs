@@ -1,7 +1,9 @@
 use nostrblue_protocol::CompactSortExt;
 use super::super::*;
-use super::attribution::{Bolt12ZapAccumulator, OnchainZapAccumulator};
-use super::onchain_zap_verify::OnchainZapVerifier;
+use super::attribution::{
+    BchTipAccumulator, Bolt12ZapAccumulator, OnchainZapAccumulator, ScrupleTipAccumulator,
+};
+use super::onchain_zap_verify::{OnchainZapVerifier, VerifiedOnchainZap};
 use super::MAX_RELAY_LIMIT;
 use crate::stores::nostr_client::get_client;
 use crate::stores::signer::SIGNER_INFO;
@@ -309,6 +311,100 @@ pub(super) fn enforce_max_total(all_events: &mut HashMap<EventId, Event>, max_to
     *all_events = by_recency.into_iter().map(|e| (e.id, e)).collect();
 }
 
+/// All zap & tip receipt kinds queried by [`fetch_zap_receipt_counts`].
+pub(super) const ZAP_RECEIPT_FETCH_KINDS: [Kind; 5] = [
+    Kind::ZapReceipt,
+    Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+    Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
+    Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
+    Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
+];
+
+#[derive(Default)]
+struct ZapAndTipAccumulators {
+    scruple_tips: ScrupleTipAccumulator,
+    bch_tips: BchTipAccumulator,
+    bolt12_zaps: Bolt12ZapAccumulator,
+    onchain_zaps: OnchainZapAccumulator,
+}
+
+/// Route fetched zap and tip receipt events for `event_id` into their respective
+/// fail-closed accumulators (separating legacy `kind:9735` `#bch-tip` receipts
+/// from NIP-57 Lightning zaps so they flow strictly through `BchTipAccumulator`).
+fn route_zap_and_tip_events(
+    event_id: &EventId,
+    events: &[Event],
+    allowed: &[nostr::key::PublicKey],
+    current_user_pk: Option<nostr::key::PublicKey>,
+    counts_map: &mut HashMap<String, InteractionCounts>,
+    accumulators: &mut ZapAndTipAccumulators,
+) {
+    let event_key = event_id.to_hex();
+    for event in events {
+        match event.kind {
+            Kind::ZapReceipt => {
+                if nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(event) {
+                    if !allowed.is_empty()
+                        && let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(event)
+                        && parsed.target_event_id.as_deref() == Some(event_key.as_str())
+                        && allowed
+                            .iter()
+                            .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+                    {
+                        accumulators
+                            .bch_tips
+                            .record(&event_key, &parsed.recipient_pubkey, event);
+                    }
+                    continue;
+                }
+                // Only receipts whose zap request references this note AND one of its
+                // legitimate recipients (author or NIP-57 zap split) count.
+                if let Some(zap) = verified_zap_for_recipients(event, Some(event_id), allowed) {
+                    let counts = counts_map.entry(event_key.clone()).or_default();
+                    counts.zaps += 1;
+                    counts.zap_amount_sats = counts.zap_amount_sats.saturating_add(zap.amount_sats());
+                    if current_user_pk.is_some() && current_user_pk == zap.sender {
+                        counts.user_zapped = Some(true);
+                    }
+                }
+            }
+            Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
+                accumulators.bolt12_zaps.record(&event_key, event, allowed);
+            }
+            Kind::Custom(k) if k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP => {
+                accumulators.onchain_zaps.record(&event_key, event, allowed);
+            }
+            Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
+                if !allowed.is_empty()
+                    && let Ok(parsed) = nostrblue_protocol::scruple_tips::parse_tip_event(event)
+                    && parsed.target_event_id.as_deref() == Some(event_key.as_str())
+                    && allowed
+                        .iter()
+                        .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+                {
+                    accumulators
+                        .scruple_tips
+                        .record(&event_key, &parsed.recipient_pubkey, event);
+                }
+            }
+            Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+                if !allowed.is_empty()
+                    && let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(event)
+                    && parsed.target_event_id.as_deref() == Some(event_key.as_str())
+                    && allowed
+                        .iter()
+                        .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+                {
+                    accumulators
+                        .bch_tips
+                        .record(&event_key, &parsed.recipient_pubkey, event);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) async fn fetch_zap_receipt_counts(
     event_id: &EventId,
     timeout: Duration,
@@ -327,11 +423,7 @@ pub(super) async fn fetch_zap_receipt_counts(
     let events = fetch_paginated_interaction_events(
         &client,
         &[*event_id],
-        &[
-            Kind::ZapReceipt,
-            Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
-            Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
-        ],
+        &ZAP_RECEIPT_FETCH_KINDS,
         timeout,
         zap_page_limit,
         zap_max_pages,
@@ -347,46 +439,53 @@ pub(super) async fn fetch_zap_receipt_counts(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let allowed_set: HashSet<nostr::key::PublicKey> = allowed.iter().copied().collect();
-    prime_zap_recipient_keys_filtered(&events, Some(&allowed_set)).await;
-    let verified_onchain_zaps = OnchainZapVerifier::verify_events_batch(&events).await;
+    let bolt12_recipients: Vec<String> = events
+        .iter()
+        .filter(|ev| ev.kind == Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP))
+        .filter_map(|ev| nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(ev).ok())
+        .filter(|v| {
+            allowed_set
+                .iter()
+                .any(|pk| pk.to_hex().eq_ignore_ascii_case(&v.recipient_pubkey))
+        })
+        .map(|v| v.recipient_pubkey)
+        .collect();
+    let (_, _, verified_onchain_zaps): ((), (), HashMap<EventId, VerifiedOnchainZap>) = tokio::join!(
+        prime_zap_recipient_keys_filtered(&events, Some(&allowed_set)),
+        crate::stores::bolt12_store::prime_recipient_bolt12_offers(&bolt12_recipients),
+        OnchainZapVerifier::verify_events_batch(&events),
+    );
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
-        .read()
+        .peek()
         .as_ref()
         .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
     let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
     counts_map.insert(event_key.clone(), InteractionCounts::default());
-    let mut bolt12_zaps = Bolt12ZapAccumulator::default();
-    let mut onchain_zaps = OnchainZapAccumulator::default();
+    let mut accumulators = ZapAndTipAccumulators::default();
 
-    for event in events {
-        match event.kind {
-            Kind::ZapReceipt => {
-                if nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(&event) {
-                    continue;
-                }
-                // Only receipts whose zap request references this note AND one of its
-                // legitimate recipients (author or NIP-57 zap split) count.
-                if let Some(zap) = verified_zap_for_recipients(&event, Some(event_id), allowed) {
-                    let counts = counts_map.entry(event_key.clone()).or_default();
-                    counts.zaps += 1;
-                    counts.zap_amount_sats = counts.zap_amount_sats.saturating_add(zap.amount_sats());
-                    if current_user_pk.is_some() && current_user_pk == zap.sender {
-                        counts.user_zapped = Some(true);
-                    }
-                }
-            }
-            Kind::Custom(k) if k == nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP => {
-                bolt12_zaps.record(&event_key, &event, allowed);
-            }
-            Kind::Custom(k) if k == nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP => {
-                onchain_zaps.record(&event_key, &event, allowed);
-            }
-            _ => {}
-        }
-    }
+    route_zap_and_tip_events(
+        event_id,
+        &events,
+        allowed,
+        current_user_pk,
+        &mut counts_map,
+        &mut accumulators,
+    );
 
-    bolt12_zaps.finalize_into(&mut counts_map, current_user_pk);
-    onchain_zaps.finalize_into(&mut counts_map, current_user_pk, &verified_onchain_zaps);
+    accumulators
+        .scruple_tips
+        .finalize_into(&mut counts_map, current_user_pk);
+    accumulators
+        .bch_tips
+        .finalize_into(&mut counts_map, current_user_pk);
+    accumulators
+        .bolt12_zaps
+        .finalize_into(&mut counts_map, current_user_pk);
+    accumulators.onchain_zaps.finalize_into(
+        &mut counts_map,
+        current_user_pk,
+        &verified_onchain_zaps,
+    );
 
     Ok(counts_map.remove(&event_key).unwrap_or_default())
 }
@@ -427,5 +526,107 @@ pub(super) async fn resolve_anchor_recipients(
         ids.len()
     );
     map
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
+    #[test]
+    fn zap_receipt_fetch_includes_scruple_bch_and_routes_legacy_bch_tips() {
+        assert!(ZAP_RECEIPT_FETCH_KINDS.contains(&Kind::ZapReceipt));
+        assert!(ZAP_RECEIPT_FETCH_KINDS.contains(&Kind::Custom(
+            nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP
+        )));
+        assert!(ZAP_RECEIPT_FETCH_KINDS.contains(&Kind::Custom(
+            nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP
+        )));
+        assert!(ZAP_RECEIPT_FETCH_KINDS.contains(&Kind::Custom(
+            nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP
+        )));
+        assert!(ZAP_RECEIPT_FETCH_KINDS.contains(&Kind::Custom(
+            nostrblue_protocol::bch_tips::KIND_BCH_TIP
+        )));
+
+        let author = Keys::generate();
+        let tipper = Keys::generate();
+        let note = EventBuilder::new(Kind::TextNote, "tip target")
+            .finalize(&author)
+            .unwrap();
+        let note_hex = note.id.to_hex();
+        let author_hex = author.public_key().to_hex();
+        let txid_legacy = "a".repeat(64);
+        let txid_canon = "b".repeat(64);
+
+        let legacy_bch_ev = EventBuilder::new(
+            Kind::ZapReceipt,
+            serde_json::json!({ "txid": txid_legacy, "amount_sats": 5_000 }).to_string(),
+        )
+        .tags(vec![
+            Tag::custom("p", vec![author_hex.clone()]),
+            Tag::custom("e", vec![note_hex.clone()]),
+            Tag::custom("t", vec!["bch-tip".to_string()]),
+        ])
+        .finalize(&tipper)
+        .unwrap();
+
+        let canon_bch_ev = EventBuilder::new(
+            Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
+            "bch tip",
+        )
+        .tags(vec![
+            Tag::custom("p", vec![author_hex.clone()]),
+            Tag::custom("e", vec![note_hex.clone()]),
+            Tag::custom("txid", vec![txid_canon.clone()]),
+            Tag::custom("amount", vec!["7000".to_string()]),
+        ])
+        .finalize(&tipper)
+        .unwrap();
+
+        let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+        let mut accumulators = ZapAndTipAccumulators::default();
+
+        route_zap_and_tip_events(
+            &note.id,
+            &[legacy_bch_ev, canon_bch_ev],
+            &[author.public_key()],
+            Some(tipper.public_key()),
+            &mut counts_map,
+            &mut accumulators,
+        );
+
+        accumulators.bch_tips.finalize_with_verifiers(
+            &mut counts_map,
+            Some(tipper.public_key()),
+            |pk| {
+                if pk == author_hex {
+                    vec!["bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603".to_string()]
+                } else {
+                    vec![]
+                }
+            },
+            |txid, pk, target| {
+                if pk == author_hex && target == Some(note_hex.as_str()) {
+                    if txid == txid_legacy {
+                        Some((0, 5_000, false))
+                    } else if txid == txid_canon {
+                        Some((0, 7_000, false))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            },
+        );
+
+        let c = counts_map.get(&note_hex).expect("bch tips counted");
+        assert_eq!(c.zaps, 0, "legacy BCH tips must never contaminate Lightning zaps");
+        assert_eq!(c.bch_tips, 2);
+        assert_eq!(c.bch_tip_sats, 12_000);
+        assert_eq!(c.user_bch_tipped, Some(true));
+    }
 }
 

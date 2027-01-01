@@ -22,7 +22,7 @@ fn format_countdown(secs: u64) -> String {
 pub fn SleepTimerSheet() -> Element {
     let store = MUSIC_PLAYER.resolve();
     let timer = store.sleep_timer().cloned();
-    let has_markers = !store.active_markers().read().is_empty();
+    let has_markers = store.active_markers().read().iter().any(|m| m.toc);
     let track = store.current_track().cloned();
     let mut custom_mins = use_signal(String::new);
     let mut now_secs = use_signal(crate::platform::timestamp::now_secs);

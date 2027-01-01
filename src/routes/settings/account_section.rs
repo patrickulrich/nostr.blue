@@ -5,15 +5,27 @@ use crate::components::icons::{
 use crate::components::UserAvatar;
 use crate::platform::storage;
 use crate::routes::Route;
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, profiles};
 use crate::utils::format::{format_nip05_display, format_npub_short};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{PublicKey, ToBech32};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingKeyBackupAction {
+    ShowNsec,
+    CopyNsec,
+    CopyBunkerUri,
+}
+
 #[component]
 pub(super) fn render_account_info() -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut show_nsec = use_signal(|| false);
+    let mut pending_key_action = use_signal(|| None::<PendingKeyBackupAction>);
+    let key_backup_locked = crate::stores::privacy_lock::is_scope_locked_tracked(
+        crate::stores::privacy_lock::LockScope::KeyBackup,
+    );
     let _show_npub_export = use_signal(|| false);
     #[cfg_attr(not(feature = "web"), allow(unused_mut))]
     let mut copy_status = use_signal(|| None::<String>);
@@ -21,6 +33,16 @@ pub(super) fn render_account_info() -> Element {
     let mut roster = use_signal(crate::stores::account_roster::load_roster);
     let mut switching = use_signal(|| false);
     let mut pow_bits = use_signal(crate::stores::publish_queue::signing::default_pow_difficulty);
+
+    // Re-sync displayed NIP-13 PoW difficulty reactively whenever the active
+    // account changes (logout / account switch resets `DEFAULT_POW_DIFFICULTY`).
+    use_effect(move || {
+        let _active_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
+        let next = crate::stores::publish_queue::signing::default_pow_difficulty();
+        if *pow_bits.peek() != next {
+            pow_bits.set(next);
+        }
+    });
 
     // Immediately hydrate Kind-0 metadata for all saved roster accounts on mount
     // so avatars, display names, and NIP-05 addresses render live without
@@ -47,10 +69,11 @@ pub(super) fn render_account_info() -> Element {
 
     let copy_to_clipboard = move |text: String, label: &str| {
         let label = label.to_string();
+        let copied_label = tr("common.copied");
         spawn(async move {
             match crate::platform::clipboard::copy_to_clipboard(&text).await {
                 Ok(()) => {
-                    copy_status.set(Some(format!("{} copied!", label)));
+                    copy_status.set(Some(format!("{label}: {copied_label}")));
                     crate::platform::timer::sleep_ms(2000).await;
                     copy_status.set(None);
                 }
@@ -58,6 +81,43 @@ pub(super) fn render_account_info() -> Element {
             }
         });
     };
+
+    use_effect(use_reactive(&key_backup_locked, move |locked| {
+        if locked {
+            if *show_nsec.peek() {
+                show_nsec.set(false);
+            }
+        } else {
+            let pending = pending_key_action.write().take();
+            if let Some(action) = pending {
+                match action {
+                    PendingKeyBackupAction::ShowNsec => {
+                        if !crate::stores::privacy_lock::is_scope_locked_sync(
+                            crate::stores::privacy_lock::LockScope::KeyBackup,
+                        ) {
+                            show_nsec.set(true);
+                        }
+                    }
+                    PendingKeyBackupAction::CopyNsec => {
+                        if !crate::stores::privacy_lock::is_scope_locked_sync(
+                            crate::stores::privacy_lock::LockScope::KeyBackup,
+                        ) && let Ok(nsec) = auth_store::export_nsec()
+                        {
+                            copy_to_clipboard(nsec, "Private key");
+                        }
+                    }
+                    PendingKeyBackupAction::CopyBunkerUri => {
+                        if !crate::stores::privacy_lock::is_scope_locked_sync(
+                            crate::stores::privacy_lock::LockScope::KeyBackup,
+                        ) && let Ok(uri) = storage::get::<String>("nostr_bunker_uri")
+                        {
+                            copy_to_clipboard(uri, "Bunker URI");
+                        }
+                    }
+                }
+            }
+        }
+    }));
     let display_npub = auth_store::export_npub().ok().or_else(|| {
         auth.pubkey.as_deref().and_then(|pk| {
             PublicKey::parse(pk)
@@ -81,7 +141,7 @@ pub(super) fn render_account_info() -> Element {
                             }
                         },
                         CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                        span { "Copy" }
+                        span { "{tr(\"common.copy\")}" }
                     }
                 }
                 if let Some(ref npub) = display_npub {
@@ -100,12 +160,20 @@ pub(super) fn render_account_info() -> Element {
                         div { class: "flex gap-2",
                             button {
                                 r#type: "button",
-                                class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-medium transition",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-amber-700 hover:bg-amber-800 text-white rounded-lg font-medium transition",
                                 onclick: move |_| {
-                                    let current = *show_nsec.read();
-                                    show_nsec.set(!current);
+                                    let current = *show_nsec.peek();
+                                    if current {
+                                        show_nsec.set(false);
+                                    } else if crate::stores::privacy_lock::is_scope_locked_sync(
+                                        crate::stores::privacy_lock::LockScope::KeyBackup,
+                                    ) {
+                                        pending_key_action.set(Some(PendingKeyBackupAction::ShowNsec));
+                                    } else {
+                                        show_nsec.set(true);
+                                    }
                                 },
-                                if *show_nsec.read() {
+                                if *show_nsec.read() && !key_backup_locked {
                                     EyeOffIcon { class: "w-3.5 h-3.5".to_string() }
                                     span { "Hide" }
                                 } else {
@@ -113,22 +181,30 @@ pub(super) fn render_account_info() -> Element {
                                     span { "Show" }
                                 }
                             }
-                            if *show_nsec.read() {
+                            if *show_nsec.read() && !key_backup_locked {
                                 button {
                                     r#type: "button",
                                     class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
                                     onclick: move |_| {
+                                        if crate::stores::privacy_lock::is_scope_locked_sync(
+                                            crate::stores::privacy_lock::LockScope::KeyBackup,
+                                        ) {
+                                            show_nsec.set(false);
+                                            pending_key_action
+                                                .set(Some(PendingKeyBackupAction::CopyNsec));
+                                            return;
+                                        }
                                         if let Ok(nsec) = auth_store::export_nsec() {
                                             copy_to_clipboard(nsec, "Private key");
                                         }
                                     },
                                     CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                                    span { "Copy" }
+                                    span { "{tr(\"common.copy\")}" }
                                 }
                             }
                         }
                     }
-                    if *show_nsec.read() {
+                    if *show_nsec.read() && !key_backup_locked {
                         if let Ok(nsec) = auth_store::export_nsec() {
                             p { class: "font-mono text-xs text-foreground break-all",
                                 "{nsec}"
@@ -136,7 +212,11 @@ pub(super) fn render_account_info() -> Element {
                         }
                     } else {
                         p { class: "text-xs text-amber-700 dark:text-amber-400",
-                            "Click 'Show' to reveal your private key. Keep it safe!"
+                            if key_backup_locked {
+                                "Protected by Key Backup lock. Click 'Show' to authenticate and reveal your private key."
+                            } else {
+                                "Click 'Show' to reveal your private key. Keep it safe!"
+                            }
                         }
                     }
                     p { class: "text-xs text-amber-700 dark:text-amber-400 mt-2",
@@ -156,15 +236,26 @@ pub(super) fn render_account_info() -> Element {
                                 r#type: "button",
                                 class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
                                 onclick: move |_| {
+                                    if crate::stores::privacy_lock::is_scope_locked_sync(
+                                        crate::stores::privacy_lock::LockScope::KeyBackup,
+                                    ) {
+                                        pending_key_action
+                                            .set(Some(PendingKeyBackupAction::CopyBunkerUri));
+                                        return;
+                                    }
                                     if let Ok(uri) = storage::get::<String>("nostr_bunker_uri") {
                                         copy_to_clipboard(uri, "Bunker URI");
                                     }
                                 },
                                 CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                                span { "Copy" }
+                                span { "{tr(\"common.copy\")}" }
                             }
                         }
-                        if let Ok(uri) = storage::get::<String>("nostr_bunker_uri") {
+                        if key_backup_locked {
+                            p { class: "text-xs text-blue-700 dark:text-blue-300",
+                                "Protected by Key Backup lock. Click 'Copy' to authenticate."
+                            }
+                        } else if let Ok(uri) = storage::get::<String>("nostr_bunker_uri") {
                             p { class: "font-mono text-xs text-foreground break-all",
                                 "{nostrblue_protocol::format::truncate_mid(&uri, 30, 25, \"...\")}"
                             }
@@ -192,7 +283,7 @@ pub(super) fn render_account_info() -> Element {
                                             }
                                         },
                                         CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                                        span { "Copy" }
+                                        span { "{tr(\"common.copy\")}" }
                                     }
                                 }
                                 if let Some(ref npub) = app_npub {
@@ -400,6 +491,16 @@ pub(super) fn render_account_info() -> Element {
             if let Some(error) = logout_error.read().as_ref() {
                 div { class: "rounded-xl bg-destructive/10 border border-destructive/30 p-3 text-sm text-destructive",
                     "{error}"
+                }
+            }
+            if pending_key_action.read().is_some() {
+                crate::components::PrivacyLockGate {
+                    scope: crate::stores::privacy_lock::LockScope::KeyBackup,
+                    label: Some("Key Backup".to_string()),
+                    on_cancel: move |_| {
+                        pending_key_action.set(None);
+                    },
+                    {rsx! {}}
                 }
             }
         }

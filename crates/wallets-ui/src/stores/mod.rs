@@ -1,5 +1,6 @@
 pub use nostrblue_core::stores::{
-    account_roster, auth_store, blossom_payment, blossom_store, blossom_uri, bookmarks,
+    account_roster, auth_store, blossom_payment, blossom_store, blossom_uri, bolt12_store,
+    bookmarks,
     content_policy, draft_store, edit_cache, emoji_store, entity_store, eose_tracker, event_cache,
     imeta, lists_store, local_draft_store, map_store, media, memory_trim, nip96_store,
     nostr_client, note_draft_store, notification_dispatcher, nwc_store, onboarding_keys as onboarding,

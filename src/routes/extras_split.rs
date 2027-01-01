@@ -50,6 +50,8 @@ pub enum SettingsOpsChunkArgs {
     RelayExplorer,
     RelayDetail { relay_id: String },
     PublishQueue,
+    Notifications,
+    Search { q: String },
     Terms,
     Privacy,
     Cookies,
@@ -113,6 +115,12 @@ fn render_settings_ops_chunk(args: SettingsOpsChunkArgs) -> Element {
         }
         SettingsOpsChunkArgs::PublishQueue => {
             rsx! { crate::routes::publish_queue::PublishQueue {} }
+        }
+        SettingsOpsChunkArgs::Notifications => {
+            rsx! { crate::routes::notifications::Notifications {} }
+        }
+        SettingsOpsChunkArgs::Search { q } => {
+            rsx! { crate::routes::search::Search { q } }
         }
         SettingsOpsChunkArgs::Terms => rsx! { crate::routes::terms::Terms {} },
         SettingsOpsChunkArgs::Privacy => rsx! { crate::routes::privacy::Privacy {} },
@@ -287,6 +295,7 @@ fn ensure_recipes_tools_initialized() {
             crate::stores::recipe_store::clear_cache();
             crate::stores::kitchen_store::clear_kitchen_state();
             crate::stores::social::pin_boards_store::clear_cache();
+            crate::routes::photos::loader::reset_photos_feed_session();
         });
     });
 }
@@ -364,6 +373,7 @@ pub enum RecipesToolsChunkArgs {
     Lists,
     ListsQuietFollows,
     ListDetail { identifier: String },
+    Photos,
     PhotoNew,
     StoryNew,
 }
@@ -544,6 +554,7 @@ fn render_recipes_tools_chunk(args: RecipesToolsChunkArgs) -> Element {
         RecipesToolsChunkArgs::ListDetail { identifier } => {
             rsx! { crate::routes::list_detail::ListDetail { identifier } }
         }
+        RecipesToolsChunkArgs::Photos => rsx! { crate::routes::photos::Photos {} },
         RecipesToolsChunkArgs::PhotoNew => rsx! { crate::routes::photo_new::PhotoNew {} },
         RecipesToolsChunkArgs::StoryNew => rsx! { crate::routes::story_new::StoryNew {} },
     }
@@ -751,6 +762,14 @@ pub fn RelayDetail(relay_id: String) -> Element {
 #[component]
 pub fn PublishQueue() -> Element {
     rsx! { LazyVerticalBoundary { loader: SETTINGS_OPS_LOADER, args: SettingsOpsChunkArgs::PublishQueue, label: "Publish Queue".to_string() } }
+}
+#[component]
+pub fn Notifications() -> Element {
+    rsx! { LazyVerticalBoundary { loader: SETTINGS_OPS_LOADER, args: SettingsOpsChunkArgs::Notifications, label: "Notifications".to_string() } }
+}
+#[component]
+pub fn Search(q: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: SETTINGS_OPS_LOADER, args: SettingsOpsChunkArgs::Search { q }, label: "Search".to_string() } }
 }
 #[component]
 pub fn Terms() -> Element {
@@ -1108,6 +1127,10 @@ pub fn ListsQuietFollows() -> Element {
 #[component]
 pub fn ListDetail(identifier: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::ListDetail { identifier }, label: "List".to_string() } }
+}
+#[component]
+pub fn Photos() -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::Photos, label: "Photos".to_string() } }
 }
 #[component]
 pub fn PhotoNew() -> Element {

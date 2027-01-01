@@ -4,13 +4,16 @@
 use dioxus::prelude::*;
 
 use crate::components::icons::{
-    BchIcon, BoltIcon, LinkIcon, ScrupleIcon, SettingsIcon, WalletIcon, XIcon,
+    BchIcon, BitcoinIcon, BoltIcon, LinkIcon, ScrupleIcon, SettingsIcon, WalletIcon, XIcon,
 };
 use crate::components::{Sheet, SheetContent, SheetDescription, SheetHeader, SheetSide, SheetTitle};
+use crate::stores::ui::i18n::tr;
 
 /// Action emitted when the user selects a wallet/provider to open or set up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddWalletAction {
+    #[cfg(feature = "btc")]
+    OpenBtcOnChain,
     OpenSpark,
     OpenCashu,
     OpenNwc,
@@ -47,14 +50,14 @@ pub fn AddWalletSheet(
                 SheetHeader {
                     div { class: "flex items-center justify-between gap-2 p-4 border-b border-border",
                         div {
-                            SheetTitle { class: "text-base font-bold text-foreground", "Add or Connect Wallet" }
+                            SheetTitle { class: "text-base font-bold text-foreground", {tr("wallets.add_wallet")} }
                             SheetDescription { class: "text-xs text-muted-foreground",
                                 "Enable built-in self-custodial wallets or connect external Lightning providers."
                             }
                         }
                         button {
                             r#type: "button",
-                            aria_label: "Close add wallet sheet",
+                            aria_label: tr("common.close"),
                             class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer",
                             onclick: move |_| {
                                 open.set(false);
@@ -67,7 +70,31 @@ pub fn AddWalletSheet(
 
                 div { class: "p-4 space-y-3 flex-1",
                     h4 { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
-                        "Bitcoin (BTC) Transfer Providers"
+                        {format!("{} (BTC)", tr("wallets.bitcoin"))}
+                    }
+
+                    {
+                        #[cfg(feature = "btc")]
+                        {
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "w-full rounded-xl border border-border bg-card hover:bg-accent/50 p-3.5 flex items-center gap-3 text-start transition cursor-pointer",
+                                    onclick: move |_| choose(AddWalletAction::OpenBtcOnChain),
+                                    div { class: "w-9 h-9 rounded-full bg-orange-500/12 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0",
+                                        BitcoinIcon { class: "w-4 h-4".to_string() }
+                                    }
+                                    div { class: "min-w-0",
+                                        div { class: "text-sm font-semibold text-foreground", {format!("{} {} (BIP-84 / Taproot)", tr("wallets.bitcoin"), tr("wallets.onchain"))} }
+                                        p { class: "text-xs text-muted-foreground", "Self-custodial L1 Native SegWit + NIP-BC Taproot with PSBTs and RBF." }
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "btc"))]
+                        {
+                            rsx! {}
+                        }
                     }
 
                     {
@@ -82,7 +109,7 @@ pub fn AddWalletSheet(
                                         BoltIcon { class: "w-4 h-4".to_string() }
                                     }
                                     div { class: "min-w-0",
-                                        div { class: "text-sm font-semibold text-foreground", "Spark Bitcoin Lightning" }
+                                        div { class: "text-sm font-semibold text-foreground", {format!("{} · {}", tr("nav.spark_wallet"), tr("wallets.lightning"))} }
                                         p { class: "text-xs text-muted-foreground", "Self-custodial L2 Lightning + hosted Lightning Address." }
                                     }
                                 }
@@ -106,7 +133,7 @@ pub fn AddWalletSheet(
                                         WalletIcon { class: "w-4 h-4".to_string() }
                                     }
                                     div { class: "min-w-0",
-                                        div { class: "text-sm font-semibold text-foreground", "Cashu eCash (NIP-60 / 61)" }
+                                        div { class: "text-sm font-semibold text-foreground", {format!("{} eCash (NIP-60 / 61)", tr("nav.cashu"))} }
                                         p { class: "text-xs text-muted-foreground", "Private bearer tokens, multi-mint support, and Nutzaps." }
                                     }
                                 }
@@ -160,7 +187,7 @@ pub fn AddWalletSheet(
                                         BchIcon { class: "w-4 h-4".to_string() }
                                     }
                                     div { class: "min-w-0",
-                                        div { class: "text-sm font-semibold text-foreground", "Bitcoin Cash (BCH)" }
+                                        div { class: "text-sm font-semibold text-foreground", {format!("{} (BCH)", tr("nav.bch_wallet"))} }
                                         p { class: "text-xs text-muted-foreground", "Self-custodial L1 HD wallet over Fulcrum WSS." }
                                     }
                                 }
@@ -184,7 +211,7 @@ pub fn AddWalletSheet(
                                         ScrupleIcon { class: "w-4 h-4".to_string() }
                                     }
                                     div { class: "min-w-0",
-                                        div { class: "text-sm font-semibold text-foreground", "Scruple (XSL)" }
+                                        div { class: "text-sm font-semibold text-foreground", {format!("{} (XSL)", tr("nav.scruple_wallet"))} }
                                         p { class: "text-xs text-muted-foreground", "Post-quantum SIP-0002 eCash & L1 HD wallet." }
                                     }
                                 }

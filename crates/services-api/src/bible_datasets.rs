@@ -5,22 +5,38 @@
 //! - STEPBible Strong's Lexicon (`stepbible-lexicon`)
 //! - Theographic biblical people, places & events (`theographic`)
 //! - History Globe geocoded biblical places (`history-globe`)
-use crate::bible_api::{fetch_bible_json, MAX_CATALOG_BYTES, MAX_CHAPTER_OR_DATASET_BYTES};
+use crate::bible_api::{
+    fetch_bible_json, validate_path_segment, MAX_CATALOG_BYTES, MAX_CHAPTER_OR_DATASET_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-const BIBLE_API_ORIGIN: &str = "https://bible.helloao.org";
 const BIBLE_API_BASE: &str = "https://bible.helloao.org/api";
 
-/// Resolve a relative API link (`/api/...`) or full URL against the Bible API origin.
-pub fn resolve_api_url(api_link: &str) -> String {
-    if api_link.starts_with("http://") || api_link.starts_with("https://") {
-        api_link.to_string()
-    } else if api_link.starts_with('/') {
-        format!("{BIBLE_API_ORIGIN}{api_link}")
-    } else {
-        format!("{BIBLE_API_BASE}/{api_link}")
+/// Resolve and strictly validate a relative API link (`/api/...` or bare
+/// `d/...`) or full `https://bible.helloao.org/api/...` URL against the pinned
+/// Free Use Bible API origin. Rejects protocol-relative URLs (`//`), path
+/// traversal (`..`), backslashes, non-`https` schemes, foreign hosts, explicit
+/// ports, and embedded credentials.
+pub fn resolve_api_url(api_link: &str) -> Result<String, String> {
+    let trimmed = api_link.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+        || (trimmed.contains("://") && !trimmed.starts_with("https://"))
+    {
+        return Err(format!("Refusing untrusted Bible API link: {api_link}"));
     }
+    let candidate = if trimmed.starts_with("https://") || trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else if trimmed.contains(':') || trimmed.starts_with('@') {
+        return Err(format!("Refusing untrusted Bible API link: {api_link}"));
+    } else {
+        format!("/api/{trimmed}")
+    };
+    crate::bible_api::validate_bible_api_url(&candidate)
+        .ok_or_else(|| format!("Refusing untrusted Bible API link: {api_link}"))
 }
 
 // ── Verse of the Day & Topical Categories (`verse-of-the-day`) ─────────────
@@ -173,6 +189,7 @@ pub async fn fetch_verse_categories() -> Result<Vec<VerseCategorySummary>, Strin
 }
 
 pub async fn fetch_verse_category(category_id: &str) -> Result<VerseCategoryDetail, String> {
+    let category_id = validate_path_segment(category_id, "category_id")?;
     let url = format!(
         "{BIBLE_API_BASE}/d/verse-of-the-day/categories/{}.json",
         urlencoding::encode(category_id)
@@ -368,7 +385,7 @@ pub struct AudioTimingsResponse {
 }
 
 pub async fn fetch_audio_timings_by_link(api_link: &str) -> Result<AudioTimingsResponse, String> {
-    let url = resolve_api_url(api_link);
+    let url = resolve_api_url(api_link)?;
     fetch_bible_json(&url, "fetch audio timings", MAX_CHAPTER_OR_DATASET_BYTES).await
 }
 
@@ -378,6 +395,9 @@ pub async fn fetch_chapter_audio_timings(
     chapter: u32,
     reader: &str,
 ) -> Result<AudioTimingsResponse, String> {
+    let translation = validate_path_segment(translation, "translation")?;
+    let book = validate_path_segment(book, "book")?;
+    let reader = validate_path_segment(reader, "reader")?;
     let url = format!(
         "{BIBLE_API_BASE}/{}/{}/{chapter}.{}.audioTimings.json",
         urlencoding::encode(translation),
@@ -509,6 +529,7 @@ pub async fn fetch_interlinear_chapter(
     book: &str,
     chapter: u32,
 ) -> Result<InterlinearChapterResponse, String> {
+    let book = validate_path_segment(book, "book")?;
     let url = format!(
         "{BIBLE_API_BASE}/d/bsb-interlinear/{}/{chapter}.json",
         urlencoding::encode(book),
@@ -818,6 +839,8 @@ pub async fn fetch_chapter_entities(
     book: &str,
     chapter: u32,
 ) -> Result<ChapterEntitiesResponse, String> {
+    let dataset = validate_path_segment(dataset, "dataset")?;
+    let book = validate_path_segment(book, "book")?;
     let url = format!(
         "{BIBLE_API_BASE}/d/{}/{}/{chapter}.json",
         urlencoding::encode(dataset),
@@ -841,7 +864,7 @@ pub async fn fetch_history_globe_chapter(
 }
 
 pub async fn fetch_entity_detail(entity_type: &str, api_link: &str) -> Result<EntityDetail, String> {
-    let url = resolve_api_url(api_link);
+    let url = resolve_api_url(api_link)?;
     match entity_type {
         "people" => {
             let data: PersonDetailResponse =
@@ -1030,5 +1053,47 @@ mod tests {
             Some("H0430")
         );
         assert_eq!(interlinear.chapter.content[0].words[1].strongs, None);
+    }
+
+    #[test]
+    fn resolve_api_url_pins_origin_and_rejects_untrusted_links() {
+        assert_eq!(
+            resolve_api_url("/api/BSB/GEN/1.gilbert.audioTimings.json").unwrap(),
+            "https://bible.helloao.org/api/BSB/GEN/1.gilbert.audioTimings.json"
+        );
+        assert_eq!(
+            resolve_api_url("d/theographic/people/abraham.json").unwrap(),
+            "https://bible.helloao.org/api/d/theographic/people/abraham.json"
+        );
+        assert_eq!(
+            resolve_api_url("https://bible.helloao.org/api/d/theographic/places/jerusalem.json")
+                .unwrap(),
+            "https://bible.helloao.org/api/d/theographic/places/jerusalem.json"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "http://bible.helloao.org/api/BSB/GEN/1.json",
+            "https://evil.example/api/BSB/GEN/1.json",
+            "http://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/api/BSB/GEN/1.json",
+            "https://bible.helloao.org:8443/api/BSB/GEN/1.json",
+            "https://user:pass@bible.helloao.org/api/BSB/GEN/1.json",
+            "//evil.example/api/BSB/GEN/1.json",
+            "\\\\evil.example/api/BSB/GEN/1.json",
+            "../etc/passwd",
+            "/api/../../etc/passwd",
+            "d/theographic/../secret.json",
+            "d/theographic/%2e%2e/secret.json",
+            "https://bible.helloao.org/not-api/file.json",
+            "@evil.example/api/x.json",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                resolve_api_url(bad).is_err(),
+                "untrusted Bible API link must be rejected: {bad}"
+            );
+        }
     }
 }

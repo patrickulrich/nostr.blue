@@ -200,7 +200,17 @@ pub async fn get_hot_posts(
     }
 }
 
+fn ensure_nostrarchives_api_allowed(full_proxy_active: bool) -> Result<(), String> {
+    if full_proxy_active {
+        return Err(
+            "Third-party Nostrarchives API disabled while Tor/SOCKS5 proxy is active".to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn get_nostrarchives_trending_notes(limit: usize) -> Result<Vec<Event>, String> {
+    ensure_nostrarchives_api_allowed(crate::platform::http::is_full_proxy_active())?;
     let url = format!("{}/v1/notes/trending?limit={}", NOSTR_ARCHIVES_API, limit);
     log::info!("Fetching trending from Nostrarchives: {}", url);
 
@@ -295,6 +305,7 @@ async fn persist_nostrarchives_events(events: &[Event]) {
 pub async fn get_nostrarchives_trending_tags(
     limit: usize,
 ) -> Result<Vec<NostrarchivesTrendingTag>, String> {
+    ensure_nostrarchives_api_allowed(crate::platform::http::is_full_proxy_active())?;
     let url = format!(
         "{}/v1/hashtags/trending?limit={}",
         NOSTR_ARCHIVES_API, limit
@@ -702,5 +713,13 @@ mod tests {
         assert_eq!(parsed_tags.hashtags.len(), 1);
         assert_eq!(parsed_tags.hashtags[0].hashtag, "nostr");
         assert_eq!(parsed_tags.hashtags[0].count, 123);
+    }
+
+    #[test]
+    fn nostrarchives_api_fails_closed_when_full_proxy_is_active() {
+        assert!(ensure_nostrarchives_api_allowed(false).is_ok());
+        let err = ensure_nostrarchives_api_allowed(true)
+            .expect_err("Nostrarchives REST API must fail closed under full Tor/SOCKS5 proxy");
+        assert!(err.contains("Tor/SOCKS5 proxy"));
     }
 }

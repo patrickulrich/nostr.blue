@@ -13,6 +13,7 @@ use crate::stores::publication_store::{
 };
 use crate::utils::parsing::asciidoc_markdown::asciidoc_to_markdown;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
@@ -297,7 +298,7 @@ pub fn PublicationDownloadMenu(props: PublicationDownloadMenuProps) -> Element {
                                                 export_guard.bump();
                                                 export_progress.set(None);
                                             },
-                                            "Cancel"
+                                            {tr("common.cancel")}
                                         }
                                     }
                                     div { class: "h-1.5 w-full rounded-full bg-border overflow-hidden",

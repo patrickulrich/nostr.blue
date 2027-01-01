@@ -34,11 +34,15 @@ pub fn PopularSidebar(props: PopularSidebarProps) -> Element {
                                         nostrblue_protocol::format::truncate_mid(&user.pubkey, 4, 4, "..")
                                     });
                                 let pk_hex = user.pubkey.clone();
+                                let profile_route = crate::route_paths::address(
+                                    &crate::utils::nips::nip19_urls::profile_route_id(&pk_hex),
+                                );
                                 let post_count = user.post_count;
                                 let total_score = user.total_score as i32;
                                 rsx! {
-                                    a {
-                                        href: "/profile/{pk_hex}",
+                                    Link {
+                                        key: "top-user-{pk_hex}",
+                                        to: profile_route,
                                         class: "flex items-center justify-between gap-2 py-1.5 px-2 rounded-md hover:bg-accent/50 transition no-underline",
                                         div {
                                             class: "flex items-center gap-2 min-w-0",
@@ -69,8 +73,9 @@ pub fn PopularSidebar(props: PopularSidebarProps) -> Element {
                     div {
                         class: "flex flex-wrap gap-2",
                         for topic in popular_topics.iter().take(10) {
-                            a {
-                                href: "/topics/t/{topic.name}",
+                            Link {
+                                key: "pop-topic-{topic.name}",
+                                to: crate::route_paths::topic_feed(&topic.name),
                                 class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-muted hover:bg-accent/50 transition text-sm no-underline",
                                 span { class: "font-medium text-foreground", "#{topic.name}" }
                                 span { class: "text-xs text-muted-foreground", "{topic.post_count}" }

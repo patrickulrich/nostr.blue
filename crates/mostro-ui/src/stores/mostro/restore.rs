@@ -1441,20 +1441,20 @@ fn commit_restored_session(
 
     let mut count = 0;
     for order_info in &payload.restore_orders {
-        if order_info.trade_index < 0 || order_info.trade_index > keys::MAX_TRADE_INDEX as i64 {
+        if order_info.trade_index <= 0 || order_info.trade_index > keys::MAX_TRADE_INDEX as i64 {
             log::warn!(
-                "Skipping restored order {}: out-of-range trade_index {} from daemon",
+                "Skipping restored order {}: invalid or non-ephemeral trade_index {} from daemon (index 0 is reserved for master identity key)",
                 order_info.order_id,
                 order_info.trade_index
             );
             continue;
         }
         let idx_u32 = order_info.trade_index as u32;
-        let trade_key = match keys.get_trade_key_by_index(idx_u32) {
+        let trade_key = match keys.require_ephemeral_trade_key(Some(idx_u32), None) {
             Ok(k) => k,
             Err(e) => {
                 log::warn!(
-                    "Failed to derive trade key for index {}: {e}",
+                    "Failed to derive ephemeral trade key for index {}: {e}",
                     order_info.trade_index
                 );
                 continue;
@@ -1619,12 +1619,12 @@ fn commit_restored_session(
             }
             trade_store::upsert(t);
             count += 1;
-        } else if dispute_info.trade_index >= 0
+        } else if dispute_info.trade_index > 0
             && dispute_info.trade_index <= keys::MAX_TRADE_INDEX as i64
         {
             let idx_u32 = dispute_info.trade_index as u32;
             let my_pk = keys
-                .get_trade_key_by_index(idx_u32)
+                .require_ephemeral_trade_key(Some(idx_u32), None)
                 .ok()
                 .map(|k| k.public_key().to_hex());
             let target_status = trade_status_from_dispute_status(&dispute_info.status, None);
@@ -2312,8 +2312,12 @@ fn merge_small_orders_for_daemon_with_map(
         if let Some(max) = small_order.max_amount {
             trade.max_fiat = Some(max as f64);
         }
-        if trade.cashu_mint_url.is_none() && small_order.cashu_mint_url.is_some() {
-            trade.cashu_mint_url = small_order.cashu_mint_url.clone();
+        if trade.cashu_mint_url.is_none()
+            && let Some(ref raw_mint) = small_order.cashu_mint_url
+            && let Ok(canon_mint) =
+                nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(raw_mint)
+        {
+            trade.cashu_mint_url = Some(canon_mint);
         }
         if trade.expires_at.is_none()
             && let Some(exp) = small_order.expires_at
@@ -2617,7 +2621,10 @@ fn create_trade_from_small_order_with_scanner(
         expires_at: small_order.expires_at.filter(|&e| e > 0),
         pending_rotation_pubkey: None,
         pending_rotation_index: None,
-        cashu_mint_url: small_order.cashu_mint_url.clone(),
+        cashu_mint_url: small_order
+            .cashu_mint_url
+            .as_deref()
+            .and_then(|u| nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(u).ok()),
         cashu_pm_signatures: Vec::new(),
         scruple_receive_address: None,
         scruple_txid: None,
@@ -3078,8 +3085,12 @@ async fn enrich_from_order_events_for_target(target: &RestoreTarget) {
             if trade.expires_at.is_none() {
                 trade.expires_at = order.expires_at.map(|t| t as i64);
             }
-            if trade.cashu_mint_url.is_none() && order.cashu_mint_url.is_some() {
-                trade.cashu_mint_url = order.cashu_mint_url.clone();
+            if trade.cashu_mint_url.is_none()
+                && let Some(ref raw_mint) = order.cashu_mint_url
+                && let Ok(canon_mint) =
+                    nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(raw_mint)
+            {
+                trade.cashu_mint_url = Some(canon_mint);
             }
             trade_store::upsert(trade);
             enriched += 1;
@@ -4100,6 +4111,67 @@ mod tests {
         assert!(healed.pending_rotation_pubkey.is_none());
         assert!(healed.pending_rotation_index.is_none());
         assert_eq!(keys::try_get().unwrap().trade_index, 6);
+
+        trade_store::clear_memory();
+        keys::clear_memory();
+    }
+
+    #[test]
+    fn test_commit_restored_session_skips_trade_index_zero_and_filters_untrusted_mints() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        trade_store::clear_memory();
+        let mk = test_keys(false);
+        *keys::MOSTRO_KEYS.write() = keys::MostroKeyState::Ready(mk.clone());
+
+        let oid_zero = uuid::Uuid::new_v4();
+        let oid_valid = uuid::Uuid::new_v4();
+        let daemon_keys = nostr::key::Keys::generate();
+        let target = RestoreTarget {
+            daemon_pubkey_hex: daemon_keys.public_key().to_hex(),
+            daemon_pk: daemon_keys.public_key(),
+            daemon_relays: vec!["wss://relay.example.com".to_string()],
+            relay_urls: vec![],
+            session_gen: crate::stores::auth_store::session_generation(),
+            restore_gen: RESTORE_GENERATION.load(Ordering::SeqCst),
+        };
+        let payload = mostro_core::prelude::RestoreSessionInfo {
+            restore_orders: vec![
+                mostro_core::prelude::RestoredOrdersInfo {
+                    order_id: oid_zero,
+                    trade_index: 0,
+                    status: "active".to_string(),
+                    counterparty_trade_pubkey: None,
+                },
+                mostro_core::prelude::RestoredOrdersInfo {
+                    order_id: oid_valid,
+                    trade_index: 2,
+                    status: "active".to_string(),
+                    counterparty_trade_pubkey: None,
+                },
+            ],
+            restore_disputes: vec![],
+        };
+        let stage2 = vec![mostro_core::prelude::SmallOrder {
+            id: Some(oid_valid),
+            kind: Some(mostro_core::order::Kind::Sell),
+            status: Some(mostro_core::order::Status::Active),
+            amount: 50_000,
+            fiat_code: "USD".to_string(),
+            fiat_amount: 50,
+            cashu_mint_url: Some("http://127.0.0.1:3338".to_string()),
+            ..Default::default()
+        }];
+
+        let count = commit_restored_session(&target, &mk, &payload, &stage2, None, None);
+        assert_eq!(count, 1, "trade_index == 0 order must be skipped");
+        assert!(trade_store::find_by_order_id(&oid_zero.to_string()).is_none());
+        let restored = trade_store::find_by_order_id(&oid_valid.to_string()).unwrap();
+        assert_eq!(restored.trade_index, Some(2));
+        assert_eq!(
+            restored.cashu_mint_url, None,
+            "loopback cashu_mint_url from SmallOrder must be rejected"
+        );
 
         trade_store::clear_memory();
         keys::clear_memory();

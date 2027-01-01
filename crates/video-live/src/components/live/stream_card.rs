@@ -120,27 +120,22 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
         .map(|cached| (*cached.event).clone())
         .unwrap_or_else(|| event.clone());
 
-    let Some(meta) = parse_live_stream(&active_event) else {
-        return rsx! { div { class: "hidden" } };
-    };
-
-    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
-        return rsx! {};
-    }
-
+    let parsed_meta = parse_live_stream(&active_event);
+    let is_hidden = crate::stores::social::content_policy::is_hidden(&visibility.read());
     let now_secs = crate::platform::timestamp::now_secs();
-    let effective_status: StreamStatus = meta.effective_status(now_secs).into();
-    let liveness = meta
-        .streaming_url
-        .as_deref()
-        .map(live_store::get_liveness_tracked)
-        .unwrap_or(StreamLivenessVerdict::Unknown);
 
     // Schedule background HLS liveness probe when live + unknown (proxy-safe, 5m cached).
     {
-        let probe_url = (effective_status == StreamStatus::Live)
-            .then(|| meta.streaming_url.clone())
-            .flatten();
+        let probe_url = if is_hidden {
+            None
+        } else {
+            parsed_meta.as_ref().and_then(|meta| {
+                let status: StreamStatus = meta.effective_status(now_secs).into();
+                (status == StreamStatus::Live)
+                    .then(|| meta.streaming_url.clone())
+                    .flatten()
+            })
+        };
         use_effect(use_reactive(&probe_url, move |url_opt| {
             if let Some(url) = url_opt {
                 live_store::schedule_liveness_probe(url);
@@ -148,11 +143,33 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
         }));
     }
 
+    let author_pubkey = if is_hidden {
+        String::new()
+    } else {
+        parsed_meta
+            .as_ref()
+            .map(|meta| meta.primary_author_pubkey().to_string())
+            .unwrap_or_default()
+    };
+    let author_metadata = use_author_metadata(author_pubkey.clone());
+
+    let Some(meta) = parsed_meta else {
+        return rsx! { div { class: "hidden" } };
+    };
+
+    if is_hidden {
+        return rsx! {};
+    }
+
+    let effective_status: StreamStatus = meta.effective_status(now_secs).into();
+    let liveness = meta
+        .streaming_url
+        .as_deref()
+        .map(live_store::get_liveness_tracked)
+        .unwrap_or(StreamLivenessVerdict::Unknown);
+
     let is_confirmed_offline =
         effective_status == StreamStatus::Live && liveness == StreamLivenessVerdict::Offline;
-
-    let author_pubkey = meta.primary_author_pubkey().to_string();
-    let author_metadata = use_author_metadata(author_pubkey.clone());
     let author_name = author_metadata
         .read()
         .as_ref()

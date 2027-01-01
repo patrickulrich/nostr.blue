@@ -1,11 +1,12 @@
 //! Thread View Component
 //! Recursive nested replies with indentation for topic post threads
 use crate::components::topic::VoteColumn;
-use crate::components::{RichContent, ZapModal};
+use crate::components::{RichContent, UserAvatar, ZapModal};
 use crate::stores::nostr_client;
 use crate::stores::profiles::get_cached_profile_tracked;
 use crate::stores::topic_store::{TopicPost, TopicThread, VoteCounts};
 use crate::utils::format::format_relative_time_or;
+use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -221,7 +222,10 @@ fn ThreadNode(
         .as_ref()
         .and_then(|p| p.resolved_name())
         .unwrap_or_else(|| anon_label.clone());
-    let author_picture = profile.as_ref().and_then(|p| p.picture.clone());
+    let author_picture = profile
+        .as_ref()
+        .and_then(|p| p.picture.clone())
+        .filter(|u| is_valid_http_url(u));
     let has_lightning = profile
         .as_ref()
         .and_then(|p| p.lud16.as_ref().or(p.lud06.as_ref()))
@@ -289,12 +293,12 @@ fn ThreadNode(
                             Link {
                                 to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&thread.post.pubkey))),
                                 class: "flex items-center gap-1 hover:text-foreground transition",
-                                if let Some(pic) = &author_picture {
-                                    img {
-                                        src: "{pic}",
-                                        alt: "{author_name}",
-                                        class: "w-4 h-4 rounded-full object-cover",
-                                        loading: "lazy",
+                                if author_picture.is_some() {
+                                    UserAvatar {
+                                        picture: author_picture.clone(),
+                                        name: author_name.clone(),
+                                        class: "w-4 h-4 rounded-full overflow-hidden shrink-0".to_string(),
+                                        alt: author_name.clone(),
                                     }
                                 }
                                 if has_named_profile {

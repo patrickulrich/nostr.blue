@@ -203,15 +203,20 @@ pub(super) async fn fetch_replies_db(
     Ok(dedup_replies(db_replies))
 }
 
+pub(super) struct BfsRepliesResult {
+    pub(super) replies: Vec<NostrEvent>,
+    pub(super) next_frontier: Vec<EventId>,
+}
+
 pub(super) async fn fetch_replies_from_relays(
     event_id: EventId,
     root_author_pubkey: Option<PublicKey>,
-) -> std::result::Result<Vec<NostrEvent>, String> {
+) -> std::result::Result<BfsRepliesResult, String> {
     let root_id = match resolve_root_from_self_or_tags(event_id).await {
         Some(id) => id,
         None => event_id,
     };
-    fetch_replies_bfs(root_id, root_author_pubkey, 3).await
+    fetch_replies_bfs(root_id, root_author_pubkey, 4).await
 }
 
 pub(super) async fn resolve_root_from_self_or_tags(event_id: EventId) -> Option<EventId> {
@@ -229,11 +234,36 @@ pub(super) async fn fetch_replies_bfs(
     root_event_id: EventId,
     root_author_pubkey: Option<PublicKey>,
     max_rounds: usize,
-) -> std::result::Result<Vec<NostrEvent>, String> {
-    let mut all_replies = Vec::new();
+) -> std::result::Result<BfsRepliesResult, String> {
     let mut seen: HashSet<EventId> = HashSet::new();
     seen.insert(root_event_id);
-    let mut ids_to_query: Vec<EventId> = vec![root_event_id];
+    fetch_replies_bfs_from_frontier(
+        vec![root_event_id],
+        seen,
+        Some(root_event_id),
+        root_author_pubkey,
+        max_rounds,
+    )
+    .await
+}
+
+pub(super) async fn fetch_deeper_replies_bfs(
+    frontier: Vec<EventId>,
+    already_seen: HashSet<EventId>,
+    max_rounds: usize,
+) -> std::result::Result<BfsRepliesResult, String> {
+    fetch_replies_bfs_from_frontier(frontier, already_seen, None, None, max_rounds).await
+}
+
+async fn fetch_replies_bfs_from_frontier(
+    initial_frontier: Vec<EventId>,
+    mut seen: HashSet<EventId>,
+    root_event_id: Option<EventId>,
+    root_author_pubkey: Option<PublicKey>,
+    max_rounds: usize,
+) -> std::result::Result<BfsRepliesResult, String> {
+    let mut all_replies = Vec::new();
+    let mut ids_to_query: Vec<EventId> = initial_frontier;
 
     let reply_kinds = vec![
         Kind::TextNote,
@@ -285,9 +315,9 @@ pub(super) async fn fetch_replies_bfs(
                 Duration::from_secs(5),
             ),
             async {
-                match root_author_pubkey {
-                    Some(pk) if round == 0 => {
-                        fetch_author_relays_replies(root_event_id, &pk).await
+                match (root_event_id, root_author_pubkey) {
+                    (Some(root_id), Some(pk)) if round == 0 => {
+                        fetch_author_relays_replies(root_id, &pk).await
                     }
                     _ => Vec::new(),
                 }
@@ -319,7 +349,10 @@ pub(super) async fn fetch_replies_bfs(
         );
     }
 
-    Ok(dedup_replies(all_replies))
+    Ok(BfsRepliesResult {
+        replies: dedup_replies(all_replies),
+        next_frontier: ids_to_query,
+    })
 }
 
 pub(super) async fn fetch_replies_phase2(

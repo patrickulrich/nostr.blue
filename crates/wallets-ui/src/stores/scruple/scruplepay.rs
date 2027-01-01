@@ -1242,11 +1242,13 @@ pub async fn pay_checkout_l1(
 /// live SSE connection immediately (used on modal close/unmount).
 pub struct ScruplePaySseHandle {
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ScruplePaySseHandle {
     pub fn stop(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_one();
     }
 }
 
@@ -1271,6 +1273,8 @@ where
 {
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_flag = Arc::clone(&cancelled);
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let notify_task = Arc::clone(&cancel_notify);
     let hard_deadline_unix = expires_at_unix.saturating_add(SCRUPLEPAY_SSE_POST_EXPIRY_GRACE_SECS);
 
     #[cfg(target_arch = "wasm32")]
@@ -1281,6 +1285,9 @@ where
             use wasm_bindgen::{JsCast, JsValue};
             use web_sys::{EventTarget, MessageEvent};
 
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
             let Ok(canon_origin) = validate_scruplepay_origin(&origin) else {
                 return;
             };
@@ -1304,14 +1311,18 @@ where
             };
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<ScruplePayCheckoutSnapshot>();
             let tx_inv = tx.clone();
+            let cancel_cb = Arc::clone(&cancel_flag);
             let on_inv = Closure::wrap(Box::new(move |ev: MessageEvent| {
-                    if let Some(s) = ev.data().as_string()
-                        && s.len() <= MAX_SCRUPLEPAY_SSE_LINE_BYTES
-                        && let Ok(snap) = serde_json::from_str::<ScruplePayCheckoutSnapshot>(&s)
-                        && validate_sse_snapshot_network(&snap)
-                    {
-                        let _ = tx_inv.unbounded_send(snap);
-                    }
+                if cancel_cb.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(s) = ev.data().as_string()
+                    && s.len() <= MAX_SCRUPLEPAY_SSE_LINE_BYTES
+                    && let Ok(snap) = serde_json::from_str::<ScruplePayCheckoutSnapshot>(&s)
+                    && validate_sse_snapshot_network(&snap)
+                {
+                    let _ = tx_inv.unbounded_send(snap);
+                }
             }) as Box<dyn FnMut(MessageEvent)>);
             let _ = es_target
                 .add_event_listener_with_callback("invoice", on_inv.as_ref().unchecked_ref());
@@ -1319,7 +1330,7 @@ where
                 .add_event_listener_with_callback("message", on_inv.as_ref().unchecked_ref());
 
             loop {
-                if cancel_flag.load(Ordering::SeqCst)
+                if cancel_flag.load(Ordering::Acquire)
                     || crate::platform::timestamp::now_secs() >= hard_deadline_unix
                 {
                     break;
@@ -1328,9 +1339,14 @@ where
                 use futures::StreamExt;
                 let next_ev = rx.next().fuse();
                 let tick = crate::platform::timer::sleep_ms(1000).fuse();
-                futures::pin_mut!(next_ev, tick);
+                let cancel_wake = notify_task.notified().fuse();
+                futures::pin_mut!(next_ev, tick, cancel_wake);
                 futures::select! {
+                    _ = cancel_wake => break,
                     maybe_snap = next_ev => {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         match maybe_snap {
                             Some(snap) => {
                                 let done = snap.is_settled() || snap.is_expired_or_invalid();
@@ -1361,6 +1377,9 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         crate::platform::spawn::spawn_forever_catch_unwind("scruplepay_sse_native", async move {
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
             let Ok(canon_origin) = validate_scruplepay_origin(&origin) else {
                 return;
             };
@@ -1390,36 +1409,54 @@ where
                 else {
                     return;
                 };
+                if cancel_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 let Ok(c) = crate::platform::http::pinned_streaming_http_client(host, &addrs) else {
                     return;
                 };
                 c
             };
-            let Ok(mut resp) = client
-                .get(&sse_url)
-                .header(reqwest::header::ACCEPT, "text/event-stream")
-                .send()
-                .await
-            else {
+            if cancel_flag.load(Ordering::Acquire) {
                 return;
+            }
+            let mut resp = tokio::select! {
+                biased;
+                _ = notify_task.notified() => return,
+                res = client
+                    .get(&sse_url)
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .send() => match res {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    }
             };
-            if !resp.status().is_success() {
+            if cancel_flag.load(Ordering::Acquire) || !resp.status().is_success() {
                 return;
             }
 
             let mut line_buf = Vec::<u8>::new();
             let mut data_accum = String::new();
-            while !cancel_flag.load(Ordering::SeqCst)
+            while !cancel_flag.load(Ordering::Acquire)
                 && crate::platform::timestamp::now_secs() < hard_deadline_unix
             {
-                let chunk = match tokio::time::timeout(Duration::from_secs(20), resp.chunk()).await
-                {
-                    Ok(Ok(Some(c))) => c,
-                    Ok(Ok(None)) => break,
-                    Ok(Err(_)) => break,
-                    Err(_) => continue,
+                let chunk = tokio::select! {
+                    biased;
+                    _ = notify_task.notified() => break,
+                    res = tokio::time::timeout(Duration::from_secs(20), resp.chunk()) => match res {
+                        Ok(Ok(Some(c))) => c,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
+                    }
                 };
+                if cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 for &b in &chunk {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return;
+                    }
                     if b == b'\n' {
                         let line = String::from_utf8_lossy(&line_buf)
                             .trim_end_matches('\r')
@@ -1431,6 +1468,9 @@ where
                                     serde_json::from_str::<ScruplePayCheckoutSnapshot>(&data_accum)
                                     && validate_sse_snapshot_network(&snap)
                                 {
+                                    if cancel_flag.load(Ordering::Acquire) {
+                                        return;
+                                    }
                                     let done = snap.is_settled() || snap.is_expired_or_invalid();
                                     on_snapshot(snap);
                                     if done {
@@ -1463,7 +1503,10 @@ where
         });
     }
 
-    ScruplePaySseHandle { cancelled }
+    ScruplePaySseHandle {
+        cancelled,
+        cancel_notify,
+    }
 }
 
 // ===========================================================================

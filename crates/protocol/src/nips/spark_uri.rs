@@ -48,12 +48,12 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     crate::wallet_uri::strip_ascii_prefix_ci(s, prefix)
 }
 
-/// Strip an optional `spark:` (or `spark://`) URI scheme prefix.
+/// Strip an optional `spark:` (or `spark://`) URI scheme prefix without silently
+/// discarding `?query` or `#fragment` suffixes.
 pub fn strip_spark_uri_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = strip_prefix_ascii_ci(trimmed, "spark:") {
-        let rest = rest.strip_prefix("//").unwrap_or(rest);
-        rest.split('?').next().unwrap_or(rest).trim()
+        rest.strip_prefix("//").unwrap_or(rest).trim()
     } else {
         trimmed
     }
@@ -201,15 +201,24 @@ fn validate_proto_spark_address(payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a Bech32m Spark address or Spark invoice string (with or without `spark:` prefix).
+/// Validate a Bech32m Spark address or Spark invoice string (with or without `spark:` prefix),
+/// optionally restricting to a specific [`SparkNetworkKind`].
 ///
-/// Validates both Bech32m 5-to-8-bit padding rules and the decoded `ProtoSparkAddress`
+/// Rejects `?query` and `#fragment` smuggling (never silently stripping query parameters),
+/// enforces Bech32m 5-to-8-bit padding rules, and validates the decoded `ProtoSparkAddress`
 /// protobuf wire layout so BIP-352 Silent Payment addresses (`sp1qq…`) are strictly rejected.
-/// Returns the detected [`SparkNetworkKind`] and canonical lowercase Bech32m payload.
-pub fn validate_spark_bech32m(raw: &str) -> Result<(SparkNetworkKind, String), String> {
+pub fn validate_spark_bech32m_for_network(
+    raw: &str,
+    allowed_network: Option<SparkNetworkKind>,
+) -> Result<(SparkNetworkKind, String), String> {
     let candidate = strip_spark_uri_prefix(raw);
     if candidate.is_empty() {
         return Err("Empty Spark address or invoice".to_string());
+    }
+    if candidate.contains('?') || candidate.contains('#') {
+        return Err(
+            "spark: URI query parameters and #fragments are not supported".to_string(),
+        );
     }
     let checked = CheckedHrpstring::new::<Bech32m>(candidate)
         .map_err(|e| format!("Invalid Spark Bech32m encoding: {e}"))?;
@@ -218,6 +227,13 @@ pub fn validate_spark_bech32m(raw: &str) -> Result<(SparkNetworkKind, String), S
     let Some(network) = classify_spark_hrp(hrp) else {
         return Err(format!("Unrecognized Spark address prefix '{hrp}'"));
     };
+    if let Some(expected) = allowed_network
+        && network != expected
+    {
+        return Err(format!(
+            "Unsupported Spark network '{hrp}' (expected {expected:?})"
+        ));
+    }
 
     // Enforce canonical 5-bit-to-8-bit Bech32m zero-padding (rejects non-byte-aligned
     // encodings such as 107-char BIP-352 v0 payloads which leave 7 trailing bits).
@@ -240,6 +256,114 @@ pub fn validate_spark_bech32m(raw: &str) -> Result<(SparkNetworkKind, String), S
     let payload: Vec<u8> = checked.byte_iter().collect();
     validate_proto_spark_address(&payload)?;
     Ok((network, candidate.to_ascii_lowercase()))
+}
+
+/// Validate a **mainnet** Bech32m Spark address or Spark invoice string (default).
+///
+/// Rejects testnet/signet/regtest/local HRPs (`spt`/`sparkt`, `sps`/`sparks`,
+/// `sprt`/`sparkrt`, `spl`/`sparkl`), query strings, fragments, and BIP-352
+/// Silent Payment addresses (`sp1qq…`).
+pub fn validate_spark_bech32m(raw: &str) -> Result<(SparkNetworkKind, String), String> {
+    validate_spark_bech32m_for_network(raw, Some(SparkNetworkKind::Mainnet))
+}
+
+/// Validate a BOLT11 Lightning invoice using strict Bech32 checksum, HRP network/amount
+/// grammar, minimum data length, and query/fragment rejection.
+///
+/// Defaults to Bitcoin mainnet (`lnbc…`) unless `allow_non_mainnet` is explicitly `true`.
+pub fn is_valid_bolt11_invoice(raw: &str, allow_non_mainnet: bool) -> bool {
+    use bech32::primitives::checksum::{Checksum, Engine};
+    use bech32::primitives::decode::UncheckedHrpstring;
+    use bech32::{Bech32, Fe32};
+
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'?' || b == b'#')
+    {
+        return false;
+    }
+    let Ok(unchecked) = UncheckedHrpstring::new(raw) else {
+        return false;
+    };
+    let hrp = unchecked.hrp().as_str().to_ascii_lowercase();
+    let amount_part = if let Some(rest) = hrp.strip_prefix("lnbcrt") {
+        if !allow_non_mainnet {
+            return false;
+        }
+        rest
+    } else if let Some(rest) = hrp.strip_prefix("lntbs") {
+        if !allow_non_mainnet {
+            return false;
+        }
+        rest
+    } else if let Some(rest) = hrp.strip_prefix("lntb") {
+        if !allow_non_mainnet {
+            return false;
+        }
+        rest
+    } else if let Some(rest) = hrp.strip_prefix("lnbc") {
+        rest
+    } else {
+        return false;
+    };
+    if !amount_part.is_empty() {
+        let digits = match amount_part.as_bytes().last() {
+            Some(b'm' | b'u' | b'n' | b'p') => &amount_part[..amount_part.len() - 1],
+            _ => amount_part,
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let data_ascii = unchecked.data_part_ascii();
+    // Minimum BOLT11 data part: 7-char timestamp (35 bits) + 104-char 65-byte signature
+    // (520 bits) + 6-char Bech32 checksum = 117 chars. Using `Engine<Bech32>` directly
+    // avoids BIP-173's 1023-char cap so long invoices with route hints still verify.
+    if data_ascii.len() < 111 + Bech32::CHECKSUM_LENGTH {
+        return false;
+    }
+    let mut eng = Engine::<Bech32>::new();
+    eng.input_hrp(unchecked.hrp());
+    for &b in data_ascii {
+        let Ok(fe) = Fe32::from_char(b as char) else {
+            return false;
+        };
+        eng.input_fe(fe);
+    }
+    *eng.residue() == Bech32::TARGET_RESIDUE
+}
+
+/// Validate a Bech32-encoded LNURL (`lnurl1…`) string, verifying its Bech32 checksum,
+/// HTTPS / `.onion` scheme, absence of embedded credentials, and public host (`is_public_host`).
+pub fn is_valid_lnurl(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'?' || b == b'#')
+    {
+        return false;
+    }
+    let Ok(checked) = CheckedHrpstring::new::<bech32::Bech32>(raw) else {
+        return false;
+    };
+    if !checked.hrp().as_str().eq_ignore_ascii_case("lnurl") {
+        return false;
+    }
+    let bytes: Vec<u8> = checked.byte_iter().collect();
+    let Ok(url_str) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(url_str) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let is_onion = host.len() > ".onion".len() && host.ends_with(".onion");
+    let valid_scheme = parsed.scheme() == "https" || (parsed.scheme() == "http" && is_onion);
+    valid_scheme && crate::validation::is_public_host(&parsed)
 }
 
 /// Returns `true` when `raw` is a valid mainnet Spark Bech32m address or invoice.
@@ -285,22 +409,54 @@ pub fn validate_lightning_address_username(raw: &str) -> Result<String, String> 
     Ok(trimmed)
 }
 
-/// Basic syntactic validation of a Lightning Address (`local@domain`).
+/// Strict validation of a Lightning Address (`local@domain`):
+/// rejects IP literals, RFC 1918/loopback/link-local/CGNAT hosts, `.localhost`/`.local`/
+/// `.internal`/`.lan`/`.arpa` domains, numeric-only TLDs, query/fragment smuggling, and
+/// malformed DNS labels.
 pub fn is_valid_lightning_address(raw: &str) -> bool {
     let trimmed = strip_lightning_uri_prefix(raw);
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'?' || b == b'#')
+    {
+        return false;
+    }
     let Some((user, domain)) = trimmed.split_once('@') else {
         return false;
     };
-    if domain.contains('@') || user.is_empty() || domain.len() < 3 || !domain.contains('.') {
+    if domain.contains('@') || user.is_empty() || user.len() > 64 || domain.len() < 3 {
         return false;
     }
-    let user_ok = user.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+')
+    let user_ok = user
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
+    if !user_ok {
+        return false;
+    }
+    let Ok(clean_domain) = crate::validation::validate_public_domain(domain) else {
+        return false;
+    };
+    if clean_domain == "arpa" || clean_domain.ends_with(".arpa") {
+        return false;
+    }
+    let labels: Vec<&str> = clean_domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let labels_ok = labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     });
-    let domain_ok = domain
-        .split('.')
-        .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    user_ok && domain_ok
+    let tld_ok = labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().any(|b| b.is_ascii_alphabetic()));
+    labels_ok && tld_ok
 }
 
 /// Strict pure-Rust validator for a bare Bitcoin mainnet on-chain address:
@@ -371,34 +527,43 @@ pub fn is_valid_mainnet_btc_address(raw: &str) -> bool {
     false
 }
 
-/// Classify a pasted string or locally scanned QR code for the Spark wallet.
+/// Classify a pasted string or locally scanned QR code for the Spark wallet
+/// (defaults strictly to Bitcoin mainnet for Spark addresses and BOLT11 invoices).
 pub fn classify_spark_input(raw: &str) -> Result<ParsedSparkInput, String> {
+    classify_spark_input_for_network(raw, false)
+}
+
+/// Classify a pasted string or locally scanned QR code for the Spark wallet,
+/// optionally allowing non-mainnet Spark HRPs and BOLT11 prefixes when `allow_non_mainnet` is true.
+pub fn classify_spark_input_for_network(
+    raw: &str,
+    allow_non_mainnet: bool,
+) -> Result<ParsedSparkInput, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Empty payment input".to_string());
     }
 
-    // 1. Spark Bech32m address or invoice (bare or `spark:` URI).
-    if let Ok((network, canonical)) = validate_spark_bech32m(trimmed) {
+    // 1. Spark Bech32m address or invoice (bare or `spark:` URI; never drops query params).
+    let allowed_net = (!allow_non_mainnet).then_some(SparkNetworkKind::Mainnet);
+    if let Ok((network, canonical)) = validate_spark_bech32m_for_network(trimmed, allowed_net) {
         return Ok(ParsedSparkInput::SparkBech32m {
             raw: canonical,
             network,
         });
     }
+    if strip_prefix_ascii_ci(trimmed, "spark:").is_some() {
+        return Err("Invalid or unsupported spark: URI".to_string());
+    }
 
     // 2. Strip optional `lightning:` prefix for BOLT11 / LNURL / Lightning Address.
     let ln = strip_lightning_uri_prefix(trimmed);
-    let ln_lower = ln.to_ascii_lowercase();
-    if ln_lower.starts_with("lnbc")
-        || ln_lower.starts_with("lntb")
-        || ln_lower.starts_with("lnbcrt")
-        || ln_lower.starts_with("lntbs")
-    {
+    if is_valid_bolt11_invoice(ln, allow_non_mainnet) {
         return Ok(ParsedSparkInput::Bolt11Invoice {
             invoice: ln.to_string(),
         });
     }
-    if ln_lower.starts_with("lnurl1") {
+    if is_valid_lnurl(ln) {
         return Ok(ParsedSparkInput::Lnurl {
             lnurl: ln.to_string(),
         });
@@ -500,15 +665,26 @@ mod tests {
 
         let regtest = sample_spark_addr("sparkrt");
         assert!(!is_valid_mainnet_spark_address(&regtest));
-        let (net, canonical) = validate_spark_bech32m(&regtest).unwrap();
+        // Default `validate_spark_bech32m` is mainnet-only; explicit multi-network helper parses regtest.
+        assert!(validate_spark_bech32m(&regtest).is_err());
+        let (net, canonical) = validate_spark_bech32m_for_network(&regtest, None).unwrap();
         assert_eq!(net, SparkNetworkKind::Regtest);
         assert_eq!(canonical, regtest);
 
         let legacy_regtest = sample_spark_addr("sprt");
+        assert!(validate_spark_bech32m(&legacy_regtest).is_err());
         assert_eq!(
-            validate_spark_bech32m(&legacy_regtest).unwrap().0,
+            validate_spark_bech32m_for_network(&legacy_regtest, None)
+                .unwrap()
+                .0,
             SparkNetworkKind::Regtest
         );
+
+        // Reject `spark:` URIs with query parameters or `#fragment` (no silent stripping!).
+        assert!(validate_spark_bech32m(&format!("spark:{current_main}?amount=0.01")).is_err());
+        assert!(validate_spark_bech32m(&format!("spark:{current_main}?req-foo=1")).is_err());
+        assert!(validate_spark_bech32m(&format!("spark:{current_main}#frag")).is_err());
+        assert!(classify_spark_input(&format!("spark:{current_main}?amount=0.01")).is_err());
 
         // Reject invalid HRP, too-short payload, non-protobuf garbage, or uncompressed pubkey
         let short = bech32::encode::<Bech32m>(Hrp::parse("spark").unwrap(), &[1u8; 8]).unwrap();
@@ -575,6 +751,11 @@ mod tests {
         assert!(validate_lightning_address_username("alice@breez.tips").is_err());
     }
 
+    fn sample_bolt11(hrp: &str) -> String {
+        // 75 bytes -> 120 5-bit Bech32 data chars (>= 111 minimum BOLT11 timestamp + signature).
+        bech32::encode::<bech32::Bech32>(Hrp::parse(hrp).unwrap(), &[0x11u8; 75]).unwrap()
+    }
+
     #[test]
     fn classifies_spark_lightning_and_onchain_inputs() {
         let sp = sample_spark_addr("sp");
@@ -585,13 +766,14 @@ mod tests {
                 ..
             }
         ));
+        let valid_mainnet_b11 = sample_bolt11("lnbc100n");
         assert!(matches!(
-            classify_spark_input("LIGHTNING:lnbc100n1p0test").unwrap(),
-            ParsedSparkInput::Bolt11Invoice { invoice } if invoice == "lnbc100n1p0test"
+            classify_spark_input(&format!("LIGHTNING:{valid_mainnet_b11}")).unwrap(),
+            ParsedSparkInput::Bolt11Invoice { invoice } if invoice == valid_mainnet_b11
         ));
         assert!(matches!(
-            classify_spark_input("alice@breez.tips").unwrap(),
-            ParsedSparkInput::LightningAddress { address } if address == "alice@breez.tips"
+            classify_spark_input("alice@example.com").unwrap(),
+            ParsedSparkInput::LightningAddress { address } if address == "alice@example.com"
         ));
         assert!(matches!(
             classify_spark_input("bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.001")
@@ -599,5 +781,46 @@ mod tests {
             ParsedSparkInput::BitcoinOnchain { .. }
         ));
         assert!(classify_spark_input("not-a-valid-payment").is_err());
+
+        // Non-mainnet Spark & BOLT11 are rejected by default, allowed only via explicit opt-in.
+        let testnet_spark = sample_spark_addr("sparkt");
+        assert!(classify_spark_input(&testnet_spark).is_err());
+        assert!(classify_spark_input_for_network(&testnet_spark, true).is_ok());
+        for non_main_hrp in ["lntb100n", "lnbcrt100n", "lntbs100n"] {
+            let inv = sample_bolt11(non_main_hrp);
+            assert!(
+                classify_spark_input(&inv).is_err(),
+                "mainnet classifier must reject non-mainnet BOLT11 {non_main_hrp}"
+            );
+            assert!(classify_spark_input_for_network(&inv, true).is_ok());
+        }
+
+        // Bad BOLT11 checksum or query smuggling MUST be rejected.
+        assert!(classify_spark_input("LIGHTNING:lnbc100n1p0test").is_err());
+        assert!(classify_spark_input(&format!("lightning:{valid_mainnet_b11}?foo=bar")).is_err());
+
+        // Private-IP / loopback / link-local / `.local` / `.localhost` / `.arpa` Lightning Addresses MUST be rejected.
+        for bad_lnaddr in [
+            "user@127.0.0.1",
+            "user@10.0.0.1",
+            "user@192.168.1.1",
+            "user@169.254.169.254",
+            "user@100.64.0.1",
+            "user@[::1]",
+            "user@foo.localhost",
+            "user@box.local",
+            "user@svc.internal",
+            "user@x.home.arpa",
+            "user@x.in-addr.arpa",
+            "user@foo.123",
+            "user@example.com?amount=1",
+            "user@example.com#frag",
+        ] {
+            assert!(
+                !is_valid_lightning_address(bad_lnaddr),
+                "is_valid_lightning_address must reject {bad_lnaddr:?}"
+            );
+            assert!(classify_spark_input(bad_lnaddr).is_err());
+        }
     }
 }

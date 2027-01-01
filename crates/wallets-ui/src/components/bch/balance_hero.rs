@@ -9,6 +9,7 @@ use crate::components::icons::{
 use crate::stores::bch::{
     BchTransportMode, BchWalletStoreStoreExt, BCH_WALLET,
 };
+use crate::stores::ui::i18n::tr;
 
 #[component]
 pub fn BchBalanceHero(
@@ -160,14 +161,14 @@ pub fn BchBalanceHero(
                         memo: None,
                     }),
                     ArrowUpIcon { class: "w-4 h-4".to_string() }
-                    "Send"
+                    {tr("wallets.send")}
                 }
                 button {
                     r#type: "button",
                     class: "inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs sm:text-sm font-semibold transition cursor-pointer",
                     onclick: move |_| on_prefill.call(BchPrefillAction::Receive),
                     ChevronDownIcon { class: "w-4 h-4 text-emerald-500".to_string() }
-                    "Receive"
+                    {tr("wallets.receive")}
                 }
                 button {
                     r#type: "button",

@@ -19,7 +19,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::format_relative_ts;
 use crate::components::copy_button::CopyButton;
-use crate::components::icons::{BoltIcon, CheckCircleIcon, KeyIcon, RefreshIcon, ShieldIcon};
+use crate::components::icons::{
+    AlertTriangleIcon, BoltIcon, CheckCircleIcon, KeyIcon, RefreshIcon, ShieldIcon,
+};
 use crate::hooks::use_stale_guard;
 use crate::stores::onboarding;
 use crate::stores::spark::{
@@ -70,9 +72,10 @@ pub fn SparkSettingsTab() -> Element {
     // Multi-slot NIP-78 backup discovery
     let mut backup_slots = use_signal(|| Option::<Vec<SparkBackupSlotInfo>>::None);
 
-    // Unilateral exit state, emergency recovery modal & API key override
+    // Unilateral exit state, emergency recovery modal, standalone removal modal & API key override
     let mut exit_state_export = use_signal(|| Option::<SparkExitStateExport>::None);
     let mut show_recovery_modal = use_signal(|| false);
+    let mut show_remove_standalone_modal = use_signal(|| false);
     let mut api_key_input = use_signal(|| Zeroizing::new(String::new()));
 
     let avail_guard = use_stale_guard();
@@ -593,17 +596,10 @@ pub fn SparkSettingsTab() -> Element {
                                 disabled: busy.read().is_some(),
                                 class: "px-3 py-2 rounded-xl bg-destructive/10 text-destructive hover:bg-destructive/20 text-xs font-semibold cursor-pointer disabled:opacity-50",
                                 onclick: move |_| {
-                                    busy.set(Some("clear_standalone"));
                                     feedback.set(None);
-                                    spawn(async move {
-                                        match spark::clear_standalone_mnemonic().await {
-                                            Ok(()) => feedback.set(Some(Ok("Removed standalone Spark key.".to_string()))),
-                                            Err(e) => feedback.set(Some(Err(e))),
-                                        }
-                                        busy.set(None);
-                                    });
+                                    show_remove_standalone_modal.set(true);
                                 },
-                                if *busy.read() == Some("clear_standalone") { "Removing…" } else { "Remove Standalone Key" }
+                                "Remove Standalone Key"
                             }
                         }
                     }
@@ -1096,7 +1092,329 @@ pub fn SparkSettingsTab() -> Element {
                     on_close: move |_| show_recovery_modal.set(false),
                 }
             }
+
+            if *show_remove_standalone_modal.read() {
+                RemoveStandaloneSparkKeyModal {
+                    on_removed: move |msg: String| {
+                        show_remove_standalone_modal.set(false);
+                        feedback.set(Some(Ok(msg)));
+                    },
+                    on_close: move |_| show_remove_standalone_modal.set(false),
+                }
+            }
         }
+    }
+}
+
+/// Gate final confirmation of standalone Spark key removal (`W1-P1-07`):
+/// requires step 2, a completed live asset inspection, explicit phrase backup
+/// acknowledgement, and (when any assets remain) an explicit asset-override acknowledgement.
+fn can_confirm_standalone_key_removal(
+    step: u8,
+    holdings: Option<&spark::init::SparkAssetHoldingsSummary>,
+    backup_acked: bool,
+    assets_override_acked: bool,
+    busy: bool,
+) -> bool {
+    if step != 2 || busy || !backup_acked {
+        return false;
+    }
+    let Some(h) = holdings else {
+        return false;
+    };
+    !h.has_any_assets() || assets_override_acked
+}
+
+#[component]
+fn RemoveStandaloneSparkKeyModal(
+    on_removed: EventHandler<String>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let mut step = use_signal(|| 1u8);
+    let mut scanning = use_signal(|| true);
+    let mut removing = use_signal(|| false);
+    let mut holdings = use_signal(|| {
+        Option::<Result<spark::init::SparkAssetHoldingsSummary, String>>::None
+    });
+    let mut backup_acked = use_signal(|| false);
+    let mut assets_override_acked = use_signal(|| false);
+    let mut modal_error = use_signal(|| Option::<String>::None);
+    let mut scan_started = use_signal(|| false);
+
+    use_effect(move || {
+        if *scan_started.peek() {
+            return;
+        }
+        scan_started.set(true);
+        scanning.set(true);
+        holdings.set(None);
+        spawn(async move {
+            let res = spark::init::inspect_standalone_assets().await;
+            holdings.set(Some(res));
+            scanning.set(false);
+        });
+    });
+
+    let holdings_snapshot = holdings.read().clone();
+    let ok_holdings = holdings_snapshot
+        .as_ref()
+        .and_then(|res| res.as_ref().ok());
+    let cur_step = *step.read();
+    let is_busy = *scanning.read() || *removing.read();
+    let can_confirm = can_confirm_standalone_key_removal(
+        cur_step,
+        ok_holdings,
+        *backup_acked.read(),
+        *assets_override_acked.read(),
+        is_busy,
+    );
+
+    rsx! {
+        Modal {
+            open: true,
+            title: Some("Remove Standalone Spark Key".to_string()),
+            size: ModalSize::Md,
+            dismissible: !*removing.read(),
+            on_close: move |_| {
+                if !*removing.peek() {
+                    on_close.call(());
+                }
+            },
+            ModalBody {
+                div { class: "space-y-4 text-xs",
+                    if let Some(ref err) = *modal_error.read() {
+                        div { class: "rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-destructive break-words",
+                            "{err}"
+                        }
+                    }
+
+                    if cur_step == 1 {
+                        div { class: "space-y-3",
+                            div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 flex items-start gap-2.5 text-amber-800 dark:text-amber-200",
+                                AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                div { class: "space-y-1",
+                                    p { class: "font-semibold",
+                                        "Step 1 of 2 — Inspect Standalone Wallet Assets"
+                                    }
+                                    p { class: "leading-relaxed",
+                                        "Before removing your standalone Spark key, we check its live BTC balance, Spark tokens, unclaimed Bitcoin L1 deposits, and recoverable funds. Removing it will archive a local recovery copy under Archived Previous Spark Keys and revert Spark to your Unified Funding Key."
+                                    }
+                                }
+                            }
+
+                            if *scanning.read() {
+                                div { class: "rounded-xl border border-border bg-muted/25 p-5 text-center space-y-2 text-muted-foreground",
+                                    div { class: "w-5 h-5 mx-auto rounded-full border-2 border-orange-500 border-t-transparent animate-spin" }
+                                    p { "Checking standalone Spark balance, tokens, deposits & recoverable funds…" }
+                                }
+                            } else if let Some(ref res) = holdings_snapshot {
+                                match res {
+                                    Ok(h) => rsx! {
+                                        div { class: "rounded-xl border border-border bg-muted/25 p-3.5 space-y-2",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "text-muted-foreground", "Spendable Spark BTC Balance" }
+                                                span { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                    "{format_sats_exact(h.balance_sats)}"
+                                                }
+                                            }
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "text-muted-foreground", "Spark Token Holdings" }
+                                                span { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                    "{h.token_count}"
+                                                }
+                                            }
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "text-muted-foreground", "Unclaimed Bitcoin L1 Deposits" }
+                                                span { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                    "{h.unclaimed_deposit_count}"
+                                                }
+                                            }
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "text-muted-foreground", "Recoverable Funds (Emergency Exit)" }
+                                                span { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                    "{format_sats_exact(h.recoverable_funds_sats)}"
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(asset_summary) = h.describe_blocking_assets(true) {
+                                            div { class: "rounded-xl border border-destructive/45 bg-destructive/10 p-3 space-y-1.5 text-destructive",
+                                                p { class: "font-semibold",
+                                                    "Assets Still Present on This Standalone Key"
+                                                }
+                                                p { class: "leading-relaxed",
+                                                    "Detected {asset_summary}. Strongly recommended: cancel and sweep/transfer these funds or claim/recover deposits before removing this key."
+                                                }
+                                            }
+                                        } else {
+                                            div { class: "rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-emerald-700 dark:text-emerald-300",
+                                                "No spendable sats, Spark tokens, unclaimed deposits, or recoverable funds detected on this standalone key."
+                                            }
+                                        }
+                                    },
+                                    Err(err) => rsx! {
+                                        div { class: "rounded-xl border border-destructive/40 bg-destructive/10 p-3.5 space-y-2.5 text-destructive",
+                                            p { class: "font-semibold",
+                                                "Could not verify standalone Spark wallet assets"
+                                            }
+                                            p { class: "break-words", "{err}" }
+                                            button {
+                                                r#type: "button",
+                                                disabled: *scanning.read(),
+                                                class: "px-3 py-1.5 rounded-lg bg-destructive text-destructive-foreground font-semibold cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    scanning.set(true);
+                                                    holdings.set(None);
+                                                    modal_error.set(None);
+                                                    spawn(async move {
+                                                        let res = spark::init::inspect_standalone_assets().await;
+                                                        holdings.set(Some(res));
+                                                        scanning.set(false);
+                                                    });
+                                                },
+                                                "Retry Asset Scan"
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+
+                            div { class: "flex items-center justify-end gap-2 pt-2 border-t border-border/70",
+                                button {
+                                    r#type: "button",
+                                    disabled: *removing.read(),
+                                    class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-foreground font-medium cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| on_close.call(()),
+                                    "Cancel"
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *scanning.read() || ok_holdings.is_none(),
+                                    class: "px-4 py-2 rounded-xl bg-destructive text-destructive-foreground hover:bg-destructive/90 font-semibold cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        backup_acked.set(false);
+                                        assets_override_acked.set(false);
+                                        modal_error.set(None);
+                                        step.set(2);
+                                    },
+                                    "Continue to Final Confirmation →"
+                                }
+                            }
+                        }
+                    } else {
+                        div { class: "space-y-3",
+                            div { class: "rounded-xl border border-destructive/45 bg-destructive/10 p-3 flex items-start gap-2.5 text-destructive",
+                                AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                div { class: "space-y-1",
+                                    p { class: "font-semibold",
+                                        "Step 2 of 2 — Confirm Archive & Removal"
+                                    }
+                                    p { class: "leading-relaxed",
+                                        "Your standalone phrase will be archived safely under Archived Previous Spark Keys before the active standalone slot is cleared and synced to your encrypted preferences."
+                                    }
+                                }
+                            }
+
+                            label { class: "flex items-start gap-2.5 p-3 rounded-xl border border-border bg-muted/20 cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    class: "mt-0.5 rounded border-border",
+                                    checked: *backup_acked.read(),
+                                    disabled: *removing.read(),
+                                    onchange: move |evt| backup_acked.set(evt.checked()),
+                                }
+                                span { class: "text-foreground leading-relaxed",
+                                    "I have backed up my standalone Spark recovery phrase offline and understand it will be archived locally and removed as my active standalone Spark key."
+                                }
+                            }
+
+                            if let Some(asset_summary) = ok_holdings.and_then(|h| h.describe_blocking_assets(true)) {
+                                label { class: "flex items-start gap-2.5 p-3 rounded-xl border border-destructive/40 bg-destructive/8 cursor-pointer",
+                                    input {
+                                        r#type: "checkbox",
+                                        class: "mt-0.5 rounded border-border",
+                                        checked: *assets_override_acked.read(),
+                                        disabled: *removing.read(),
+                                        onchange: move |evt| assets_override_acked.set(evt.checked()),
+                                    }
+                                    span { class: "text-destructive leading-relaxed",
+                                        "I acknowledge this standalone key still holds {asset_summary} and want to archive and remove it anyway."
+                                    }
+                                }
+                            }
+
+                            div { class: "flex items-center justify-end gap-2 pt-2 border-t border-border/70",
+                                button {
+                                    r#type: "button",
+                                    disabled: *removing.read(),
+                                    class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-foreground font-medium cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        modal_error.set(None);
+                                        step.set(1);
+                                    },
+                                    "Back"
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: !can_confirm,
+                                    class: "px-4 py-2 rounded-xl bg-destructive text-destructive-foreground hover:bg-destructive/90 font-semibold cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        removing.set(true);
+                                        modal_error.set(None);
+                                        spawn(async move {
+                                            match spark::clear_standalone_mnemonic().await {
+                                                Ok(()) => {
+                                                    removing.set(false);
+                                                    on_removed.call(
+                                                        "Archived standalone Spark key to Archived Previous Spark Keys and switched to Unified Funding Key.".to_string()
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    modal_error.set(Some(e));
+                                                    removing.set(false);
+                                                }
+                                            }
+                                        });
+                                    },
+                                    if *removing.read() { "Archiving & Removing…" } else { "Archive & Remove Standalone Key" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod remove_standalone_modal_tests {
+    use super::*;
+    use crate::stores::spark::init::SparkAssetHoldingsSummary;
+
+    #[test]
+    fn destructive_removal_gate_requires_step2_scan_backup_ack_and_asset_ack() {
+        let empty = SparkAssetHoldingsSummary::default();
+        let funded = SparkAssetHoldingsSummary {
+            balance_sats: 1_000,
+            token_count: 1,
+            unclaimed_deposit_count: 1,
+            recoverable_funds_sats: 500,
+        };
+
+        // Step 1 or missing scan result always blocked.
+        assert!(!can_confirm_standalone_key_removal(1, Some(&empty), true, true, false));
+        assert!(!can_confirm_standalone_key_removal(2, None, true, true, false));
+        // Step 2 without phrase backup ack blocked even when empty.
+        assert!(!can_confirm_standalone_key_removal(2, Some(&empty), false, true, false));
+        // Step 2 while busy blocked.
+        assert!(!can_confirm_standalone_key_removal(2, Some(&empty), true, false, true));
+        // Step 2 with empty holdings + backup ack allowed.
+        assert!(can_confirm_standalone_key_removal(2, Some(&empty), true, false, false));
+        // Step 2 with remaining assets requires BOTH backup ack and asset override ack.
+        assert!(!can_confirm_standalone_key_removal(2, Some(&funded), true, false, false));
+        assert!(!can_confirm_standalone_key_removal(2, Some(&funded), false, true, false));
+        assert!(can_confirm_standalone_key_removal(2, Some(&funded), true, true, false));
     }
 }
 

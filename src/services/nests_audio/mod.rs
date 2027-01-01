@@ -600,3 +600,28 @@ pub async fn js_get_all_participant_levels(
         .map(|bridge| bridge.get_all_participant_levels())
         .unwrap_or_default()
 }
+
+// ---------------------------------------------------------------------------
+// Native MoQ bridge JWT refresh, cliff-reconnect, and network-handover hooks.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "native_audio")]
+pub fn take_jwt_refresh_due(publisher_id: &str) -> bool {
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.take_jwt_refresh_due())
+        .unwrap_or(false)
+}
+
+#[cfg(feature = "native_audio")]
+pub fn take_reconnect_requested(publisher_id: &str) -> bool {
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.take_reconnect_requested())
+        .unwrap_or(false)
+}
+
+#[cfg(feature = "native_audio")]
+pub fn request_handover_reconnect(publisher_id: &str) {
+    if let Some(bridge) = native::bridge_or_none(publisher_id) {
+        bridge.request_handover_reconnect();
+    }
+}

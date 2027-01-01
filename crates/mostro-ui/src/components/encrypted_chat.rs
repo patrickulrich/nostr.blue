@@ -16,6 +16,7 @@ use crate::components::icons::{CheckIcon, CopyIcon, FileIcon, LockIcon, SendIcon
 use crate::components::mostro::attachment_download::InlineAttachmentPreview;
 use crate::hooks::{use_file_picker, FilePicked, FileSpec};
 use crate::stores::mostro::chat_log::ChatMsg;
+use crate::stores::mostro::i18n;
 use crate::utils::validation::safe_external_href;
 use dioxus::prelude::*;
 use nostrblue_mostro::encrypted_attachment::MAX_ATTACHMENT_BYTES;
@@ -46,6 +47,13 @@ impl ChatSenderRole {
             Self::SerberoAi => "Serbero AI",
             Self::Buyer => "Buyer",
             Self::Seller => "Seller",
+        }
+    }
+
+    fn display_label(self) -> String {
+        match self {
+            Self::Counterparty => i18n::tr("mostro.counterparty"),
+            other => other.label().to_string(),
         }
     }
 
@@ -81,6 +89,13 @@ impl ChatFlavor {
         }
     }
 
+    fn display_title(self) -> String {
+        match self {
+            Self::Trade => i18n::tr("mostro.chat"),
+            other => other.title().to_string(),
+        }
+    }
+
     fn border_class(self) -> &'static str {
         match self {
             Self::Trade => "border-border",
@@ -99,11 +114,25 @@ impl ChatFlavor {
         }
     }
 
+    fn display_locked_text(self) -> String {
+        match self {
+            Self::Trade => i18n::tr("mostro.chat_locked"),
+            other => other.locked_text().to_string(),
+        }
+    }
+
     fn empty_text(self) -> &'static str {
         match self {
             Self::Trade => "No messages yet",
             Self::Dispute => "No dispute messages yet",
             Self::Observer => "No trade messages observed yet",
+        }
+    }
+
+    fn display_empty_text(self) -> String {
+        match self {
+            Self::Trade => i18n::tr("mostro.no_messages"),
+            other => other.empty_text().to_string(),
         }
     }
 
@@ -194,7 +223,7 @@ fn ChatBubble(
             // Role pill + timestamp + 1-click Copy action
             div { class: "flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground",
                 span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-semibold {role.pill_class()}",
-                    "{role.label()}"
+                    {role.display_label()}
                 }
                 span { class: "tabular-nums",
                     {crate::utils::time::format_time_ago(msg.timestamp as u64)}
@@ -220,7 +249,7 @@ fn ChatBubble(
                         },
                         if *copied.read() {
                             CheckIcon { class: "w-3 h-3 text-emerald-500".to_string() }
-                            span { class: "text-[10px] text-emerald-600 dark:text-emerald-400", "Copied" }
+                            span { class: "text-[10px] text-emerald-600 dark:text-emerald-400", {i18n::tr("common.copied")} }
                         } else {
                             CopyIcon { class: "w-3 h-3".to_string() }
                         }
@@ -255,7 +284,7 @@ fn ChatBubble(
                                     href: "{href}",
                                     target: "_blank",
                                     rel: "noopener noreferrer",
-                                    "Download (encrypted)"
+                                    {i18n::tr("mostro.download_encrypted")}
                                 }
                             } else {
                                 span { class: "text-muted-foreground", "Encrypted attachment" }
@@ -337,8 +366,8 @@ pub fn EncryptedChat(
     };
 
     let active_error = upload_error.or_else(|| local_error.read().clone());
-    let heading = title_override.as_deref().unwrap_or_else(|| flavor.title());
-    let effective_room_key = room_key.unwrap_or_else(|| format!("{flavor:?}-{heading}"));
+    let heading = title_override.unwrap_or_else(|| flavor.display_title());
+    let effective_room_key = room_key.unwrap_or_else(|| format!("{flavor:?}-{}", flavor.title()));
     let msg_count = messages.len();
 
     rsx! {
@@ -359,7 +388,7 @@ pub fn EncryptedChat(
             // Locked notice
             if locked {
                 div { class: "px-4 py-2.5 bg-muted/40 border-b border-border/60 text-xs text-muted-foreground shrink-0",
-                    "{flavor.locked_text()}"
+                    {flavor.display_locked_text()}
                 }
             }
 
@@ -369,7 +398,7 @@ pub fn EncryptedChat(
                     container_id: container_id.clone(),
                     room_key: effective_room_key,
                     message_count: msg_count,
-                    empty_title: flavor.empty_text().to_string(),
+                    empty_title: flavor.display_empty_text(),
                     empty_subtitle: flavor.empty_subtitle().to_string(),
                     div { class: "px-3.5 py-3 space-y-3",
                         for (idx, msg) in messages.iter().enumerate() {

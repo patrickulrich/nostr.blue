@@ -1900,6 +1900,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 status: PendingTxStatus::BroadcastPending,
                 raw_tx_hex: Some(signed.raw_tx_hex.clone()),
                 is_sweep: false,
+                is_self_consolidation,
             },
         );
         self.persist().await?;
@@ -2100,6 +2101,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 status: PendingTxStatus::BroadcastPending,
                 raw_tx_hex: Some(signed.raw_tx_hex.clone()),
                 is_sweep: true,
+                is_self_consolidation: false,
             },
         );
         self.persist().await?;

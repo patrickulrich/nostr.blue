@@ -387,21 +387,36 @@ pub fn parse_nostr_uri(raw: &str) -> Result<NostrDeepLink, DeepLinkError> {
 }
 
 /// Returns `true` if `raw` contains Nostr private key material (`nsec1` or
-/// NIP-49 `ncryptsec1`, case-insensitively, including single percent-encoded
-/// inputs). Safe against false positives on valid public bech32 entities
-/// because `1` is not in the bech32 data alphabet.
+/// NIP-49 `ncryptsec1`, case-insensitively, including single or double
+/// percent-encoded inputs). Safe against false positives on valid public
+/// bech32 entities because `1` is not in the bech32 data alphabet.
 pub fn contains_private_key_material(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let decoded = if trimmed.contains('%') {
-        urlencoding::decode(trimmed).unwrap_or(std::borrow::Cow::Borrowed(trimmed))
-    } else {
-        std::borrow::Cow::Borrowed(trimmed)
-    };
-    let lower = decoded.to_ascii_lowercase();
-    lower.contains("nsec1") || lower.contains("ncryptsec1")
+    let lower_raw = trimmed.to_ascii_lowercase();
+    if lower_raw.contains("nsec1") || lower_raw.contains("ncryptsec1") {
+        return true;
+    }
+    let mut current = std::borrow::Cow::Borrowed(trimmed);
+    for _ in 0..2 {
+        if !current.contains('%') {
+            break;
+        }
+        let Ok(decoded) = urlencoding::decode(&current) else {
+            break;
+        };
+        let lower = decoded.to_ascii_lowercase();
+        if lower.contains("nsec1") || lower.contains("ncryptsec1") {
+            return true;
+        }
+        if decoded.as_ref() == current.as_ref() {
+            break;
+        }
+        current = std::borrow::Cow::Owned(decoded.into_owned());
+    }
+    false
 }
 
 fn parse_nip19_entity(lower: &str, invite: Option<String>) -> Result<NostrDeepLink, DeepLinkError> {
@@ -489,6 +504,18 @@ pub fn parse_app_link_url(raw: &str) -> Result<String, DeepLinkError> {
     if has_control_chars(trimmed) {
         return Err(DeepLinkError::ControlCharacters);
     }
+    // P2-18: Reject any private key material anywhere in the URL (single/nested
+    // path segments, query parameters, fragments, or percent-encoded forms)
+    // before it can ever enter browser/router history.
+    if contains_private_key_material(trimmed) {
+        return Err(DeepLinkError::PrivateKeyRejected);
+    }
+    if !trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return Err(DeepLinkError::UnsupportedScheme);
+    }
 
     let parsed = url::Url::parse(trimmed)
         .map_err(|_| DeepLinkError::InvalidEntity("malformed URL".to_string()))?;
@@ -510,6 +537,9 @@ pub fn parse_app_link_url(raw: &str) -> Result<String, DeepLinkError> {
     let raw_path = parsed.path();
     let decoded_path = urlencoding::decode(raw_path)
         .map_err(|_| DeepLinkError::ForbiddenPath)?;
+    if contains_private_key_material(raw_path) || contains_private_key_material(&decoded_path) {
+        return Err(DeepLinkError::PrivateKeyRejected);
+    }
     if has_control_chars(&decoded_path)
         || is_forbidden_app_path(raw_path)
         || is_forbidden_app_path(&decoded_path)
@@ -543,15 +573,25 @@ pub fn parse_app_link_url(raw: &str) -> Result<String, DeepLinkError> {
         raw_path.to_string()
     };
     if let Some(q) = parsed.query() {
-        if has_control_chars(q) {
+        let decoded_q = urlencoding::decode(q)
+            .map_err(|_| DeepLinkError::ControlCharacters)?;
+        if has_control_chars(q) || has_control_chars(&decoded_q) {
             return Err(DeepLinkError::ControlCharacters);
+        }
+        if contains_private_key_material(q) || contains_private_key_material(&decoded_q) {
+            return Err(DeepLinkError::PrivateKeyRejected);
         }
         out.push('?');
         out.push_str(q);
     }
     if let Some(frag) = parsed.fragment() {
-        if has_control_chars(frag) {
+        let decoded_frag = urlencoding::decode(frag)
+            .map_err(|_| DeepLinkError::ControlCharacters)?;
+        if has_control_chars(frag) || has_control_chars(&decoded_frag) {
             return Err(DeepLinkError::ControlCharacters);
+        }
+        if contains_private_key_material(frag) || contains_private_key_material(&decoded_frag) {
+            return Err(DeepLinkError::PrivateKeyRejected);
         }
         out.push('#');
         out.push_str(frag);
@@ -929,6 +969,36 @@ mod tests {
         assert_eq!(
             parse_app_link_url(&format!("https://nostr.blue/{nsec}")),
             Err(DeepLinkError::PrivateKeyRejected)
+        );
+        // P2-18: Nested paths, query parameters, fragments, and percent-encoded secrets must be rejected.
+        for secret_url in [
+            format!("https://nostr.blue/profile/{nsec}"),
+            format!("https://nostr.blue/profile/{nsec}/notes"),
+            format!("https://nostr.blue/search?q={nsec}"),
+            format!("https://nostr.blue/open?uri=nostr:{nsec}"),
+            format!("https://nostr.blue/explore#{nsec}"),
+            "https://nostr.blue/search?q=ncryptsec1qqqqqqqqqqqqqqqqqqqq".to_string(),
+            "https://nostr.blue/search?q=%6esec1qqqqqqqqqqqqqqqqqqqq".to_string(),
+            "https://nostr.blue/search?q=%256esec1qqqqqqqqqqqqqqqqqqqq".to_string(),
+        ] {
+            assert_eq!(
+                parse_app_link_url(&secret_url),
+                Err(DeepLinkError::PrivateKeyRejected),
+                "{secret_url} must reject private key material"
+            );
+        }
+        // Reject percent-encoded control chars in query/fragment and protocol-relative paths.
+        assert_eq!(
+            parse_app_link_url("https://nostr.blue/search?q=a%0Ab"),
+            Err(DeepLinkError::ControlCharacters)
+        );
+        assert_eq!(
+            parse_app_link_url("https://nostr.blue/explore#sec%0Dtion"),
+            Err(DeepLinkError::ControlCharacters)
+        );
+        assert_eq!(
+            parse_app_link_url("https://nostr.blue//evil.example/path"),
+            Err(DeepLinkError::ForbiddenPath)
         );
     }
 

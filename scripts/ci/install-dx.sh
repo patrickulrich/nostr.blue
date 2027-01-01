@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install the official prebuilt Linux x86_64 `dx` (Dioxus CLI) binary from GitHub Releases
-# with strict SHA-256 verification.
+# with repo-pinned SHA-256 verification (fail-closed; never trusts same-origin remote digests).
 #
 # Installs into `/usr/local/bin/dx` by default (NOT `~/.cargo/bin/dx`) so `Swatinem/rust-cache`
 # never caches or cleans it, and uses the GNU build (`GLIBC_2.35 <= ubuntu-24.04 glibc 2.39`)
@@ -8,9 +8,15 @@
 #
 # Usage:
 #   ./scripts/ci/install-dx.sh [--version <ver>] [--prefix <dir>]
+#   DX_VERSION=<ver> DX_SHA256=<64-hex> ./scripts/ci/install-dx.sh
 set -euo pipefail
 
-DX_VERSION="${DX_VERSION:-0.7.12}"
+DEFAULT_DX_VERSION="0.7.12"
+# Verified upstream digest for DioxusLabs/dioxus v0.7.12 dx-x86_64-unknown-linux-gnu.tar.gz.
+DEFAULT_DX_SHA256="3b69ca89fee16282f3486a87e5f0fa6e2eb3e44f4fc72f0ac38dae5b86a20dcb"
+
+DX_VERSION="${DX_VERSION:-$DEFAULT_DX_VERSION}"
+DX_SHA256="${DX_SHA256:-}"
 PREFIX="/usr/local"
 
 while [ "$#" -gt 0 ]; do
@@ -44,23 +50,28 @@ if [ -x "$DX_BIN" ] && "$DX_BIN" --version 2>/dev/null | grep -Fq "$DX_VERSION";
 fi
 
 TARBALL="dx-x86_64-unknown-linux-gnu.tar.gz"
-SHA_FILE="dx-x86_64-unknown-linux-gnu.sha256"
 BASE_URL="https://github.com/DioxusLabs/dioxus/releases/download/v${DX_VERSION}"
+
+if [ -n "$DX_SHA256" ]; then
+  EXPECTED="$DX_SHA256"
+elif [ "$DX_VERSION" = "$DEFAULT_DX_VERSION" ]; then
+  EXPECTED="$DEFAULT_DX_SHA256"
+else
+  echo "ERROR: Refusing to install unpinned dx v${DX_VERSION} without explicit DX_SHA256." >&2
+  echo "  Set DX_SHA256=<64-hex> or update DEFAULT_DX_VERSION / DEFAULT_DX_SHA256 in $0." >&2
+  exit 1
+fi
+
+if ! printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+  echo "ERROR: Invalid expected SHA-256 digest for dx v${DX_VERSION}: '${EXPECTED}'" >&2
+  exit 1
+fi
 
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 echo "==> Downloading official prebuilt dx v${DX_VERSION} (${TARBALL})..."
 curl -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${TARBALL}" "${BASE_URL}/${TARBALL}"
-curl -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${SHA_FILE}" "${BASE_URL}/${SHA_FILE}"
-
-# The upstream `.sha256` file lists both `.tar.gz` and `.zip`; match our tarball line explicitly.
-EXPECTED="$(awk -v f="$TARBALL" '$2 == f || $2 == "*"f || $2 ~ ("/" f "$") { print $1; exit }' "${TMPDIR}/${SHA_FILE}")"
-if [ -z "$EXPECTED" ] || ! printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-  echo "ERROR: Could not parse SHA-256 for ${TARBALL} from ${SHA_FILE}:" >&2
-  cat "${TMPDIR}/${SHA_FILE}" >&2
-  exit 1
-fi
 
 printf '%s  %s\n' "$EXPECTED" "${TMPDIR}/${TARBALL}" | sha256sum -c -
 

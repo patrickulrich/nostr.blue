@@ -405,11 +405,40 @@ pub fn build_settings_catalog() -> Vec<SettingsCatalogItem> {
         SettingsCatalogItem {
             id: "system-negentropy",
             category: SettingsCategory::System,
-            title: "Negentropy Background Sync (NIP-77)",
-            subtitle: "Reconcile following feed and relay lists on startup and schedule",
-            keywords: &["negentropy", "sync", "nip-77", "interval", "reconcile", "background"],
+            title: "Negentropy Sync, Relay Move & JSONL Backup (NIP-77)",
+            subtitle: "Bidirectional NIP-77 sync, move events between relays, local loopback relay sync, and JSONL export",
+            keywords: &[
+                "negentropy", "sync", "nip-77", "interval", "reconcile", "background",
+                "bidirectional", "move", "migrate", "local", "loopback", "jsonl", "export",
+                "backup", "portability",
+            ],
             route: Route::SettingsSystem {},
             requires_auth: true,
+        },
+        SettingsCatalogItem {
+            id: "system-list-backups",
+            category: SettingsCategory::System,
+            title: "List Backup & Conflict Guard",
+            subtitle: "Restore previous signed snapshots of Contacts, Mutes, Relays, Bookmarks, DM Inbox, and Blossom lists",
+            keywords: &[
+                "backup", "list", "contacts", "follows", "mute", "relays", "bookmarks",
+                "blossom", "restore", "snapshot", "conflict", "guard", "recovery", "history",
+            ],
+            route: Route::SettingsSystem {},
+            requires_auth: true,
+        },
+        SettingsCatalogItem {
+            id: "system-devtools",
+            category: SettingsCategory::System,
+            title: "Developer Tools & Protocol Inspector",
+            subtitle: "Active subscriptions inspector, NIP-19 TLV decoder, Kind & raw JSON viewer, and Relay REQ/COUNT console",
+            keywords: &[
+                "devtools", "developer", "inspector", "subscriptions", "eose", "nip-19",
+                "tlv", "npub", "nevent", "naddr", "kind", "json", "console", "req", "count",
+                "nip-45", "debug", "diagnostics",
+            ],
+            route: Route::SettingsSystem {},
+            requires_auth: false,
         },
         SettingsCatalogItem {
             id: "system-about",

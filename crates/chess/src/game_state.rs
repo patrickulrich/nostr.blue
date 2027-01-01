@@ -46,15 +46,128 @@ impl GameState {
     }
 
     /// Safely parse a FEN string into a `Board` without triggering `rschess` panics
-    /// on non-ASCII inputs (e.g. a 2-byte UTF-8 en-passant square panics in `fen.rs`).
+    /// on non-ASCII inputs, missing kings, or crafted en-passant targets that would
+    /// allow erasing an enemy king or non-pawn piece.
     fn parse_fen_board(raw: &str) -> Result<Board, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || !trimmed.is_ascii() {
             return Err("Invalid FEN: must be non-empty ASCII".to_string());
         }
+        Self::validate_fen_board_invariants(trimmed)?;
         let parsed = rschess::Fen::try_from(trimmed)
             .map_err(|e| format!("Invalid FEN: {:?}", e))?;
-        Ok(Board::from_fen(parsed))
+        let board = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Board::from_fen(parsed)
+        }))
+        .map_err(|_| "Invalid FEN: chess engine rejected board state".to_string())?;
+        Ok(board)
+    }
+
+    /// Pre-validate structural FEN invariants that `rschess 2.0.5` does not check:
+    /// - Exactly 8 ranks of 8 squares each, with exactly one white king (`K`) and one black king (`k`).
+    /// - Valid side to move (`w` or `b`).
+    /// - When field 4 (en-passant target) is not `"-"`, verify rank parity (`6` for white to move,
+    ///   `3` for black to move), empty target square, empty two-square origin square, and an enemy
+    ///   pawn on the captured square.
+    fn validate_fen_board_invariants(trimmed: &str) -> Result<(), String> {
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.len() < 4 {
+            return Err("Invalid FEN: expected at least 4 fields".to_string());
+        }
+        let placement = fields[0];
+        let side = fields[1];
+        let ep = fields[3];
+
+        if side != "w" && side != "b" {
+            return Err("Invalid FEN: side to move must be 'w' or 'b'".to_string());
+        }
+
+        // board[rank_idx][file_idx], where rank_idx 0 = rank '8', rank_idx 7 = rank '1'.
+        let mut grid = [[None::<char>; 8]; 8];
+        let mut white_kings = 0usize;
+        let mut black_kings = 0usize;
+        let ranks: Vec<&str> = placement.split('/').collect();
+        if ranks.len() != 8 {
+            return Err("Invalid FEN: piece placement must have 8 ranks".to_string());
+        }
+        for (rank_idx, rank_str) in ranks.iter().enumerate() {
+            let mut file_idx = 0usize;
+            for ch in rank_str.chars() {
+                if let Some(skip) = ch.to_digit(10) {
+                    if skip == 0 || skip > 8 {
+                        return Err("Invalid FEN: invalid empty-square digit".to_string());
+                    }
+                    file_idx += skip as usize;
+                    if file_idx > 8 {
+                        return Err("Invalid FEN: rank exceeds 8 files".to_string());
+                    }
+                } else if matches!(
+                    ch,
+                    'P' | 'N' | 'B' | 'R' | 'Q' | 'K' | 'p' | 'n' | 'b' | 'r' | 'q' | 'k'
+                ) {
+                    if file_idx >= 8 {
+                        return Err("Invalid FEN: rank exceeds 8 files".to_string());
+                    }
+                    if ch == 'K' {
+                        white_kings += 1;
+                    } else if ch == 'k' {
+                        black_kings += 1;
+                    }
+                    grid[rank_idx][file_idx] = Some(ch);
+                    file_idx += 1;
+                } else {
+                    return Err(format!("Invalid FEN: unrecognized piece '{ch}'"));
+                }
+            }
+            if file_idx != 8 {
+                return Err("Invalid FEN: rank must span exactly 8 files".to_string());
+            }
+        }
+        if white_kings != 1 || black_kings != 1 {
+            return Err("Invalid FEN: board must contain exactly one king per side".to_string());
+        }
+
+        if ep != "-" {
+            let bytes = ep.as_bytes();
+            if bytes.len() != 2 || !(b'a'..=b'h').contains(&bytes[0]) {
+                return Err("Invalid FEN: malformed en-passant square".to_string());
+            }
+            let file_idx = (bytes[0] - b'a') as usize;
+            let ep_rank = bytes[1];
+            match (side, ep_rank) {
+                ("w", b'6') => {
+                    // Rank 6 = idx 2 (target), Rank 7 = idx 1 (origin), Rank 5 = idx 3 (captured black pawn).
+                    if grid[2][file_idx].is_some()
+                        || grid[1][file_idx].is_some()
+                        || grid[3][file_idx] != Some('p')
+                    {
+                        return Err(
+                            "Invalid FEN: en-passant target does not match a double-pushed black pawn"
+                                .to_string(),
+                        );
+                    }
+                }
+                ("b", b'3') => {
+                    // Rank 3 = idx 5 (target), Rank 2 = idx 6 (origin), Rank 4 = idx 4 (captured white pawn).
+                    if grid[5][file_idx].is_some()
+                        || grid[6][file_idx].is_some()
+                        || grid[4][file_idx] != Some('P')
+                    {
+                        return Err(
+                            "Invalid FEN: en-passant target does not match a double-pushed white pawn"
+                                .to_string(),
+                        );
+                    }
+                }
+                _ => {
+                    return Err(
+                        "Invalid FEN: en-passant rank does not match side to move".to_string(),
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub fn from_pgn(pgn_text: &str) -> Result<(Self, Vec<(String, String)>), String> {
@@ -110,7 +223,11 @@ impl GameState {
             if normalized.is_empty() {
                 continue;
             }
-            if let Err(e) = gs_board.make_move_san(&normalized) {
+            let move_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gs_board.make_move_san(&normalized)
+            }))
+            .map_err(|_| format!("Invalid PGN move '{raw_san}': chess engine error"))?;
+            if let Err(e) = move_res {
                 return Err(format!("Invalid PGN move '{}': {:?}", raw_san, e));
             }
             history.push(HistoryStep {
@@ -133,15 +250,14 @@ impl GameState {
     }
 
     pub fn make_move_san(&mut self, san: &str) -> Result<(), String> {
-        self.go_to_end();
-        let m = self
-            .board
+        let mut next_board = self.board.clone();
+        let m = next_board
             .san_to_move(san)
             .map_err(|e| format!("Invalid SAN: {:?}", e))?;
-        self.board
+        next_board
             .make_move(m)
             .map_err(|e| format!("Illegal move: {:?}", e))?;
-        self.history.truncate(self.pointer + 1);
+        self.board = next_board;
         self.history.push(HistoryStep {
             board: self.board.clone(),
             san_move: Some(san.to_string()),
@@ -153,6 +269,49 @@ impl GameState {
 
     pub fn current_board(&self) -> &Board {
         &self.history[self.pointer].board
+    }
+
+    /// The live head board position (independent of the user's history-review `pointer`).
+    pub fn head_board(&self) -> &Board {
+        &self.board
+    }
+
+    /// True when the user has stepped back to inspect a past position rather than the live head.
+    pub fn is_viewing_history(&self) -> bool {
+        self.pointer < self.total_moves()
+    }
+
+    /// Move the history-review pointer to `pointer` (clamped to `0..=total_moves()`).
+    pub fn set_pointer(&mut self, pointer: usize) {
+        self.pointer = pointer.min(self.total_moves());
+    }
+
+    pub fn head_side_to_move(&self) -> Color {
+        self.board.side_to_move()
+    }
+
+    pub fn head_game_result(&self) -> Option<GameResult> {
+        self.board.game_result()
+    }
+
+    pub fn head_is_game_over(&self) -> bool {
+        self.board.is_game_over()
+    }
+
+    pub fn head_is_checkmate(&self) -> bool {
+        self.board.is_checkmate()
+    }
+
+    pub fn head_is_stalemate(&self) -> bool {
+        self.board.is_stalemate()
+    }
+
+    pub fn head_fen(&self) -> String {
+        format!("{}", self.board.to_fen())
+    }
+
+    pub fn head_movetext(&self) -> String {
+        self.board.gen_movetext()
     }
 
     pub fn step_back(&mut self) -> bool {
@@ -915,6 +1074,67 @@ Be7 1-0"#;
         assert!(tags.iter().any(|(k, v)| k == "FEN" && v == custom_fen));
         assert!(parsed.occupant('e', '4').is_some());
         assert!(parsed.occupant('f', '7').is_some());
+    }
+
+    #[test]
+    fn from_fen_and_pgn_reject_crafted_en_passant_king_capture_and_missing_kings() {
+        // Crafted FEN placing the black king on the en-passant captured square (e5)
+        // with e6 as en-passant target; rschess would allow d5xe6 e.p. erasing the black king
+        // and then panic in find_king().unwrap() during is_checkmate().
+        let ep_king_fen = "8/8/8/3Pk3/8/8/8/4K3 w - e6 0 1";
+        assert!(GameState::from_fen(Some(ep_king_fen)).is_err());
+
+        let ep_king_pgn = format!(
+            "[Event \"Crafted\"]\n[SetUp \"1\"]\n[FEN \"{ep_king_fen}\"]\n\n1. dxe6 *"
+        );
+        assert!(GameState::from_pgn(&ep_king_pgn).is_err());
+
+        // Non-empty target or origin square on EP must also be rejected.
+        assert!(GameState::from_fen(Some("4k3/4p3/8/3Pp3/8/8/8/4K3 w - e6 0 1")).is_err());
+        assert!(GameState::from_fen(Some("4k3/8/4n3/3Pp3/8/8/8/4K3 w - e6 0 1")).is_err());
+        // Wrong rank for side to move.
+        assert!(GameState::from_fen(Some("4k3/8/8/3Pp3/8/8/8/4K3 w - e3 0 1")).is_err());
+        // Missing black king.
+        assert!(GameState::from_fen(Some("8/8/8/8/8/8/8/4K3 w - - 0 1")).is_err());
+
+        // Legitimate en-passant position must still succeed and allow the capture.
+        let valid_ep_fen = "4k3/8/8/3Pp3/8/8/8/4K3 w - e6 0 1";
+        let mut gs = GameState::from_fen(Some(valid_ep_fen)).expect("valid en-passant FEN");
+        gs.make_move_san("dxe6").expect("valid en-passant capture");
+        assert!(gs.occupant('e', '6').is_some());
+        assert!(gs.occupant('e', '5').is_none());
+    }
+
+    #[test]
+    fn head_accessors_stay_pinned_to_live_head_while_stepping_history() {
+        let mut gs = GameState::new_game();
+        gs.make_move_san("e4").unwrap();
+        gs.make_move_san("e5").unwrap();
+        gs.make_move_san("Nf3").unwrap();
+        let live_fen = gs.head_fen();
+        let live_movetext = gs.head_movetext();
+        assert!(!gs.is_viewing_history());
+        assert_eq!(gs.head_side_to_move(), Color::Black);
+
+        assert!(gs.step_back());
+        assert!(gs.step_back());
+        assert!(gs.is_viewing_history());
+        assert_eq!(gs.pointer(), 1);
+        // Viewed cursor is at ply 1 (Black to move after 1. e4), while head stays at ply 3.
+        assert_ne!(gs.fen(), live_fen);
+        assert_eq!(gs.head_fen(), live_fen);
+        assert_eq!(gs.head_movetext(), live_movetext);
+        assert_eq!(gs.head_side_to_move(), Color::Black);
+
+        // Step to ply 0 (White to move at cursor, Black to move at live head).
+        gs.go_to_start();
+        assert_eq!(gs.side_to_move(), Color::White);
+        assert_eq!(gs.head_side_to_move(), Color::Black);
+
+        // Failed move does not disturb history pointer.
+        assert!(gs.make_move_san("INVALID").is_err());
+        assert_eq!(gs.pointer(), 0);
+        assert!(gs.is_viewing_history());
     }
 }
 

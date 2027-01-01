@@ -514,6 +514,10 @@ pub struct PendingBroadcastBchTx {
     /// a wallet-funded outgoing spend (external inputs never lock wallet UTXOs).
     #[serde(default)]
     pub is_sweep: bool,
+    /// True when this WAL entry tracks a wallet self-consolidation transaction (own UTXOs merged
+    /// into own change address; fee-only net outflow).
+    #[serde(default)]
+    pub is_self_consolidation: bool,
 }
 
 /// Broadcast BCH tip whose Nostr receipt event failed to publish (retryable without re-spending).

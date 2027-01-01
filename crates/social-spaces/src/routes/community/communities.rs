@@ -28,6 +28,7 @@ use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::pinned_communities::{self, get_pinned_communities_set};
 use crate::stores::social::wot_store;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -502,21 +503,24 @@ pub fn Communities() -> Element {
 
                     // Row 2: Tabs + horizontal category pill rail
                     div { class: "flex items-center gap-2 pb-2 overflow-x-auto scrollbar-hide",
-                        for (tab, label, badge) in [
-                            (CommunitiesTab::Discover, "Discover", None),
+                        for (tab, tab_key, label, badge) in [
+                            (CommunitiesTab::Discover, "discover", tr("spaces.discover"), None),
                             (
                                 CommunitiesTab::MyCommunities,
-                                "My Communities",
+                                "my",
+                                "My Communities".to_string(),
                                 current_pubkey.as_ref().map(|_| user_communities.read().len()).filter(|&n| n > 0),
                             ),
                             (
                                 CommunitiesTab::Pinned,
-                                "Pinned",
+                                "pinned",
+                                "Pinned".to_string(),
                                 (pinned_count > 0).then_some(pinned_count),
                             ),
                             (
                                 CommunitiesTab::Moderating,
-                                "Moderating",
+                                "mod",
+                                "Moderating".to_string(),
                                 (mod_count > 0).then_some(mod_count),
                             ),
                         ] {
@@ -524,7 +528,7 @@ pub fn Communities() -> Element {
                                 let is_active = current_tab == tab && !is_searching;
                                 rsx! {
                                     button {
-                                        key: "{label}",
+                                        key: "{tab_key}",
                                         r#type: "button",
                                         class: if is_active {
                                             "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-foreground text-background transition shrink-0 cursor-pointer"
@@ -613,7 +617,7 @@ pub fn Communities() -> Element {
                             onclick: move |_| {
                                 refresh_nonce.bump();
                             },
-                            "Retry"
+                            {tr("common.retry")}
                         }
                     }
                 }

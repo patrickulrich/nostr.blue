@@ -132,11 +132,12 @@ impl EventMarketBundle {
         let merch_lower = merchant_pubkey.trim().to_ascii_lowercase();
         let org_lower = self.roster.organizer_pubkey.to_ascii_lowercase();
         let norm_tip = tip_id.trim().to_ascii_lowercase();
+        let roster_coord = super::normalize_shop_coord(&self.roster.coordinate);
         let by_id: HashMap<&str, &EventMarketAuthTransition> = self
             .auth_transitions
             .iter()
             .filter(|t| {
-                t.market_coordinate.eq_ignore_ascii_case(&self.roster.coordinate)
+                super::normalize_shop_coord(&t.market_coordinate) == roster_coord
                     && t.merchant_pubkey == merch_lower
                     && (!t.is_v2 || t.author_pubkey == org_lower)
             })
@@ -473,7 +474,7 @@ fn fold_newest_addressable_events(
         }) {
             continue;
         }
-        let key = coord.to_ascii_lowercase();
+        let key = super::normalize_shop_coord(&coord);
         latest
             .entry(key)
             .and_modify(|prev| {
@@ -747,12 +748,12 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
                         );
                     }
                 }
-                calendar_by_coord.insert(cal.coordinate.to_ascii_lowercase(), cal);
+                calendar_by_coord.insert(super::normalize_shop_coord(&cal.coordinate), cal);
             }
         } else if let Ok(cal_ev) = parse_calendar_event(&ev)
             && !cal_ev.is_cancelled()
         {
-            cal_event_by_coord.insert(cal_ev.coordinate.to_ascii_lowercase(), cal_ev);
+            cal_event_by_coord.insert(super::normalize_shop_coord(&cal_ev.coordinate), cal_ev);
         }
     }
 
@@ -771,7 +772,7 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
             if let Ok(cal_ev) = parse_calendar_event(&oev)
                 && !cal_ev.is_cancelled()
             {
-                cal_event_by_coord.insert(cal_ev.coordinate.to_ascii_lowercase(), cal_ev);
+                cal_event_by_coord.insert(super::normalize_shop_coord(&cal_ev.coordinate), cal_ev);
             }
         }
     }
@@ -784,14 +785,15 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
 
     let mut bundles = Vec::with_capacity(rosters.len());
     for mut roster in rosters {
+        let roster_coord = super::normalize_shop_coord(&roster.coordinate);
         let mut calendar_series: Option<Calendar> = None;
         let mut occurrences: Vec<EventMarketOccurrence> = Vec::new();
 
         if let Some(ref sc) = roster.schedule_coordinate {
-            let sc_lower = sc.to_ascii_lowercase();
-            if let Some(cal) = calendar_by_coord.get(&sc_lower) {
+            let sc_norm = super::normalize_shop_coord(sc);
+            if let Some(cal) = calendar_by_coord.get(&sc_norm) {
                 for ref_coord in &cal.event_refs {
-                    if let Some(cal_ev) = cal_event_by_coord.get(&ref_coord.to_ascii_lowercase()) {
+                    if let Some(cal_ev) = cal_event_by_coord.get(&super::normalize_shop_coord(ref_coord)) {
                         let (start_secs, end_secs) = calendar_event_window(cal_ev);
                         occurrences.push(EventMarketOccurrence {
                             coordinate: cal_ev.coordinate.clone(),
@@ -802,7 +804,7 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
                     }
                 }
                 calendar_series = Some(cal.clone());
-            } else if let Some(cal_ev) = cal_event_by_coord.get(&sc_lower) {
+            } else if let Some(cal_ev) = cal_event_by_coord.get(&sc_norm) {
                 let (start_secs, end_secs) = calendar_event_window(cal_ev);
                 occurrences.push(EventMarketOccurrence {
                     coordinate: cal_ev.coordinate.clone(),
@@ -821,7 +823,7 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
             resolve_authorized_merchants_v2_from_events(&roster, &raw_auth_events, &raw_del_events);
         let authorizations: Vec<EventMarketAuth> = transitions
             .iter()
-            .filter(|t| t.market_coordinate.eq_ignore_ascii_case(&roster.coordinate))
+            .filter(|t| super::normalize_shop_coord(&t.market_coordinate) == roster_coord)
             .map(|t| EventMarketAuth {
                 event_id: t.event_id.clone(),
                 merchant_pubkey: t.merchant_pubkey.clone(),
@@ -863,7 +865,9 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
             let Ok(a) = parse_event_market_assignment(ev) else {
                 continue;
             };
-            if !a.market_coordinate.eq_ignore_ascii_case(&roster.coordinate) {
+            if super::normalize_shop_coord(&a.market_coordinate)
+                != super::normalize_shop_coord(&roster.coordinate)
+            {
                 continue;
             }
             if !authorized_merchants.contains(&a.merchant_pubkey) {
@@ -1216,7 +1220,9 @@ async fn hydrate_event_market_bundle(
             let Ok(a) = parse_event_market_assignment(&ev) else {
                 continue;
             };
-            if !a.market_coordinate.eq_ignore_ascii_case(&roster.coordinate) {
+            if super::normalize_shop_coord(&a.market_coordinate)
+                != super::normalize_shop_coord(&roster.coordinate)
+            {
                 continue;
             }
             if !authorized_merchants.contains(&a.merchant_pubkey) {
@@ -1779,4 +1785,33 @@ pub async fn publish_event_market_fee_update(
         .await
         .map_err(|e| format!("Failed to publish updated Event Market roster fee terms: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod p2_36_tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn fold_newest_addressable_events_preserves_mixed_case_d_tags() {
+        let keys = Keys::generate();
+        let ev_upper = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "upper")
+            .tag(Tag::identifier("WidgetA"))
+            .finalize(&keys)
+            .unwrap();
+        let ev_lower = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "lower")
+            .tag(Tag::identifier("widgeta"))
+            .finalize(&keys)
+            .unwrap();
+
+        let folded = fold_newest_addressable_events(
+            vec![ev_upper, ev_lower],
+            &ProductDeletionIndex::new(),
+            now_secs(),
+        );
+        assert_eq!(folded.len(), 2, "distinct-case d-tags must not collapse");
+        let pk = keys.public_key().to_hex();
+        assert!(folded.contains_key(&format!("{KIND_PRODUCT}:{pk}:WidgetA")));
+        assert!(folded.contains_key(&format!("{KIND_PRODUCT}:{pk}:widgeta")));
+    }
 }

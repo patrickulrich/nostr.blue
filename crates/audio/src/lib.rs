@@ -176,10 +176,12 @@ impl lifecycle::PlaybackCommandPort for AudioPlaybackPort {
             .into_iter()
             .map(|m| stores::audio::music_player::PlayerMarker {
                 start_time: m.start_time,
+                end_time: None,
                 title: m.title,
                 img: m.img,
                 url: m.url,
                 is_verse: m.is_verse,
+                toc: true,
             })
             .collect();
         stores::audio::music_player::set_active_markers(track_id, converted);

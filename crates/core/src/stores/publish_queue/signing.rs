@@ -29,6 +29,12 @@ pub fn set_default_pow_difficulty(difficulty: u8) {
     let _ = crate::platform::storage::set(STORAGE_KEY_POW_DIFFICULTY, &clamped);
 }
 
+/// Reset the in-memory default NIP-13 PoW difficulty to `0` (`P2-07`).
+/// Called on logout / account switch alongside deleting `nostr_blue_pow_difficulty`.
+pub fn reset_default_pow_difficulty() {
+    DEFAULT_POW_DIFFICULTY.store(0, Ordering::Relaxed);
+}
+
 /// Maximum wall-clock time spent mining NIP-13 PoW for a single event before
 /// aborting so high-difficulty settings cannot hang signing indefinitely.
 const MAX_POW_MINE_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
@@ -211,5 +217,14 @@ async fn sign_event_builder_inner(
     {
         return Err("Session changed before signing event".to_string());
     }
-    blue_signer.sign_event(unsigned).await
+    let signed = blue_signer.sign_event(unsigned).await?;
+    if let Some(expected_gen) = session_gen
+        && !crate::stores::auth_store::session_current(expected_gen)
+    {
+        return Err("Session changed while signing event".to_string());
+    }
+    if signed.pubkey != pubkey || signed.verify().is_err() {
+        return Err("Signed event failed pubkey or signature verification".to_string());
+    }
+    Ok(signed)
 }

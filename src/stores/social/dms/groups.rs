@@ -206,6 +206,117 @@ pub struct DmDeliveryRecord {
     pub accepted_relays: Vec<String>,
 }
 
+/// Per-recipient NIP-17 delivery state shown in `DmDeliveryModal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipientDeliveryStatus {
+    Sending,
+    Delivered,
+    NoInboxRelays,
+    Failed(String),
+}
+
+/// Per-recipient delivery breakdown for a single outgoing NIP-17 rumor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipientDeliveryInfo {
+    pub pubkey_hex: String,
+    pub status: RecipientDeliveryStatus,
+    pub relays: Vec<String>,
+    pub wrap_event_id: Option<String>,
+}
+
+static DM_RECIPIENT_DELIVERY: std::sync::LazyLock<
+    std::sync::Mutex<lru::LruCache<EventId, Vec<RecipientDeliveryInfo>>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(1024).expect("non-zero recipient delivery cache"),
+    ))
+});
+
+pub(super) fn set_recipient_delivery_snapshot(
+    rumor_id: EventId,
+    entries: Vec<RecipientDeliveryInfo>,
+) {
+    let mut cache = DM_RECIPIENT_DELIVERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.put(rumor_id, entries);
+}
+
+pub(super) fn bind_recipient_wrap_id(
+    rumor_id: EventId,
+    recipient_hex: &str,
+    wrap_event_id: String,
+) {
+    let mut cache = DM_RECIPIENT_DELIVERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entries) = cache.get_mut(&rumor_id)
+        && let Some(entry) = entries
+            .iter_mut()
+            .find(|e| e.pubkey_hex.eq_ignore_ascii_case(recipient_hex))
+    {
+        entry.wrap_event_id = Some(wrap_event_id);
+    }
+}
+
+pub(super) fn mark_recipient_local_failure(
+    rumor_id: EventId,
+    recipient_hex: &str,
+    error: String,
+) {
+    let mut cache = DM_RECIPIENT_DELIVERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entries) = cache.get_mut(&rumor_id)
+        && let Some(entry) = entries
+            .iter_mut()
+            .find(|e| e.pubkey_hex.eq_ignore_ascii_case(recipient_hex))
+    {
+        entry.status = RecipientDeliveryStatus::Failed(error);
+    }
+}
+
+pub(super) fn mark_recipient_wrap_outcome(
+    rumor_id: EventId,
+    wrap_event_id: &str,
+    succeeded: bool,
+    error: Option<&str>,
+) {
+    let mut cache = DM_RECIPIENT_DELIVERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entries) = cache.get_mut(&rumor_id)
+        && let Some(entry) = entries
+            .iter_mut()
+            .find(|e| e.wrap_event_id.as_deref() == Some(wrap_event_id))
+    {
+        entry.status = if succeeded {
+            RecipientDeliveryStatus::Delivered
+        } else {
+            RecipientDeliveryStatus::Failed(
+                error
+                    .unwrap_or("Recipient inbox relays rejected the message")
+                    .to_string(),
+            )
+        };
+    }
+}
+
+/// Read the per-recipient delivery breakdown for an outgoing rumor `EventId`.
+pub fn get_recipient_delivery_statuses(rumor_id: &EventId) -> Vec<RecipientDeliveryInfo> {
+    let mut cache = DM_RECIPIENT_DELIVERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(rumor_id).cloned().unwrap_or_default()
+}
+
+pub(super) fn clear_recipient_delivery_cache() {
+    DM_RECIPIENT_DELIVERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// Session-local outgoing DM delivery tracking keyed by rumor `EventId`.
 pub static DM_DELIVERY_STATUS: crate::stores::entity_store::GlobalEntityStore<EventId, DmDeliveryRecord> =
     Global::new(|| crate::stores::entity_store::EntityMap::new(1024));
@@ -321,6 +432,7 @@ pub fn record_wrap_delivery_outcome(
         }
     }
     if is_recipient_wrap {
+        mark_recipient_wrap_outcome(rumor_id, &wrap_event_id, succeeded, error.as_deref());
         rec.recipient_wrap_outcomes.insert(wrap_event_id, succeeded);
     } else {
         rec.self_wrap_succeeded = Some(succeeded);
@@ -1022,7 +1134,8 @@ pub(super) fn compute_unread_for_messages(
     messages
         .iter()
         .filter(|m| {
-            !m.sender().to_hex().eq_ignore_ascii_case(our_pubkey_hex)
+            !nostrblue_protocol::event::tags_expired_at(m.tags(), now)
+                && !m.sender().to_hex().eq_ignore_ascii_case(our_pubkey_hex)
                 && is_countable_unread_ts(m.created_at().as_secs(), last_read, now)
         })
         .count()
@@ -1282,6 +1395,8 @@ pub fn clear_caches() {
     clear_last_send_warning();
     clear_unwrap_index_hydrated();
     clear_cloud_dm_drafts_state();
+    clear_orphan_dm_tombstones_and_reactions();
+    clear_recipient_delivery_cache();
     *ACTIVE_DM_CONVERSATION.write() = None;
     get_decrypt_cache()
         .lock()
@@ -1619,6 +1734,58 @@ mod delivery_tests {
         // Wrong kind in payload is rejected
         let wrong_kind = r#"{"kind":30023,"content":"article"}"#;
         assert!(parse_dm_draft_payload_json(wrong_kind).is_err());
+    }
+
+    #[test]
+    fn per_recipient_delivery_status_tracks_delivered_failed_and_missing_inbox() {
+        let _dm_lock = super::DM_STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rid = EventId::from_byte_array([0x55; 32]);
+        let pk_ok = "11".repeat(32);
+        let pk_missing = "22".repeat(32);
+        let pk_fail = "33".repeat(32);
+
+        set_recipient_delivery_snapshot(
+            rid,
+            vec![
+                RecipientDeliveryInfo {
+                    pubkey_hex: pk_ok.clone(),
+                    status: RecipientDeliveryStatus::Sending,
+                    relays: vec!["wss://relay.one".to_string()],
+                    wrap_event_id: None,
+                },
+                RecipientDeliveryInfo {
+                    pubkey_hex: pk_missing.clone(),
+                    status: RecipientDeliveryStatus::NoInboxRelays,
+                    relays: Vec::new(),
+                    wrap_event_id: None,
+                },
+                RecipientDeliveryInfo {
+                    pubkey_hex: pk_fail.clone(),
+                    status: RecipientDeliveryStatus::Sending,
+                    relays: vec!["wss://relay.two".to_string()],
+                    wrap_event_id: None,
+                },
+            ],
+        );
+
+        bind_recipient_wrap_id(rid, &pk_ok, "wrap-ok".to_string());
+        bind_recipient_wrap_id(rid, &pk_fail, "wrap-fail".to_string());
+        mark_recipient_wrap_outcome(rid, "wrap-ok", true, None);
+        mark_recipient_wrap_outcome(rid, "wrap-fail", false, Some("relay timeout"));
+
+        let statuses = get_recipient_delivery_statuses(&rid);
+        assert_eq!(statuses.len(), 3);
+        assert_eq!(statuses[0].status, RecipientDeliveryStatus::Delivered);
+        assert_eq!(statuses[1].status, RecipientDeliveryStatus::NoInboxRelays);
+        assert_eq!(
+            statuses[2].status,
+            RecipientDeliveryStatus::Failed("relay timeout".to_string())
+        );
+
+        clear_recipient_delivery_cache();
+        assert!(get_recipient_delivery_statuses(&rid).is_empty());
     }
 }
 

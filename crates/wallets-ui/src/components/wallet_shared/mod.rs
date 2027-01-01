@@ -93,3 +93,59 @@ pub fn truncate_middle(s: &str, head: usize, tail: usize) -> String {
     let right: String = chars[chars.len().saturating_sub(tail)..].iter().collect();
     format!("{left}…{right}")
 }
+
+/// Returns `true` if `raw` (with optional `lightning:` prefix) parses as a
+/// Lightning Address (`user@domain`) or Bech32 LNURL (`lnurl1…`).
+pub fn is_lnurl_or_lightning_address(raw: &str) -> bool {
+    let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw).trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    if cleaned.contains('@') {
+        return nostrblue_core::services::payments::lnurl::lud16_to_url(cleaned).is_ok();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    lower.starts_with("lnurl1")
+        && nostrblue_core::services::payments::lnurl::decode_lud06(&lower).is_ok()
+}
+
+/// Resolve a Lightning Address (`user@domain`) or Bech32 LNURL (`lnurl1…`) into
+/// a validated fixed-amount mainnet BOLT11 invoice for `amount_sats`.
+pub async fn resolve_lnurl_or_lud16_invoice(
+    raw: &str,
+    amount_sats: u64,
+) -> Result<String, String> {
+    use nostrblue_core::services::payments::lnurl;
+
+    if amount_sats == 0 {
+        return Err("Enter a positive amount in sats.".to_string());
+    }
+    let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw).trim();
+    let endpoint_url = if cleaned.contains('@') {
+        lnurl::lud16_to_url(cleaned).map_err(|e| e.to_string())?
+    } else {
+        let lower = cleaned.to_ascii_lowercase();
+        if !lower.starts_with("lnurl1") {
+            return Err("Expected a Lightning Address (user@domain) or LNURL (lnurl1…).".to_string());
+        }
+        lnurl::decode_lud06(&lower).map_err(|e| e.to_string())?
+    };
+
+    let pay_info = lnurl::fetch_lnurl_pay_info_simple(&endpoint_url)
+        .await
+        .map_err(|e| format!("LNURL lookup failed: {e}"))?;
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
+        let min_sats = pay_info.min_sendable.div_ceil(1000).max(1);
+        let max_sats = pay_info.max_sendable / 1000;
+        return Err(format!(
+            "Amount must be between {min_sats} and {max_sats} sats for this recipient."
+        ));
+    }
+    let resp = lnurl::request_simple_invoice(&pay_info.callback, amount_msats, None)
+        .await
+        .map_err(|e| format!("Failed to fetch invoice from LNURL endpoint: {e}"))?;
+    Ok(resp.pr)
+}

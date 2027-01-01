@@ -657,7 +657,10 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
         let next_mini_payload = active_meta.as_ref().and_then(|meta| {
             let eff: StreamStatus = meta.effective_status(now_secs).into();
             let (url_opt, is_replay_mode) = match eff {
-                StreamStatus::Live => (meta.streaming_url.clone(), false),
+                StreamStatus::Live => (
+                    live_store::select_playable_streaming_urls(&meta.streaming_urls).0,
+                    false,
+                ),
                 StreamStatus::Ended if meta.has_replay() => (meta.recording_url.clone(), true),
                 _ => (None, false),
             };
@@ -788,18 +791,26 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                             .map(str::to_string);
 
                         // Determine playback URL + fallbacks + live/replay mode
-                        let (play_url_opt, fallbacks, is_replay_mode) = match eff {
+                        // Always prefer non-`moq://` HTTP(S) streams when multiple URLs exist,
+                        // and route `moq://`-only broadcasts to an explicit MoQ notice stage.
+                        let (play_url_opt, fallbacks, moq_only_url, is_replay_mode) = match eff {
                             StreamStatus::Live => {
-                                let primary = meta.streaming_url.clone();
-                                let fbs = meta.streaming_urls.iter().skip(1).cloned().collect::<Vec<_>>();
-                                (primary, fbs, false)
+                                let (primary, fbs, moq_url) =
+                                    live_store::select_playable_streaming_urls(&meta.streaming_urls);
+                                let moq_only = if primary.is_none() { moq_url } else { None };
+                                (primary, fbs, moq_only, false)
                             }
                             StreamStatus::Ended if meta.has_replay() => {
                                 let primary = meta.recording_url.clone();
-                                let fbs = meta.recording_urls.iter().skip(1).cloned().collect::<Vec<_>>();
-                                (primary, fbs, true)
+                                let fbs = meta
+                                    .recording_urls
+                                    .iter()
+                                    .skip(1)
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                (primary, fbs, None, true)
                             }
-                            _ => (None, Vec::new(), false),
+                            _ => (None, Vec::new(), None, false),
                         };
 
                         let subtitle = format_stream_subtitle(meta, eff, false, now_secs);
@@ -865,6 +876,8 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                     on_toggle_theater: Some(on_toggle_theater_cb),
                                                     on_minimize: Some(on_minimize_cb),
                                                 }
+                                            } else if let Some(ref moq_url) = moq_only_url {
+                                                {render_moq_stream_notice(moq_url, cover_url.as_deref(), toast)}
                                             } else {
                                                 {render_no_stream_placeholder(&eff, meta.starts, cover_url.as_deref(), now_secs)}
                                             }
@@ -1926,6 +1939,59 @@ fn render_status_badge(status: &StreamStatus, has_replay: bool) -> Element {
                 "Ended"
             }
         },
+    }
+}
+
+fn render_moq_stream_notice(
+    moq_url: &str,
+    cover_url: Option<&str>,
+    toast: nostrblue_ui::toast::Toasts,
+) -> Element {
+    let url_for_copy = moq_url.to_string();
+    rsx! {
+        div { class: "relative w-full aspect-video bg-black rounded-lg overflow-hidden flex items-center justify-center",
+            if let Some(url) = cover_url {
+                img {
+                    src: "{url}",
+                    class: "absolute inset-0 w-full h-full object-cover opacity-30 blur-xs",
+                    alt: "Stream cover",
+                }
+            }
+            div { class: "relative z-10 text-center p-6 max-w-md flex flex-col items-center gap-2.5",
+                div { class: "w-14 h-14 rounded-full bg-white/10 backdrop-blur-sm border border-white/15 flex items-center justify-center text-white",
+                    RadioIcon { class: "w-7 h-7".to_string() }
+                }
+                span { class: "px-2.5 py-0.5 rounded-full bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 text-[11px] font-semibold uppercase tracking-wide",
+                    "MoQ Live Stream"
+                }
+                p { class: "text-white text-base sm:text-lg font-bold",
+                    "WebTransport video playback coming soon"
+                }
+                p { class: "text-zinc-300 text-xs",
+                    "This broadcast publishes a Media-over-QUIC (moq://) stream without an HLS/MP4 fallback. Copy the URL to open it in a MoQ player — live chat and zaps remain active."
+                }
+                button {
+                    r#type: "button",
+                    class: "mt-1 px-4 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold transition cursor-pointer",
+                    onclick: move |_| {
+                        let u = url_for_copy.clone();
+                        spawn(async move {
+                            match crate::platform::clipboard::copy_to_clipboard(&u).await {
+                                Ok(()) => toast.success(
+                                    "Copied MoQ stream URL".to_string(),
+                                    ToastOptions::new(),
+                                ),
+                                Err(e) => toast.error(
+                                    format!("Failed to copy MoQ URL: {e}"),
+                                    ToastOptions::new(),
+                                ),
+                            }
+                        });
+                    },
+                    "Copy MoQ URL"
+                }
+            }
+        }
     }
 }
 

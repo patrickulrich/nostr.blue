@@ -143,18 +143,27 @@ mod bolt12_tests {
         }
         assert_eq!(parse_payment_request(&nested), None);
 
-        // `lno=`, `b12=`, `lightning=lno1...`, mixed-case `Bitcoin:`/`LIGHTNING=`, and `#fragment`.
+        // `lno=`, `b12=`, `lightning=lno1...`, mixed-case `Bitcoin:`/`LIGHTNING=`.
         assert_eq!(
             parse_payment_request(&format!("bitcoin:?lno={FIXED_AMOUNT_OFFER}")),
             Some(PaymentRequestInput::Bolt12Offer(FIXED_AMOUNT_OFFER.to_string()))
         );
         assert_eq!(
-            parse_payment_request(&format!("Bitcoin:?LIGHTNING={FIXED_AMOUNT_OFFER}#frag")),
+            parse_payment_request(&format!("Bitcoin:?LIGHTNING={FIXED_AMOUNT_OFFER}")),
             Some(PaymentRequestInput::Bolt12Offer(FIXED_AMOUNT_OFFER.to_string()))
         );
         assert_eq!(
-            parse_payment_request(&format!("bitcoin:?b12={AMOUNTLESS_OFFER}#note")),
+            parse_payment_request(&format!("bitcoin:?b12={AMOUNTLESS_OFFER}")),
             Some(PaymentRequestInput::Bolt12Offer(AMOUNTLESS_OFFER.to_string()))
+        );
+        // `#fragment` must be rejected fail-closed on payment URIs (P0-16 / W1-P1-14).
+        assert_eq!(
+            parse_payment_request(&format!("Bitcoin:?LIGHTNING={FIXED_AMOUNT_OFFER}#frag")),
+            None
+        );
+        assert_eq!(
+            parse_payment_request(&format!("bitcoin:?b12={AMOUNTLESS_OFFER}#note")),
+            None
         );
         // Unknown mandatory `req-*` parameter must be rejected.
         assert_eq!(

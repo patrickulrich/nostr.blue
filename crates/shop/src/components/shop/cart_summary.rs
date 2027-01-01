@@ -1,6 +1,7 @@
 //! CartSummary component - displays cart totals (separating Bitcoin sats, Scruple grains, and Bitcoin Cash sats)
 use crate::utils::format::format_sats_with_separator;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr_plural;
 use nostrblue_protocol::bch_tips::format_bch_auto;
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
 
@@ -34,11 +35,16 @@ pub fn CartSummary(props: CartSummaryProps) -> Element {
                 div { class: "flex justify-between text-sm",
                     span { class: "text-muted-foreground",
                         {
-                            let suffix = if props.item_count != 1 { "s" } else { "" };
                             if multi_asset {
                                 "Bitcoin Subtotal".to_string()
                             } else {
-                                format!("Subtotal ({} item{})", props.item_count, suffix)
+                                let count = props.item_count;
+                                let items_text = tr_plural(
+                                    "marketplace.items",
+                                    count as u64,
+                                    &[("count", &count.to_string())],
+                                );
+                                format!("Subtotal ({items_text})")
                             }
                         }
                     }

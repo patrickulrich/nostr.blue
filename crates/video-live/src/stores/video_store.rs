@@ -242,11 +242,26 @@ static BROKEN_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| M
 static WATCH_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 static SEEN_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
+#[cfg(test)]
+static TEST_STORAGE_SCOPE_OVERRIDE: LazyLock<Mutex<Option<String>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 fn active_storage_scope() -> String {
+    #[cfg(test)]
+    if let Some(override_scope) = TEST_STORAGE_SCOPE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return override_scope;
+    }
     if dioxus::core::Runtime::try_current().is_none() {
         return "guest".to_string();
     }
-    auth_store::get_pubkey()
+    auth_store::AUTH_STATE
+        .peek()
+        .pubkey
+        .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "guest".to_string())
@@ -378,6 +393,7 @@ pub fn is_derivative_recently_failed(url: &str) -> bool {
 }
 
 fn ensure_seen_verts_hydrated() {
+    ensure_video_live_reset_hook_registered();
     let scope = active_storage_scope();
     {
         let mut hydrated = SEEN_HYDRATED_FOR
@@ -388,11 +404,13 @@ fn ensure_seen_verts_hydrated() {
         }
         *hydrated = Some(scope.clone());
     }
+    let mut cache = SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Unconditionally clear prior scope entries even when the new scope has no
+    // stored key so stale entries never leak or get re-persisted under the new scope.
+    cache.clear();
     let key = format!("{SEEN_VERTS_STORAGE_PREFIX}{scope}");
     if let Ok(saved) = storage::get::<Vec<(String, u64)>>(&key) {
         let now = now_secs();
-        let mut cache = SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner());
-        cache.clear();
         for (id, seen_at) in saved {
             if now.saturating_sub(seen_at) <= SEEN_VERTS_TTL_SECS {
                 cache.put(id, seen_at);
@@ -403,6 +421,15 @@ fn ensure_seen_verts_hydrated() {
 
 /// Persist the in-memory seen-shorts LRU to `platform::storage`.
 pub fn flush_seen_verts() {
+    let scope = active_storage_scope();
+    let scope_matches = SEEN_HYDRATED_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(scope.as_str());
+    if !scope_matches {
+        return;
+    }
     let now = now_secs();
     let snapshot: Vec<(String, u64)> = {
         let cache = SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -412,7 +439,6 @@ pub fn flush_seen_verts() {
             .map(|(k, v)| (k.clone(), *v))
             .collect()
     };
-    let scope = active_storage_scope();
     let key = format!("{SEEN_VERTS_STORAGE_PREFIX}{scope}");
     let _ = storage::set(&key, &snapshot);
 }
@@ -451,11 +477,14 @@ pub fn is_vert_seen(video_key: &str) -> bool {
 
 /// Clear all watched short markers for the active account/guest scope.
 pub fn clear_seen_verts() {
+    let scope = active_storage_scope();
     SEEN_VERTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    let scope = active_storage_scope();
+    *SEEN_HYDRATED_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(scope.clone());
     let _ = storage::delete(&format!("{SEEN_VERTS_STORAGE_PREFIX}{scope}"));
 }
 
@@ -575,6 +604,10 @@ pub async fn load_verts_resume_events(source_key: &str) -> Vec<Event> {
 
 /// Lazily hydrate broken-video entries from storage for the active account.
 pub fn ensure_broken_videos_hydrated() {
+    ensure_video_live_reset_hook_registered();
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
     let scope = active_storage_scope();
     {
         let mut hydrated = BROKEN_HYDRATED_FOR
@@ -585,10 +618,13 @@ pub fn ensure_broken_videos_hydrated() {
         }
         *hydrated = Some(scope.clone());
     }
+    let store = BROKEN_VIDEO_REGISTRY.resolve();
+    // Unconditionally clear prior scope entries even when the new scope has no
+    // stored key so stale entries never leak or get re-persisted under the new scope.
+    store.clear_entries();
     let key = format!("{BROKEN_STORAGE_PREFIX}{scope}");
     if let Ok(saved) = storage::get::<HashMap<String, u64>>(&key) {
         let now = now_secs();
-        let store = BROKEN_VIDEO_REGISTRY.resolve();
         for (id, marked_at) in saved {
             if now.saturating_sub(marked_at) <= BROKEN_VIDEO_TTL_SECS {
                 store.insert_entry(id, marked_at);
@@ -599,6 +635,9 @@ pub fn ensure_broken_videos_hydrated() {
 
 /// Non-reactive check for whether a video event is marked broken (safe inside feed loaders).
 pub fn is_video_broken_peek(event: &Event) -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
     ensure_broken_videos_hydrated();
     let now = now_secs();
     let store = BROKEN_VIDEO_REGISTRY.resolve();
@@ -613,9 +652,10 @@ pub fn is_video_broken_peek(event: &Event) -> bool {
 /// Mark a video key broken after exhausting all playback candidates.
 pub fn mark_video_broken(video_key: &str) {
     let trimmed = video_key.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
+    ensure_broken_videos_hydrated();
     let now = now_secs();
     BROKEN_VIDEO_REGISTRY
         .resolve()
@@ -626,9 +666,10 @@ pub fn mark_video_broken(video_key: &str) {
 /// Remove a video from the broken registry (e.g. when a manual retry succeeds).
 pub fn unmark_video_broken(video_key: &str) {
     let trimmed = video_key.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
+    ensure_broken_videos_hydrated();
     BROKEN_VIDEO_REGISTRY
         .resolve()
         .remove_entry(&trimmed.to_string());
@@ -636,7 +677,18 @@ pub fn unmark_video_broken(video_key: &str) {
 }
 
 fn persist_broken_videos() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
     let scope = active_storage_scope();
+    let scope_matches = BROKEN_HYDRATED_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(scope.as_str());
+    if !scope_matches {
+        return;
+    }
     let key = format!("{BROKEN_STORAGE_PREFIX}{scope}");
     let now = now_secs();
     let entries: HashMap<String, u64> = BROKEN_VIDEO_REGISTRY
@@ -649,6 +701,7 @@ fn persist_broken_videos() {
 }
 
 fn ensure_watch_positions_hydrated() {
+    ensure_video_live_reset_hook_registered();
     let scope = active_storage_scope();
     {
         let mut hydrated = WATCH_HYDRATED_FOR
@@ -659,11 +712,14 @@ fn ensure_watch_positions_hydrated() {
         }
         *hydrated = Some(scope.clone());
     }
+    let mut cache = VIDEO_WATCH_POSITIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Unconditionally clear prior scope entries even when the new scope has no
+    // stored key so stale entries never leak or get re-persisted under the new scope.
+    cache.clear();
     let key = format!("{WATCH_POS_STORAGE_PREFIX}{scope}");
     if let Ok(saved) = storage::get::<Vec<(String, WatchProgress)>>(&key) {
-        let mut cache = VIDEO_WATCH_POSITIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         for (id, progress) in saved {
             cache.put(id, progress);
         }
@@ -1305,8 +1361,77 @@ pub async fn create_video_curation_set(
 mod tests {
     use super::*;
 
+    static TEST_CACHE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    struct ScopedTestStorageGuard {
+        scopes_to_clean: Vec<String>,
+    }
+
+    impl ScopedTestStorageGuard {
+        fn new(initial_scope: &str, scopes_to_clean: &[&str]) -> Self {
+            for s in scopes_to_clean {
+                delete_per_pubkey_storage(s);
+            }
+            *TEST_STORAGE_SCOPE_OVERRIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(initial_scope.to_string());
+            *SEEN_HYDRATED_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *WATCH_HYDRATED_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *BROKEN_HYDRATED_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            VIDEO_WATCH_POSITIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            Self {
+                scopes_to_clean: scopes_to_clean.iter().map(|s| (*s).to_string()).collect(),
+            }
+        }
+
+        fn switch_scope(&self, next_scope: &str) {
+            *TEST_STORAGE_SCOPE_OVERRIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(next_scope.to_string());
+        }
+    }
+
+    impl Drop for ScopedTestStorageGuard {
+        fn drop(&mut self) {
+            *TEST_STORAGE_SCOPE_OVERRIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *SEEN_HYDRATED_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *WATCH_HYDRATED_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *BROKEN_HYDRATED_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            SEEN_VERTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            VIDEO_WATCH_POSITIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            for s in &self.scopes_to_clean {
+                delete_per_pubkey_storage(s);
+            }
+        }
+    }
+
     #[test]
     fn watch_position_resume_thresholds_work() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope_guard =
+            ScopedTestStorageGuard::new("test_watch_thresholds", &["test_watch_thresholds"]);
+
         // Short clip (< 15s) does not resume.
         save_watch_position("short-clip", 7.0, 10.0);
         assert_eq!(resume_position_secs("short-clip"), None);
@@ -1324,6 +1449,99 @@ mod tests {
         // Near-finished (>= 95%) does not resume.
         save_watch_position("long-clip", 116.0, 120.0);
         assert_eq!(resume_position_secs("long-clip"), None);
+    }
+
+    #[test]
+    fn scope_switch_clears_seen_verts_and_watch_positions_without_leaking() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scope_a = "test_p2_49_scope_a";
+        let scope_b = "test_p2_49_scope_b";
+        let scope_guard = ScopedTestStorageGuard::new(scope_a, &[scope_a, scope_b]);
+
+        // Populate Scope A caches.
+        mark_vert_seen("seen-in-a");
+        flush_seen_verts();
+        save_watch_position("watch-in-a", 45.0, 120.0);
+        assert!(is_vert_seen("seen-in-a"));
+        assert_eq!(resume_position_secs("watch-in-a"), Some(45.0));
+
+        // Switch to fresh Scope B (no stored keys on disk): a stale flush must not
+        // write Scope A's entries into Scope B, and reads/writes must clear Scope A.
+        scope_guard.switch_scope(scope_b);
+        flush_seen_verts();
+        assert!(!is_vert_seen("seen-in-a"));
+        assert_eq!(get_watch_position("watch-in-a"), None);
+
+        // Mutating Scope B must only contain Scope B's entries.
+        mark_vert_seen("seen-in-b");
+        flush_seen_verts();
+        save_watch_position("watch-in-b", 30.0, 120.0);
+        assert!(!is_vert_seen("seen-in-a"));
+        assert!(is_vert_seen("seen-in-b"));
+        assert_eq!(get_watch_position("watch-in-a"), None);
+        assert_eq!(resume_position_secs("watch-in-b"), Some(30.0));
+
+        #[cfg(feature = "native")]
+        {
+            let saved_seen_b =
+                storage::get::<Vec<(String, u64)>>(&format!("{SEEN_VERTS_STORAGE_PREFIX}{scope_b}"))
+                    .unwrap_or_default();
+            assert!(!saved_seen_b.iter().any(|(k, _)| k == "seen-in-a"));
+            assert!(saved_seen_b.iter().any(|(k, _)| k == "seen-in-b"));
+
+            let saved_watch_b = storage::get::<Vec<(String, WatchProgress)>>(&format!(
+                "{WATCH_POS_STORAGE_PREFIX}{scope_b}"
+            ))
+            .unwrap_or_default();
+            assert!(!saved_watch_b.iter().any(|(k, _)| k == "watch-in-a"));
+            assert!(saved_watch_b.iter().any(|(k, _)| k == "watch-in-b"));
+        }
+    }
+
+    #[test]
+    fn scope_switch_clears_broken_video_registry_without_leaking() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scope_a = "test_p2_49_broken_a";
+        let scope_b = "test_p2_49_broken_b";
+        let scope_guard = ScopedTestStorageGuard::new(scope_a, &[scope_a, scope_b]);
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
+            BROKEN_VIDEO_REGISTRY.resolve().clear_entries();
+            mark_video_broken("broken-in-a");
+            assert!(BROKEN_VIDEO_REGISTRY.resolve().peek_entry("broken-in-a").is_some());
+
+            // Switching to fresh Scope B (no persisted key) must clear Scope A's
+            // broken-video entry immediately on hydrate or write.
+            scope_guard.switch_scope(scope_b);
+            ensure_broken_videos_hydrated();
+            assert!(BROKEN_VIDEO_REGISTRY.resolve().peek_entry("broken-in-a").is_none());
+
+            // Re-populate Scope A, then switch directly to Scope B and call `mark_video_broken`
+            // without a prior hydrate call: Scope A's entry must still be evicted and never
+            // re-persisted into Scope B.
+            scope_guard.switch_scope(scope_a);
+            mark_video_broken("broken-in-a-2");
+            assert!(BROKEN_VIDEO_REGISTRY.resolve().peek_entry("broken-in-a-2").is_some());
+
+            scope_guard.switch_scope(scope_b);
+            mark_video_broken("broken-in-b");
+            assert!(BROKEN_VIDEO_REGISTRY.resolve().peek_entry("broken-in-a-2").is_none());
+            assert!(BROKEN_VIDEO_REGISTRY.resolve().peek_entry("broken-in-b").is_some());
+
+            #[cfg(feature = "native")]
+            {
+                let saved_broken_b = storage::get::<HashMap<String, u64>>(&format!(
+                    "{BROKEN_STORAGE_PREFIX}{scope_b}"
+                ))
+                .unwrap_or_default();
+                assert!(!saved_broken_b.contains_key("broken-in-a-2"));
+                assert!(saved_broken_b.contains_key("broken-in-b"));
+            }
+            BROKEN_VIDEO_REGISTRY.resolve().clear_entries();
+        });
     }
 
     #[test]
@@ -1368,6 +1586,9 @@ mod tests {
 
     #[test]
     fn derivative_failure_cache_and_unseen_first_partition_work() {
+        let _lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope_guard =
+            ScopedTestStorageGuard::new("test_unseen_first", &["test_unseen_first"]);
         use nostr::event::{EventBuilder, FinalizeEvent};
         use nostr::key::Keys;
 

@@ -129,8 +129,17 @@ pub struct PushRuntimeStatus {
 pub static PUSH_RUNTIME_STATUS: GlobalSignal<PushRuntimeStatus> =
     Signal::global(PushRuntimeStatus::default);
 
-/// Load the device-local push endpoint (e.g. normalized UnifiedPush URL) from storage.
+/// Load the device-local push endpoint (e.g. normalized UnifiedPush URL) from
+/// Android push bridge (on FOSS `mobile` builds) or local storage.
 pub fn load_device_push_endpoint() -> Option<String> {
+    #[cfg(all(feature = "mobile_platform", not(feature = "play_services")))]
+    {
+        if let Some(ep) = crate::platform::android_push::get_stored_android_push_endpoint()
+            && let Ok(Some(normalized)) = save_device_push_endpoint(Some(&ep))
+        {
+            return Some(normalized);
+        }
+    }
     crate::platform::storage::get_string(STORAGE_KEY_PUSH_DEVICE_ENDPOINT)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -152,8 +161,17 @@ pub fn save_device_push_endpoint(raw_endpoint: Option<&str>) -> Result<Option<St
     }
 }
 
-/// Load the device-local push token (e.g. FCM registration token) from storage.
+/// Load the device-local push token (e.g. FCM registration token) from Android
+/// push bridge (on Play Store builds) or local storage.
 pub fn load_device_push_token() -> Option<String> {
+    #[cfg(all(feature = "mobile_platform", feature = "play_services"))]
+    {
+        if let Some(tok) = crate::platform::android_push::get_stored_android_push_endpoint()
+            && let Ok(Some(saved)) = save_device_push_token(Some(&tok))
+        {
+            return Some(saved);
+        }
+    }
     crate::platform::storage::get_string(STORAGE_KEY_PUSH_DEVICE_TOKEN)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -177,12 +195,19 @@ pub fn save_device_push_token(raw_token: Option<&str>) -> Result<Option<String>,
     }
 }
 
-/// Derive the list of Nostr event kinds enabled for push wakeups from user preferences.
-pub fn active_push_kinds(notif_prefs: &NotificationPreferences) -> Vec<u16> {
+/// Derive the list of Nostr event kinds enabled for push wakeups from user
+/// notification and NIP-AC call preferences.
+pub fn active_push_kinds_with_calls(
+    notif_prefs: &NotificationPreferences,
+    calls_enabled: bool,
+) -> Vec<u16> {
     let mut kinds = Vec::new();
     if notif_prefs.alert_dms {
         kinds.push(1059);
         kinds.push(445);
+    }
+    if calls_enabled {
+        kinds.push(nostrblue_protocol::nips::nip_ac::KIND_CALL_WRAP);
     }
     if notif_prefs.alert_replies || notif_prefs.alert_mentions {
         kinds.push(1);
@@ -202,6 +227,40 @@ pub fn active_push_kinds(notif_prefs: &NotificationPreferences) -> Vec<u16> {
         kinds.push(1059);
     }
     kinds
+}
+
+/// Derive the list of Nostr event kinds enabled for push wakeups from user preferences.
+pub fn active_push_kinds(notif_prefs: &NotificationPreferences) -> Vec<u16> {
+    let calls_enabled = dioxus::core::Runtime::try_current().is_some()
+        && crate::stores::ui::settings_store::SETTINGS
+            .peek()
+            .calls
+            .calls_enabled;
+    active_push_kinds_with_calls(notif_prefs, calls_enabled)
+}
+
+/// Normalize, deduplicate, and bound the signed-in user's muted/blocked pubkeys
+/// for NIP-XX `kind 3083` server-side filtering (capped at 512 entries).
+fn normalize_muted_pubkeys_for_nip_xx<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    const NIP_XX_MAX_MUTED: usize = 512;
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .filter_map(|s| PublicKey::parse(s.trim()).ok().map(|pk| pk.to_hex()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(NIP_XX_MAX_MUTED);
+    out
+}
+
+fn active_muted_pubkeys() -> Vec<String> {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
+    let Some(cache) = nostr_client::MUTE_LIST_CACHE.peek().clone() else {
+        return Vec::new();
+    };
+    normalize_muted_pubkeys_for_nip_xx(cache.blocked_users.iter().map(String::as_str))
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +415,7 @@ pub async fn publish_nip_xx_register(
     let server_pk = PublicKey::parse(server_pk_raw)
         .map_err(|e| format!("Invalid NIP-XX push server pubkey: {e}"))?;
 
+    let session_gen = auth_store::session_generation();
     let active_signer = require_active_signer()?;
     let now = crate::platform::timestamp::now_secs();
     let bounded_ttl = ttl_secs.clamp(60, NIP_XX_MAX_WINDOW_SECS - 60);
@@ -374,6 +434,9 @@ pub async fn publish_nip_xx_register(
         .nip44_encrypt(&server_pk, &plaintext)
         .await
         .map_err(|e| format!("NIP-44 encryption failed for kind 3079: {e}"))?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during NIP-XX push registration".to_string());
+    }
     let builder = nip_push::build_nip_xx_control_event_builder(
         KIND_PUSH_REGISTER,
         server_pk,
@@ -398,6 +461,9 @@ pub async fn publish_nip_xx_register(
         &extra_relays,
     )
     .await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during NIP-XX push registration".to_string());
+    }
     Ok(event.id.to_hex())
 }
 
@@ -416,6 +482,7 @@ pub async fn publish_nip_xx_deregister(
     let server_pk = PublicKey::parse(server_pk_raw)
         .map_err(|e| format!("Invalid NIP-XX push server pubkey: {e}"))?;
 
+    let session_gen = auth_store::session_generation();
     let active_signer = require_active_signer()?;
     let now = crate::platform::timestamp::now_secs();
     let expires_at = now.saturating_add(DEFAULT_NIP_XX_TTL_SECS);
@@ -431,6 +498,9 @@ pub async fn publish_nip_xx_deregister(
         .nip44_encrypt(&server_pk, &plaintext)
         .await
         .map_err(|e| format!("NIP-44 encryption failed for kind 3080: {e}"))?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during NIP-XX push deregistration".to_string());
+    }
     let builder = nip_push::build_nip_xx_control_event_builder(
         KIND_PUSH_DEREGISTER,
         server_pk,
@@ -455,6 +525,9 @@ pub async fn publish_nip_xx_deregister(
         &extra_relays,
     )
     .await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during NIP-XX push deregistration".to_string());
+    }
     Ok(event.id.to_hex())
 }
 
@@ -473,6 +546,7 @@ pub async fn publish_nip_xx_prefs(
     let server_pk = PublicKey::parse(server_pk_raw)
         .map_err(|e| format!("Invalid NIP-XX push server pubkey: {e}"))?;
 
+    let session_gen = auth_store::session_generation();
     let active_signer = require_active_signer()?;
     let now = crate::platform::timestamp::now_secs();
     let expires_at = now.saturating_add(DEFAULT_NIP_XX_TTL_SECS);
@@ -494,6 +568,9 @@ pub async fn publish_nip_xx_prefs(
         .nip44_encrypt(&server_pk, &plaintext)
         .await
         .map_err(|e| format!("NIP-44 encryption failed for kind 3083: {e}"))?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during NIP-XX push preferences update".to_string());
+    }
     let builder = nip_push::build_nip_xx_control_event_builder(
         KIND_PUSH_PREFS,
         server_pk,
@@ -518,6 +595,9 @@ pub async fn publish_nip_xx_prefs(
         &extra_relays,
     )
     .await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during NIP-XX push preferences update".to_string());
+    }
     Ok(event.id.to_hex())
 }
 
@@ -533,6 +613,7 @@ pub async fn register_http_push_relay(
     device_token: &str,
     kinds: &[u16],
 ) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     let validated_url = nip_push::validate_push_https_url(relay_url)?;
     let _ = require_active_signer()?;
     let now = crate::platform::timestamp::now_secs();
@@ -544,22 +625,29 @@ pub async fn register_http_push_relay(
         now,
     )?;
     let signed = publish_queue::signing::sign_event_builder(builder).await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during HTTP Push Relay registration".to_string());
+    }
     let event_json = signed.as_json();
     let auth_header = format!("Nostr {}", BASE64_STANDARD.encode(event_json.as_bytes()));
 
     let http = crate::platform::http::http_client()?;
-    let resp = http
+    let req = http
         .post(&validated_url)
         .header("Authorization", auth_header)
         .header("Content-Type", "application/json")
-        .body(event_json)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP Push Relay request failed: {e}"))?;
+        .body(event_json);
+    let resp =
+        crate::platform::http::send_with_timeout(req, "register with HTTP Push Relay").await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during HTTP Push Relay registration".to_string());
+    }
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::platform::http::read_response_text_bounded(resp, 16 * 1024)
+            .await
+            .unwrap_or_default();
         let snippet = body.trim().chars().take(160).collect::<String>();
         return Err(format!(
             "HTTP Push Relay rejected registration ({status}): {snippet}"
@@ -716,6 +804,191 @@ pub async fn publish_mip05_trigger_gift_wraps(
 }
 
 // ---------------------------------------------------------------------------
+// Android pending notification actions & silent push wake draining
+// ---------------------------------------------------------------------------
+
+/// Drain and process queued Android notification-shade actions (`mark_read` and
+/// `RemoteInput` `quick_reply`) for the active signed-in, unlocked session.
+///
+/// Reports delivery outcomes back to Android via
+/// `platform::android_push::notify_android_quick_reply_result` so
+/// `NotificationActionReceiver` finishes its `goAsync()` handle and transitions
+/// the notification to `"Sent"` or `"Failed"` (with Retry).
+#[cfg(feature = "mobile_platform")]
+pub async fn process_android_pending_notification_actions() -> usize {
+    if !*nostr_client::HAS_SIGNER.peek()
+        || crate::stores::privacy_lock::should_redact_notifications_sync()
+    {
+        return 0;
+    }
+    let session_gen = auth_store::session_generation();
+    let actions = crate::platform::android_push::drain_android_pending_notification_actions();
+    if actions.is_empty() {
+        return 0;
+    }
+
+    let mut handled = 0usize;
+    for action in actions {
+        if !auth_store::session_current(session_gen) {
+            if action.action_type == "quick_reply" {
+                crate::platform::android_push::notify_android_quick_reply_result(
+                    &action.id,
+                    &action.conversation_id,
+                    false,
+                    Some("Account session changed"),
+                );
+            }
+            break;
+        }
+        match action.action_type.as_str() {
+            "mark_read" => {
+                if !action.conversation_id.is_empty() {
+                    if action.channel_type == "marmot" {
+                        crate::stores::dms::mark_mls_group_read(&action.conversation_id);
+                    } else {
+                        crate::stores::dms::mark_conversation_read(&action.conversation_id);
+                    }
+                    handled += 1;
+                }
+            }
+            "quick_reply" => {
+                let conversation_id = action.conversation_id.trim();
+                let reply_text = action.reply_text.as_deref().map(str::trim).unwrap_or("");
+                if conversation_id.is_empty() || reply_text.is_empty() {
+                    crate::platform::android_push::notify_android_quick_reply_result(
+                        &action.id,
+                        conversation_id,
+                        false,
+                        Some("Empty reply or conversation"),
+                    );
+                    continue;
+                }
+                let send_res: Result<(), String> = if action.channel_type == "marmot" {
+                    crate::stores::social::marmot_store::send_message(conversation_id, reply_text)
+                        .await
+                        .map(|_| ())
+                } else {
+                    crate::stores::dms::send_dm(
+                        conversation_id.to_string(),
+                        reply_text.to_string(),
+                    )
+                    .await
+                    .map(|_| ())
+                };
+                if !auth_store::session_current(session_gen) {
+                    crate::platform::android_push::notify_android_quick_reply_result(
+                        &action.id,
+                        conversation_id,
+                        false,
+                        Some("Account session changed"),
+                    );
+                    break;
+                }
+                match send_res {
+                    Ok(()) => {
+                        if action.channel_type == "marmot" {
+                            crate::stores::dms::mark_mls_group_read(conversation_id);
+                        } else {
+                            crate::stores::dms::mark_conversation_read(conversation_id);
+                        }
+                        crate::platform::android_push::notify_android_quick_reply_result(
+                            &action.id,
+                            conversation_id,
+                            true,
+                            None,
+                        );
+                        handled += 1;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "Android quick-reply publish failed (channel={}, convo={}): {err}",
+                            action.channel_type,
+                            conversation_id
+                        );
+                        crate::platform::android_push::notify_android_quick_reply_result(
+                            &action.id,
+                            conversation_id,
+                            false,
+                            Some(&err),
+                        );
+                    }
+                }
+            }
+            other => {
+                log::debug!("Ignoring unknown Android notification action type: {other}");
+            }
+        }
+    }
+    handled
+}
+
+/// Drain and process queued silent push wake payloads recorded by
+/// `NotificationCatchUpWorker`. Decrypts `p`-tag-stripped `kind 1059` gift wraps
+/// strictly via local/external signers (`allow_remote_bunker_fallback = false`)
+/// so background wakes never trigger remote NIP-46 signer storms.
+#[cfg(feature = "mobile_platform")]
+pub async fn process_android_pending_push_wakes() -> usize {
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return 0;
+    }
+    let session_gen = auth_store::session_generation();
+    let wakes = crate::platform::android_push::drain_android_pending_push_wakes();
+    if wakes.is_empty() {
+        return 0;
+    }
+
+    let mut processed = 0usize;
+    for raw_wake in wakes {
+        if !auth_store::session_current(session_gen) {
+            break;
+        }
+        let trimmed = raw_wake.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if nip_push::parse_stripped_push_gift_wrap(trimmed).is_ok() {
+            match decrypt_incoming_push_gift_wrap(trimmed, false).await {
+                Ok(unwrapped) => {
+                    if !auth_store::session_current(session_gen) {
+                        break;
+                    }
+                    let sender_hex = unwrapped.sender.to_hex();
+                    let event_id = unwrapped
+                        .rumor
+                        .id
+                        .map(|id| id.to_hex())
+                        .unwrap_or_else(|| format!("push-wake-{}", unwrapped.rumor.created_at.as_secs()));
+                    crate::stores::ui::notifications::dispatch_category_os_alert(
+                        nostrblue_protocol::notification_policy::AlertCategory::DirectMessage,
+                        crate::platform::os_notify::NotifyKind::DirectMessage,
+                        &event_id,
+                        Some(&sender_hex),
+                        Some(&sender_hex),
+                        unwrapped.rumor.created_at.as_secs(),
+                        None,
+                        "New direct message",
+                        "You received an encrypted message",
+                        Some("/dms"),
+                        false,
+                        false,
+                        false,
+                    );
+                    processed += 1;
+                }
+                Err(err) => {
+                    log::debug!("Silent push wake gift-wrap decrypt skipped: {err}");
+                }
+            }
+        } else {
+            // Token rotation or metadata-only silent wake: mark handled so caller
+            // knows Android queued an activity wake.
+            processed += 1;
+        }
+    }
+    processed
+}
+
+// ---------------------------------------------------------------------------
 // High-level registration sync & deregistration coordinator
 // ---------------------------------------------------------------------------
 
@@ -726,19 +999,76 @@ pub async fn sync_push_registrations(
     prefs: PushPreferences,
     notif_prefs: NotificationPreferences,
 ) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     {
         let mut status = PUSH_RUNTIME_STATUS.write();
         status.syncing = true;
         status.last_error = None;
     }
 
-    let endpoint = load_device_push_endpoint();
-    let token = load_device_push_token();
-    let kinds = active_push_kinds(&notif_prefs);
+    let result: Result<String, String> = async {
+        #[cfg_attr(
+            not(all(feature = "mobile_platform", not(feature = "play_services"))),
+            allow(unused_mut)
+        )]
+        let mut endpoint = load_device_push_endpoint();
+        #[cfg_attr(
+            not(all(feature = "mobile_platform", feature = "play_services")),
+            allow(unused_mut)
+        )]
+        let mut token = load_device_push_token();
+        let kinds = active_push_kinds(&notif_prefs);
 
-    let result: Result<String, String> = if !prefs.enabled {
-        deregister_push_notifications_inner(&prefs, endpoint, token).await
-    } else {
+        if !prefs.enabled {
+            return deregister_push_notifications_inner(&prefs, endpoint, token, session_gen).await;
+        }
+
+        crate::platform::android_push::set_android_push_catchup_enabled(true);
+        #[cfg(all(feature = "mobile_platform", not(feature = "play_services")))]
+        {
+            match crate::platform::android_push::register_android_push_transport() {
+                Ok(Some(ep)) => {
+                    if let Ok(Some(norm)) = save_device_push_endpoint(Some(&ep)) {
+                        endpoint = Some(norm);
+                    }
+                }
+                Ok(None) => {
+                    if endpoint.is_none()
+                        && let Some(ep) =
+                            crate::platform::android_push::get_stored_android_push_endpoint()
+                        && let Ok(Some(norm)) = save_device_push_endpoint(Some(&ep))
+                    {
+                        endpoint = Some(norm);
+                    }
+                }
+                Err(err) => {
+                    log::debug!("Android UnifiedPush transport registration notice: {err}");
+                }
+            }
+        }
+        #[cfg(all(feature = "mobile_platform", feature = "play_services"))]
+        {
+            match crate::platform::android_push::register_android_push_transport() {
+                Ok(Some(tok)) => {
+                    if let Ok(Some(saved)) = save_device_push_token(Some(&tok)) {
+                        token = Some(saved);
+                    }
+                }
+                Ok(None) => {
+                    if token.is_none()
+                        && let Some(tok) =
+                            crate::platform::android_push::get_stored_android_push_endpoint()
+                        && let Ok(Some(saved)) = save_device_push_token(Some(&tok))
+                    {
+                        token = Some(saved);
+                    }
+                }
+                Err(err) => {
+                    log::debug!("Android FCM transport registration notice: {err}");
+                }
+            }
+        }
+
         let mut actions = Vec::new();
         let has_nip_xx = prefs
             .nip_xx_server_pubkey
@@ -761,7 +1091,13 @@ pub async fn sync_push_registrations(
             })?;
             let tok = token.as_deref().unwrap_or_default();
             let ev_id = register_http_push_relay(relay_url, ep, tok, &kinds).await?;
-            actions.push(format!("HTTP Push Relay synced ({})", &ev_id[..ev_id.len().min(8)]));
+            if !auth_store::session_current(session_gen) {
+                return Err("Session changed during push registration sync".to_string());
+            }
+            actions.push(format!(
+                "HTTP Push Relay synced ({})",
+                &ev_id[..ev_id.len().min(8)]
+            ));
         }
 
         if has_nip_xx {
@@ -774,38 +1110,84 @@ pub async fn sync_push_registrations(
                     DEFAULT_NIP_XX_TTL_SECS,
                 )
                 .await?;
-                actions.push(format!("NIP-XX 3079 queued ({})", &reg_id[..reg_id.len().min(8)]));
+                if !auth_store::session_current(session_gen) {
+                    return Err("Session changed during push registration sync".to_string());
+                }
+                actions.push(format!(
+                    "NIP-XX 3079 queued ({})",
+                    &reg_id[..reg_id.len().min(8)]
+                ));
             }
-            let pref_id = publish_nip_xx_prefs(&prefs, &notif_prefs, Vec::new()).await?;
-            actions.push(format!("NIP-XX 3083 queued ({})", &pref_id[..pref_id.len().min(8)]));
+            let muted_pubkeys = active_muted_pubkeys();
+            let pref_id = publish_nip_xx_prefs(&prefs, &notif_prefs, muted_pubkeys).await?;
+            if !auth_store::session_current(session_gen) {
+                return Err("Session changed during push registration sync".to_string());
+            }
+            actions.push(format!(
+                "NIP-XX 3083 queued ({})",
+                &pref_id[..pref_id.len().min(8)]
+            ));
         }
 
         if has_marmot {
-            if let Some(pk) = prefs.marmot_push_server_pubkey.as_deref() {
-                PublicKey::parse(pk.trim())
-                    .map_err(|e| format!("Invalid MIP-05 push server pubkey: {e}"))?;
+            let server_pk = prefs
+                .marmot_push_server_pubkey
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            let kem_pk = prefs
+                .marmot_push_server_kem_pk
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            if kem_pk.is_empty() {
+                return Err(
+                    "MIP-05 Server X-Wing KEM Public Key (1,216-byte hex) is required".to_string(),
+                );
             }
-            if let Some(hint) = prefs
+            let key_id = prefs
+                .marmot_push_server_key_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            let relay_hint = prefs
                 .marmot_push_relay_hint
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                nip_push::validate_push_relay_url(hint)?;
+                .map(str::to_string);
+            // W2-P1-15 / Phase 0.4: Cryptographically validate X-Wing KEM key
+            // via trial HPKE `XWingDraft06` `seal` (`enc.len() == 1,120`) +
+            // server key ID & relay hint validation through the Marmot engine.
+            let derived_id = crate::stores::social::marmot_store::validate_mip05_server_config(
+                server_pk,
+                kem_pk,
+                key_id,
+                relay_hint,
+            )
+            .await?;
+            if !auth_store::session_current(session_gen) {
+                return Err("Session changed during push registration sync".to_string());
             }
-            actions.push("MIP-05 Marmot v2 config verified".to_string());
+            actions.push(format!(
+                "MIP-05 config saved & X-Wing KEM validated (key {derived_id}; MLS token gossip & trigger dispatch pending)"
+            ));
         }
 
         if actions.is_empty() {
-            Err("Configure an HTTP Push Relay, NIP-XX server, or Marmot MIP-05 server first".to_string())
+            Err(
+                "Configure an HTTP Push Relay, NIP-XX server, or Marmot MIP-05 server first"
+                    .to_string(),
+            )
         } else {
             let _ = crate::platform::storage::set(STORAGE_KEY_PUSH_PENDING_SYNC, &false);
             Ok(actions.join(" · "))
         }
-    };
+    }
+    .await;
 
-    let now = crate::platform::timestamp::now_secs();
-    {
+    if auth_store::session_current(session_gen) {
+        let now = crate::platform::timestamp::now_secs();
         let mut status = PUSH_RUNTIME_STATUS.write();
         status.syncing = false;
         match &result {
@@ -827,37 +1209,50 @@ async fn deregister_push_notifications_inner(
     prefs: &PushPreferences,
     endpoint: Option<String>,
     token: Option<String>,
+    session_gen: u64,
 ) -> Result<String, String> {
-    if prefs
+    let summary = if prefs
         .nip_xx_server_pubkey
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
         && (endpoint.is_some() || token.is_some())
     {
         let id = publish_nip_xx_deregister(prefs, endpoint, token).await?;
-        let _ = crate::platform::storage::set(STORAGE_KEY_PUSH_PENDING_SYNC, &false);
-        Ok(format!("NIP-XX 3080 deregister queued ({})", &id[..id.len().min(8)]))
+        if !auth_store::session_current(session_gen) {
+            return Err("Session changed during push deregistration".to_string());
+        }
+        format!("NIP-XX 3080 deregister queued ({})", &id[..id.len().min(8)])
     } else {
-        Ok("Push registration disabled locally".to_string())
+        "Push registration disabled locally".to_string()
+    };
+
+    crate::platform::android_push::set_android_push_catchup_enabled(false);
+    if let Err(err) = crate::platform::android_push::unregister_android_push_transport() {
+        log::debug!("Android push transport unregister notice: {err}");
     }
+    let _ = crate::platform::storage::set(STORAGE_KEY_PUSH_PENDING_SYNC, &false);
+    Ok(summary)
 }
 
 /// Publish deregistration for the active device when disabling push or signing out.
 pub async fn deregister_push_notifications(prefs: PushPreferences) -> Result<String, String> {
+    let session_gen = auth_store::session_generation();
     let endpoint = load_device_push_endpoint();
     let token = load_device_push_token();
-    let res = deregister_push_notifications_inner(&prefs, endpoint, token).await;
-    let now = crate::platform::timestamp::now_secs();
-    let mut status = PUSH_RUNTIME_STATUS.write();
-    match &res {
-        Ok(summary) => {
-            status.last_sync_secs = Some(now);
-            status.last_summary = Some(summary.clone());
-            status.last_error = None;
-            status.pending_registration_sync = false;
-        }
-        Err(err) => {
-            status.last_error = Some(err.clone());
+    let res = deregister_push_notifications_inner(&prefs, endpoint, token, session_gen).await;
+    if auth_store::session_current(session_gen) {
+        let now = crate::platform::timestamp::now_secs();
+        let mut status = PUSH_RUNTIME_STATUS.write();
+        match &res {
+            Ok(summary) => {
+                status.last_sync_secs = Some(now);
+                status.last_summary = Some(summary.clone());
+                status.last_error = None;
+                status.pending_registration_sync = false;
+            }
+            Err(err) => {
+                status.last_error = Some(err.clone());
+            }
         }
     }
     res
@@ -1009,6 +1404,36 @@ mod tests {
             0,
             "remote bunker must not be called when allow_remote_bunker_fallback is false"
         );
+    }
+
+    #[test]
+    fn active_push_kinds_includes_nip_ac_call_wrap_when_calls_enabled() {
+        let prefs = NotificationPreferences::default();
+        let without_calls = active_push_kinds_with_calls(&prefs, false);
+        assert!(
+            !without_calls.contains(&nostrblue_protocol::nips::nip_ac::KIND_CALL_WRAP),
+            "kind 21059 must not be requested when calls are disabled"
+        );
+        let with_calls = active_push_kinds_with_calls(&prefs, true);
+        assert!(
+            with_calls.contains(&nostrblue_protocol::nips::nip_ac::KIND_CALL_WRAP),
+            "kind 21059 must be requested when calls_enabled is true"
+        );
+    }
+
+    #[test]
+    fn normalize_muted_pubkeys_dedupes_validates_and_bounds() {
+        let k1 = Keys::generate().public_key().to_hex();
+        let k2 = Keys::generate().public_key().to_hex();
+        let normalized = normalize_muted_pubkeys_for_nip_xx([
+            k1.as_str(),
+            "not-a-valid-pubkey",
+            k2.as_str(),
+            k1.as_str(),
+        ]);
+        assert_eq!(normalized.len(), 2);
+        assert!(normalized.contains(&k1));
+        assert!(normalized.contains(&k2));
     }
 
     #[test]

@@ -10,19 +10,144 @@
 //! - podcast:funding
 //!
 //! Reference: https://github.com/Podcastindex-org/podcast-namespace
+#[cfg(target_arch = "wasm32")]
+use nostrblue_platform::http::http_client;
+#[cfg(not(target_arch = "wasm32"))]
+use nostrblue_platform::http::{pinned_http_client, resolve_and_validate_public_host, REQUEST_TIMEOUT};
 use nostrblue_platform::http::{
-    read_response_json_bounded, read_response_text_bounded, redirect_following_http_client,
-    send_with_timeout, validate_media_download_url,
+    is_onion_host, is_proxy_active, read_response_json_bounded, read_response_text_bounded,
+    send_with_timeout,
 };
 use nostrblue_protocol::podcast::{
     ChaptersFile, FundingLink, Person, Soundbite, TranscriptRef, ValueBlock, ValueRecipient,
+    ValueRemoteItem, ValueTimeSplit,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Maximum podcast RSS XML body size (10 MiB).
 const MAX_RSS_FEED_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum podcast JSON chapters or transcript body size (2 MiB).
 const MAX_CHAPTERS_OR_TRANSCRIPT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum XML nesting depth accepted when parsing untrusted RSS feeds (`W4-P1-13`).
+const MAX_XML_DEPTH: usize = 64;
+const MAX_CATEGORIES: usize = 64;
+const MAX_EPISODES_PER_FEED: usize = 5_000;
+const MAX_LIVE_ITEMS_PER_FEED: usize = 64;
+const MAX_PERSONS: usize = 64;
+const MAX_TRANSCRIPTS_PER_EPISODE: usize = 32;
+const MAX_SOUNDBITES_PER_EPISODE: usize = 64;
+const MAX_PODROLL_ITEMS: usize = 256;
+const MAX_VALUE_TIME_SPLITS: usize = 512;
+/// Podcasting 2.0 `podcast:guid` UUIDv5 namespace (`ead4c236-bf58-58c6-a2c6-a6b28d128cb6`).
+const PODCAST_GUID_NAMESPACE: [u8; 16] = [
+    0xea, 0xd4, 0xc2, 0x36, 0xbf, 0x58, 0x58, 0xc6, 0xa2, 0xc6, 0xa6, 0xb2, 0x8d, 0x12, 0x8c, 0xb6,
+];
+/// Maximum redirect hops followed on native podcast RSS / chapter downloads.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PODCAST_REDIRECTS: usize = 5;
+
+/// Validate a podcast RSS / chapters URL against SSRF, embedded credentials,
+/// control characters, and clearnet `.onion` DNS leaks (both `http://*.onion`
+/// and `https://*.onion` are blocked when `allow_onion == false`).
+fn validate_podcast_url(raw: &str, allow_onion: bool) -> Result<url::Url, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("Invalid or empty URL".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("Invalid or empty URL".to_string());
+    }
+    let parsed = nostrblue_protocol::validation::validate_public_media_download_url(
+        trimmed,
+        allow_onion,
+    )?;
+    if parsed.host_str().is_some_and(is_onion_host) && !allow_onion {
+        return Err(".onion podcast URLs require an active Tor/SOCKS5 proxy".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Fetch a podcast RSS or chapters URL with per-hop native DNS-rebinding IP
+/// pinning (`resolve_and_validate_public_host` + `pinned_http_client`),
+/// HTTPS-to-HTTP downgrade protection, and `.onion` DNS-leak prevention.
+async fn fetch_podcast_response(
+    url: &str,
+    context: &str,
+) -> Result<(reqwest::Response, String), String> {
+    let allow_onion = is_proxy_active();
+    let initial = validate_podcast_url(url, allow_onion)?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut current = initial;
+        let mut had_https = current.scheme() == "https";
+        for hop in 0..=MAX_PODCAST_REDIRECTS {
+            if current.scheme() == "https" {
+                had_https = true;
+            }
+            let host = current
+                .host_str()
+                .ok_or_else(|| "Podcast URL missing host".to_string())?;
+            let client = if is_onion_host(host) {
+                if !allow_onion {
+                    return Err(".onion podcast URLs require an active Tor/SOCKS5 proxy".to_string());
+                }
+                pinned_http_client(host, &[], false, REQUEST_TIMEOUT)?
+            } else {
+                let port = current
+                    .port_or_known_default()
+                    .ok_or_else(|| "Podcast URL missing port".to_string())?;
+                let addrs = resolve_and_validate_public_host(
+                    host,
+                    port,
+                    nostrblue_protocol::validation::is_non_public_ip,
+                )
+                .await?;
+                pinned_http_client(host, &addrs, false, REQUEST_TIMEOUT)?
+            };
+            let response = send_with_timeout(client.get(current.as_str()), context).await?;
+            if response.status().is_redirection() {
+                if hop == MAX_PODCAST_REDIRECTS {
+                    return Err("Too many redirects".to_string());
+                }
+                let loc = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "Redirect response missing Location header".to_string())?;
+                if loc.bytes().any(|b| b.is_ascii_control()) {
+                    return Err("Redirect Location header contains control characters".to_string());
+                }
+                let next = current
+                    .join(loc.trim())
+                    .map_err(|e| format!("Invalid redirect target URL: {e}"))?;
+                if had_https && next.scheme() == "http" {
+                    return Err("Blocked insecure HTTPS-to-HTTP redirect downgrade".to_string());
+                }
+                current = validate_podcast_url(next.as_str(), allow_onion)
+                    .map_err(|e| format!("Blocked unsafe redirect target: {e}"))?;
+                continue;
+            }
+            return Ok((response, current.to_string()));
+        }
+        Err("Too many redirects".to_string())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let initial_was_https = initial.scheme() == "https";
+        let fetch_url = initial.to_string();
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&fetch_url), context).await?;
+        let landed = validate_podcast_url(response.url().as_str(), false)
+            .map_err(|e| format!("Blocked unsafe redirect target: {e}"))?;
+        if initial_was_https && landed.scheme() == "http" {
+            return Err("Blocked insecure HTTPS-to-HTTP redirect downgrade".to_string());
+        }
+        Ok((response, landed.to_string()))
+    }
+}
 
 /// Full Podcasting 2.0 podcast representation
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +170,9 @@ pub struct RssPodcast {
     pub categories: Vec<String>,
     /// Episodes
     pub episodes: Vec<RssEpisode>,
+    /// Live items (`<podcast:liveItem>`)
+    #[serde(default)]
+    pub live_items: Vec<RssLiveItem>,
     /// RSS feed URL
     pub feed_url: String,
     /// Funding links (podcast:funding)
@@ -141,6 +269,48 @@ pub struct TrailerInfo {
     /// Season this trailer is for
     pub season: Option<u32>,
 }
+/// Content link inside `<podcast:liveItem>` (`<podcast:contentLink href="...">Label</podcast:contentLink>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveContentLink {
+    pub href: String,
+    pub label: Option<String>,
+}
+/// Podcasting 2.0 `<podcast:liveItem>` entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RssLiveItem {
+    /// Lowercased status: `"pending"`, `"live"`, or `"ended"`
+    pub status: String,
+    /// ISO-8601 start timestamp attribute
+    pub start: Option<String>,
+    /// ISO-8601 end timestamp attribute
+    pub end: Option<String>,
+    /// Live item GUID
+    pub guid: String,
+    /// Live item title
+    pub title: String,
+    /// Live item description
+    pub description: Option<String>,
+    /// Live item image URL
+    pub image: Option<String>,
+    /// Primary `<enclosure>` URL
+    pub enclosure_url: String,
+    /// Primary `<enclosure>` MIME type
+    pub enclosure_type: String,
+    /// Primary `<enclosure>` length
+    pub enclosure_length: Option<u64>,
+    /// Alternate enclosures (`<podcast:alternateEnclosure>`)
+    #[serde(default)]
+    pub alternate_enclosures: Vec<AlternateEnclosure>,
+    /// Content links (`<podcast:contentLink>`)
+    #[serde(default)]
+    pub content_links: Vec<LiveContentLink>,
+    /// Live item persons (`<podcast:person>`)
+    #[serde(default)]
+    pub persons: Vec<Person>,
+    /// Live item V4V override (`<podcast:value>`)
+    #[serde(default)]
+    pub value: Option<ValueBlock>,
+}
 /// Podroll recommendation
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PodrollItem {
@@ -155,12 +325,9 @@ pub async fn fetch_podcast_feed(url: &str) -> Result<RssPodcast, String> {
     if url.trim().is_empty() {
         return Err("RSS feed URL is empty".to_string());
     }
-    let validated = validate_media_download_url(url, true)
-        .map_err(|e| format!("Blocked unsafe RSS feed URL: {e}"))?;
-    let fetch_url = validated.as_str().to_string();
-    let client = redirect_following_http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
-    let response = send_with_timeout(client.get(&fetch_url), "fetch RSS feed").await?;
+    let (response, fetch_url) = fetch_podcast_response(url, "fetch RSS feed")
+        .await
+        .map_err(|e| format!("Blocked or failed RSS feed fetch: {e}"))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {} from {}", response.status(), fetch_url));
     }
@@ -221,6 +388,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
         language: None,
         categories: Vec::new(),
         episodes: Vec::new(),
+        live_items: Vec::new(),
         feed_url: feed_url.to_string(),
         funding: Vec::new(),
         value: None,
@@ -232,6 +400,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
         podroll: Vec::new(),
         explicit: false,
     };
+    let mut categories_seen: HashSet<String> = HashSet::new();
     let mut element_stack: Vec<String> = Vec::new();
     let mut text_buf = String::new();
     let mut in_channel = false;
@@ -241,28 +410,169 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
     let mut in_alt_enclosure = false;
     let mut in_podroll = false;
     let mut live_item_depth: usize = 0;
+    let mut in_live_value = false;
+    let mut in_live_alt_enclosure = false;
     let mut value_time_split_depth: usize = 0;
+    let mut current_time_split: Option<ValueTimeSplit> = None;
     let mut current_channel_value: Option<ValueBlock> = None;
     let mut current_episode_value: Option<ValueBlock> = None;
+    let mut current_live_value: Option<ValueBlock> = None;
     let mut current_episode: Option<RssEpisode> = None;
+    let mut current_live_item: Option<RssLiveItem> = None;
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
+                if element_stack.len() >= MAX_XML_DEPTH {
+                    return Err(format!(
+                        "RSS XML exceeds maximum nesting depth ({MAX_XML_DEPTH})"
+                    ));
+                }
                 let name = e.name().as_ref().to_string();
                 text_buf.clear();
+                element_stack.push(name.clone());
+
                 // Isolate `<podcast:liveItem>` completely so live-stream metadata,
                 // artwork, persons, and V4V blocks never clobber channel metadata.
                 if live_item_depth > 0 {
                     if name == "podcast:liveItem" {
                         live_item_depth += 1;
+                    } else if live_item_depth == 1 {
+                        match name.as_str() {
+                            "enclosure" => {
+                                if let Some(ref mut live) = current_live_item {
+                                    for attr in e.attributes().flatten() {
+                                        let key = attr.key.as_ref();
+                                        let value = unescape_attr_value(&attr);
+                                        match key {
+                                            "url" => live.enclosure_url = value,
+                                            "type" => live.enclosure_type = value,
+                                            "length" => {
+                                                live.enclosure_length = value.trim().parse().ok()
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            "podcast:alternateEnclosure" => {
+                                in_live_alt_enclosure = true;
+                                if let Some(ref mut live) = current_live_item
+                                    && live.alternate_enclosures.len() < 32
+                                {
+                                    live.alternate_enclosures
+                                        .push(parse_alternate_enclosure_element(e));
+                                }
+                            }
+                            "podcast:source" if in_live_alt_enclosure => {
+                                if let Some(ref mut live) = current_live_item
+                                    && let Some(alt) = live.alternate_enclosures.last_mut()
+                                    && alt.url.is_empty()
+                                {
+                                    for attr in e.attributes().flatten() {
+                                        if attr.key.as_ref() == "uri" {
+                                            let uri =
+                                                unescape_attr_value(&attr).trim().to_string();
+                                            if !uri.is_empty() {
+                                                alt.url = uri;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "podcast:contentLink" => {
+                                if let Some(ref mut live) = current_live_item
+                                    && live.content_links.len() < 32
+                                {
+                                    let mut href = String::new();
+                                    for attr in e.attributes().flatten() {
+                                        if attr.key.as_ref() == "href" {
+                                            href = unescape_attr_value(&attr).trim().to_string();
+                                        }
+                                    }
+                                    if !href.is_empty() {
+                                        live.content_links.push(LiveContentLink {
+                                            href,
+                                            label: None,
+                                        });
+                                    }
+                                }
+                            }
+                            "podcast:person" => {
+                                if let Some(ref mut live) = current_live_item
+                                    && live.persons.len() < MAX_PERSONS
+                                {
+                                    live.persons.push(parse_person_element(e));
+                                }
+                            }
+                            "itunes:image" => {
+                                if let Some(ref mut live) = current_live_item {
+                                    for attr in e.attributes().flatten() {
+                                        let key = attr.key.as_ref();
+                                        if key == "href" || key == "url" {
+                                            live.image =
+                                                Some(upgrade_to_https(unescape_attr_value(&attr)));
+                                        }
+                                    }
+                                }
+                            }
+                            "podcast:image" => {
+                                if let Some((url, is_primary)) = parse_podcast_image_element(e)
+                                    && let Some(ref mut live) = current_live_item
+                                    && (is_primary || live.image.is_none())
+                                {
+                                    live.image = Some(url);
+                                }
+                            }
+                            "podcast:value" => {
+                                in_live_value = true;
+                                value_time_split_depth = 0;
+                                current_time_split = None;
+                                current_live_value = Some(parse_value_element(e));
+                            }
+                            "podcast:valueTimeSplit" if in_live_value => {
+                                value_time_split_depth += 1;
+                                if value_time_split_depth == 1 {
+                                    current_time_split = parse_value_time_split_element(e);
+                                }
+                            }
+                            "podcast:valueRecipient" if in_live_value => {
+                                let recipient = parse_value_recipient_element(e);
+                                if value_time_split_depth == 0 {
+                                    if let Some(ref mut vb) = current_live_value
+                                        && vb.recipients.len() < MAX_PERSONS
+                                    {
+                                        vb.recipients.push(recipient);
+                                    }
+                                } else if value_time_split_depth == 1
+                                    && let Some(ref mut ts) = current_time_split
+                                    && ts.recipients.len() < MAX_PERSONS
+                                {
+                                    ts.recipients.push(recipient);
+                                }
+                            }
+                            "podcast:remoteItem"
+                                if in_live_value && value_time_split_depth == 1 =>
+                            {
+                                if let Some(ref mut ts) = current_time_split
+                                    && ts.remote_item.is_none()
+                                {
+                                    ts.remote_item = parse_value_remote_item_element(e);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     continue;
                 }
-                if name == "podcast:liveItem" {
+                if name == "podcast:liveItem" && in_channel && !in_item {
                     live_item_depth = 1;
+                    in_live_value = false;
+                    in_live_alt_enclosure = false;
+                    current_live_value = None;
+                    current_live_item = Some(parse_live_item_start(e));
                     continue;
                 }
-                element_stack.push(name.clone());
                 match name.as_str() {
                     "channel" => in_channel = true,
                     "image" if !in_item => in_image = true,
@@ -309,6 +619,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         let value_block = parse_value_element(e);
                         in_value = true;
                         value_time_split_depth = 0;
+                        current_time_split = None;
                         if in_item {
                             current_episode_value = Some(value_block);
                         } else if in_channel {
@@ -317,15 +628,36 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     }
                     "podcast:valueTimeSplit" if in_value => {
                         value_time_split_depth += 1;
+                        if value_time_split_depth == 1 {
+                            current_time_split = parse_value_time_split_element(e);
+                        }
                     }
-                    "podcast:valueRecipient" if in_value && value_time_split_depth == 0 => {
+                    "podcast:valueRecipient" if in_value => {
                         let recipient = parse_value_recipient_element(e);
-                        if in_item {
-                            if let Some(ref mut vb) = current_episode_value {
+                        if value_time_split_depth == 0 {
+                            if in_item {
+                                if let Some(ref mut vb) = current_episode_value
+                                    && vb.recipients.len() < MAX_PERSONS
+                                {
+                                    vb.recipients.push(recipient);
+                                }
+                            } else if let Some(ref mut vb) = current_channel_value
+                                && vb.recipients.len() < MAX_PERSONS
+                            {
                                 vb.recipients.push(recipient);
                             }
-                        } else if let Some(ref mut vb) = current_channel_value {
-                            vb.recipients.push(recipient);
+                        } else if value_time_split_depth == 1
+                            && let Some(ref mut ts) = current_time_split
+                            && ts.recipients.len() < MAX_PERSONS
+                        {
+                            ts.recipients.push(recipient);
+                        }
+                    }
+                    "podcast:remoteItem" if in_value && value_time_split_depth == 1 => {
+                        if let Some(ref mut ts) = current_time_split
+                            && ts.remote_item.is_none()
+                        {
+                            ts.remote_item = parse_value_remote_item_element(e);
                         }
                     }
                     "podcast:chapters" => {
@@ -338,32 +670,40 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         }
                     }
                     "podcast:transcript" => {
-                        if let Some(ref mut ep) = current_episode {
+                        if let Some(ref mut ep) = current_episode
+                            && ep.transcripts.len() < MAX_TRANSCRIPTS_PER_EPISODE
+                        {
                             ep.transcripts.push(parse_transcript_element(e));
                         }
                     }
                     "podcast:soundbite" => {
-                        if let Some(ref mut ep) = current_episode {
+                        if let Some(ref mut ep) = current_episode
+                            && ep.soundbites.len() < MAX_SOUNDBITES_PER_EPISODE
+                        {
                             ep.soundbites.push(parse_soundbite_element(e));
                         }
                     }
                     "podcast:person" => {
                         let person = parse_person_element(e);
                         if in_item {
-                            if let Some(ref mut ep) = current_episode {
+                            if let Some(ref mut ep) = current_episode
+                                && ep.persons.len() < MAX_PERSONS
+                            {
                                 ep.persons.push(person);
                             }
-                        } else if in_channel {
+                        } else if in_channel && podcast.persons.len() < MAX_PERSONS {
                             podcast.persons.push(person);
                         }
                     }
                     "podcast:funding" => {
                         let funding = parse_funding_element(e);
                         if in_item {
-                            if let Some(ref mut ep) = current_episode {
+                            if let Some(ref mut ep) = current_episode
+                                && ep.funding.len() < 32
+                            {
                                 ep.funding.push(funding);
                             }
-                        } else if in_channel {
+                        } else if in_channel && podcast.funding.len() < 32 {
                             podcast.funding.push(funding);
                         }
                     }
@@ -372,7 +712,9 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     }
                     "podcast:alternateEnclosure" => {
                         in_alt_enclosure = true;
-                        if let Some(ref mut ep) = current_episode {
+                        if let Some(ref mut ep) = current_episode
+                            && ep.alternate_enclosures.len() < 32
+                        {
                             ep.alternate_enclosures
                                 .push(parse_alternate_enclosure_element(e));
                         }
@@ -397,29 +739,34 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         in_podroll = true;
                     }
                     "podcast:remoteItem" if in_podroll && value_time_split_depth == 0 => {
-                        let mut guid = String::new();
-                        let mut remote_feed_url: Option<String> = None;
-                        for attr in e.attributes().flatten() {
-                            let key = attr.key.as_ref();
-                            let value = unescape_attr_value(&attr).trim().to_string();
-                            match key {
-                                "feedGuid" => guid = value,
-                                "feedUrl" if !value.is_empty() => remote_feed_url = Some(value),
-                                _ => {}
+                        if podcast.podroll.len() < MAX_PODROLL_ITEMS {
+                            let mut guid = String::new();
+                            let mut remote_feed_url: Option<String> = None;
+                            for attr in e.attributes().flatten() {
+                                let key = attr.key.as_ref();
+                                let value = unescape_attr_value(&attr).trim().to_string();
+                                match key {
+                                    "feedGuid" => guid = value,
+                                    "feedUrl" if !value.is_empty() => remote_feed_url = Some(value),
+                                    _ => {}
+                                }
                             }
-                        }
-                        if !guid.is_empty() {
-                            podcast.podroll.push(PodrollItem {
-                                guid,
-                                feed_url: remote_feed_url,
-                            });
+                            if !guid.is_empty() {
+                                podcast.podroll.push(PodrollItem {
+                                    guid,
+                                    feed_url: remote_feed_url,
+                                });
+                            }
                         }
                     }
                     "itunes:category" if in_channel && !in_item => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "text" {
                                 let cat = unescape_attr_value(&attr).trim().to_string();
-                                if !cat.is_empty() && !podcast.categories.contains(&cat) {
+                                if !cat.is_empty()
+                                    && podcast.categories.len() < MAX_CATEGORIES
+                                    && categories_seen.insert(cat.clone())
+                                {
                                     podcast.categories.push(cat);
                                 }
                             }
@@ -457,35 +804,119 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if live_item_depth == 0 && value_time_split_depth == 0 {
+                if live_item_depth <= 1 && value_time_split_depth == 0 {
                     text_buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::CData(ref e)) => {
-                if live_item_depth == 0 && value_time_split_depth == 0 {
+                if live_item_depth <= 1 && value_time_split_depth == 0 {
                     text_buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
-                if live_item_depth == 0 && value_time_split_depth == 0 {
+                if live_item_depth <= 1 && value_time_split_depth == 0 {
                     text_buf.push_str(&resolve_general_ref(e));
                 }
             }
             Ok(Event::End(ref e)) => {
                 let end_name_owned = e.name();
                 let end_name = end_name_owned.as_ref();
-                if live_item_depth > 0 {
-                    if end_name == "podcast:liveItem" {
-                        live_item_depth -= 1;
-                    }
-                    text_buf.clear();
-                    continue;
-                }
-
                 let raw_text = std::mem::take(&mut text_buf);
                 let text = raw_text.trim().to_string();
                 let is_matching_leaf =
                     element_stack.last().map(String::as_str) == Some(end_name);
+
+                if live_item_depth > 0 {
+                    if live_item_depth == 1 {
+                        if !text.is_empty()
+                            && is_matching_leaf
+                            && value_time_split_depth == 0
+                            && let Some(ref mut live) = current_live_item
+                        {
+                            match end_name {
+                                "title" => live.title = text,
+                                "description" | "itunes:summary"
+                                    if live.description.is_none() =>
+                                {
+                                    live.description = Some(text);
+                                }
+                                "content:encoded" => live.description = Some(text),
+                                "guid" => live.guid = text,
+                                "podcast:person" => {
+                                    if let Some(person) = live.persons.last_mut() {
+                                        person.name = text;
+                                    }
+                                }
+                                "podcast:contentLink" => {
+                                    if let Some(link) = live.content_links.last_mut() {
+                                        link.label = Some(text);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        match end_name {
+                            "podcast:alternateEnclosure" => in_live_alt_enclosure = false,
+                            "podcast:valueTimeSplit" => {
+                                if value_time_split_depth == 1
+                                    && let Some(ts) = current_time_split.take()
+                                    && (!ts.recipients.is_empty() || ts.remote_item.is_some())
+                                    && let Some(ref mut vb) = current_live_value
+                                    && vb.time_splits.len() < MAX_VALUE_TIME_SPLITS
+                                {
+                                    vb.time_splits.push(ts);
+                                }
+                                value_time_split_depth = value_time_split_depth.saturating_sub(1);
+                            }
+                            "podcast:value" => {
+                                in_live_value = false;
+                                value_time_split_depth = 0;
+                                current_time_split = None;
+                                if let Some(vb) = current_live_value.take()
+                                    && let Some(ref mut live) = current_live_item
+                                    && should_replace_value_block(live.value.as_ref(), &vb)
+                                {
+                                    live.value = Some(vb);
+                                }
+                            }
+                            "podcast:liveItem" => {
+                                live_item_depth = 0;
+                                in_live_value = false;
+                                in_live_alt_enclosure = false;
+                                value_time_split_depth = 0;
+                                current_time_split = None;
+                                current_live_value = None;
+                                if let Some(mut live) = current_live_item.take()
+                                    && podcast.live_items.len() < MAX_LIVE_ITEMS_PER_FEED
+                                    && (!live.enclosure_url.is_empty()
+                                        || !live.alternate_enclosures.is_empty()
+                                        || !live.content_links.is_empty())
+                                {
+                                    if live.guid.is_empty() {
+                                        let seed = if !live.enclosure_url.is_empty() {
+                                            live.enclosure_url.as_str()
+                                        } else if let Some(alt) = live.alternate_enclosures.first() {
+                                            alt.url.as_str()
+                                        } else if let Some(link) = live.content_links.first() {
+                                            link.href.as_str()
+                                        } else {
+                                            live.title.as_str()
+                                        };
+                                        live.guid = podcast_guid_v5(seed);
+                                    }
+                                    podcast.live_items.push(live);
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if end_name == "podcast:liveItem" {
+                        live_item_depth -= 1;
+                    }
+                    if is_matching_leaf {
+                        element_stack.pop();
+                    }
+                    continue;
+                }
 
                 if !text.is_empty() && is_matching_leaf && value_time_split_depth == 0 {
                     if in_image {
@@ -540,7 +971,9 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                             "link" => podcast.link = Some(text),
                             "language" => podcast.language = Some(text),
                             "itunes:category" => {
-                                if !podcast.categories.contains(&text) {
+                                if podcast.categories.len() < MAX_CATEGORIES
+                                    && categories_seen.insert(text.clone())
+                                {
                                     podcast.categories.push(text);
                                 }
                             }
@@ -576,11 +1009,27 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "podcast:alternateEnclosure" => in_alt_enclosure = false,
                     "podcast:podroll" => in_podroll = false,
                     "podcast:valueTimeSplit" => {
+                        if value_time_split_depth == 1
+                            && let Some(ts) = current_time_split.take()
+                            && (!ts.recipients.is_empty() || ts.remote_item.is_some())
+                        {
+                            let target_vb = if in_item {
+                                current_episode_value.as_mut()
+                            } else {
+                                current_channel_value.as_mut()
+                            };
+                            if let Some(vb) = target_vb
+                                && vb.time_splits.len() < MAX_VALUE_TIME_SPLITS
+                            {
+                                vb.time_splits.push(ts);
+                            }
+                        }
                         value_time_split_depth = value_time_split_depth.saturating_sub(1);
                     }
                     "podcast:value" => {
                         in_value = false;
                         value_time_split_depth = 0;
+                        current_time_split = None;
                         if in_item {
                             if let Some(vb) = current_episode_value.take()
                                 && let Some(ref mut ep) = current_episode
@@ -598,6 +1047,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         in_item = false;
                         if let Some(ep) = current_episode.take()
                             && !ep.enclosure_url.is_empty()
+                            && podcast.episodes.len() < MAX_EPISODES_PER_FEED
                         {
                             podcast.episodes.push(ep);
                         }
@@ -614,7 +1064,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
         }
     }
     if podcast.guid.is_empty() {
-        podcast.guid = generate_guid(&podcast.title, feed_url);
+        podcast.guid = podcast_guid_v5(feed_url);
     }
     for ep in &mut podcast.episodes {
         if ep.guid.is_empty() {
@@ -626,17 +1076,27 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
 /// Fetch and parse JSON chapters file (direct request, may have CORS issues)
 /// Note: For browser use, prefer podcast_index::fetch_chapters_proxied
 pub async fn fetch_chapters(url: &str) -> Result<ChaptersFile, String> {
-    let validated = validate_media_download_url(url, true)
-        .map_err(|e| format!("Blocked unsafe chapters URL: {e}"))?;
-    let client = redirect_following_http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
-    let response = send_with_timeout(client.get(validated.as_str()), "fetch chapters").await?;
+    let (response, _) = fetch_podcast_response(url, "fetch chapters")
+        .await
+        .map_err(|e| format!("Blocked or failed chapters fetch: {e}"))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
     read_response_json_bounded::<ChaptersFile>(response, MAX_CHAPTERS_OR_TRANSCRIPT_BYTES)
         .await
         .map_err(|e| format!("Failed to parse chapters: {}", e))
+}
+/// Fetch a podcast transcript file directly (SSRF-pinned on native; may hit CORS in browsers).
+pub async fn fetch_transcript_text(url: &str) -> Result<String, String> {
+    let (response, _) = fetch_podcast_response(url, "fetch transcript")
+        .await
+        .map_err(|e| format!("Blocked or failed transcript fetch: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    read_response_text_bounded(response, MAX_CHAPTERS_OR_TRANSCRIPT_BYTES)
+        .await
+        .map_err(|e| format!("Failed to read transcript: {}", e))
 }
 fn upgrade_to_https(url: String) -> String {
     if url.starts_with("http://") {
@@ -702,14 +1162,176 @@ fn parse_duration(s: &str) -> Option<u64> {
         _ => None,
     }
 }
-/// Generate a GUID from title and URL
+/// Normalize a feed or media URL per Podcasting 2.0 `podcast:guid`:
+/// strip `http://`/`https://` scheme and trailing `/` characters.
+fn normalize_url_for_podcast_guid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    without_scheme.trim_end_matches('/').to_string()
+}
+
+/// Compute a canonical Podcasting 2.0 UUIDv5 GUID using namespace
+/// `ead4c236-bf58-58c6-a2c6-a6b28d128cb6` over the scheme- and trailing-slash-stripped URL.
+pub fn podcast_guid_v5(url: &str) -> String {
+    use bitcoin_hashes::sha1;
+    let normalized = normalize_url_for_podcast_guid(url);
+    let mut input = Vec::with_capacity(PODCAST_GUID_NAMESPACE.len() + normalized.len());
+    input.extend_from_slice(&PODCAST_GUID_NAMESPACE);
+    input.extend_from_slice(normalized.as_bytes());
+    let digest = sha1::Hash::hash(&input).to_byte_array();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50; // RFC 4122 version 5 (SHA-1)
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant 1
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Generate a deterministic Podcasting 2.0 UUIDv5 fallback GUID from URL (or title when URL is empty).
 fn generate_guid(title: &str, url: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    title.hash(&mut hasher);
-    url.hash(&mut hasher);
-    format!("{:x}", hasher.finish())
+    let seed = url.trim();
+    if seed.is_empty() {
+        podcast_guid_v5(title)
+    } else {
+        podcast_guid_v5(seed)
+    }
+}
+
+fn parse_live_item_start(e: &quick_xml::events::BytesStart<'_>) -> RssLiveItem {
+    let mut status = "pending".to_string();
+    let mut start: Option<String> = None;
+    let mut end: Option<String> = None;
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        let val = unescape_attr_value(&attr).trim().to_string();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "status" => status = val.to_ascii_lowercase(),
+            "start" => start = Some(val),
+            "end" => end = Some(val),
+            _ => {}
+        }
+    }
+    RssLiveItem {
+        status,
+        start,
+        end,
+        guid: String::new(),
+        title: String::new(),
+        description: None,
+        image: None,
+        enclosure_url: String::new(),
+        enclosure_type: "audio/mpeg".to_string(),
+        enclosure_length: None,
+        alternate_enclosures: Vec::new(),
+        content_links: Vec::new(),
+        persons: Vec::new(),
+        value: None,
+    }
+}
+
+fn parse_value_time_split_element(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Option<ValueTimeSplit> {
+    let mut start_time: Option<f64> = None;
+    let mut duration: Option<f64> = None;
+    let mut remote_start_time: f64 = 0.0;
+    let mut remote_percentage: u8 = 100;
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        let value = unescape_attr_value(&attr);
+        let trimmed = value.trim();
+        match key {
+            "startTime" => {
+                if let Ok(v) = trimmed.parse::<f64>()
+                    && v.is_finite()
+                    && v >= 0.0
+                {
+                    start_time = Some(v);
+                }
+            }
+            "duration" => {
+                if let Ok(v) = trimmed.parse::<f64>()
+                    && v.is_finite()
+                    && v > 0.0
+                {
+                    duration = Some(v);
+                }
+            }
+            "remoteStartTime" => {
+                if let Ok(v) = trimmed.parse::<f64>()
+                    && v.is_finite()
+                    && v >= 0.0
+                {
+                    remote_start_time = v;
+                }
+            }
+            "remotePercentage" => {
+                if let Ok(v) = trimmed.parse::<i64>() {
+                    remote_percentage = v.clamp(0, 100) as u8;
+                } else if let Ok(v) = trimmed.parse::<f64>()
+                    && v.is_finite()
+                {
+                    remote_percentage = v.round().clamp(0.0, 100.0) as u8;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(ValueTimeSplit {
+        start_time: start_time?,
+        duration: duration?,
+        remote_start_time,
+        remote_percentage,
+        recipients: Vec::new(),
+        remote_item: None,
+    })
+}
+
+fn parse_value_remote_item_element(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Option<ValueRemoteItem> {
+    let mut feed_guid = String::new();
+    let mut item_guid: Option<String> = None;
+    let mut feed_url: Option<String> = None;
+    let mut medium: Option<String> = None;
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        let value = unescape_attr_value(&attr).trim().to_string();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "feedGuid" => feed_guid = value,
+            "itemGuid" => item_guid = Some(value),
+            "feedUrl" => feed_url = Some(value),
+            "medium" => medium = Some(value),
+            _ => {}
+        }
+    }
+    if feed_guid.is_empty() {
+        return None;
+    }
+    Some(ValueRemoteItem {
+        feed_guid,
+        item_guid,
+        feed_url,
+        medium,
+    })
 }
 fn parse_value_element(e: &quick_xml::events::BytesStart<'_>) -> ValueBlock {
     let mut block = ValueBlock::default();
@@ -1298,5 +1920,137 @@ mod tests {
         assert_eq!(val.recipients[0].address, "03real");
         assert_eq!(feed.episodes.len(), 1);
         assert_eq!(feed.episodes[0].title, "Regular Episode");
+        // Live item is parsed separately into `feed.live_items`.
+        assert_eq!(feed.live_items.len(), 1);
+        assert_eq!(feed.live_items[0].status, "live");
+        assert_eq!(feed.live_items[0].title, "LIVE STREAM OVERWRITE ATTEMPT");
+        assert_eq!(feed.live_items[0].enclosure_url, "https://live.example/stream.mp3");
+        assert_eq!(feed.live_items[0].persons.len(), 1);
+        assert_eq!(feed.live_items[0].value.as_ref().unwrap().recipients[0].address, "03live");
+    }
+
+    #[test]
+    fn test_podcast_guid_v5_conforms_to_pc20_spec() {
+        // Canonical Podcasting 2.0 UUIDv5 strips http/https scheme and trailing slashes.
+        let g1 = podcast_guid_v5("https://example.com/feed.xml");
+        let g2 = podcast_guid_v5("http://example.com/feed.xml/");
+        let g3 = podcast_guid_v5("example.com/feed.xml///");
+        assert_eq!(g1, g2);
+        assert_eq!(g1, g3);
+        assert_eq!(g1.len(), 36);
+        // Version 5 nibble at index 14 and RFC 4122 variant nibble at index 19.
+        assert_eq!(g1.as_bytes()[14], b'5');
+        assert!(matches!(g1.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+        // Verified RFC 4122 UUIDv5 over namespace ead4c236-bf58-58c6-a2c6-a6b28d128cb6
+        // and normalized "feeds.transistor.fm/the-podcasting-20-podcast".
+        assert_eq!(
+            podcast_guid_v5("https://feeds.transistor.fm/the-podcasting-20-podcast"),
+            "e0cd87ff-acbc-5307-98b9-5e67bd829350"
+        );
+    }
+
+    #[test]
+    fn test_parse_live_item_alt_enclosure_content_link_and_value_time_splits() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+    <title>PC20 Full Show</title>
+    <podcast:liveItem status="LIVE" start="2026-12-30T12:00:00Z" end="2026-12-30T14:00:00Z">
+        <title>Friday Livestream</title>
+        <guid>live-friday-1</guid>
+        <podcast:alternateEnclosure type="application/x-mpegURL" default="true">
+            <podcast:source uri="https://live.example/hls.m3u8"/>
+        </podcast:alternateEnclosure>
+        <podcast:contentLink href="https://live.example/watch">Watch Live</podcast:contentLink>
+    </podcast:liveItem>
+    <item>
+        <title>Split Episode</title>
+        <guid>ep-splits</guid>
+        <enclosure url="https://example.com/ep.mp3" type="audio/mpeg"/>
+        <podcast:value type="lightning" method="keysend">
+            <podcast:valueRecipient name="Host" type="node" address="03host" split="100"/>
+            <podcast:valueTimeSplit startTime="30" duration="90" remotePercentage="150">
+                <podcast:valueRecipient name="Guest" type="node" address="03guest" split="100"/>
+                <podcast:valueTimeSplit startTime="40" duration="10" remotePercentage="50">
+                    <podcast:valueRecipient name="NestedIgnored" type="node" address="03nested" split="100"/>
+                </podcast:valueTimeSplit>
+            </podcast:valueTimeSplit>
+            <podcast:valueTimeSplit startTime="120" duration="60" remoteStartTime="15">
+                <podcast:remoteItem feedGuid="917393e3-1b1e-5cef-ace4-edaa54e1f810" itemGuid="track-1"/>
+            </podcast:valueTimeSplit>
+        </podcast:value>
+    </item>
+</channel>
+</rss>"#;
+        let feed = parse_podcast_feed(xml, "https://example.com/feed.xml").unwrap();
+        assert_eq!(feed.live_items.len(), 1);
+        let live = &feed.live_items[0];
+        assert_eq!(live.status, "live");
+        assert_eq!(live.start.as_deref(), Some("2026-12-30T12:00:00Z"));
+        assert_eq!(live.end.as_deref(), Some("2026-12-30T14:00:00Z"));
+        assert_eq!(live.alternate_enclosures[0].url, "https://live.example/hls.m3u8");
+        assert_eq!(live.content_links[0].href, "https://live.example/watch");
+        assert_eq!(live.content_links[0].label.as_deref(), Some("Watch Live"));
+
+        let ep_val = feed.episodes[0].value.as_ref().unwrap();
+        assert_eq!(ep_val.recipients.len(), 1);
+        assert_eq!(ep_val.time_splits.len(), 2);
+        // Clamped from 150 -> 100; nested valueTimeSplit recipient ignored.
+        assert_eq!(ep_val.time_splits[0].remote_percentage, 100);
+        assert_eq!(ep_val.time_splits[0].recipients.len(), 1);
+        assert_eq!(ep_val.time_splits[0].recipients[0].address, "03guest");
+        // Default remotePercentage = 100, remoteStartTime = 15, remoteItem parsed.
+        assert_eq!(ep_val.time_splits[1].remote_percentage, 100);
+        assert_eq!(ep_val.time_splits[1].remote_start_time, 15.0);
+        let remote = ep_val.time_splits[1].remote_item.as_ref().unwrap();
+        assert_eq!(remote.feed_guid, "917393e3-1b1e-5cef-ace4-edaa54e1f810");
+        assert_eq!(remote.item_guid.as_deref(), Some("track-1"));
+    }
+
+    #[test]
+    fn test_xml_depth_limit_and_category_cap_enforced() {
+        let mut deep = String::from("<rss><channel>");
+        for _ in 0..80 {
+            deep.push_str("<a>");
+        }
+        for _ in 0..80 {
+            deep.push_str("</a>");
+        }
+        deep.push_str("</channel></rss>");
+        assert!(parse_podcast_feed(&deep, "https://example.com/deep.xml").is_err());
+
+        let mut many_cats = String::from("<rss xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\"><channel><title>Cats</title>");
+        for i in 0..100 {
+            many_cats.push_str(&format!("<itunes:category text=\"Cat{i}\"/>"));
+            many_cats.push_str(&format!("<itunes:category text=\"Cat{i}\"/>"));
+        }
+        many_cats.push_str("</channel></rss>");
+        let feed = parse_podcast_feed(&many_cats, "https://example.com/cats.xml").unwrap();
+        assert_eq!(feed.categories.len(), MAX_CATEGORIES);
+    }
+
+    #[test]
+    fn test_validate_podcast_url_blocks_ssrf_and_unproxied_onion() {
+        assert!(validate_podcast_url("https://feeds.example.com/podcast.xml", false).is_ok());
+        assert!(validate_podcast_url("http://feeds.example.com/podcast.xml", false).is_ok());
+        assert!(validate_podcast_url("http://podcast123456.onion/feed.xml", true).is_ok());
+        assert!(validate_podcast_url("https://podcast123456.onion/feed.xml", true).is_ok());
+
+        for bad in [
+            "",
+            "http://127.0.0.1/feed.xml",
+            "https://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/feed.xml",
+            "https://[::1]/feed.xml",
+            "https://user:pass@feeds.example.com/feed.xml",
+            "http://podcast123456.onion/feed.xml",
+            "https://podcast123456.onion/feed.xml",
+            "https://feeds.example.com/feed.xml\r\n",
+        ] {
+            assert!(
+                validate_podcast_url(bad, false).is_err(),
+                "must reject unsafe or unproxied podcast URL: {bad}"
+            );
+        }
     }
 }

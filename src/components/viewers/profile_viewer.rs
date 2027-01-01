@@ -1276,44 +1276,145 @@ impl PartialEq for ProfileFeedListProps {
 #[component]
 fn ProfileFeedList(props: ProfileFeedListProps) -> Element {
     let tab = props.tab;
-    let is_grid_tab = matches!(
-        tab,
-        ProfileTab::Articles
-            | ProfileTab::Sites
-            | ProfileTab::Media(MediaSubTab::Photos)
-            | ProfileTab::Media(MediaSubTab::Videos)
-            | ProfileTab::Media(MediaSubTab::Verts)
-    );
+    let multi_col_size: Option<usize> = match tab {
+        ProfileTab::Media(MediaSubTab::Photos) => Some(3),
+        ProfileTab::Media(MediaSubTab::Videos) => Some(2),
+        ProfileTab::Media(MediaSubTab::Verts) => Some(3),
+        _ => None,
+    };
+    let virtual_item_count = match multi_col_size {
+        Some(cols) => props.events.len().div_ceil(cols),
+        None => props.events.len(),
+    };
     let head_key = props
         .events
         .first()
         .map(|ev| format!("{tab:?}:{}", ev.id.to_hex()));
     let window = crate::hooks::use_windowed_list_scoped(
-        if is_grid_tab { 0 } else { props.events.len() },
+        virtual_item_count,
         head_key,
         Some(props.list_id.clone()),
         crate::hooks::WindowConfig::FEED,
     );
 
+    if let Some(cols) = multi_col_size {
+        let (outer_class, row_grid_class) = match tab {
+            ProfileTab::Media(MediaSubTab::Photos) => {
+                ("flex flex-col gap-1 sm:gap-1.5 p-1.5 sm:p-2", "grid grid-cols-3 gap-1 sm:gap-1.5")
+            }
+            ProfileTab::Media(MediaSubTab::Videos) => {
+                ("flex flex-col gap-4 p-4", "grid grid-cols-1 sm:grid-cols-2 gap-4")
+            }
+            ProfileTab::Media(MediaSubTab::Verts) => {
+                ("flex flex-col gap-3 p-4", "grid grid-cols-2 sm:grid-cols-3 gap-3")
+            }
+            _ => ("flex flex-col gap-4 p-4", "grid grid-cols-1 gap-4"),
+        };
+        let row_range = window.range();
+        return rsx! {
+            div {
+                id: "{props.list_id}",
+                class: "{outer_class}",
+                if window.top_spacer_px > 0.0 {
+                    div {
+                        aria_hidden: "true",
+                        style: "height: {window.top_spacer_px:.0}px;",
+                    }
+                }
+                for row_idx in row_range {
+                    {
+                        let start = row_idx.saturating_mul(cols);
+                        let end = start.saturating_add(cols).min(props.events.len());
+                        let row_events = &props.events[start..end];
+                        let row_key = row_events
+                            .first()
+                            .map(|e| format!("row-{row_idx}-{}", e.id))
+                            .unwrap_or_else(|| format!("row-{row_idx}"));
+                        rsx! {
+                            div {
+                                key: "{row_key}",
+                                class: "nb-virtual-item {row_grid_class}",
+                                "data-virtual-index": "{row_idx}",
+                                for (col_offset, event) in row_events.iter().enumerate() {
+                                    div {
+                                        key: "{event.id}",
+                                        CardErrorBoundary {
+                                            match &tab {
+                                                ProfileTab::Media(MediaSubTab::Photos) => rsx! {
+                                                    ProfilePhotoGridTile { event: event.clone() }
+                                                },
+                                                ProfileTab::Media(MediaSubTab::Videos) => rsx! {
+                                                    VideoCard { event: event.clone() }
+                                                },
+                                                ProfileTab::Media(MediaSubTab::Verts) => {
+                                                    let author_pk = event.pubkey.to_hex();
+                                                    let all_verts: Vec<nostr::event::Event> = props.events.iter().cloned().collect();
+                                                    let start_idx = start + col_offset;
+                                                    let nav = navigator();
+                                                    rsx! {
+                                                        VertsVideoCard {
+                                                            event: event.clone(),
+                                                            on_open: move |_| {
+                                                                let display = crate::stores::profiles::get_cached_profile(&author_pk)
+                                                                    .and_then(|p| p.display_name.filter(|s| !s.trim().is_empty()).or(p.name))
+                                                                    .unwrap_or_else(|| crate::utils::truncate_pubkey(&author_pk));
+                                                                crate::stores::video_store::set_verts_playlist_handoff(
+                                                                    crate::stores::video_store::VertsPlaylistHandoff {
+                                                                        source: crate::stores::video_store::VertsSessionSource::Author {
+                                                                            pubkey: author_pk.clone(),
+                                                                            display_name: display,
+                                                                        },
+                                                                        events: all_verts.clone(),
+                                                                        initial_index: start_idx,
+                                                                        has_more: false,
+                                                                        oldest_timestamp: all_verts
+                                                                            .iter()
+                                                                            .map(|e| e.created_at.as_secs())
+                                                                            .min(),
+                                                                        back_route: Some(
+                                                                            nostrblue_core::route_paths::address(
+                                                                                &crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
+                                                                            )
+                                                                            .into(),
+                                                                        ),
+                                                                    },
+                                                                );
+                                                                nav.push(crate::routes::Route::VideosVerts {});
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                                _ => rsx! {},
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if window.bottom_spacer_px > 0.0 {
+                    div {
+                        aria_hidden: "true",
+                        style: "height: {window.bottom_spacer_px:.0}px;",
+                    }
+                }
+            }
+        };
+    }
+
     let container_class = match &tab {
-        ProfileTab::Articles | ProfileTab::Sites => "grid grid-cols-1 gap-4 p-4",
-        ProfileTab::Media(MediaSubTab::Photos) => "grid grid-cols-3 gap-1 sm:gap-1.5 p-1.5 sm:p-2",
-        ProfileTab::Media(MediaSubTab::Videos) => "grid grid-cols-1 sm:grid-cols-2 gap-4 p-4",
-        ProfileTab::Media(MediaSubTab::Verts) => "grid grid-cols-2 sm:grid-cols-3 gap-3 p-4",
+        ProfileTab::Articles | ProfileTab::Sites => "flex flex-col gap-4 p-4",
         _ => "divide-y divide-border",
     };
 
-    let slice = if is_grid_tab {
-        &props.events[..]
-    } else {
-        &props.events[window.range()]
-    };
+    let slice = &props.events[window.range()];
 
     rsx! {
         div {
             id: "{props.list_id}",
             class: "{container_class}",
-            if !is_grid_tab && window.top_spacer_px > 0.0 {
+            if window.top_spacer_px > 0.0 {
                 div {
                     aria_hidden: "true",
                     style: "height: {window.top_spacer_px:.0}px;",
@@ -1323,7 +1424,7 @@ fn ProfileFeedList(props: ProfileFeedListProps) -> Element {
                 div {
                     key: "{event.id}",
                     class: "nb-virtual-item",
-                    "data-virtual-index": if is_grid_tab { offset.to_string() } else { (window.start + offset).to_string() },
+                    "data-virtual-index": (window.start + offset).to_string(),
                     CardErrorBoundary {
                         match &tab {
                             ProfileTab::Articles => rsx! {
@@ -1558,7 +1659,7 @@ fn ProfileFeedList(props: ProfileFeedListProps) -> Element {
                     }
                 }
             }
-            if !is_grid_tab && window.bottom_spacer_px > 0.0 {
+            if window.bottom_spacer_px > 0.0 {
                 div {
                     aria_hidden: "true",
                     style: "height: {window.bottom_spacer_px:.0}px;",

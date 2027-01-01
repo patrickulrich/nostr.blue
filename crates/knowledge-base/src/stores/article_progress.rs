@@ -44,9 +44,12 @@ impl ArticleReadingProgress {
 }
 
 fn storage_key() -> String {
-    match auth_store::get_pubkey() {
-        Some(pk) if !pk.trim().is_empty() => format!("nostr.blue/article_progress/{pk}"),
-        _ => "nostr.blue/article_progress/anon".to_string(),
+    match auth_store::get_pubkey()
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+    {
+        Some(pk) => format!("nostr.blue/article_progress/{pk}"),
+        None => "nostr.blue/article_progress/anon".to_string(),
     }
 }
 

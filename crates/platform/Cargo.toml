@@ -68,7 +68,7 @@ native = [
 ]
 
 [dependencies]
-nostrblue-protocol = { path = "../protocol" }
+nostrblue-protocol = { path = "../protocol", default-features = false }
 base64 = { workspace = true }
 chrono = { workspace = true, default-features = false, features = ["std"] }
 dioxus = { workspace = true, features = ["router", "launch", "lib"] }

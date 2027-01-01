@@ -21,6 +21,7 @@ use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::services::{btc_price, payments::yadio};
 use crate::stores::auth_store;
 use crate::stores::content::local_draft_store::{Draft, LocalDraftStore};
+use crate::stores::mostro::i18n;
 use crate::stores::mostro::nip78 as mostro_terms;
 use crate::stores::mostro::trade_store::{Trade, TradeRole};
 use crate::stores::mostro::{
@@ -482,9 +483,16 @@ pub fn MostroCreateOrder(
         use_effect(use_reactive!(|mints_key| {
             if !mints_key.is_empty() {
                 let current = cashu_mint_url.peek().trim().to_string();
-                if current.is_empty()
-                    || !mints_key.iter().any(|m| m.eq_ignore_ascii_case(&current))
-                {
+                let current_canon =
+                    nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&current).ok();
+                if current_canon.as_ref().is_none_or(|c| {
+                    !mints_key.iter().any(|m| {
+                        nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(m)
+                            .ok()
+                            .as_deref()
+                            == Some(c.as_str())
+                    })
+                }) {
                     cashu_mint_url.set(mints_key[0].clone());
                 }
             }
@@ -543,6 +551,42 @@ pub fn MostroCreateOrder(
             None
         }
     });
+    // Daemon-exact maker bond notional (`mostro/src/util.rs::maker_bond_notional_sats`):
+    // - Range order: `max_fiat` at spot with `premium = 0`
+    // - Fixed-price non-range (`sats_val > 0`): `sats_val` directly (never live spot)
+    // - Market-priced single: `fiat_amount` at spot with `premium = 0`
+    let range_mode = *is_range.read();
+    let maker_bond_notional = nostrblue_mostro::resolve_mostro_bond_notional_sats(
+        nostrblue_mostro::BondNotionalInput {
+            is_maker: true,
+            is_range: range_mode,
+            fixed_price_sats: if !range_mode && sats_val > 0 {
+                Some(sats_val as u64)
+            } else {
+                None
+            },
+            sats_amount: if !range_mode && sats_val > 0 {
+                Some(sats_val as u64)
+            } else {
+                None
+            },
+            fiat_amount: fiat_amount
+                .read()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|&v| v.is_finite() && v > 0.0),
+            max_fiat: range_max
+                .read()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|&v| v.is_finite() && v > 0.0),
+            premium: prem_val as f64,
+            spot_btc_price,
+        },
+    )
+    .unwrap_or(0);
     let est_bond_sats = node_cfg.as_ref().and_then(|n| {
         if !n.bond_enabled {
             return None;
@@ -558,12 +602,11 @@ pub fn MostroCreateOrder(
         if !applies_to_maker {
             return None;
         }
-        let pct_sats = n
-            .bond_amount_pct
-            .map(|p| ((ref_sats_for_limits as f64) * p).round() as u64)
-            .unwrap_or(0);
-        let base = n.bond_base_amount_sats.unwrap_or(0);
-        Some(pct_sats.max(base))
+        Some(nostrblue_mostro::compute_mostro_bond_amount(
+            maker_bond_notional,
+            n.bond_amount_pct,
+            n.bond_base_amount_sats,
+        ))
     });
     let sats_limit_warning: Option<String> = node_cfg.as_ref().and_then(|n| {
         let (min_check, max_check) = match est_sats_pair {
@@ -852,26 +895,27 @@ pub fn MostroCreateOrder(
                 ));
                 return;
             }
-            if !trimmed.starts_with("https://")
-                && !trimmed.starts_with("http://localhost")
-                && !trimmed.starts_with("http://127.0.0.1")
-            {
-                error.set(Some("Cashu mint URL must use https://.".to_string()));
-                return;
-            }
-            let allowed_mints = node_cfg_snapshot
+            let canonical_mint = match nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&trimmed) {
+                Ok(c) => c,
+                Err(e) => {
+                    error.set(Some(e));
+                    return;
+                }
+            };
+            let allowed_mints: Vec<String> = node_cfg_snapshot
                 .as_ref()
                 .map(|n| n.all_cashu_mint_urls())
-                .unwrap_or_default();
-            if !allowed_mints.is_empty()
-                && !allowed_mints.iter().any(|m| m.eq_ignore_ascii_case(&trimmed))
-            {
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|m| nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&m).ok())
+                .collect();
+            if !allowed_mints.is_empty() && !allowed_mints.iter().any(|m| m == &canonical_mint) {
                 error.set(Some(
                     "Selected Cashu mint is not in this daemon's accepted mint list.".to_string(),
                 ));
                 return;
             }
-            Some(trimmed)
+            Some(canonical_mint)
         } else {
             None
         };
@@ -2099,7 +2143,7 @@ pub fn MostroCreateOrder(
                                                 expected_sats: net_buyer_sats,
                                                 is_fixed_sats: is_fixed_pricing && sats_val > 0,
                                                 auto_prefill_lud16: true,
-                                                label: "Payout Invoice or Lightning Address (optional)".to_string(),
+                                                label: i18n::tr("mostro.payout_invoice_optional"),
                                                 helper_text: Some(
                                                     if is_fixed_pricing && sats_val > 0 {
                                                         "Optional: supply a Lightning Address or net-amount invoice now, or add one after a seller takes your order.".to_string()

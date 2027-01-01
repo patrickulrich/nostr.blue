@@ -229,6 +229,109 @@ pub async fn create_topic_post(topic: &str, content: &str) -> std::result::Resul
     create_topic_post_with_media(topic, content, Vec::new()).await
 }
 
+/// Build a NIP-22 compliant reply `EventBuilder` for either a NIP-7D `kind:11`
+/// thread (populating `E`/`K`/`P` + `e`/`k`/`p` with relay and pubkey hints via
+/// `CommentBuilder`, resolving root author from `P` then `E[3]`) or a NIP-73
+/// `#topic` `kind:1111` comment thread.
+pub(crate) fn build_topic_reply_builder(
+    parent: &TopicPost,
+    content: &str,
+) -> std::result::Result<(EventBuilder, String), String> {
+    let parent_id =
+        EventId::from_hex(&parent.id).map_err(|e| format!("Invalid parent event ID: {}", e))?;
+    let parent_pk =
+        PublicKey::from_hex(&parent.pubkey).map_err(|e| format!("Invalid parent pubkey: {}", e))?;
+
+    let upper_e_tag = parent
+        .event
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("E"));
+    let lower_e_tag = parent
+        .event
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("e"));
+
+    let parsed_root_id = upper_e_tag
+        .and_then(|t| t.as_slice().get(1))
+        .and_then(|raw| EventId::from_hex(raw.trim()).ok());
+    let root_relay_hint = upper_e_tag
+        .and_then(|t| t.as_slice().get(2))
+        .and_then(|raw| RelayUrl::parse(raw.trim()).ok());
+    let parent_relay_hint = lower_e_tag
+        .and_then(|t| t.as_slice().get(2))
+        .and_then(|raw| RelayUrl::parse(raw.trim()).ok())
+        .or_else(|| root_relay_hint.clone());
+
+    let root_scope_id = parsed_root_id
+        .map(|id| id.to_hex())
+        .or_else(|| parent.parent_id.clone())
+        .unwrap_or_else(|| parent.id.clone());
+
+    let is_nip7d = parent.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD
+        || parent.event.tags.iter().any(|t| {
+            t.single_letter_tag() == Some(SingleLetterTag::from_char('K').unwrap())
+                && t.content() == Some("11")
+        });
+
+    let builder = if is_nip7d {
+        let root_event_id = if parent.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
+            parent_id
+        } else {
+            parsed_root_id.unwrap_or(parent_id)
+        };
+        let root_pk = if parent.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
+            parent_pk
+        } else {
+            parent
+                .event
+                .tags
+                .iter()
+                .find(|t| t.as_slice().first().map(String::as_str) == Some("P"))
+                .and_then(|t| t.as_slice().get(1))
+                .and_then(|raw| PublicKey::from_hex(raw.trim()).ok())
+                .or_else(|| {
+                    upper_e_tag
+                        .and_then(|t| t.as_slice().get(3))
+                        .and_then(|raw| PublicKey::from_hex(raw.trim()).ok())
+                })
+                .unwrap_or(parent_pk)
+        };
+        let root_target = CommentTarget::event(
+            root_event_id,
+            Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD),
+            Some(root_pk),
+            root_relay_hint.map(Cow::Owned),
+        );
+        let parent_target = CommentTarget::event(
+            parent_id,
+            Kind::from_u16(parent.wire_kind),
+            Some(parent_pk),
+            parent_relay_hint.map(Cow::Owned),
+        );
+        CommentBuilder::new(content, parent_target)
+            .root(root_target)
+            .into_event_builder()
+            .tag(Tag::hashtag(&parent.topic))
+    } else {
+        let comment_to = CommentTarget::event(
+            parent_id,
+            Kind::from_u16(parent.wire_kind),
+            Some(parent_pk),
+            parent_relay_hint.map(Cow::Owned),
+        );
+        let root_cid = extract_root_external_content(&parent.event)
+            .unwrap_or_else(|| ExternalContentId::Hashtag(parent.topic.clone()));
+        let root = CommentTarget::external(Cow::Owned(root_cid), None);
+        CommentBuilder::new(content, comment_to)
+            .root(root)
+            .into_event_builder()
+    };
+
+    Ok((builder, root_scope_id))
+}
+
 /// Reply to either a NIP-22 `kind 1111` topic post OR a NIP-7D `kind 11` thread root,
 /// with optional Anonymous Mode (`SessionPerThread` / `FreshBurner`) and NIP-13 PoW.
 pub async fn reply_to_topic_post_with_options(
@@ -237,60 +340,7 @@ pub async fn reply_to_topic_post_with_options(
     media_urls: Vec<String>,
     options: TopicPublishOptions,
 ) -> std::result::Result<String, String> {
-    let parent_id =
-        EventId::from_hex(&parent.id).map_err(|e| format!("Invalid parent event ID: {}", e))?;
-    let parent_pk =
-        PublicKey::from_hex(&parent.pubkey).map_err(|e| format!("Invalid parent pubkey: {}", e))?;
-
-    // Determine thread root scope key for SessionPerThread anon keys
-    let root_scope_id = parent
-        .event
-        .tags
-        .iter()
-        .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap()))
-        .and_then(|t| t.content())
-        .map(str::to_string)
-        .or_else(|| parent.parent_id.clone())
-        .unwrap_or_else(|| parent.id.clone());
-
-    let mut builder = if parent.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD
-        || parent.event.tags.iter().any(|t| {
-            t.single_letter_tag() == Some(SingleLetterTag::from_char('K').unwrap())
-                && t.content() == Some("11")
-        })
-    {
-        // NIP-7D spec: kind 1111 reply targeting root `E`/`K=11`/`P` + parent `e`/`k`/`p` + `#topic`
-        let root_id_str = if parent.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
-            parent.id.clone()
-        } else {
-            root_scope_id.clone()
-        };
-        let root_pk_str = parent
-            .event
-            .tags
-            .iter()
-            .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('P').unwrap()))
-            .and_then(|t| t.content())
-            .map(str::to_string)
-            .unwrap_or_else(|| parent.pubkey.clone());
-        let parent_kind_str = parent.wire_kind.to_string();
-        EventBuilder::new(Kind::Comment, content)
-            .tag(Tag::custom("E", vec![root_id_str]))
-            .tag(Tag::custom("K", vec!["11".to_string()]))
-            .tag(Tag::custom("P", vec![root_pk_str]))
-            .tag(Tag::custom("e", vec![parent.id.clone()]))
-            .tag(Tag::custom("k", vec![parent_kind_str]))
-            .tag(Tag::custom("p", vec![parent.pubkey.clone()]))
-            .tag(Tag::hashtag(&parent.topic))
-    } else {
-        let comment_to = CommentTarget::event(parent_id, Kind::Comment, Some(parent_pk), None);
-        let root_cid = extract_root_external_content(&parent.event)
-            .unwrap_or_else(|| ExternalContentId::Hashtag(parent.topic.clone()));
-        let root = CommentTarget::external(Cow::Owned(root_cid), None);
-        CommentBuilder::new(content, comment_to)
-            .root(root)
-            .into_event_builder()
-    };
+    let (mut builder, root_scope_id) = build_topic_reply_builder(parent, content)?;
 
     for url in &media_urls {
         if let Some(fields) = crate::stores::media::imeta::peek_imeta_fields_for(url) {
@@ -352,7 +402,7 @@ pub async fn vote_on_post(
         event_id,
         public_key: pubkey,
         coordinate: None,
-        kind: Some(Kind::Comment),
+        kind: Some(Kind::from_u16(post.wire_kind)),
         relay_hint: None,
     };
 
@@ -564,5 +614,65 @@ mod tests {
         );
         let removed = preview_mutation(Some(&with_url), &ListMutation::remove_where(names_subscription("rust")), None);
         assert_eq!(slices(&removed).len(), 1);
+    }
+
+    #[test]
+    fn nip7d_reply_builder_uses_comment_builder_and_resolves_root_author_from_e3() {
+        let root_author = nostr::key::Keys::generate();
+        let mid_author = nostr::key::Keys::generate();
+        let replier = nostr::key::Keys::generate();
+        let root_id = pinned(7);
+        let relay = "wss://relay.example.com";
+
+        // Intermediate NIP-7D reply carrying `E` with relay hint & root pubkey at index 3,
+        // intentionally omitting `P` so we verify `E[3]` fallback resolution.
+        let mid_ev = EventBuilder::new(Kind::Comment, "first reply")
+            .tags(vec![
+                Tag::parse(["E", &root_id.to_hex(), relay, &root_author.public_key().to_hex()])
+                    .unwrap(),
+                Tag::parse(["K", "11"]).unwrap(),
+                Tag::parse(["e", &root_id.to_hex(), relay, &root_author.public_key().to_hex()])
+                    .unwrap(),
+                Tag::parse(["k", "11"]).unwrap(),
+                Tag::hashtag("rust"),
+            ])
+            .finalize(&mid_author)
+            .unwrap();
+        let mid_post = parse_topic_post(&mid_ev).expect("should parse mid reply");
+        let (builder, scope) =
+            build_topic_reply_builder(&mid_post, "second reply").expect("should build");
+        assert_eq!(scope, root_id.to_hex());
+
+        let built = builder.finalize(&replier).unwrap();
+        let tag_vecs = slices(&built.tags.to_vec());
+        let big_e = tag_vecs
+            .iter()
+            .find(|t| t.first().map(String::as_str) == Some("E"))
+            .expect("must have E tag");
+        assert_eq!(big_e.get(1).map(String::as_str), Some(root_id.to_hex().as_str()));
+        assert_eq!(
+            big_e.get(3).map(String::as_str),
+            Some(root_author.public_key().to_hex().as_str())
+        );
+        let big_p = tag_vecs
+            .iter()
+            .find(|t| t.first().map(String::as_str) == Some("P"))
+            .expect("must have P tag");
+        assert_eq!(
+            big_p.get(1).map(String::as_str),
+            Some(root_author.public_key().to_hex().as_str())
+        );
+        let small_e = tag_vecs
+            .iter()
+            .find(|t| t.first().map(String::as_str) == Some("e"))
+            .expect("must have e tag");
+        assert_eq!(
+            small_e.get(1).map(String::as_str),
+            Some(mid_ev.id.to_hex().as_str())
+        );
+        assert_eq!(
+            small_e.get(3).map(String::as_str),
+            Some(mid_author.public_key().to_hex().as_str())
+        );
     }
 }

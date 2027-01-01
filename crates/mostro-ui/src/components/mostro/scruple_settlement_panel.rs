@@ -154,6 +154,17 @@ pub struct ScrupleSettlementPanelProps {
 
 #[component]
 pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
+    if !is_scruple_currency(&props.trade.fiat_code) {
+        return rsx! {};
+    }
+    rsx! {
+        ScrupleSettlementPanelInner { inner: props }
+    }
+}
+
+#[component]
+fn ScrupleSettlementPanelInner(inner: ScrupleSettlementPanelProps) -> Element {
+    let props = inner;
     let mut address_input = use_signal(|| {
         props
             .trade
@@ -222,10 +233,6 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                 poll_tick.set(0);
             }
         }));
-    }
-
-    if !is_scruple_currency(&props.trade.fiat_code) {
-        return rsx! {};
     }
 
     let node_cfg = mostro::resolve_daemon_for_trade(&props.trade)

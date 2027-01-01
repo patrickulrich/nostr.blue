@@ -97,6 +97,11 @@ static PRIVATE_HIGHLIGHTS_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 /// Session generation at which remote private highlights were verified-hydrated (0 = unhydrated).
 static PRIVATE_HIGHLIGHTS_REMOTE_GEN: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_HIGHLIGHTS_VERSION: AtomicU32 = AtomicU32::new(PRIVATE_HIGHLIGHTS_SCHEMA_VERSION);
+/// Storage key (`private_storage_key()`) currently hydrated into `PRIVATE_HIGHLIGHTS`.
+/// Tracks the owning scope so Guest → Account or Account A → Account B transitions
+/// always reload from the active owner's storage key instead of merging stale state.
+static PRIVATE_HIGHLIGHTS_OWNER: LazyLock<Mutex<Option<String>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 struct SyncingGuard;
 
@@ -165,7 +170,12 @@ static CATEGORY_DETAIL_CACHE: LazyLock<Mutex<LruCache<String, VerseCategoryDetai
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(40).unwrap())));
 
 fn private_storage_key() -> String {
-    match auth_store::get_pubkey()
+    let pk_opt = if dioxus::core::Runtime::try_current().is_some() {
+        auth_store::AUTH_STATE.peek().pubkey.clone()
+    } else {
+        auth_store::mirrored_pubkey()
+    };
+    match pk_opt
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
     {
@@ -174,12 +184,12 @@ fn private_storage_key() -> String {
     }
 }
 
-fn load_local_envelope() -> PrivateHighlightsEnvelope {
-    storage::get::<PrivateHighlightsEnvelope>(&private_storage_key()).unwrap_or_default()
+fn load_local_envelope_for_key(storage_key: &str) -> PrivateHighlightsEnvelope {
+    storage::get::<PrivateHighlightsEnvelope>(storage_key).unwrap_or_default()
 }
 
-fn save_local_envelope(env: &PrivateHighlightsEnvelope) {
-    let _ = storage::set(&private_storage_key(), env);
+fn save_local_envelope_for_key(storage_key: &str, env: &PrivateHighlightsEnvelope) {
+    let _ = storage::set(storage_key, env);
 }
 
 fn current_envelope() -> PrivateHighlightsEnvelope {
@@ -227,9 +237,15 @@ fn merge_envelopes(
     }
 }
 
-fn apply_envelope(env: PrivateHighlightsEnvelope) {
+fn apply_envelope_for_key(
+    storage_key: &str,
+    env: PrivateHighlightsEnvelope,
+    persist_local: bool,
+) {
     PRIVATE_HIGHLIGHTS_VERSION.store(env.version, Ordering::Release);
-    save_local_envelope(&env);
+    if persist_local {
+        save_local_envelope_for_key(storage_key, &env);
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         *PRIVATE_HIGHLIGHTS.write() = env.items;
         *PRIVATE_HIGHLIGHTS_LOADED.write() = true;
@@ -237,19 +253,38 @@ fn apply_envelope(env: PrivateHighlightsEnvelope) {
     *PRIVATE_HIGHLIGHTS_DELETED
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = env.deleted;
+    *PRIVATE_HIGHLIGHTS_OWNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(storage_key.to_string());
 }
 
-async fn ensure_private_highlights_hydrated_locked(generation: u64) -> Result<(), String> {
-    let local = load_local_envelope();
-    if !*PRIVATE_HIGHLIGHTS_LOADED.peek() {
-        apply_envelope(local);
+async fn ensure_private_highlights_hydrated_locked(generation: u64) -> Result<String, String> {
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed before hydrating private highlights.".to_string());
+    }
+    let owner_key = private_storage_key();
+    let owner_matches = PRIVATE_HIGHLIGHTS_OWNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(owner_key.as_str());
+    let is_loaded = dioxus::core::Runtime::try_current().is_some()
+        && *PRIVATE_HIGHLIGHTS_LOADED.peek();
+    if !is_loaded || !owner_matches {
+        PRIVATE_HIGHLIGHTS_REMOTE_GEN.store(0, Ordering::Release);
+        PRIVATE_HIGHLIGHTS_VERSION.store(PRIVATE_HIGHLIGHTS_SCHEMA_VERSION, Ordering::Release);
+        let local = load_local_envelope_for_key(&owner_key);
+        apply_envelope_for_key(&owner_key, local, false);
     }
 
-    if !auth_store::is_authenticated() || !nostr_client::has_signer() {
-        return Ok(());
+    if dioxus::core::Runtime::try_current().is_none()
+        || !auth_store::AUTH_STATE.peek().is_authenticated
+        || !nostr_client::has_signer()
+    {
+        return Ok(owner_key);
     }
     if PRIVATE_HIGHLIGHTS_REMOTE_GEN.load(Ordering::Acquire) == generation {
-        return Ok(());
+        return Ok(owner_key);
     }
     let pubkey = nostr_client::get_cached_pubkey()?;
 
@@ -287,11 +322,11 @@ async fn ensure_private_highlights_hydrated_locked(generation: u64) -> Result<()
         let max_version = remote.version.max(PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire));
         let mut merged = merge_envelopes(&current_envelope(), &remote);
         merged.version = max_version;
-        apply_envelope(merged);
+        apply_envelope_for_key(&owner_key, merged, true);
     }
 
     PRIVATE_HIGHLIGHTS_REMOTE_GEN.store(generation, Ordering::Release);
-    Ok(())
+    Ok(owner_key)
 }
 
 /// Hydrate private highlights from local storage immediately, then merge any
@@ -299,45 +334,45 @@ async fn ensure_private_highlights_hydrated_locked(generation: u64) -> Result<()
 pub async fn load_private_highlights() -> Result<(), String> {
     let generation = auth_store::session_generation();
     let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
-    ensure_private_highlights_hydrated_locked(generation).await
+    let _ = ensure_private_highlights_hydrated_locked(generation).await?;
+    Ok(())
 }
 
 async fn sync_private_highlights_to_nostr(
     env: &PrivateHighlightsEnvelope,
     generation: u64,
 ) -> Result<(), String> {
-    if !auth_store::is_authenticated() || !nostr_client::has_signer() {
+    if dioxus::core::Runtime::try_current().is_none()
+        || !auth_store::AUTH_STATE.peek().is_authenticated
+        || !nostr_client::has_signer()
+    {
         return Ok(());
     }
     if !auth_store::session_current(generation) {
         return Err("Account session changed before publishing private highlights.".to_string());
     }
+    let expected_pk = nostr_client::get_cached_pubkey()?;
     let builder = crate::stores::user_prefs::encrypt::build_encrypted_signer_event_builder(
         PRIVATE_HIGHLIGHTS_D_TAG,
         env,
     )
     .await?;
-    let outbox = relay::nip65::OUTBOX_RELAYS.peek().clone();
-    if !outbox.is_empty() {
-        crate::stores::publish_queue::enqueue_builder_targeted(
-            builder,
-            crate::stores::publish_queue::types::QueueEventType::Other(
-                "faith_private_highlights".to_string(),
-            ),
-            outbox,
-        )
-        .await
-        .map_err(|e| format!("Failed to publish encrypted private highlights: {e}"))?;
-    } else {
-        crate::stores::publish_queue::enqueue_builder(
-            builder,
-            crate::stores::publish_queue::types::QueueEventType::Other(
-                "faith_private_highlights".to_string(),
-            ),
-        )
-        .await
-        .map_err(|e| format!("Failed to publish encrypted private highlights: {e}"))?;
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed while encrypting private highlights.".to_string());
     }
+    let outbox = relay::nip65::OUTBOX_RELAYS.peek().clone();
+    let target_relays = (!outbox.is_empty()).then_some(outbox);
+    crate::stores::publish_queue::enqueue_builder_for_session(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other(
+            "faith_private_highlights".to_string(),
+        ),
+        Some(expected_pk),
+        generation,
+        target_relays,
+    )
+    .await
+    .map_err(|e| format!("Failed to publish encrypted private highlights: {e}"))?;
     Ok(())
 }
 
@@ -359,7 +394,7 @@ pub async fn save_private_highlight(
 ) -> Result<PrivateHighlight, String> {
     let generation = auth_store::session_generation();
     let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
-    ensure_private_highlights_hydrated_locked(generation).await?;
+    let owner_key = ensure_private_highlights_hydrated_locked(generation).await?;
 
     let mut env = current_envelope();
     env.version = PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire);
@@ -413,7 +448,7 @@ pub async fn save_private_highlight(
         return Err("Account session changed before saving highlight.".to_string());
     }
     env.items.insert(0, entry.clone());
-    apply_envelope(env.clone());
+    apply_envelope_for_key(&owner_key, env.clone(), true);
     sync_private_highlights_to_nostr(&env, generation).await?;
     Ok(entry)
 }
@@ -427,7 +462,7 @@ pub async fn update_private_highlight(
 ) -> Result<(), String> {
     let generation = auth_store::session_generation();
     let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
-    ensure_private_highlights_hydrated_locked(generation).await?;
+    let owner_key = ensure_private_highlights_hydrated_locked(generation).await?;
 
     let mut env = current_envelope();
     env.version = PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire);
@@ -452,7 +487,7 @@ pub async fn update_private_highlight(
     if !auth_store::session_current(generation) {
         return Err("Account session changed before updating highlight.".to_string());
     }
-    apply_envelope(env.clone());
+    apply_envelope_for_key(&owner_key, env.clone(), true);
     sync_private_highlights_to_nostr(&env, generation).await
 }
 
@@ -460,7 +495,7 @@ pub async fn update_private_highlight(
 pub async fn delete_private_highlight(id: &str) -> Result<(), String> {
     let generation = auth_store::session_generation();
     let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
-    ensure_private_highlights_hydrated_locked(generation).await?;
+    let owner_key = ensure_private_highlights_hydrated_locked(generation).await?;
 
     let mut env = current_envelope();
     env.version = PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire);
@@ -476,7 +511,7 @@ pub async fn delete_private_highlight(id: &str) -> Result<(), String> {
     if !auth_store::session_current(generation) {
         return Err("Account session changed before deleting highlight.".to_string());
     }
-    apply_envelope(env.clone());
+    apply_envelope_for_key(&owner_key, env.clone(), true);
     sync_private_highlights_to_nostr(&env, generation).await
 }
 
@@ -842,13 +877,18 @@ pub async fn load_audio_timings(
 pub fn clear_store() {
     PRIVATE_HIGHLIGHTS_REMOTE_GEN.store(0, Ordering::Release);
     PRIVATE_HIGHLIGHTS_VERSION.store(PRIVATE_HIGHLIGHTS_SCHEMA_VERSION, Ordering::Release);
-    *PRIVATE_HIGHLIGHTS.write() = Vec::new();
+    *PRIVATE_HIGHLIGHTS_OWNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *PRIVATE_HIGHLIGHTS.write() = Vec::new();
+        *PRIVATE_HIGHLIGHTS_LOADED.write() = false;
+        *PRIVATE_HIGHLIGHTS_SYNCING.write() = false;
+    }
     PRIVATE_HIGHLIGHTS_DELETED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    *PRIVATE_HIGHLIGHTS_LOADED.write() = false;
-    *PRIVATE_HIGHLIGHTS_SYNCING.write() = false;
 }
 
 #[cfg(test)]

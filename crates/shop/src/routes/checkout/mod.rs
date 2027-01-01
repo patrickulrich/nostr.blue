@@ -25,8 +25,10 @@ use crate::stores::shop_database::PersistedShopReceipt;
 use crate::stores::{profiles, shop_store};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_protocol::nip99_commerce::{
-    calculate_organizer_fee_sats_at, partition_checkout_batches, CheckoutBatch, FulfillmentLane,
+    calculate_organizer_fee_sats_at, convert_shipping_minor_exact, partition_checkout_batches,
+    CheckoutBatch, FulfillmentLane, ShippingPricingRates,
 };
 use state::{
     build_shipping_pricing_rates, cart_items_to_lane_items, checkout_asset_to_payment_asset,
@@ -36,63 +38,49 @@ use state::{
 };
 use std::collections::BTreeMap;
 
-/// Convert a merchant's product subtotal into satoshis so active Event Market
-/// organizer fees (`calculate_organizer_fee_sats_at`) are always priced accurately.
-fn product_subtotal_to_sats_for_organizer_fee(
+/// Convert a merchant's authorized **product-plus-shipping** commerce total (`amount`,
+/// no fee-on-fee; pickup orders have `shipping == 0`) into satoshis so active Event Market
+/// organizer fees (`calculate_organizer_fee_sats_at`) align strictly with the Event Markets v1
+/// specification and seller-side sync verification (`W1-P1-17`).
+fn commerce_total_to_sats_for_organizer_fee(
     effective_asset: PaymentAsset,
-    product_subtotal_minor: u64,
+    commerce_total_minor: u64,
+    shipping_minor_in_asset: u64,
     m_items: &[crate::utils::nip99::CartItem],
+    rates: &ShippingPricingRates,
 ) -> Result<u64, String> {
     match effective_asset {
-        PaymentAsset::BtcSats => Ok(product_subtotal_minor),
+        PaymentAsset::BtcSats => Ok(commerce_total_minor),
         PaymentAsset::BchSats => {
-            // Try direct item-to-sats conversion first (e.g., fiat items paid in BCH)
-            let mut direct_sats = 0u64;
-            let mut all_direct = !m_items.is_empty();
-            for item in m_items {
-                match shop_store::calculate_item_total_sats(item) {
-                    Ok(s) => {
-                        direct_sats = direct_sats
-                            .checked_add(s)
-                            .ok_or_else(|| "Organizer fee subtotal overflow".to_string())?;
-                    }
-                    Err(_) => {
-                        all_direct = false;
-                        break;
-                    }
-                }
+            // Convert full BCH-sats commerce total (product + shipping) via exact rational FX
+            // so buyer checkout and seller sync compute the exact same satoshi fee base.
+            if let Ok(sats) =
+                convert_shipping_minor_exact(commerce_total_minor, "BCH-SAT", "SATS", rates)
+            {
+                return Ok(sats);
             }
-            if all_direct {
-                return Ok(direct_sats);
-            }
-            // Convert BCH-sats → USD → BTC-sats via live FX tables
-            let btc_usd = BTC_PRICES
-                .resolve()
-                .data()
-                .peek()
-                .get("USD")
-                .copied()
-                .filter(|&v| v > 0.0);
-            let bch_usd = BCH_PRICES
-                .resolve()
-                .data()
-                .peek()
-                .get("USD")
-                .copied()
-                .filter(|&v| v > 0.0);
-            match (btc_usd, bch_usd) {
-                (Some(btc_p), Some(bch_p)) => {
-                    let bch_major = (product_subtotal_minor as f64) / 100_000_000.0;
-                    let usd = bch_major * bch_p;
-                    let sats = ((usd / btc_p) * 100_000_000.0).round();
-                    if sats.is_finite() && sats >= 0.0 {
-                        Ok(sats as u64)
-                    } else {
-                        Err("Unable to convert BCH Event Market subtotal to satoshis for organizer fee.".to_string())
+            // Only when shipping is 0 (e.g. Event Market pickup), fall back to direct item-to-sats.
+            if shipping_minor_in_asset == 0 && !m_items.is_empty() {
+                let mut direct_sats = 0u64;
+                let mut all_direct = true;
+                for item in m_items {
+                    match shop_store::calculate_item_total_sats(item) {
+                        Ok(s) => {
+                            direct_sats = direct_sats
+                                .checked_add(s)
+                                .ok_or_else(|| "Organizer fee total overflow".to_string())?;
+                        }
+                        Err(_) => {
+                            all_direct = false;
+                            break;
+                        }
                     }
                 }
-                _ => Err("Live BTC/BCH FX rates unavailable to calculate Event Market organizer fee.".to_string()),
+                if all_direct {
+                    return Ok(direct_sats);
+                }
             }
+            Err("Live BTC/BCH FX rates unavailable to calculate Event Market organizer fee.".to_string())
         }
         PaymentAsset::ScrupleGrains => Err(
             "Active BTC organizer fee cannot be priced for Scruple-denominated Event Market items without a satoshi conversion rate."
@@ -448,10 +436,14 @@ pub fn ShopCheckout() -> Element {
                             break;
                         }
                         if fee.is_effective_at(now) {
-                            let subtotal_sats = match product_subtotal_to_sats_for_organizer_fee(
+                            // Canonical Event Markets v1 fee base: product + shipping (no fee-on-fee;
+                            // pickup orders have `shipping_sats == 0`, so `amount == product_subtotal`).
+                            let commerce_total_sats = match commerce_total_to_sats_for_organizer_fee(
                                 effective_asset,
-                                product_subtotal,
+                                amount,
+                                shipping_sats,
                                 &m_items,
+                                &rates_snap,
                             ) {
                                 Ok(s) => s,
                                 Err(e) => {
@@ -459,7 +451,7 @@ pub fn ShopCheckout() -> Element {
                                     break;
                                 }
                             };
-                            let calc = calculate_organizer_fee_sats_at(subtotal_sats, fee, now);
+                            let calc = calculate_organizer_fee_sats_at(commerce_total_sats, fee, now);
                             if calc > 0 {
                                 let Some(addr) = fee
                                     .lightning_address
@@ -783,7 +775,7 @@ pub fn ShopCheckout() -> Element {
             ShopHeader {
                 active_tab: ShopHubTab::Other,
                 back_to: Some(crate::route_paths::shop_cart().into()),
-                compact_title: Some("Checkout".to_string()),
+                compact_title: Some(tr("marketplace.checkout")),
             }
 
             div { class: "max-w-3xl mx-auto px-4 py-5 space-y-5",
@@ -880,5 +872,70 @@ fn StepPill(label: &'static str, active: bool, done: bool) -> Element {
     };
     rsx! {
         span { class: "{cls}", "{label}" }
+    }
+}
+
+#[cfg(test)]
+mod organizer_fee_checkout_tests {
+    use super::*;
+    use nostrblue_protocol::nip99_commerce::EventMarketOrganizerFee;
+
+    #[test]
+    fn organizer_fee_base_uses_product_plus_shipping_across_btc_and_bch_and_fails_closed_without_fx() {
+        let rates = ShippingPricingRates {
+            btc_usd: Some(100_000.0),
+            bch_usd: Some(500.0),
+            fiat_usd_rates: BTreeMap::from([("USD".to_string(), 1.0)]),
+        };
+        let fee = EventMarketOrganizerFee {
+            state: "active".into(),
+            fee_bps: Some(250), // 2.5%
+            min_fee_sats: Some(0),
+            lightning_address: Some("host@example.com".into()),
+            expires_at: None,
+        };
+
+        // Shipped BTC order: 80,000 sats product + 20,000 sats shipping = 100,000 sats -> 2,500 sats fee
+        let btc_base = commerce_total_to_sats_for_organizer_fee(
+            PaymentAsset::BtcSats,
+            100_000,
+            20_000,
+            &[],
+            &rates,
+        )
+        .unwrap();
+        assert_eq!(btc_base, 100_000);
+        assert_eq!(calculate_organizer_fee_sats_at(btc_base, &fee, 1_750_000_000), 2_500);
+
+        // Shipped BCH order: 20,000,000 BCH sats ($100 @ $500/BCH, incl. shipping) -> 100,000 BTC sats @ $100k/BTC -> 2,500 sats fee
+        let bch_base = commerce_total_to_sats_for_organizer_fee(
+            PaymentAsset::BchSats,
+            20_000_000,
+            4_000_000,
+            &[],
+            &rates,
+        )
+        .unwrap();
+        assert_eq!(bch_base, 100_000);
+        assert_eq!(calculate_organizer_fee_sats_at(bch_base, &fee, 1_750_000_000), 2_500);
+
+        // Missing FX fails closed on BCH & Scruple
+        let no_rates = ShippingPricingRates::default();
+        assert!(commerce_total_to_sats_for_organizer_fee(
+            PaymentAsset::BchSats,
+            20_000_000,
+            4_000_000,
+            &[],
+            &no_rates,
+        )
+        .is_err());
+        assert!(commerce_total_to_sats_for_organizer_fee(
+            PaymentAsset::ScrupleGrains,
+            1_000_000,
+            0,
+            &[],
+            &rates,
+        )
+        .is_err());
     }
 }

@@ -65,6 +65,7 @@ fn save_to_cache() {
 /// optionally select it immediately.
 pub fn add_location_and_select(loc: SavedLocation, select: bool) -> usize {
     let is_gps = loc.is_current_gps;
+    let prev_selected_id = get_selected_id();
     let existing_pos = LOCATIONS.peek().iter().position(|l| {
         (l.is_current_gps && is_gps)
             || ((l.lat - loc.lat).abs() < 0.01 && (l.lon - loc.lon).abs() < 0.01)
@@ -82,7 +83,8 @@ pub fn add_location_and_select(loc: SavedLocation, select: bool) -> usize {
     if select {
         let prev_idx = *SELECTED_LOCATION_INDEX.peek();
         *SELECTED_LOCATION_INDEX.write() = idx;
-        if prev_idx != idx {
+        let next_selected_id = get_selected_id();
+        if prev_idx != idx || prev_selected_id != next_selected_id {
             super::weather_store::invalidate_in_flight_fetches();
             *super::weather_store::WEATHER_ERROR.write() = None;
         }
@@ -332,7 +334,9 @@ pub(crate) fn merge_synced_locations(
 pub(crate) fn apply_synced_locations(remote: Vec<SavedLocation>, selected_id: Option<String>) {
     let current = LOCATIONS.peek().clone();
     let current_idx = *SELECTED_LOCATION_INDEX.peek();
+    let prev_selected_id = current.get(current_idx).map(|l| l.id.clone());
     let (merged, next_idx) = merge_synced_locations(&current, current_idx, remote, selected_id);
+    let next_selected_id = merged.get(next_idx).map(|l| l.id.clone());
     let removed_ids: Vec<String> = current
         .iter()
         .filter(|old| !merged.iter().any(|m| m.id == old.id))
@@ -341,7 +345,7 @@ pub(crate) fn apply_synced_locations(remote: Vec<SavedLocation>, selected_id: Op
     if merged != current {
         *LOCATIONS.write() = merged;
     }
-    if next_idx != current_idx {
+    if next_idx != current_idx || next_selected_id != prev_selected_id {
         *SELECTED_LOCATION_INDEX.write() = next_idx;
         super::weather_store::invalidate_in_flight_fetches();
         *super::weather_store::WEATHER_ERROR.write() = None;

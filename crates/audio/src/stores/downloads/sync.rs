@@ -152,6 +152,8 @@ async fn sync_show(
 
 /// Enqueue up to `settings.episodes_per_show` newest not-yet-known episodes
 /// of a show (auto-flagged, so retention/storage-cap eviction may reclaim them).
+/// When `ShowSettings.auto_queue` is enabled for the show, newly enqueued
+/// episodes are also appended silently to the playback queue.
 async fn enqueue_newest_for_show(show_key: &str, episodes: &[MusicTrack]) {
     let settings = super::store::DOWNLOADS.read().settings.clone();
     let known: std::collections::HashSet<String> = {
@@ -166,6 +168,17 @@ async fn enqueue_newest_for_show(show_key: &str, episodes: &[MusicTrack]) {
             "Auto-download: enqueued {enqueued} episode(s) for {show_key} (target {})",
             settings.episodes_per_show
         );
+        let auto_queue = super::db::get_show_settings(show_key)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.auto_queue);
+        if auto_queue {
+            let queued = crate::stores::audio::music_player::enqueue_tracks_silently(to_enqueue);
+            if queued > 0 {
+                log::info!("Auto-queue: added {queued} episode(s) for {show_key} to playback queue");
+            }
+        }
     }
 }
 
@@ -257,6 +270,24 @@ pub async fn show_auto_download_enabled(feed_url: &str) -> bool {
         .unwrap_or_default()
         .into_iter()
         .any(|(entry, _)| show_key_matches_feed(&entry.show_key, feed_url) && entry.auto_download)
+}
+
+/// Current per-show `auto_queue` preference persisted in SQLite `show_settings`.
+pub async fn show_auto_queue_enabled(feed_url: &str) -> bool {
+    let show_key = normalized_rss_show_key(feed_url);
+    super::db::get_show_settings(&show_key)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.auto_queue)
+}
+
+/// Toggle per-show `auto_queue` in SQLite `show_settings` so newly
+/// auto-downloaded episodes are automatically added to Up Next.
+pub async fn toggle_show_auto_queue(feed_url: &str, enable: bool) -> Result<bool, String> {
+    let show_key = normalized_rss_show_key(feed_url);
+    super::db::set_show_auto_queue(&show_key, enable).await?;
+    Ok(enable)
 }
 
 /// Write-through cache for browsed/played tracks (nostr podcasts, music).

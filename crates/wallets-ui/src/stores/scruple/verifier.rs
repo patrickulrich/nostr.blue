@@ -180,10 +180,8 @@ async fn run_mode2_verification_loop(session_gen: u64) {
     loop {
         crate::platform::timer::sleep_ms(DEBOUNCE_WINDOW_MS).await;
         if !auth_store::session_current(session_gen) {
-            let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.worker_scheduled = false;
-            st.pending_queue.clear();
-            st.in_flight_cms.clear();
+            // Logout's own `clear_observer_verifier_caches()` clears the outgoing session's
+            // queue; never wipe a newer session's queued commitments or `worker_scheduled`.
             return;
         }
 
@@ -216,6 +214,10 @@ async fn run_mode2_verification_loop(session_gen: u64) {
             cors_proxies: prefs.cors_proxies,
         })
         .await;
+
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
 
         let now_secs = crate::platform::timestamp::now_secs();
         let mut newly_verified: Vec<[u8; 32]> = Vec::new();
@@ -263,7 +265,10 @@ async fn run_mode2_verification_loop(session_gen: u64) {
 }
 
 fn persist_verified_commitments(cms: &[[u8; 32]]) {
-    let Some(pk) = auth_store::get_pubkey() else {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let Some(pk) = auth_store::AUTH_STATE.peek().pubkey.clone() else {
         return;
     };
     let snapshot: Vec<String> = {

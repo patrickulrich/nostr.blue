@@ -195,6 +195,26 @@ pub async fn get_all_participant_levels(
     crate::services::nests_audio::js_get_all_participant_levels(publisher_id).await
 }
 
+/// Consume and return whether the native MoQ bridge's proactive 540s JWT
+/// refresh deadline has elapsed since connect.
+#[cfg(feature = "native_audio")]
+pub fn take_jwt_refresh_due(publisher_id: &str) -> bool {
+    crate::services::nests_audio::take_jwt_refresh_due(publisher_id)
+}
+
+/// Consume and return whether the native MoQ bridge's audio-cliff detector or
+/// handover signal requested a reconnect.
+#[cfg(feature = "native_audio")]
+pub fn take_reconnect_requested(publisher_id: &str) -> bool {
+    crate::services::nests_audio::take_reconnect_requested(publisher_id)
+}
+
+/// Signal an immediate native MoQ bridge reconnect (e.g., on network handover).
+#[cfg(feature = "native_audio")]
+pub fn request_handover_reconnect(publisher_id: &str) {
+    crate::services::nests_audio::request_handover_reconnect(publisher_id);
+}
+
 pub async fn publish_presence(
     room_coordinate: &str,
     muted: bool,

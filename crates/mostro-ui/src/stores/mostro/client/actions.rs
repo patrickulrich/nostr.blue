@@ -302,8 +302,11 @@ pub fn apply_mostro_action_from(
                     if order.fiat_amount > 0 {
                         trade.fiat_amount = order.fiat_amount.to_string();
                     }
-                    if order.cashu_mint_url.is_some() {
-                        trade.cashu_mint_url = order.cashu_mint_url.clone();
+                    if let Some(ref raw_mint) = order.cashu_mint_url
+                        && let Ok(canon_mint) =
+                            nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(raw_mint)
+                    {
+                        trade.cashu_mint_url = Some(canon_mint);
                     }
                     if trade.counterparty_pubkey.is_none() {
                         let candidates = [
@@ -402,7 +405,11 @@ pub fn apply_mostro_action_from(
                 record_counterparty_peer_on_trade(trade, peer);
                 side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
             }
-            trade.cancel_initiator = None;
+            // CRITICAL FUND SAFETY: Do NOT clear `trade.cancel_initiator` here!
+            // The Mostro daemon's `fiat_sent_action` keeps `order.cancel_initiator_pubkey`
+            // armed in SQLite. Preserving `Some(CancelInitiator::Peer)` lets the UI block
+            // the buyer from inadvertently completing cooperative cancel step 2 after fiat
+            // was sent (which would refund the seller's hold invoice).
             trade.fiat_was_sent = true;
             Some(S::FiatSent)
         }
@@ -686,8 +693,11 @@ pub fn apply_mostro_action_from(
                 {
                     trade.expires_at = Some(exp);
                 }
-                if order.cashu_mint_url.is_some() {
-                    trade.cashu_mint_url = order.cashu_mint_url.clone();
+                if let Some(ref raw_mint) = order.cashu_mint_url
+                    && let Ok(canon_mint) =
+                        nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(raw_mint)
+                {
+                    trade.cashu_mint_url = Some(canon_mint);
                 }
                 // Maker book republish / post-maker-bond completion: the daemon
                 // returns the maker's order to `Pending` on the book when a

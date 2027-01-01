@@ -11,12 +11,13 @@ use math_render::MathRenderer;
 use crate::components::media::ImageGrid;
 use crate::components::ResilientImage;
 use embeds::{
-    AppleMusicRenderer, BitcoinAddressRenderer, BitcoinTxRenderer, DoiRenderer, GeohashRenderer,
-    IsanRenderer, IsbnRenderer, MixCloudRenderer, PodcastEpisodeRenderer, PodcastFeedRenderer,
-    KickStreamRenderer, RumbleRenderer, SoundCloudRenderer, SpotifyRenderer, TidalRenderer, TwitchClipRenderer,
-    TwitchStreamRenderer, TwitchVodRenderer, TwitterTweetRenderer, WavlakeAlbumRenderer,
-    WavlakeArtistRenderer, WavlakePlaylistRenderer, WavlakeTrackRenderer, YouTubeRenderer,
-    ZapCookingRecipeRenderer, ZapStreamRenderer,
+    AppleMusicRenderer, BitcoinAddressRenderer, BitcoinTxRenderer, Bolt11InvoiceCard,
+    Bolt12OfferCard, DoiRenderer, GeohashRenderer, IsanRenderer, IsbnRenderer, KickStreamRenderer,
+    MixCloudRenderer, PodcastEpisodeRenderer, PodcastFeedRenderer, RumbleRenderer,
+    SoundCloudRenderer, SpotifyRenderer, TidalRenderer, TwitchClipRenderer, TwitchStreamRenderer,
+    TwitchVodRenderer, TwitterTweetRenderer, WavlakeAlbumRenderer, WavlakeArtistRenderer,
+    WavlakePlaylistRenderer, WavlakeTrackRenderer, YouTubeRenderer, ZapCookingRecipeRenderer,
+    ZapStreamRenderer,
 };
 #[allow(unused_imports)]
 use mentions::{EventMentionRenderer, MentionRenderer, TextLinkMention};
@@ -129,6 +130,51 @@ struct ParsedRichContent {
     emoji_map: HashMap<String, String>,
     imeta_map: HashMap<String, ImetaEntry>,
     is_long_content: bool,
+    first_preview_url: Option<String>,
+}
+
+fn is_direct_audio_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split('?').next().unwrap_or(&lower);
+    let path = path.split('#').next().unwrap_or(path);
+    path.ends_with(".mp3")
+        || path.ends_with(".wav")
+        || path.ends_with(".flac")
+        || path.ends_with(".m4a")
+        || path.ends_with(".aac")
+        || path.ends_with(".opus")
+        || path.ends_with(".ogg")
+}
+
+/// Select the first safe `http(s)` [`ContentToken::Link`] eligible for a single
+/// [`crate::components::LinkPreview`] below the note body, skipping URLs that
+/// are direct media/audio files or already rendered as embedded media cards.
+fn first_previewable_link_url(tokens: &[ContentToken]) -> Option<String> {
+    let mut embedded_urls: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for tok in tokens {
+        match tok {
+            ContentToken::Image(u)
+            | ContentToken::Video(u)
+            | ContentToken::SoundCloud(u)
+            | ContentToken::Rumble(u)
+            | ContentToken::Tidal(u) => {
+                embedded_urls.insert(u.as_str());
+            }
+            _ => {}
+        }
+    }
+    for tok in tokens {
+        if let ContentToken::Link(url) = tok {
+            if !crate::utils::validation::is_valid_http_url(url) {
+                continue;
+            }
+            if is_direct_audio_url(url) || embedded_urls.contains(url.as_str()) {
+                continue;
+            }
+            return Some(url.clone());
+        }
+    }
+    None
 }
 
 fn get_or_parse_rich_content(
@@ -170,6 +216,8 @@ fn get_or_parse_rich_content(
                         | ContentToken::CashuToken(_)
                         | ContentToken::ScrupleToken(_)
                         | ContentToken::ClinkOffer(_)
+                        | ContentToken::Bolt11Invoice(_)
+                        | ContentToken::Bolt12Offer(_)
                         | ContentToken::NostrBlueLiveStream(_)
                         | ContentToken::NostrBlueVideo(_)
                         | ContentToken::NostrBluePhoto(_)
@@ -205,11 +253,13 @@ fn get_or_parse_rich_content(
     } else {
         false
     };
+    let first_preview_url = first_previewable_link_url(&tokens);
     let parsed = Arc::new(ParsedRichContent {
         tokens,
         emoji_map,
         imeta_map,
         is_long_content,
+        first_preview_url,
     });
     PARSED_RICH_CONTENT_CACHE
         .lock()
@@ -227,10 +277,16 @@ pub fn RichContent(
     #[props(default)] author_pubkey: Option<String>,
     #[props(default = 0)] quote_depth: u8,
     #[props(default)] ancestor_event_ids: Vec<String>,
+    #[props(default = true)] show_link_preview: bool,
 ) -> Element {
     let mut is_expanded = use_signal(|| false);
     let parsed = get_or_parse_rich_content(&content, &tags, collapsible);
     let groups = group_tokens(&parsed.tokens, interactive_media);
+    let preview_url = if show_link_preview && quote_depth == 0 {
+        parsed.first_preview_url.clone()
+    } else {
+        None
+    };
     let render_ctx = TokenRenderCtx {
         emoji_map: &parsed.emoji_map,
         imeta_map: &parsed.imeta_map,
@@ -267,6 +323,16 @@ pub fn RichContent(
                                     }
                                 }
                             },
+                        }
+                    }
+                    if let Some(url) = preview_url {
+                        div { class: "whitespace-normal",
+                            crate::components::CardErrorBoundary {
+                                crate::components::LinkPreview {
+                                    url,
+                                    author_pubkey: author_pubkey.clone(),
+                                }
+                            }
                         }
                     }
                 }
@@ -314,6 +380,16 @@ pub fn RichContent(
                             },
                         }
                     }
+                if let Some(url) = preview_url {
+                    div { class: "whitespace-normal",
+                        crate::components::CardErrorBoundary {
+                            crate::components::LinkPreview {
+                                url,
+                                author_pubkey: author_pubkey.clone(),
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -579,6 +655,8 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::CashuToken(token) => format!("token-{}-{:x}", idx, hash_str(token)),
         ContentToken::ScrupleToken(token) => format!("scruple-{}-{:x}", idx, hash_str(token)),
         ContentToken::ClinkOffer(offer) => format!("clink-offer-{}-{:x}", idx, hash_str(offer)),
+        ContentToken::Bolt11Invoice(inv) => format!("bolt11-{}-{:x}", idx, hash_str(inv)),
+        ContentToken::Bolt12Offer(offer) => format!("bolt12-{}-{:x}", idx, hash_str(offer)),
         ContentToken::Isbn(isbn) => format!("isbn-{}-{}", idx, isbn),
         ContentToken::Doi(doi) => format!("doi-{}-{:x}", idx, hash_str(doi)),
         ContentToken::Isan(isan) => format!("isan-{}-{}", idx, isan),
@@ -1155,6 +1233,16 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
             }
         }
         ContentToken::ClinkOffer(offer) => render_clink_offer(offer),
+        ContentToken::Bolt11Invoice(invoice) => {
+            rsx! {
+                Bolt11InvoiceCard { invoice: invoice.clone() }
+            }
+        }
+        ContentToken::Bolt12Offer(offer) => {
+            rsx! {
+                Bolt12OfferCard { offer: offer.clone() }
+            }
+        }
         ContentToken::Isbn(isbn) => {
             rsx! {
                 IsbnRenderer { isbn: isbn.clone() }
@@ -1397,6 +1485,8 @@ mod tests {
             ContentToken::ZapCookingRecipe("naddr1test".to_string()),
             #[cfg(feature = "cashu")]
             ContentToken::CashuToken("cashuAtest".to_string()),
+            ContentToken::Bolt11Invoice("lnbc1test".to_string()),
+            ContentToken::Bolt12Offer("lno1test".to_string()),
             ContentToken::Isbn("9780765382030".to_string()),
             ContentToken::Doi("10.1000/182".to_string()),
             ContentToken::Isan("0000-0000-401A-0000-7".to_string()),
@@ -1448,13 +1538,13 @@ mod tests {
         #[cfg(feature = "cashu")]
         assert_eq!(
             test_cases.len(),
-            69,
+            71,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         #[cfg(not(feature = "cashu"))]
         assert_eq!(
             test_cases.len(),
-            68,
+            70,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         for (idx, token) in test_cases.iter().enumerate() {
@@ -1631,5 +1721,30 @@ mod tests {
         let blossom2 = blossom_image("png");
         let key2 = image_gallery_key(&[(0, &image2), (1, &blossom2)]);
         assert_eq!(key, key2);
+    }
+
+    #[test]
+    fn test_first_previewable_link_url_skips_media_audio_and_invalid_urls() {
+        let tokens = vec![
+            ContentToken::Image("https://cdn.example.com/pic.png".to_string()),
+            ContentToken::Video("https://cdn.example.com/clip.mp4".to_string()),
+            ContentToken::Link("https://cdn.example.com/song.mp3?token=1".to_string()),
+            ContentToken::Link("javascript:alert(1)".to_string()),
+            ContentToken::Link("https://cdn.example.com/pic.png".to_string()),
+            ContentToken::Link("https://example.com/articles/nostr".to_string()),
+            ContentToken::Link("https://second.example.com/other".to_string()),
+        ];
+        assert_eq!(
+            first_previewable_link_url(&tokens).as_deref(),
+            Some("https://example.com/articles/nostr")
+        );
+
+        let media_only = vec![
+            ContentToken::Image("https://cdn.example.com/pic.png".to_string()),
+            ContentToken::EventMention("nostr:nevent1abc".to_string()),
+            ContentToken::Bolt11Invoice("lnbc1test".to_string()),
+            ContentToken::Bolt12Offer("lno1test".to_string()),
+        ];
+        assert_eq!(first_previewable_link_url(&media_only), None);
     }
 }

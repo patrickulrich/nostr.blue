@@ -65,7 +65,7 @@ pub(crate) fn build_nip17_rumor_full(
     }
     if let Some(ttl) = expiration_secs.filter(|&s| s > 0) {
         let expires_at = crate::platform::timestamp::now_secs().saturating_add(ttl);
-        tags.push(Tag::custom("expiration", [expires_at.to_string()]));
+        tags.push(Tag::expiration(Timestamp::from(expires_at)));
     }
     if let Some(cw) = content_warning {
         let trimmed = cw.trim();
@@ -271,10 +271,28 @@ pub(super) async fn deliver_nip17_rumor(
     let expected_recipient_wraps =
         delivery.recipient_targets.len() + delivery.unreachable_recipients.len();
     let mut initial_outcomes: HashMap<String, bool> = HashMap::new();
+    let mut initial_recipient_statuses: Vec<RecipientDeliveryInfo> =
+        Vec::with_capacity(expected_recipient_wraps);
+    for (r_pk, urls) in &delivery.recipient_targets {
+        initial_recipient_statuses.push(RecipientDeliveryInfo {
+            pubkey_hex: r_pk.to_hex(),
+            status: RecipientDeliveryStatus::Sending,
+            relays: urls.clone(),
+            wrap_event_id: None,
+        });
+    }
     for pk in &delivery.unreachable_recipients {
-        initial_outcomes.insert(format!("unreachable-{}", pk.to_hex()), false);
+        let hex = pk.to_hex();
+        initial_outcomes.insert(format!("unreachable-{hex}"), false);
+        initial_recipient_statuses.push(RecipientDeliveryInfo {
+            pubkey_hex: hex,
+            status: RecipientDeliveryStatus::NoInboxRelays,
+            relays: Vec::new(),
+            wrap_event_id: None,
+        });
     }
     if let Some(rid) = rumor_id {
+        set_recipient_delivery_snapshot(rid, initial_recipient_statuses);
         use crate::stores::entity_store::EntityStoreExt;
         DM_DELIVERY_STATUS.resolve().insert_entry(
             rid,
@@ -308,6 +326,7 @@ pub(super) async fn deliver_nip17_rumor(
     clear_last_send_warning();
 
     for (idx, (r_pk, urls)) in delivery.recipient_targets.into_iter().enumerate() {
+        let r_hex = r_pk.to_hex();
         match crate::stores::signer::gift_wrap(&*delivery.signer_arc, r_pk, rumor.clone()).await {
             Ok(wrap) => {
                 let wrap_hex = wrap.id.to_hex();
@@ -321,6 +340,7 @@ pub(super) async fn deliver_nip17_rumor(
                 // relay callback recognizes this wrap as belonging to the
                 // current send/retry attempt.
                 if let Some(rid) = rumor_id {
+                    bind_recipient_wrap_id(rid, &r_hex, wrap_hex.clone());
                     use crate::stores::entity_store::EntityStoreExt;
                     let store = DM_DELIVERY_STATUS.resolve();
                     if let Some(mut rec) = store.peek_entry(&rid) {
@@ -345,15 +365,24 @@ pub(super) async fn deliver_nip17_rumor(
                         enqueued_wraps += 1;
                     }
                     Err(e) => {
+                        if let Some(rid) = rumor_id {
+                            mark_recipient_local_failure(rid, &r_hex, e.clone());
+                        }
                         local_failed_recipients.push(wrap_hex);
                         last_err = Some(format!(
-                            "Could not queue the message for recipient {}: {e}",
-                            r_pk.to_hex()
+                            "Could not queue the message for recipient {r_hex}: {e}"
                         ));
                     }
                 }
             }
             Err(e) => {
+                if let Some(rid) = rumor_id {
+                    mark_recipient_local_failure(
+                        rid,
+                        &r_hex,
+                        format!("Failed to create receiver gift wrap: {e}"),
+                    );
+                }
                 local_failed_recipients.push(format!("local-rcpt-wrap-{idx}"));
                 last_err = Some(format!("Failed to create receiver gift wrap: {e}"));
             }
@@ -469,17 +498,6 @@ pub(super) async fn deliver_nip17_rumor(
         failed_relays: vec![],
         event: None,
     })
-}
-
-/// Full-featured NIP-17 send supporting multi-participant group fan-out,
-/// reply-to `e` tag, and optional group `subject`.
-pub async fn send_dm_with_options(
-    conversation_key: String,
-    content: String,
-    reply_to: Option<EventId>,
-    subject: Option<String>,
-) -> Result<PublishResult, String> {
-    send_dm_full(conversation_key, content, reply_to, subject, None).await
 }
 
 /// Full-featured NIP-17 send with optional NIP-40 disappearing-message
@@ -625,7 +643,7 @@ pub(crate) fn build_nip17_file_rumor(
     }
     if let Some(ttl) = expiration_secs.filter(|&s| s > 0) {
         let expires_at = crate::platform::timestamp::now_secs().saturating_add(ttl);
-        tags.push(Tag::custom("expiration", [expires_at.to_string()]));
+        tags.push(Tag::expiration(Timestamp::from(expires_at)));
     }
     if let Some(cw) = content_warning {
         let trimmed = cw.trim();
@@ -644,31 +662,6 @@ pub(crate) fn build_nip17_file_rumor(
     .finalize_unsigned(sender_pk);
     rumor.ensure_id();
     rumor
-}
-
-/// Encrypt a file locally with AES-256-GCM (NIP-17 `kind 15`), upload ONLY the
-/// ciphertext to the user's Blossom server (failing fast on error — never
-/// falling back to unencrypted upload), and gift-wrap the `kind 15` rumor to
-/// each recipient's `kind 10050` inbox relays plus a self copy.
-pub async fn send_dm_media(
-    conversation_key: String,
-    bytes: Vec<u8>,
-    filename: String,
-    mime_type: String,
-    reply_to: Option<EventId>,
-    subject: Option<String>,
-) -> Result<PublishResult, String> {
-    send_dm_media_with_options(
-        conversation_key,
-        bytes,
-        filename,
-        mime_type,
-        reply_to,
-        subject,
-        None,
-        None,
-    )
-    .await
 }
 
 /// Full-featured NIP-17 `kind 15` encrypted attachment send supporting optional
@@ -702,16 +695,19 @@ pub async fn send_dm_media_with_options(
     // Resolve kind-10050 inbox relays BEFORE uploading ciphertext to Blossom.
     let delivery = resolve_nip17_delivery(&conversation_key).await?;
 
-    // Strip EXIF/container metadata and compute placeholders before encrypting.
-    let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&bytes, &clean_mime);
+    // Strip EXIF/container metadata fail-closed and compute placeholders before encrypting.
+    let cleaned =
+        nostrblue_protocol::media_strip::strip_media_metadata_strict(&bytes, &clean_mime, false)?;
     let (dim, blurhash, thumbhash) =
         crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime).await;
 
     let encrypted = nostrblue_protocol::nip17_media::encrypt_nip17_file(&cleaned)?;
-    let uploaded_url =
-        crate::stores::blossom_store::upload_encrypted_blob(encrypted.ciphertext.clone(), None)
-            .await
-            .map_err(|e| format!("Encrypted attachment upload failed (not sent unencrypted): {e}"))?;
+    let uploaded_url = crate::stores::blossom_store::upload_encrypted_blob_ephemeral(
+        encrypted.ciphertext.clone(),
+        None,
+    )
+    .await
+    .map_err(|e| format!("Encrypted attachment upload failed (not sent unencrypted): {e}"))?;
 
     let file_tags = nostrblue_protocol::nip17_media::build_nip17_file_tags_with_options(
         &clean_mime,
@@ -1308,6 +1304,12 @@ async fn fetch_and_decrypt_nip17_media_bounded(
 
 /// Return hex pubkeys of recipients in `conversation_key` who have not
 /// published NIP-17 kind-`10050` DM inbox relays.
+pub async fn recipients_missing_dm_relays(conversation_key: &str) -> Vec<String> {
+    check_recipients_missing_inbox_relays(conversation_key).await
+}
+
+/// Return hex pubkeys of recipients in `conversation_key` who have not
+/// published NIP-17 kind-`10050` DM inbox relays.
 pub async fn check_recipients_missing_inbox_relays(conversation_key: &str) -> Vec<String> {
     let Some(client) = nostr_client::NOSTR_CLIENT.peek().as_ref().cloned() else {
         return Vec::new();
@@ -1335,6 +1337,31 @@ pub async fn check_recipients_missing_inbox_relays(conversation_key: &str) -> Ve
         }
     }
     missing
+}
+
+/// Look up cached/fetched `kind:10050` inbox relay URLs for each participant pubkey.
+/// Returns `Some(relays)` when configured (`!relays.is_empty()`), `Some(vec![])` when
+/// explicitly unconfigured (`NotConfigured`), or `None` when discovery was unavailable.
+pub async fn fetch_participants_inbox_readiness(
+    pubkeys: &[String],
+) -> HashMap<String, Option<Vec<String>>> {
+    let mut out = HashMap::with_capacity(pubkeys.len());
+    let Some(client) = nostr_client::NOSTR_CLIENT.peek().as_ref().cloned() else {
+        return out;
+    };
+    for raw in pubkeys {
+        let Ok(pk) = PublicKey::parse(raw.trim()) else {
+            continue;
+        };
+        let hex = pk.to_hex();
+        let entry = match lookup_recipient_inbox_relays(&client, pk).await {
+            InboxRelayLookup::Found(urls) => Some(relay_urls(&urls)),
+            InboxRelayLookup::NotConfigured => Some(Vec::new()),
+            InboxRelayLookup::DiscoveryUnavailable(_) => None,
+        };
+        out.insert(hex, entry);
+    }
+    out
 }
 
 /// Send an encrypted DM using a temporary generated key instead of the current

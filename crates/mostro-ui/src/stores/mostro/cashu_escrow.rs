@@ -75,30 +75,53 @@ pub fn extract_peer_escrow_bundle(text: &str) -> Option<CashuPeerEscrowBundle> {
     serde_json::from_str::<CashuPeerEscrowBundle>(raw).ok()
 }
 
-/// Convert a 64-char hex Nostr x-only public key into the canonical 66-char
-/// lowercase even-Y compressed Cashu P2PK key (`02 || xonly_hex`).
-fn xonly_hex_to_even_compressed(xonly_hex: &str) -> Result<String, String> {
-    let lower = xonly_hex.trim().to_ascii_lowercase();
-    if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "Expected 64-char x-only hex pubkey, got {} chars.",
-            lower.len()
-        ));
-    }
-    let compressed = format!("02{lower}");
-    if !nostrblue_protocol::cashu_types::is_valid_compressed_secp256k1_pubkey_hex(&compressed) {
-        return Err("Invalid secp256k1 x-only public key for Cashu escrow.".to_string());
-    }
-    Ok(compressed)
-}
-
-/// Standard NUT-11 tag keys that MUST NOT appear more than once on any proof
-/// secret (NUT-11 marks duplicates malformed).
-fn is_standard_nut11_tag(key: &str) -> bool {
-    matches!(
-        key,
-        "pubkeys" | "refund" | "locktime" | "n_sigs" | "n_sigs_refund" | "sigflag"
-    )
+/// Resolve the trade's expected 2-of-3 NUT-11 P2PK escrow specification
+/// (`{buyer_pk, seller_pk, node_pk}`, canonical mint URL, expected satoshi
+/// amount, `min_locktime_secs: None` for Track B/C/D).
+///
+/// Fails closed if our ephemeral trade pubkey, counterparty pubkey, daemon
+/// pubkey, or authorized mint URL is missing or invalid.
+pub fn build_escrow_spec_for_trade(
+    trade: &Trade,
+    our_trade_pubkey_hex: &str,
+    node_pubkey_hex: &str,
+    mint_url_fallback: Option<&str>,
+) -> Result<nostrblue_core::lifecycle::MostroCashuEscrowSpec, String> {
+    let our_pk = nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(our_trade_pubkey_hex)?;
+    let peer_raw = trade
+        .counterparty_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Counterparty trade pubkey not yet revealed by daemon.".to_string())?;
+    let peer_pk = nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(peer_raw)?;
+    let node_pk = nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(node_pubkey_hex)?;
+    let (buyer_pk, seller_pk) = if trade.is_buyer() {
+        (our_pk, peer_pk)
+    } else {
+        (peer_pk, our_pk)
+    };
+    let raw_mint = trade
+        .cashu_mint_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| mint_url_fallback.map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or_else(|| "Authorized trade Cashu mint URL is required.".to_string())?;
+    let canonical_mint =
+        nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(raw_mint)?;
+    let expected_sats = trade
+        .sats_amount
+        .and_then(|s| u64::try_from(s).ok())
+        .filter(|&s| s > 0);
+    Ok(nostrblue_core::lifecycle::MostroCashuEscrowSpec {
+        buyer_pk,
+        seller_pk,
+        node_pk,
+        canonical_mint_url: Some(canonical_mint),
+        expected_sats,
+        min_locktime_secs: None,
+    })
 }
 
 /// Decode `token` offline and verify explicit `Sat` unit, non-empty proofs, and
@@ -125,22 +148,26 @@ pub fn validate_escrow_token_exact_amount(token: &str, expected_sats: u64) -> Re
 }
 
 /// Offline fail-closed validation of a 2-of-3 Cashu escrow token prior to
-/// buyer/seller sweep (`P1-21`).
+/// Track B/C signing, peer-bundle trust, or buyer/seller sweep (`P0-17`, `P1-21`).
 ///
 /// Enforces:
 /// - Explicit `Sat` currency unit (rejects absent, `msat`, `usd`, etc.).
 /// - Canonical normalized `mint_url` matching the trade's authorized mint.
 /// - Exact `expected_sats` match when known (`Some(s)` with `s > 0`).
+/// - Full NUT-11 2-of-3 P2PK structure across every proof via
+///   `validate_escrow_token_2of3_structure` (`{P_B, P_S, P_M}`, `n_sigs == 2`,
+///   `SIG_INPUTS`, `refund == [P_S]`, `locktime > 0`, zero duplicate proof secrets).
 pub fn validate_escrow_sweep_token_offline(
     token: &str,
-    expected_mint_url: Option<&str>,
-    expected_sats: Option<u64>,
+    expected_spec: &nostrblue_core::lifecycle::MostroCashuEscrowSpec,
 ) -> Result<(String, u64), String> {
-    let raw_expected_mint = expected_mint_url
+    let raw_expected_mint = expected_spec
+        .canonical_mint_url
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            "Authorized trade Cashu mint URL is required before sweeping an escrow token."
+            "Authorized trade Cashu mint URL is required before validating an escrow token."
                 .to_string()
         })?;
     let expected_mint =
@@ -156,44 +183,32 @@ pub fn validate_escrow_sweep_token_offline(
             decoded.explicit_unit
         ));
     }
-    let decoded_mint =
-        nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&decoded.mint_url)?;
-    if decoded_mint != expected_mint {
-        return Err(format!(
-            "Cashu escrow token mint '{decoded_mint}' does not match trade mint '{expected_mint}'."
-        ));
-    }
-    if let Some(expected) = expected_sats
-        && expected > 0
-        && decoded.total_amount != expected
-    {
-        return Err(format!(
-            "Cashu escrow token amount ({} sats) does not match trade amount ({expected} sats).",
-            decoded.total_amount
-        ));
-    }
+    let expected_sats = expected_spec.expected_sats.filter(|&s| s > 0);
+    nostrblue_protocol::cashu_types::validate_escrow_token_2of3_structure(
+        &decoded,
+        &expected_spec.buyer_pk,
+        &expected_spec.seller_pk,
+        &expected_spec.node_pk,
+        Some(&expected_mint),
+        expected_sats,
+        expected_spec.min_locktime_secs,
+    )?;
     Ok((expected_mint, decoded.total_amount))
 }
 
-/// Full offline seller-submit validation for Track A 2-of-3 Cashu escrow tokens (`P1-21`).
+/// Full offline seller-submit validation for Track A 2-of-3 Cashu escrow tokens (`P0-17`, `P1-21`).
 ///
 /// Validates strictly offline BEFORE persisting `trade.cashu_escrow_token` or
 /// `trade.cashu_mint_url`:
 /// 1. Explicit `Sat` currency unit (rejects absent, `msat`, `usd`, etc.).
 /// 2. Canonical normalized `mint_url` binding (rejects credentials, query,
-///    fragment, `>512` bytes, token-vs-submitted mismatch, and mismatch against
-///    an existing `trade.cashu_mint_url`).
+///    fragment, non-public hosts, `>512` bytes, token-vs-submitted mismatch,
+///    and mismatch against an existing `trade.cashu_mint_url`).
 /// 3. Exact satoshi amount matching `expected_sats` (when `> 0`).
-/// 4. Offline NUT-11 2-of-3 spending-condition validation across EVERY proof:
-///    - NUT-10 kind is `"P2PK"` (rejects `"HTLC"` and plain secrets)
-///    - Zero duplicate standard NUT-11 tags (`refund`, `locktime`, `n_sigs`,
-///      `n_sigs_refund`, `pubkeys`, `sigflag`)
-///    - `sigflag` absent or `"SIG_INPUTS"` (rejects `"SIG_ALL"`)
-///    - `n_sigs == 2`
-///    - `{data} ∪ pubkeys == {02||P_B, 02||P_S, 02||P_M}` (3 distinct keys, no repeats)
-///    - `refund == [02||P_S]`
-///    - `n_sigs_refund` absent or `1`
-///    - **Minimum** `locktime` across all proofs `>= min_locktime_secs`
+/// 4. Offline NUT-11 2-of-3 spending-condition validation across EVERY proof
+///    via `validate_escrow_token_2of3_structure` (including duplicate-proof
+///    rejection, `SIG_INPUTS`, `n_sigs == 2`, exact `{P_B, P_S, P_M}` set,
+///    `refund == [P_S]`, and minimum `locktime >= min_locktime_secs`).
 #[allow(clippy::too_many_arguments)]
 pub fn validate_escrow_token_for_submission(
     token: &str,
@@ -205,11 +220,12 @@ pub fn validate_escrow_token_for_submission(
     mostro_xonly_hex: &str,
     min_locktime_secs: u64,
 ) -> Result<(String, u64), String> {
-    use std::collections::HashSet;
-
     let canonical_mint =
         nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(submitted_mint_url)?;
-    if let Some(existing) = existing_trade_mint_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(existing) = existing_trade_mint_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let existing_canon =
             nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(existing)?;
         if existing_canon != canonical_mint {
@@ -230,242 +246,15 @@ pub fn validate_escrow_token_for_submission(
             decoded.explicit_unit
         ));
     }
-    let token_mint =
-        nostrblue_protocol::cashu_types::canonicalize_escrow_mint_url(&decoded.mint_url)?;
-    if token_mint != canonical_mint {
-        return Err(format!(
-            "Cashu escrow token mint '{token_mint}' does not match trade mint '{canonical_mint}'."
-        ));
-    }
-    if expected_sats > 0 && decoded.total_amount != expected_sats {
-        return Err(format!(
-            "Cashu escrow token amount ({} sats) does not match order amount ({expected_sats} sats). Mostro requires the locked 2-of-3 token to equal the exact order amount.",
-            decoded.total_amount
-        ));
-    }
-
-    let p_b = xonly_hex_to_even_compressed(buyer_xonly_hex)?;
-    let p_s = xonly_hex_to_even_compressed(seller_xonly_hex)?;
-    let p_m = xonly_hex_to_even_compressed(mostro_xonly_hex)?;
-    let expected_keys: HashSet<&str> = [p_b.as_str(), p_s.as_str(), p_m.as_str()]
-        .into_iter()
-        .collect();
-    if expected_keys.len() != 3 {
-        return Err("Buyer, seller, and Mostro trade pubkeys must be distinct.".to_string());
-    }
-
-    let mut min_locktime_observed: Option<u64> = None;
-    for secret in &decoded.secrets {
-        let json: serde_json::Value = serde_json::from_str(secret).map_err(|_| {
-            "Cashu escrow proof secret is not a valid NUT-10 P2PK JSON secret.".to_string()
-        })?;
-        let arr = json.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
-            "Cashu escrow proof secret must be a 2-element NUT-10 array.".to_string()
-        })?;
-        let kind = arr[0]
-            .as_str()
-            .ok_or_else(|| "Cashu escrow proof secret missing NUT-10 kind.".to_string())?;
-        if kind != "P2PK" {
-            return Err(format!(
-                "Cashu escrow spending condition kind '{kind}' is not P2PK."
-            ));
-        }
-        let body = arr[1].as_object().ok_or_else(|| {
-            "Cashu escrow NUT-10 secret payload must be a JSON object.".to_string()
-        })?;
-        let nonce = body
-            .get("nonce")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Cashu escrow P2PK secret missing non-empty 'nonce'.".to_string())?;
-        let _ = nonce;
-        let data_raw = body
-            .get("data")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .ok_or_else(|| "Cashu escrow P2PK secret missing 'data' pubkey.".to_string())?;
-        if !nostrblue_protocol::cashu_types::is_valid_compressed_secp256k1_pubkey_hex(data_raw) {
-            return Err(
-                "Cashu escrow P2PK secret 'data' must be a valid 33-byte compressed pubkey."
-                    .to_string(),
-            );
-        }
-        let data_pk = data_raw.to_ascii_lowercase();
-        let tags = body
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "Cashu escrow P2PK secret missing NUT-11 'tags' array.".to_string())?;
-
-        let mut seen_standard: HashSet<&str> = HashSet::new();
-        let mut extra_pubkeys: Vec<String> = Vec::new();
-        let mut refund_keys: Option<Vec<String>> = None;
-        let mut n_sigs: Option<u64> = None;
-        let mut n_sigs_refund: Option<u64> = None;
-        let mut locktime: Option<u64> = None;
-        let mut sigflag: Option<String> = None;
-
-        for tag in tags {
-            let parts = tag.as_array().filter(|p| !p.is_empty()).ok_or_else(|| {
-                "Cashu escrow P2PK secret contains a malformed empty tag.".to_string()
-            })?;
-            let key = parts[0].as_str().ok_or_else(|| {
-                "Cashu escrow P2PK tag key must be a string.".to_string()
-            })?;
-            if is_standard_nut11_tag(key) && !seen_standard.insert(key) {
-                return Err(format!(
-                    "Duplicate standard NUT-11 '{key}' tag in Cashu escrow proof secret."
-                ));
-            }
-            match key {
-                "sigflag" => {
-                    if parts.len() != 2 {
-                        return Err("Malformed NUT-11 'sigflag' tag in escrow secret.".to_string());
-                    }
-                    let val = parts[1].as_str().ok_or_else(|| {
-                        "NUT-11 'sigflag' tag value must be a string.".to_string()
-                    })?;
-                    sigflag = Some(val.trim().to_string());
-                }
-                "n_sigs" => {
-                    if parts.len() != 2 {
-                        return Err("Malformed NUT-11 'n_sigs' tag in escrow secret.".to_string());
-                    }
-                    let parsed = parts[1]
-                        .as_str()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .or_else(|| parts[1].as_u64())
-                        .ok_or_else(|| "Invalid NUT-11 'n_sigs' tag value.".to_string())?;
-                    n_sigs = Some(parsed);
-                }
-                "n_sigs_refund" => {
-                    if parts.len() != 2 {
-                        return Err(
-                            "Malformed NUT-11 'n_sigs_refund' tag in escrow secret.".to_string()
-                        );
-                    }
-                    let parsed = parts[1]
-                        .as_str()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .or_else(|| parts[1].as_u64())
-                        .ok_or_else(|| "Invalid NUT-11 'n_sigs_refund' tag value.".to_string())?;
-                    n_sigs_refund = Some(parsed);
-                }
-                "locktime" => {
-                    if parts.len() != 2 {
-                        return Err(
-                            "Malformed NUT-11 'locktime' tag in escrow secret.".to_string()
-                        );
-                    }
-                    let parsed = parts[1]
-                        .as_str()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .or_else(|| parts[1].as_u64())
-                        .filter(|&v| v > 0)
-                        .ok_or_else(|| "Invalid NUT-11 'locktime' tag value.".to_string())?;
-                    locktime = Some(parsed);
-                }
-                "pubkeys" => {
-                    if parts.len() < 2 {
-                        return Err("Malformed empty NUT-11 'pubkeys' tag.".to_string());
-                    }
-                    for item in &parts[1..] {
-                        let raw_pk = item
-                            .as_str()
-                            .map(str::trim)
-                            .ok_or_else(|| "NUT-11 'pubkeys' entry must be a string.".to_string())?;
-                        if !nostrblue_protocol::cashu_types::is_valid_compressed_secp256k1_pubkey_hex(
-                            raw_pk,
-                        ) {
-                            return Err(
-                                "NUT-11 'pubkeys' entry must be a valid 33-byte compressed pubkey."
-                                    .to_string(),
-                            );
-                        }
-                        extra_pubkeys.push(raw_pk.to_ascii_lowercase());
-                    }
-                }
-                "refund" => {
-                    if parts.len() < 2 {
-                        return Err("Malformed empty NUT-11 'refund' tag.".to_string());
-                    }
-                    let mut rkeys = Vec::with_capacity(parts.len() - 1);
-                    for item in &parts[1..] {
-                        let raw_pk = item
-                            .as_str()
-                            .map(str::trim)
-                            .ok_or_else(|| "NUT-11 'refund' entry must be a string.".to_string())?;
-                        if !nostrblue_protocol::cashu_types::is_valid_compressed_secp256k1_pubkey_hex(
-                            raw_pk,
-                        ) {
-                            return Err(
-                                "NUT-11 'refund' entry must be a valid 33-byte compressed pubkey."
-                                    .to_string(),
-                            );
-                        }
-                        rkeys.push(raw_pk.to_ascii_lowercase());
-                    }
-                    refund_keys = Some(rkeys);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(ref sf) = sigflag
-            && sf != "SIG_INPUTS"
-        {
-            return Err(format!(
-                "Cashu escrow sigflag '{sf}' is not SIG_INPUTS."
-            ));
-        }
-        if n_sigs != Some(2) {
-            return Err(format!(
-                "Cashu escrow must require n_sigs == 2 (got {:?}).",
-                n_sigs
-            ));
-        }
-        let mut signing_set: HashSet<&str> = HashSet::with_capacity(1 + extra_pubkeys.len());
-        signing_set.insert(data_pk.as_str());
-        for pk in &extra_pubkeys {
-            signing_set.insert(pk.as_str());
-        }
-        if signing_set.len() != 1 + extra_pubkeys.len() {
-            return Err("Cashu escrow spending condition repeats a pubkey.".to_string());
-        }
-        if signing_set != expected_keys {
-            return Err(
-                "Cashu escrow pubkeys do not match expected {buyer, seller, mostro}.".to_string(),
-            );
-        }
-        match refund_keys.as_deref() {
-            Some([only]) if only == &p_s => {}
-            _ => {
-                return Err(
-                    "Cashu escrow refund keys must be exactly [seller].".to_string(),
-                );
-            }
-        }
-        if let Some(nsr) = n_sigs_refund
-            && nsr != 1
-        {
-            return Err(format!(
-                "Cashu escrow n_sigs_refund must be 1 when specified (got {nsr})."
-            ));
-        }
-        let proof_lt = locktime.ok_or_else(|| {
-            "Cashu escrow proof secret must carry a 'locktime' tag.".to_string()
-        })?;
-        min_locktime_observed =
-            Some(min_locktime_observed.map_or(proof_lt, |prev| prev.min(proof_lt)));
-    }
-
-    let min_lt = min_locktime_observed
-        .ok_or_else(|| "Cashu escrow token missing locktime.".to_string())?;
-    if min_lt < min_locktime_secs {
-        return Err(format!(
-            "Cashu escrow minimum locktime ({min_lt}) is below the required daemon floor ({min_locktime_secs})."
-        ));
-    }
-
+    nostrblue_protocol::cashu_types::validate_escrow_token_2of3_structure(
+        &decoded,
+        buyer_xonly_hex,
+        seller_xonly_hex,
+        mostro_xonly_hex,
+        Some(&canonical_mint),
+        (expected_sats > 0).then_some(expected_sats),
+        Some(min_locktime_secs),
+    )?;
     Ok((canonical_mint, decoded.total_amount))
 }
 
@@ -537,8 +326,12 @@ pub async fn submit_cashu_escrow_proof(
     let resolved = node_config::resolve_daemon_for_trade(&trade)?;
     let node = resolved.config;
     let node_pk = resolved.pubkey;
-    let trade_keys =
-        mostro_keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)?;
+    let trade_keys = mostro_keys
+        .require_ephemeral_trade_key(trade.trade_index, trade.my_trade_pubkey.as_deref())?;
+    let trade_idx = trade
+        .trade_index
+        .filter(|&i| i > 0)
+        .ok_or("Cashu escrow requires an ephemeral trade_index >= 1.")?;
     let seller_pubkey = trade_keys.public_key().to_hex();
 
     let locktime_days = node
@@ -596,7 +389,7 @@ pub async fn submit_cashu_escrow_proof(
     let message = flow::add_cashu_escrow(
         trade.privacy_mode,
         order_uuid,
-        trade.trade_index.unwrap_or(0),
+        trade_idx,
         lock_proof,
     );
     let sent_action = message.get_inner_message_kind().action.clone();
@@ -684,8 +477,8 @@ pub async fn lock_escrow_from_wallet(order_id: &str, mint_url: &str) -> Result<S
             node = refreshed.config;
         }
     }
-    let trade_keys =
-        mostro_keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)?;
+    let trade_keys = mostro_keys
+        .require_ephemeral_trade_key(trade.trade_index, trade.my_trade_pubkey.as_deref())?;
     let seller_pk = trade_keys.public_key().to_hex();
 
     let locktime_days = node
@@ -740,18 +533,44 @@ pub async fn lock_escrow_from_wallet(_order_id: &str, _mint_url: &str) -> Result
 /// Sign every proof secret in `token_str` using `trade_keys` (NUT-11 `SIG_INPUTS`)
 /// to produce a `CashuPeerEscrowBundle` for Track B (Seller → Buyer release) or
 /// Track C (Buyer → Seller cooperative cancel refund).
+///
+/// Validates full offline NUT-11 2-of-3 P2PK structure (`{P_B, P_S, P_M}`,
+/// `n_sigs == 2`, `SIG_INPUTS`, `refund == [P_S]`, `locktime > 0`, explicit `Sat`,
+/// canonical mint, exact amount, zero duplicate proof secrets) AND signer key
+/// membership BEFORE invoking the host signing port (`P0-17`).
 #[cfg(feature = "cashu")]
 pub fn sign_escrow_token_for_peer(
     token_str: &str,
     trade_keys: &nostr::key::Keys,
     mint_url_hint: Option<String>,
+    expected_spec: &nostrblue_core::lifecycle::MostroCashuEscrowSpec,
 ) -> Result<CashuPeerEscrowBundle, String> {
+    let our_xonly = trade_keys.public_key().to_hex();
+    let buyer_x = nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(&expected_spec.buyer_pk)?;
+    let seller_x = nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(&expected_spec.seller_pk)?;
+    if !our_xonly.eq_ignore_ascii_case(&buyer_x) && !our_xonly.eq_ignore_ascii_case(&seller_x) {
+        return Err(
+            "Refusing to sign Cashu escrow token: trade key is neither the buyer nor seller key."
+                .to_string(),
+        );
+    }
+    let (canonical_mint, _validated_sats) =
+        validate_escrow_sweep_token_offline(token_str, expected_spec)?;
+    let spec_for_port = nostrblue_core::lifecycle::MostroCashuEscrowSpec {
+        buyer_pk: buyer_x,
+        seller_pk: seller_x,
+        node_pk: nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(&expected_spec.node_pk)?,
+        canonical_mint_url: Some(canonical_mint.clone()),
+        expected_sats: expected_spec.expected_sats.filter(|&s| s > 0),
+        min_locktime_secs: expected_spec.min_locktime_secs,
+    };
     let port = nostrblue_core::lifecycle::mostro_host_port()
         .ok_or("Mostro host wallet bridge is not initialized.")?;
     let signed = port.cashu_sign_escrow_token(
         token_str,
         &trade_keys.secret_key().to_secret_hex(),
-        mint_url_hint,
+        mint_url_hint.or(Some(canonical_mint)),
+        Some(&spec_for_port),
     )?;
     Ok(CashuPeerEscrowBundle {
         token: signed.token,
@@ -769,6 +588,7 @@ pub fn sign_escrow_token_for_peer(
     _token_str: &str,
     _trade_keys: &nostr::key::Keys,
     _mint_url_hint: Option<String>,
+    _expected_spec: &nostrblue_core::lifecycle::MostroCashuEscrowSpec,
 ) -> Result<CashuPeerEscrowBundle, String> {
     Err("Built-in Cashu signing is disabled in this build.".to_string())
 }
@@ -777,19 +597,27 @@ pub fn sign_escrow_token_for_peer(
 /// key (or use sole seller refund key post-locktime) and sweep the locked 2-of-3
 /// Cashu token directly into `nostr.blue`'s NIP-60 Cashu wallet.
 ///
-/// Validates explicit `Sat` unit, canonical mint binding against `mint_url_hint`,
-/// and exact `expected_sats` (when known) strictly offline BEFORE delegating to
-/// the Cashu wallet host port (`P1-21`).
+/// Validates explicit `Sat` unit, canonical mint binding, exact `expected_sats`
+/// (when known), and full NUT-11 2-of-3 P2PK structure strictly offline BEFORE
+/// delegating to the Cashu wallet host port (`P0-17`, `P1-21`).
 #[cfg(feature = "cashu")]
 pub async fn sweep_escrow_token_to_wallet(
     token_str: &str,
     external_sigs: &[CashuProofSignature],
     trade_keys: &nostr::key::Keys,
-    mint_url_hint: Option<&str>,
-    expected_sats: Option<u64>,
+    expected_spec: &nostrblue_core::lifecycle::MostroCashuEscrowSpec,
 ) -> Result<u64, String> {
+    let our_xonly = trade_keys.public_key().to_hex();
+    let buyer_x = nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(&expected_spec.buyer_pk)?;
+    let seller_x = nostrblue_protocol::cashu_types::cashu_p2pk_xonly_hex(&expected_spec.seller_pk)?;
+    if !our_xonly.eq_ignore_ascii_case(&buyer_x) && !our_xonly.eq_ignore_ascii_case(&seller_x) {
+        return Err(
+            "Refusing to sweep Cashu escrow token: trade key is neither the buyer nor seller key."
+                .to_string(),
+        );
+    }
     let (canonical_mint, _validated_sats) =
-        validate_escrow_sweep_token_offline(token_str, mint_url_hint, expected_sats)?;
+        validate_escrow_sweep_token_offline(token_str, expected_spec)?;
     let port = nostrblue_core::lifecycle::mostro_host_port()
         .ok_or("Mostro host wallet bridge is not initialized.")?;
     let sigs: Vec<(String, String)> = external_sigs
@@ -801,7 +629,7 @@ pub async fn sweep_escrow_token_to_wallet(
         sigs,
         trade_keys.secret_key().to_secret_hex(),
         Some(canonical_mint),
-        expected_sats,
+        expected_spec.expected_sats.filter(|&s| s > 0),
     )
     .await
 }
@@ -811,8 +639,7 @@ pub async fn sweep_escrow_token_to_wallet(
     _token_str: &str,
     _external_sigs: &[CashuProofSignature],
     _trade_keys: &nostr::key::Keys,
-    _mint_url_hint: Option<&str>,
-    _expected_sats: Option<u64>,
+    _expected_spec: &nostrblue_core::lifecycle::MostroCashuEscrowSpec,
 ) -> Result<u64, String> {
     Err("Built-in Cashu wallet is disabled in this build. Copy the token and signatures to sweep with an external Cashu wallet.".to_string())
 }
@@ -1109,7 +936,10 @@ mod tests {
             min_lt,
         )
         .unwrap_err();
-        assert!(dup_err.contains("Duplicate standard NUT-11"), "got: {dup_err}");
+        assert!(
+            dup_err.to_ascii_lowercase().contains("duplicate"),
+            "got: {dup_err}"
+        );
 
         // `SIG_ALL` rejected.
         let sig_all_sec = p2pk_secret(
@@ -1219,5 +1049,47 @@ mod tests {
             Some((min_lt + 50_000) as i64),
             "solo refund helper must preserve MAX locktime across all proofs"
         );
+
+        // Track B/C offline validation enforces NUT-11 2-of-3 structure with `min_locktime_secs = None`
+        // (allows past/near locktime > 0 while rejecting Nostr event preimages, duplicate proofs, and wrong keys).
+        let track_bc_spec = nostrblue_core::lifecycle::MostroCashuEscrowSpec {
+            buyer_pk: b_hex.clone(),
+            seller_pk: s_hex.clone(),
+            node_pk: m_hex.clone(),
+            canonical_mint_url: Some("https://mint.example.com".to_string()),
+            expected_sats: Some(10_000),
+            min_locktime_secs: None,
+        };
+        assert!(validate_escrow_sweep_token_offline(&valid_tok, &track_bc_spec).is_ok());
+        // Track B/C accepts earlier positive locktime that failed Track A's 15-day floor.
+        assert!(validate_escrow_sweep_token_offline(&mixed_lt_tok, &track_bc_spec).is_ok());
+        // Duplicate proof secrets must be rejected in BOTH Track A and Track B/C.
+        let dup_proof_tok = make_custom_cashu_a_token(
+            "https://mint.example.com",
+            Some("sat"),
+            vec![(5_000, valid_sec_1.clone()), (5_000, valid_sec_1.clone())],
+        );
+        assert!(validate_escrow_sweep_token_offline(&dup_proof_tok, &track_bc_spec).is_err());
+        assert!(validate_escrow_token_for_submission(
+            &dup_proof_tok,
+            "https://mint.example.com",
+            None,
+            10_000,
+            &b_hex,
+            &s_hex,
+            &m_hex,
+            min_lt,
+        )
+        .is_err());
+        // Arbitrary Nostr event preimage secret (BIP-340 oracle attack) must be rejected.
+        let oracle_tok = make_custom_cashu_a_token(
+            "https://mint.example.com",
+            Some("sat"),
+            vec![(
+                10_000,
+                format!("[0,\"{b_hex}\",1700000000,1,[],\"oracle\"]"),
+            )],
+        );
+        assert!(validate_escrow_sweep_token_offline(&oracle_tok, &track_bc_spec).is_err());
     }
 }

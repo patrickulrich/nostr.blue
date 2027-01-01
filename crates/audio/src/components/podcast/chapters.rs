@@ -11,10 +11,11 @@ use crate::services::podcast_rss::format_duration;
 use crate::stores::music_player;
 use crate::utils::podcast::Chapter;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 #[derive(Props, Clone, PartialEq)]
 pub struct PodcastChaptersProps {
     /// URL to the JSON chapters file
-    pub chapters_url: String,
+    pub chapters_url: ReadSignal<String>,
     /// Current playback position in seconds (for highlighting)
     #[props(default = 0.0)]
     pub current_time: f64,
@@ -28,12 +29,8 @@ pub struct PodcastChaptersProps {
 /// Podcast chapters display component
 #[component]
 pub fn PodcastChapters(props: PodcastChaptersProps) -> Element {
-    let mut url_sig = use_signal(|| props.chapters_url.clone());
-    if *url_sig.peek() != props.chapters_url {
-        url_sig.set(props.chapters_url.clone());
-    }
     let chapters = use_resource(move || {
-        let url = url_sig();
+        let url = props.chapters_url.read().clone();
         async move {
             #[cfg(feature = "native")]
             {
@@ -54,6 +51,10 @@ pub fn PodcastChapters(props: PodcastChaptersProps) -> Element {
                     && let Ok(parsed) =
                         serde_json::from_str::<crate::utils::podcast::ChaptersFile>(&raw_json)
                 {
+                    return Ok(parsed);
+                }
+                // Try direct SSRF-pinned fetch on native before falling back to `/proxy/fetch`.
+                if let Ok(parsed) = crate::services::podcast_rss::fetch_chapters(&url).await {
                     return Ok(parsed);
                 }
             }
@@ -113,7 +114,7 @@ pub fn ChapterList(props: ChapterListProps) -> Element {
         .collect();
     let current_chapter_idx = find_current_chapter(&visible_chapters, props.current_time);
     rsx! {
-        div { class: "space-y-1",
+        div { class: "space-y-1", aria_label: "{tr(\"audio.chapters\")}",
             for (idx , chapter) in visible_chapters.iter().enumerate() {
                 ChapterItem {
                     key: "{idx}",

@@ -99,7 +99,7 @@ impl lifecycle::CashuBolt12PayPort for WalletsCashuBolt12PayPort {
         &self,
         offer: String,
         amount_msat: Option<u64>,
-    ) -> lifecycle::LocalBoxFuture<'static, Result<(Option<String>, u64), String>> {
+    ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::CashuBolt12PayReceipt, String>> {
         Box::pin(async move {
             let validated =
                 stores::cashu::validate_bolt12_nut25_melt_input(&offer, amount_msat, "sat")?;
@@ -133,7 +133,11 @@ impl lifecycle::CashuBolt12PayPort for WalletsCashuBolt12PayPort {
                     .await?;
             match res.outcome {
                 stores::cashu::MeltExecutionOutcome::Paid { preimage, fee_paid } => {
-                    Ok((preimage, fee_paid))
+                    Ok(lifecycle::CashuBolt12PayReceipt {
+                        preimage,
+                        amount_sats: res.quote.amount,
+                        fee_paid_sats: fee_paid,
+                    })
                 }
                 stores::cashu::MeltExecutionOutcome::Pending { quote_id, .. } => Err(format!(
                     "Cashu BOLT12 melt quote {quote_id} is still pending; check Cashu Wallet pending quotes."
@@ -308,6 +312,20 @@ fn cashu_blossom_pay(
     })
 }
 
+#[cfg(any(feature = "btc", feature = "bch", feature = "spark", feature = "scruple"))]
+fn wallets_funds_key_changed_hook() -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async {
+        #[cfg(feature = "btc")]
+        stores::btc::init::rekey_on_funds_key_change().await;
+        #[cfg(feature = "bch")]
+        stores::bch::init::rekey_on_funds_key_change().await;
+        #[cfg(feature = "spark")]
+        stores::spark::init::rekey_on_funds_key_change().await;
+        #[cfg(feature = "scruple")]
+        stores::scruple::init::rekey_on_funds_key_change().await;
+    })
+}
+
 /// Idempotently register lightweight wallet runtime store ports, Blossom Cashu
 /// pay/reclaim hooks, and app-wide terms propagation into `nostrblue-core`.
 ///
@@ -372,6 +390,9 @@ pub fn register_store_ports() {
             lifecycle::register_session_clear_hook(stores::btc::reset_btc_wallet_memory);
             lifecycle::register_account_purge_async_hook(btc_purge_account_hook);
         }
+
+        #[cfg(any(feature = "btc", feature = "bch", feature = "spark", feature = "scruple"))]
+        lifecycle::register_vertical_funds_key_changed_hook(wallets_funds_key_changed_hook);
     });
 }
 
@@ -417,6 +438,7 @@ pub fn init() {
                     open: props.open,
                     origin: props.origin,
                     invoice_id: props.invoice_id,
+                    expected_grains: props.expected_grains,
                     on_close: props.on_close,
                     on_settled: props.on_settled,
                 }

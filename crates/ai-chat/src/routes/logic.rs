@@ -15,7 +15,7 @@ use crate::stores::ai_chat_store::{
     PersistedChatState, PersistedConversation, PersistedToolCall,
 };
 use crate::stores::ai_provider_store::{
-    self, ppq_provider, AiProviderConfig, AiProviderState, PROVIDER_STATE_SAVE_EVENT,
+    self, AiProviderConfig, AiProviderState, PROVIDER_STATE_SAVE_EVENT,
 };
 use dioxus::prelude::*;
 
@@ -45,33 +45,55 @@ fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) 
     out
 }
 
+/// Escape both opening (`<tag`) and closing (`</tag`) delimiters
+/// ASCII-case-insensitively so untrusted external content cannot forge or break
+/// out of XML framing tags.
+fn escape_tag_delimiters(input: &str, tag_name: &str) -> String {
+    let close_pat = format!("</{tag_name}");
+    let open_pat = format!("<{tag_name}");
+    let close_rep = format!("<\\/{tag_name}");
+    let open_rep = format!("<\\{tag_name}");
+    let escaped_close = replace_ascii_case_insensitive(input, &close_pat, &close_rep);
+    replace_ascii_case_insensitive(&escaped_close, &open_pat, &open_rep)
+}
+
 /// Wrap raw tool results in explicit untrusted-data framing before feeding them
 /// back into the model context so prompt injections inside Nostr events or MCP
 /// outputs are clearly delimited from user/system instructions.
 pub fn wrap_untrusted_tool_output(tool_name: &str, raw: &str) -> String {
-    let escaped = replace_ascii_case_insensitive(raw, "</tool_output", "<\\/tool_output");
-    let safe_name = replace_ascii_case_insensitive(tool_name, "\"", "");
-    format!("<tool_output name=\"{safe_name}\" untrusted=\"true\">\n{escaped}\n</tool_output>")
+    let escaped = escape_tag_delimiters(raw, "tool_output");
+    let safe_name: String = tool_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        .collect();
+    let name_attr = if safe_name.is_empty() {
+        "tool"
+    } else {
+        safe_name.as_str()
+    };
+    format!("<tool_output name=\"{name_attr}\" untrusted=\"true\">\n{escaped}\n</tool_output>")
 }
 
 /// Frame an attached cross-app context payload inside untrusted-data delimiters
 /// for inclusion as a dedicated system grounding message.
+///
+/// Escapes both `<attached_context` and `</attached_context` case-insensitively
+/// across `title`, `subtitle`, `kind`, and `body`, and places `title`/`subtitle`
+/// strictly inside `<attached_context>...</attached_context>`.
 pub fn wrap_attached_context(ctx: &PersistedAiContext) -> String {
     let body = if ctx.system_context.trim().is_empty() {
         ctx.excerpt.as_str()
     } else {
         ctx.system_context.as_str()
     };
-    let escaped_title =
-        replace_ascii_case_insensitive(&ctx.title, "</attached_context", "<\\/attached_context");
+    let escaped_title = escape_tag_delimiters(&ctx.title, "attached_context");
     let escaped_subtitle = ctx
         .subtitle
         .as_deref()
-        .map(|s| replace_ascii_case_insensitive(s, "</attached_context", "<\\/attached_context"));
-    let escaped_body =
-        replace_ascii_case_insensitive(body, "</attached_context", "<\\/attached_context");
-    let safe_kind: String = ctx
-        .kind
+        .map(|s| escape_tag_delimiters(s, "attached_context"));
+    let escaped_body = escape_tag_delimiters(body, "attached_context");
+    let escaped_kind = escape_tag_delimiters(&ctx.kind, "attached_context");
+    let safe_kind: String = escaped_kind
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         .collect();
@@ -97,12 +119,11 @@ pub fn should_attach_tools_for_round(round: usize) -> bool {
 }
 pub const AI_CHAT_PROVIDER_PERSISTENCE_ENABLED: bool = true;
 
-pub fn current_provider(providers: &[AiProviderConfig], state: &AiProviderState) -> AiProviderConfig {
-    providers
-        .iter()
-        .find(|provider| provider.id == state.selected_provider_id)
-        .cloned()
-        .unwrap_or_else(|| ppq_provider(state.ppq_account.as_ref()))
+pub fn current_provider(
+    providers: &[AiProviderConfig],
+    state: &AiProviderState,
+) -> Option<AiProviderConfig> {
+    ai_provider_store::resolve_active_provider(providers, state)
 }
 
 pub fn current_model(models: &[ChatModel], selected_model_id: &str) -> Option<ChatModel> {
@@ -183,6 +204,7 @@ pub fn seeded_conversation_with_timestamp(
             reasoning: None,
             images: vec![],
             tool_calls: vec![],
+            usage: None,
         }],
         context: None,
         created_at_ms: timestamp,
@@ -411,14 +433,114 @@ fn normalized_tool_arguments(raw: &str) -> String {
     }
 }
 
+/// Conservative client-side token estimate (~4 UTF-8 bytes/token + message
+/// framing overhead) used to trigger turn-atomic context-window trimming before
+/// the upstream API rejects an oversized prompt.
+pub fn estimate_chat_message_tokens(message: &ChatMessage) -> usize {
+    const MESSAGE_OVERHEAD_TOKENS: usize = 8;
+    const IMAGE_PART_TOKENS: usize = 768;
+
+    let mut bytes = 0usize;
+    let mut extra_tokens = MESSAGE_OVERHEAD_TOKENS;
+
+    match &message.content {
+        ChatMessageContent::Text(text) => {
+            bytes = bytes.saturating_add(text.len());
+        }
+        ChatMessageContent::Parts(parts) => {
+            for part in parts {
+                match part {
+                    ChatMessagePart::Text { text } => {
+                        bytes = bytes.saturating_add(text.len());
+                    }
+                    ChatMessagePart::ImageUrl { .. } => {
+                        extra_tokens = extra_tokens.saturating_add(IMAGE_PART_TOKENS);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref call_id) = message.tool_call_id {
+        bytes = bytes.saturating_add(call_id.len());
+    }
+
+    if let Some(ref tool_calls) = message.tool_calls {
+        for call in tool_calls {
+            extra_tokens = extra_tokens.saturating_add(12);
+            bytes = bytes
+                .saturating_add(call.id.len())
+                .saturating_add(call.function.name.len())
+                .saturating_add(call.function.arguments.len());
+        }
+    }
+
+    extra_tokens.saturating_add(bytes.div_ceil(4))
+}
+
+/// Trim an API message list to fit `max_input_tokens` while:
+/// 1. Pinning all leading `ChatRole::System` messages (base system prompt +
+///    attached context).
+/// 2. Dropping the oldest conversation turns **atomically** as
+///    `(User, Assistant[+tool_calls], Tool..., Assistant...)` groups so
+///    trimming never orphans `tool_calls`/`tool_use` or `Tool`/`tool_result`
+///    blocks (which causes HTTP 400 on both OpenAI and Anthropic APIs).
+/// 3. Always preserving the newest turn group so at least the active prompt
+///    (and its in-flight tool chain) is sent.
+pub fn trim_api_messages_to_budget(
+    messages: Vec<ChatMessage>,
+    max_input_tokens: usize,
+) -> Vec<ChatMessage> {
+    let pinned_len = messages
+        .iter()
+        .take_while(|m| m.role == ChatRole::System)
+        .count();
+
+    let mut iter = messages.into_iter();
+    let mut pinned: Vec<ChatMessage> = iter.by_ref().take(pinned_len).collect();
+    let pinned_tokens: usize = pinned
+        .iter()
+        .map(estimate_chat_message_tokens)
+        .fold(0usize, usize::saturating_add);
+
+    let mut groups: Vec<(Vec<ChatMessage>, usize)> = Vec::new();
+    for msg in iter {
+        let tokens = estimate_chat_message_tokens(&msg);
+        let starts_new_group = msg.role == ChatRole::User || groups.is_empty();
+        if starts_new_group {
+            groups.push((vec![msg], tokens));
+        } else if let Some((last_msgs, last_tokens)) = groups.last_mut() {
+            last_msgs.push(msg);
+            *last_tokens = last_tokens.saturating_add(tokens);
+        }
+    }
+
+    let mut total_tokens = groups
+        .iter()
+        .map(|(_, t)| *t)
+        .fold(pinned_tokens, usize::saturating_add);
+
+    let mut start_group = 0usize;
+    while start_group + 1 < groups.len() && total_tokens > max_input_tokens {
+        total_tokens = total_tokens.saturating_sub(groups[start_group].1);
+        start_group += 1;
+    }
+
+    for (group_msgs, _) in groups.into_iter().skip(start_group) {
+        pinned.extend(group_msgs);
+    }
+    pinned
+}
+
 #[cfg(test)]
 pub fn build_api_messages(messages: &[DisplayMessage]) -> Vec<ChatMessage> {
-    build_api_messages_with_context(messages, None)
+    build_api_messages_with_context(messages, None, None)
 }
 
 pub fn build_api_messages_with_context(
     messages: &[DisplayMessage],
     context: Option<&PersistedAiContext>,
+    max_input_tokens: Option<usize>,
 ) -> Vec<ChatMessage> {
     let mut api_messages = vec![ChatMessage {
         role: ChatRole::System,
@@ -493,7 +615,10 @@ pub fn build_api_messages_with_context(
             }
         }
     }
-    api_messages
+    match max_input_tokens {
+        Some(budget) => trim_api_messages_to_budget(api_messages, budget),
+        None => api_messages,
+    }
 }
 
 /// Submit a prompt (from composer, 1-tap context chip, edit-and-resend, or
@@ -521,19 +646,19 @@ pub fn submit_message(
     provider_state: AiProviderState,
     skip_append_user: bool,
 ) {
-    if *loading.read() {
+    if *loading.peek() {
         return;
     }
     let text = override_text
-        .unwrap_or_else(|| input.read().clone())
+        .unwrap_or_else(|| input.peek().clone())
         .trim()
         .to_string();
-    let model = selected_model.read().clone();
-    let Some(active_model) = current_model(&models.read(), &model) else {
+    let model = selected_model.peek().clone();
+    let Some(active_model) = current_model(&models.peek(), &model) else {
         return;
     };
-    let image_models_available = has_image_models(&models.read());
-    let attached_images = pending_images.read().clone();
+    let image_models_available = has_image_models(&models.peek());
+    let attached_images = pending_images.peek().clone();
     if !skip_append_user
         && (model.is_empty()
             || (text.is_empty() && attached_images.is_empty())
@@ -571,7 +696,7 @@ pub fn submit_message(
         return;
     }
 
-    let current_active_id = active_conversation_id.read().clone();
+    let current_active_id = active_conversation_id.peek().clone();
     let target_conversation_id = match current_active_id {
         Some(existing_id) => existing_id,
         None => {
@@ -584,12 +709,12 @@ pub fn submit_message(
     };
     let target_account_key = crate::stores::ai_chat_store::current_account_key();
     let pinned_context = conversations
-        .read()
+        .peek()
         .iter()
         .find(|c| c.id == target_conversation_id)
         .and_then(|c| c.context.clone());
 
-    let mut next_messages = messages.read().clone();
+    let mut next_messages = messages.peek().clone();
     if !skip_append_user {
         next_messages.push(DisplayMessage {
             id: format!("user-{}", crate::platform::timestamp::now_millis()),
@@ -598,12 +723,16 @@ pub fn submit_message(
             reasoning: None,
             images: attached_images.clone(),
             tool_calls: Vec::new(),
+            usage: None,
+            routstr_request_id: None,
         });
         messages.set(next_messages.clone());
         persisted_messages_dirty.set(true);
         input.set(String::new());
         pending_images.set(Vec::new());
     }
+
+    let max_input_tokens = active_model.effective_input_token_budget();
 
     error.set(None);
     streaming_text.set(String::new());
@@ -617,6 +746,7 @@ pub fn submit_message(
                 run_streaming_chat_loop(
                     next_messages,
                     pinned_context,
+                    max_input_tokens,
                     target_conversation_id,
                     target_account_key,
                     model,
@@ -663,6 +793,8 @@ pub fn submit_message(
                                 })
                                 .collect(),
                             tool_calls: Vec::new(),
+                            usage: None,
+                            routstr_request_id: None,
                         });
                         commit_conversation_messages(
                             &target_conversation_id,
@@ -698,6 +830,7 @@ pub fn submit_message(
 async fn run_streaming_chat_loop(
     prior_messages: Vec<DisplayMessage>,
     pinned_context: Option<PersistedAiContext>,
+    max_input_tokens: usize,
     target_conversation_id: String,
     target_account_key: String,
     model: String,
@@ -716,8 +849,11 @@ async fn run_streaming_chat_loop(
 ) {
     let active_tools = crate::services::ai_tools::active_tool_definitions(&provider_state).await;
     let mut display_messages = prior_messages.clone();
-    let mut api_messages =
-        build_api_messages_with_context(&prior_messages, pinned_context.as_ref());
+    let mut api_messages = build_api_messages_with_context(
+        &prior_messages,
+        pinned_context.as_ref(),
+        Some(max_input_tokens),
+    );
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if crate::stores::ai_chat_store::current_account_key() != target_account_key {
@@ -770,6 +906,16 @@ async fn run_streaming_chat_loop(
             }
         };
 
+        let response_usage = streamed.usage.or(streamed.response.usage);
+        let routstr_request_id = streamed.response_meta.routstr_request_id;
+        if let Some(ref refund_token) = streamed.response_meta.cashu_refund_token {
+            log::info!(
+                "Received Routstr x-cashu refund header (len={} chars, request_id={:?})",
+                refund_token.len(),
+                routstr_request_id
+            );
+        }
+
         let Some(choice) = streamed.response.choices.into_iter().next() else {
             let msg = if round == 0 {
                 "Chat response did not include any choices"
@@ -805,6 +951,8 @@ async fn run_streaming_chat_loop(
                     reasoning,
                     images: assistant_images,
                     tool_calls: Vec::new(),
+                    usage: response_usage,
+                    routstr_request_id,
                 });
                 commit_conversation_messages(
                     &target_conversation_id,
@@ -831,6 +979,8 @@ async fn run_streaming_chat_loop(
                 reasoning,
                 images: assistant_images,
                 tool_calls: Vec::new(),
+                usage: response_usage,
+                routstr_request_id,
             });
             commit_conversation_messages(
                 &target_conversation_id,
@@ -870,6 +1020,8 @@ async fn run_streaming_chat_loop(
             reasoning,
             images: assistant_images.clone(),
             tool_calls: executed.clone(),
+            usage: response_usage,
+            routstr_request_id,
         });
         commit_conversation_messages(
             &target_conversation_id,
@@ -898,6 +1050,7 @@ async fn run_streaming_chat_loop(
                 tool_calls: None,
             });
         }
+        api_messages = trim_api_messages_to_budget(api_messages, max_input_tokens);
     }
 }
 
@@ -1131,6 +1284,7 @@ pub fn persisted_message_from_display(message: DisplayMessage) -> PersistedChatM
                 result: call.result,
             })
             .collect(),
+        usage: message.usage,
     }
 }
 
@@ -1162,6 +1316,8 @@ pub fn display_message_from_persisted(message: PersistedChatMessage) -> DisplayM
                 result: call.result,
             })
             .collect(),
+        usage: message.usage,
+        routstr_request_id: None,
     }
 }
 

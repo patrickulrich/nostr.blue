@@ -13,6 +13,7 @@ use universal_time::Instant;
 use nostr::nips::nip98;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -28,7 +29,8 @@ const PI_MAX_MAP_CACHE_ENTRIES: usize = 256;
 type FeedListCache = Mutex<Option<HashMap<String, (Instant, Vec<PodcastFeed>)>>>;
 type EpisodeByGuidCache =
     Mutex<Option<HashMap<String, (Instant, Episode, Option<PodcastFeed>)>>>;
-type EpisodesByFeedCache = Mutex<Option<HashMap<u64, (Instant, usize, Vec<Episode>)>>>;
+type EpisodesByFeedCache =
+    Mutex<Option<HashMap<u64, (Instant, usize, Vec<Episode>, Vec<Episode>)>>>;
 
 static V4V_CHART_CACHE: Mutex<Option<(Instant, V4VMusicChart)>> = Mutex::new(None);
 static CATEGORIES_CACHE: Mutex<Option<(Instant, Vec<Category>)>> = Mutex::new(None);
@@ -44,6 +46,61 @@ static EPISODE_BY_ID_CACHE: Mutex<Option<HashMap<u64, (Instant, Episode)>>> = Mu
 static EPISODE_BY_GUID_CACHE: EpisodeByGuidCache = Mutex::new(None);
 static EPISODES_BY_FEED_CACHE: EpisodesByFeedCache = Mutex::new(None);
 static SEARCH_MUSIC_CACHE: FeedListCache = Mutex::new(None);
+static BATCH_BY_GUID_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+fn normalize_guid(guid: &str) -> String {
+    guid.trim().to_ascii_lowercase()
+}
+
+/// Structured HTTP/client error for Podcast Index proxy requests.
+#[derive(Debug, Clone)]
+struct ApiError {
+    status: Option<reqwest::StatusCode>,
+    message: String,
+}
+
+impl ApiError {
+    fn from_status(status: reqwest::StatusCode, body: &str) -> Self {
+        Self {
+            status: Some(status),
+            message: format!("API error {}: {}", status, body),
+        }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+        }
+    }
+
+    /// True strictly for HTTP statuses indicating the proxy does not support
+    /// `POST /podcasts/batch/byguid` (allowlist rejection 403, missing 404,
+    /// method rejected 405, or unimplemented 501).
+    fn is_batch_endpoint_unsupported(&self) -> bool {
+        matches!(
+            self.status,
+            Some(
+                reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::NOT_FOUND
+                    | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    | reqwest::StatusCode::NOT_IMPLEMENTED
+            )
+        )
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<ApiError> for String {
+    fn from(err: ApiError) -> Self {
+        err.message
+    }
+}
 
 fn prune_map_cache<K: Eq + std::hash::Hash + Clone, V>(
     map: &mut HashMap<K, (Instant, V)>,
@@ -68,15 +125,16 @@ fn cache_feed_entry(feed: &PodcastFeed) {
         prune_map_cache(map, PI_CACHE_TTL);
         map.insert(feed.id, (now, feed.clone()));
     }
-    if let Some(ref guid) = feed.podcast_guid
-        && !guid.is_empty()
-    {
-        let mut cache = PODCAST_BY_GUID_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let map = cache.get_or_insert_with(HashMap::new);
-        prune_map_cache(map, PI_CACHE_TTL);
-        map.insert(guid.clone(), (now, feed.clone()));
+    if let Some(ref guid) = feed.podcast_guid {
+        let key = normalize_guid(guid);
+        if !key.is_empty() {
+            let mut cache = PODCAST_BY_GUID_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let map = cache.get_or_insert_with(HashMap::new);
+            prune_map_cache(map, PI_CACHE_TTL);
+            map.insert(key, (now, feed.clone()));
+        }
     }
 }
 
@@ -88,9 +146,11 @@ const MAX_PODCAST_INDEX_ERROR_BYTES: usize = 64 * 1024;
 /// Make an authenticated GET request to the Podcast Index proxy.
 /// On a parse failure the error carries an excerpt of the response body, so
 /// schema drift is diagnosable from the client log alone.
-async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
-    let auth_result = nip98_utils::create_auth_header(url, nip98::HttpMethod::GET, None).await?;
-    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, ApiError> {
+    let auth_result = nip98_utils::create_auth_header(url, nip98::HttpMethod::GET, None)
+        .await
+        .map_err(ApiError::other)?;
+    let client = http_client().map_err(|e| ApiError::other(format!("HTTP client init failed: {}", e)))?;
     let response = crate::platform::http::send_with_timeout(
         client
             .get(&auth_result.signed_url)
@@ -98,7 +158,7 @@ async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T,
         "Podcast Index GET",
     )
     .await
-    .map_err(|e| format!("Request failed: {}", e))?;
+    .map_err(|e| ApiError::other(format!("Request failed: {}", e)))?;
     if !response.status().is_success() {
         let status = response.status();
         let body = crate::platform::http::read_response_text_bounded(
@@ -107,17 +167,17 @@ async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T,
         )
         .await
         .unwrap_or_default();
-        return Err(format!("API error {}: {}", status, body));
+        return Err(ApiError::from_status(status, &body));
     }
     let body = crate::platform::http::read_response_text_bounded(
         response,
         MAX_PODCAST_INDEX_RESPONSE_BYTES,
     )
     .await
-    .map_err(|e| format!("Failed to read response body: {}", e))?;
+    .map_err(|e| ApiError::other(format!("Failed to read response body: {}", e)))?;
     serde_json::from_str(&body).map_err(|e| {
         let excerpt: String = body.chars().take(300).collect();
-        format!("Parse error: {} — body: {}", e, excerpt)
+        ApiError::other(format!("Parse error: {} — body: {}", e, excerpt))
     })
 }
 
@@ -125,15 +185,17 @@ async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T,
 async fn authenticated_post<B: Serialize, T: for<'de> Deserialize<'de>>(
     url: &str,
     payload: &B,
-) -> Result<T, String> {
+) -> Result<T, ApiError> {
     let body_str = serde_json::to_string(payload)
-        .map_err(|e| format!("Failed to serialize request body: {}", e))?;
+        .map_err(|e| ApiError::other(format!("Failed to serialize request body: {}", e)))?;
     use sha2::{Digest, Sha256};
     let digest: [u8; 32] = Sha256::digest(body_str.as_bytes()).into();
     let payload_hash = nip98::Sha256Hash::from_byte_array(digest);
     let auth_result =
-        nip98_utils::create_auth_header(url, nip98::HttpMethod::POST, Some(payload_hash)).await?;
-    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        nip98_utils::create_auth_header(url, nip98::HttpMethod::POST, Some(payload_hash))
+            .await
+            .map_err(ApiError::other)?;
+    let client = http_client().map_err(|e| ApiError::other(format!("HTTP client init failed: {}", e)))?;
     let response = crate::platform::http::send_with_timeout(
         client
             .post(&auth_result.signed_url)
@@ -143,7 +205,7 @@ async fn authenticated_post<B: Serialize, T: for<'de> Deserialize<'de>>(
         "Podcast Index POST",
     )
     .await
-    .map_err(|e| format!("Request failed: {}", e))?;
+    .map_err(|e| ApiError::other(format!("Request failed: {}", e)))?;
     if !response.status().is_success() {
         let status = response.status();
         let body = crate::platform::http::read_response_text_bounded(
@@ -152,17 +214,17 @@ async fn authenticated_post<B: Serialize, T: for<'de> Deserialize<'de>>(
         )
         .await
         .unwrap_or_default();
-        return Err(format!("API error {}: {}", status, body));
+        return Err(ApiError::from_status(status, &body));
     }
     let body = crate::platform::http::read_response_text_bounded(
         response,
         MAX_PODCAST_INDEX_RESPONSE_BYTES,
     )
     .await
-    .map_err(|e| format!("Failed to read response body: {}", e))?;
+    .map_err(|e| ApiError::other(format!("Failed to read response body: {}", e)))?;
     serde_json::from_str(&body).map_err(|e| {
         let excerpt: String = body.chars().take(300).collect();
-        format!("Parse error: {} — body: {}", e, excerpt)
+        ApiError::other(format!("Parse error: {} — body: {}", e, excerpt))
     })
 }
 
@@ -229,7 +291,6 @@ pub struct EpisodesData {
     #[serde(default)]
     pub items: Vec<Episode>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub live_items: Vec<Episode>,
 }
 /// Funding link from Podcast Index (`podcast:funding`)
@@ -714,7 +775,8 @@ pub async fn get_podcast_by_url(feed_url: &str) -> Result<PodcastFeed, String> {
     }
 }
 /// Batch-fetch podcast feeds by `podcast:guid` via `POST /podcasts/batch/byguid`
-/// (with graceful chunked `GET /podcasts/byguid` fallback if the proxy returns 404/405/501).
+/// (with latched chunked `GET /podcasts/byguid` fallback strictly on HTTP 403/404/405/501).
+/// All returned map keys are normalized with `.trim().to_ascii_lowercase()`.
 pub async fn get_podcasts_batch_by_guid(
     guids: &[String],
 ) -> Result<HashMap<String, PodcastFeed>, String> {
@@ -724,16 +786,17 @@ pub async fn get_podcasts_batch_by_guid(
         let cache = PODCAST_BY_GUID_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for guid in guids {
-            if guid.is_empty() || out.contains_key(guid) {
+        for raw_guid in guids {
+            let key = normalize_guid(raw_guid);
+            if key.is_empty() || out.contains_key(&key) {
                 continue;
             }
-            if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(guid))
+            if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(&key))
                 && at.elapsed() < PI_CACHE_TTL
             {
-                out.insert(guid.clone(), feed.clone());
-            } else if !missing.contains(guid) {
-                missing.push(guid.clone());
+                out.insert(key, feed.clone());
+            } else if !missing.contains(&key) {
+                missing.push(key);
             }
         }
     }
@@ -752,9 +815,10 @@ pub async fn get_podcasts_batch_by_guid(
     }
 
     let url = format!("{}/podcasts/batch/byguid", API_BASE);
-    let mut batch_supported = true;
+    let mut first_fallback_err: Option<String> = None;
+    let mut attempted_fallback = false;
     for chunk in missing.chunks(200) {
-        if batch_supported {
+        if !BATCH_BY_GUID_UNSUPPORTED.load(Ordering::Relaxed) {
             match authenticated_post::<_, ApiResponse<BatchGuidResponse>>(
                 &url,
                 &BatchGuidBody { guids: chunk },
@@ -765,41 +829,53 @@ pub async fn get_podcasts_batch_by_guid(
                     for feed in resp.data.feeds {
                         cache_feed_entry(&feed);
                         if let Some(ref g) = feed.podcast_guid {
-                            out.insert(g.clone(), feed);
+                            let key = normalize_guid(g);
+                            if !key.is_empty() {
+                                out.insert(key, feed);
+                            }
                         }
                     }
                     continue;
                 }
-                Err(e)
-                    if e.contains("404")
-                        || e.contains("405")
-                        || e.contains("501")
-                        || e.contains("Method Not Allowed") =>
-                {
+                Err(err) if err.is_batch_endpoint_unsupported() => {
                     log::debug!(
-                        "[podcast_index] batch/byguid unsupported on proxy ({}), falling back to chunked GET",
-                        e
+                        "[podcast_index] batch/byguid unsupported on proxy ({}), latching chunked GET fallback",
+                        err
                     );
-                    batch_supported = false;
+                    BATCH_BY_GUID_UNSUPPORTED.store(true, Ordering::Relaxed);
                 }
-                Err(e) => {
-                    log::warn!("[podcast_index] batch/byguid failed: {}", e);
-                    batch_supported = false;
+                Err(err) => {
+                    log::warn!("[podcast_index] batch/byguid failed: {}", err);
+                    return Err(err.message);
                 }
             }
         }
         // Fallback: bounded parallel GET lookups (chunks of 6 to avoid flooding).
+        attempted_fallback = true;
         for small in chunk.chunks(6) {
             let futs = small.iter().map(|g| {
                 let g_clone = g.clone();
                 async move { (g_clone.clone(), get_podcast_by_guid(&g_clone).await) }
             });
             for (g, res) in futures::future::join_all(futs).await {
-                if let Ok(feed) = res {
-                    out.insert(g, feed);
+                match res {
+                    Ok(feed) => {
+                        out.insert(normalize_guid(&g), feed);
+                    }
+                    Err(e) => {
+                        if first_fallback_err.is_none() {
+                            first_fallback_err = Some(e);
+                        }
+                    }
                 }
             }
         }
+    }
+    if out.is_empty()
+        && attempted_fallback
+        && let Some(err) = first_fallback_err
+    {
+        return Err(err);
     }
     Ok(out)
 }
@@ -830,6 +906,18 @@ pub async fn get_episodes_by_feed_ids(
             url.push_str("&fulltext");
         }
         let data: ApiResponse<EpisodesData> = authenticated_get(&url).await?;
+        for mut live in data.data.live_items {
+            if !live
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ended"))
+            {
+                if live.status.is_none() {
+                    live.status = Some("live".to_string());
+                }
+                all.push(live);
+            }
+        }
         all.extend(data.data.items);
     }
     all.sort_compact_by_key(|a| std::cmp::Reverse(a.date_published));
@@ -864,9 +952,13 @@ pub async fn get_podcast_by_id(feed_id: u64) -> Result<PodcastFeed, String> {
 /// Results are TTL-cached: guid → feed lookups are static data and every
 /// call costs a NIP-98 signature + proxy round trip.
 pub async fn get_podcast_by_guid(guid: &str) -> Result<PodcastFeed, String> {
+    let key = normalize_guid(guid);
+    if key.is_empty() {
+        return Err("Empty podcast GUID".to_string());
+    }
     {
         let cache = PODCAST_BY_GUID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(guid))
+        if let Some((at, feed)) = cache.as_ref().and_then(|m| m.get(&key))
             && at.elapsed() < PI_CACHE_TTL {
                 return Ok(feed.clone());
             }
@@ -874,7 +966,7 @@ pub async fn get_podcast_by_guid(guid: &str) -> Result<PodcastFeed, String> {
     let url = format!(
         "{}/podcasts/byguid?guid={}",
         API_BASE,
-        urlencoding::encode(guid)
+        urlencoding::encode(guid.trim())
     );
     #[derive(Deserialize)]
     struct SingleFeedResponse {
@@ -882,13 +974,13 @@ pub async fn get_podcast_by_guid(guid: &str) -> Result<PodcastFeed, String> {
     }
     let data: ApiResponse<SingleFeedResponse> = authenticated_get(&url).await?;
     let feed = data.data.feed;
-    let mut cache = PODCAST_BY_GUID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .get_or_insert_with(HashMap::new)
-        .retain(|_, (at, _)| at.elapsed() < PI_CACHE_TTL);
-    cache
-        .get_or_insert_with(HashMap::new)
-        .insert(guid.to_string(), (Instant::now(), feed.clone()));
+    cache_feed_entry(&feed);
+    {
+        let mut cache = PODCAST_BY_GUID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(HashMap::new);
+        prune_map_cache(map, PI_CACHE_TTL);
+        map.insert(key, (Instant::now(), feed.clone()));
+    }
     Ok(feed)
 }
 /// Get episode by episode GUID (NIP-73 podcast:item:guid: format)
@@ -899,7 +991,9 @@ pub async fn get_episode_by_guid(
     guid: &str,
     podcast_guid: Option<&str>,
 ) -> Result<(Episode, Option<PodcastFeed>), String> {
-    let cache_key = format!("{}|{}", podcast_guid.unwrap_or(""), guid);
+    let norm_guid = normalize_guid(guid);
+    let norm_podcast_guid = podcast_guid.map(normalize_guid).unwrap_or_default();
+    let cache_key = format!("{}|{}", norm_podcast_guid, norm_guid);
     {
         let cache = EPISODE_BY_GUID_CACHE
             .lock()
@@ -971,12 +1065,12 @@ pub async fn get_episode_by_guid(
     }
     Ok((episode, podcast))
 }
-/// Get episodes by feed ID (TTL-cached 5 min per feed to avoid O(N²) refetching during pagination).
-pub async fn get_episodes_by_feed_id(
+/// Get episodes and active `liveItems` by feed ID (TTL-cached 5 min per feed to avoid O(N²) refetching during pagination).
+pub async fn get_episodes_with_live_by_feed_id(
     feed_id: u64,
     max: Option<u32>,
     skip: Option<usize>,
-) -> Result<Vec<Episode>, String> {
+) -> Result<(Vec<Episode>, Vec<Episode>), String> {
     let skip_count = skip.unwrap_or(0);
     let wanted = max.unwrap_or(20) as usize;
     let fetch_count = wanted + skip_count;
@@ -984,17 +1078,20 @@ pub async fn get_episodes_by_feed_id(
         let cache = EPISODES_BY_FEED_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((at, cached_requested, cached_items)) =
+        if let Some((at, cached_requested, cached_items, cached_live)) =
             cache.as_ref().and_then(|m| m.get(&feed_id))
             && at.elapsed() < PI_FEED_EPISODES_TTL
             && (*cached_requested >= fetch_count || cached_items.len() < *cached_requested)
         {
-            return Ok(cached_items
-                .iter()
-                .skip(skip_count)
-                .take(wanted)
-                .cloned()
-                .collect());
+            return Ok((
+                cached_items
+                    .iter()
+                    .skip(skip_count)
+                    .take(wanted)
+                    .cloned()
+                    .collect(),
+                cached_live.clone(),
+            ));
         }
     }
     let url = format!(
@@ -1003,19 +1100,32 @@ pub async fn get_episodes_by_feed_id(
     );
     let data: ApiResponse<EpisodesData> = authenticated_get(&url).await?;
     let all_items = data.data.items;
+    let live_items = data.data.live_items;
     {
         let mut cache = EPISODES_BY_FEED_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let map = cache.get_or_insert_with(HashMap::new);
-        map.retain(|_, (at, _, _)| at.elapsed() < PI_FEED_EPISODES_TTL);
-        map.insert(feed_id, (Instant::now(), fetch_count, all_items.clone()));
+        map.retain(|_, (at, _, _, _)| at.elapsed() < PI_FEED_EPISODES_TTL);
+        map.insert(
+            feed_id,
+            (Instant::now(), fetch_count, all_items.clone(), live_items.clone()),
+        );
     }
     let items: Vec<Episode> = all_items
         .into_iter()
         .skip(skip_count)
         .take(wanted)
         .collect();
+    Ok((items, live_items))
+}
+/// Get episodes by feed ID (TTL-cached 5 min per feed to avoid O(N²) refetching during pagination).
+pub async fn get_episodes_by_feed_id(
+    feed_id: u64,
+    max: Option<u32>,
+    skip: Option<usize>,
+) -> Result<Vec<Episode>, String> {
+    let (items, _) = get_episodes_with_live_by_feed_id(feed_id, max, skip).await?;
     Ok(items)
 }
 /// Get a single episode by its numeric ID (TTL-cached 15 min)
@@ -1040,7 +1150,7 @@ pub async fn get_episode_by_id(episode_id: u64) -> Result<Episode, String> {
         Ok(d) => d,
         Err(e) => {
             log::error!("[podcast_index] get_episode_by_id failed: {}", e);
-            return Err(e);
+            return Err(e.message);
         }
     };
     let ep = data.data.episode;
@@ -1150,7 +1260,8 @@ pub async fn search_music(query: &str, max: Option<u32>) -> Result<Vec<PodcastFe
     }
     Ok(data.data.feeds)
 }
-/// Fetch the V4V Music Chart (top music tracks by boosts over 7 days)
+/// Fetch the V4V Music Chart (top music tracks by boosts over 7 days) directly
+/// from the unauthenticated `/static/stats/v4vmusic.json` worker route.
 pub async fn get_v4v_music_chart() -> Result<V4VMusicChart, String> {
     {
         let cache = V4V_CHART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1159,11 +1270,26 @@ pub async fn get_v4v_music_chart() -> Result<V4VMusicChart, String> {
                 return Ok(chart.clone());
             }
     }
-    let chart: V4VMusicChart = fetch_via_proxy(
-        "https://stats.podcastindex.org/v4vmusic.json",
-        "v4v_music_chart",
+    let url = format!("{}/static/stats/v4vmusic.json", API_BASE);
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = crate::platform::http::send_with_timeout(
+        client.get(&url),
+        "V4V music chart GET",
     )
-    .await?;
+    .await
+    .map_err(|e| format!("Failed to fetch v4v_music_chart: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "v4v_music_chart fetch failed with status {}",
+            response.status()
+        ));
+    }
+    let chart: V4VMusicChart = crate::platform::http::read_response_json_bounded(
+        response,
+        MAX_PROXIED_PODCAST_RESOURCE_BYTES,
+    )
+    .await
+    .map_err(|e| format!("Failed to parse v4v_music_chart JSON: {}", e))?;
     *V4V_CHART_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), chart.clone()));
     Ok(chart)
 }
@@ -1283,4 +1409,46 @@ pub async fn fetch_chapters_proxied(
 /// when fetching transcripts from external podcast hosts.
 pub async fn fetch_transcript_proxied(transcript_url: &str) -> Result<String, String> {
     fetch_text_via_proxy(transcript_url, "transcript").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn batch_unsupported_status_classification_is_strict() {
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::NOT_IMPLEMENTED,
+        ] {
+            assert!(
+                ApiError::from_status(status, "").is_batch_endpoint_unsupported(),
+                "expected {status} to fall back"
+            );
+        }
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(
+                !ApiError::from_status(status, "").is_batch_endpoint_unsupported(),
+                "expected {status} NOT to fall back"
+            );
+        }
+        assert!(!ApiError::other("API error 405 in body text").is_batch_endpoint_unsupported());
+    }
+
+    #[test]
+    fn normalize_guid_trims_and_lowercases() {
+        assert_eq!(
+            normalize_guid("  EAD4C236-BF58-58C6-A2C6-A6B28D128CB6  "),
+            "ead4c236-bf58-58c6-a2c6-a6b28d128cb6"
+        );
+    }
 }

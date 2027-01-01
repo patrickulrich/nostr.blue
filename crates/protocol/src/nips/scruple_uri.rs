@@ -9,7 +9,7 @@ use url::form_urlencoded;
 
 use crate::nips::scruple_multisig_qr::{classify_xslms_qr, MultisigQrKind};
 use crate::nips::scruple_tips::{
-    format_xsl_number, parse_scruple_l1_address, parse_xsl_to_grains,
+    format_xsl_number, parse_scruple_l1_address, parse_xsl_uri_amount,
     DEFAULT_SCRUPLE_EXPLORER_URL,
 };
 use crate::scruple_types::{
@@ -146,10 +146,13 @@ pub fn parse_scruple_input(raw: &str) -> Result<ParsedScrupleInput, String> {
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err("Scruple URLs must not contain embedded credentials".to_string());
         }
+        if parsed.fragment().is_some() {
+            return Err("Scruple URLs must not contain a #fragment".to_string());
+        }
         let host = parsed.host_str().unwrap_or("");
-        let valid_scheme = parsed.scheme() == "https"
-            || (parsed.scheme() == "http" && host.ends_with(".onion"));
-        if valid_scheme && !host.is_empty() {
+        let is_onion = host.len() > ".onion".len() && host.ends_with(".onion");
+        let valid_scheme = parsed.scheme() == "https" || (parsed.scheme() == "http" && is_onion);
+        if valid_scheme && !host.is_empty() && crate::validation::is_public_host(&parsed) {
             if let Some(checkout) = parse_scruplepay_checkout_url(&parsed, trimmed) {
                 return Ok(checkout);
             }
@@ -222,6 +225,9 @@ pub fn sanitize_uri_memo(raw: &str) -> Option<String> {
 
 fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
     let body = body.strip_prefix("//").unwrap_or(body);
+    if body.contains('#') {
+        return Err("scruple-ecash URI must not contain a #fragment".to_string());
+    }
     let (fed_part, query_part) = match body.split_once('?') {
         Some((f, q)) => (f.trim(), Some(q)),
         None => (body.trim(), None),
@@ -232,40 +238,81 @@ fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
     }
 
     let mut amount_grains: Option<u64> = None;
+    let mut saw_amount = false;
     let mut mint_url: Option<String> = None;
+    let mut saw_mint = false;
     let mut memo: Option<String> = None;
+    let mut saw_memo = false;
 
     if let Some(q) = query_part {
         for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+            let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if val.is_empty() {
-                continue;
+            if key.starts_with("req-") {
+                return Err(format!("Unsupported mandatory parameter in scruple-ecash URI: {k}"));
             }
-            match k.to_ascii_lowercase().as_str() {
+            match key.as_str() {
                 "amount" => {
-                    let g = val
+                    if saw_amount {
+                        return Err("Duplicate 'amount' parameter in scruple-ecash URI".to_string());
+                    }
+                    saw_amount = true;
+                    // Use untrimmed `v` so URL `+` (decoded as space) or whitespace fails closed.
+                    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(
+                            "scruple-ecash amount must be an unsigned integer grain value"
+                                .to_string(),
+                        );
+                    }
+                    let g = v
                         .parse::<u64>()
-                        .map_err(|_| "scruple-ecash amount must be an integer grain value".to_string())?;
+                        .map_err(|_| "scruple-ecash amount overflow".to_string())?;
                     if g == 0 {
                         return Err("scruple-ecash amount must be greater than 0 grains".to_string());
                     }
                     amount_grains = Some(g);
                 }
                 "mint" => {
+                    if saw_mint {
+                        return Err("Duplicate 'mint' parameter in scruple-ecash URI".to_string());
+                    }
+                    saw_mint = true;
+                    if val.is_empty() {
+                        return Err("Empty 'mint' parameter in scruple-ecash URI".to_string());
+                    }
                     let parsed = url::Url::parse(val)
                         .map_err(|_| "Invalid mint URL in scruple-ecash URI".to_string())?;
                     if !parsed.username().is_empty() || parsed.password().is_some() {
-                        return Err("scruple-ecash mint URL must not contain embedded credentials".to_string());
+                        return Err(
+                            "scruple-ecash mint URL must not contain embedded credentials"
+                                .to_string(),
+                        );
+                    }
+                    if parsed.fragment().is_some() {
+                        return Err(
+                            "scruple-ecash mint URL must not contain a #fragment".to_string(),
+                        );
                     }
                     let host = parsed.host_str().unwrap_or("");
-                    if parsed.scheme() != "https"
-                        && !(parsed.scheme() == "http" && host.ends_with(".onion"))
-                    {
+                    let is_onion = host.len() > ".onion".len() && host.ends_with(".onion");
+                    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_onion) {
                         return Err("scruple-ecash mint URL must use https:// or .onion".to_string());
+                    }
+                    if !crate::validation::is_public_host(&parsed) {
+                        return Err(
+                            "scruple-ecash mint URL must target a public host".to_string(),
+                        );
                     }
                     mint_url = Some(val.trim_end_matches('/').to_string());
                 }
-                "memo" | "message" | "label" if memo.is_none() => {
+                "memo" | "message" | "label" => {
+                    if saw_memo {
+                        return Err(
+                            "Duplicate 'memo'/'message'/'label' parameter in scruple-ecash URI"
+                                .to_string(),
+                        );
+                    }
+                    saw_memo = true;
                     memo = sanitize_uri_memo(&v);
                 }
                 _ => {}
@@ -283,6 +330,9 @@ fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
 
 fn parse_l1_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
     let body = body.strip_prefix("//").unwrap_or(body);
+    if body.contains('#') {
+        return Err("scruple: URI must not contain a #fragment".to_string());
+    }
     let (addr_part, query_part) = match body.split_once('?') {
         Some((a, q)) => (a.trim(), Some(q)),
         None => (body.trim(), None),
@@ -296,23 +346,37 @@ fn parse_l1_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
     let address = addr_part.to_ascii_lowercase();
 
     let mut amount_grains: Option<u64> = None;
+    let mut saw_amount = false;
     let mut memo: Option<String> = None;
+    let mut saw_memo = false;
 
     if let Some(q) = query_part {
         for (k, v) in form_urlencoded::parse(q.as_bytes()) {
-            let val = v.trim();
-            if val.is_empty() {
-                continue;
+            let key = k.trim().to_ascii_lowercase();
+            if key.starts_with("req-") {
+                return Err(format!("Unsupported mandatory BIP-21 parameter: {k}"));
             }
-            match k.to_ascii_lowercase().as_str() {
+            match key.as_str() {
                 "amount" => {
-                    let g = parse_xsl_to_grains(val)?;
-                    if g == 0 {
-                        return Err("scruple: URI amount must be greater than 0".to_string());
+                    if saw_amount {
+                        return Err("Duplicate 'amount' parameter in scruple: URI".to_string());
                     }
+                    saw_amount = true;
+                    // Use untrimmed `v` so URL `+` (decoded as space) or whitespace fails closed.
+                    if v.is_empty() {
+                        return Err("Empty 'amount' parameter in scruple: URI".to_string());
+                    }
+                    let g = parse_xsl_uri_amount(&v)?;
                     amount_grains = Some(g);
                 }
-                "memo" | "message" | "label" if memo.is_none() => {
+                "memo" | "message" | "label" => {
+                    if saw_memo {
+                        return Err(
+                            "Duplicate 'memo'/'message'/'label' parameter in scruple: URI"
+                                .to_string(),
+                        );
+                    }
+                    saw_memo = true;
                     memo = sanitize_uri_memo(&v);
                 }
                 _ => {}
@@ -657,6 +721,61 @@ mod tests {
                 ParsedScrupleQrInput::MultisigQr { kind, .. } => assert_eq!(kind, expected),
                 other => panic!("expected MultisigQr({expected:?}) for {sample}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn rejects_comma_amounts_fragments_duplicates_req_params_and_private_hosts() {
+        let addr = sample_mainnet_addr();
+        let fed = "ef".repeat(32);
+
+        // Strict BIP-21 amount= rejects commas (prevents 10x-100x locale-decimal overpayments),
+        // signs, suffixes, empty amount, and bare dot.
+        for bad in ["0,01", "1,5", "1,000", "+1", "-1", "1XSL", ".", "+.", ""] {
+            assert!(
+                parse_scruple_input(&format!("scruple:{addr}?amount={bad}")).is_err(),
+                "scruple: URI must reject amount={bad:?}"
+            );
+        }
+
+        // Reject `#fragment` on L1, eCash, and HTTPS checkout/mint URLs.
+        assert!(parse_scruple_input(&format!("scruple:{addr}?amount=1#frag")).is_err());
+        assert!(parse_scruple_input(&format!("scruple-ecash:{fed}?amount=5000#frag")).is_err());
+        assert!(parse_scruple_input("https://pay.example.org/i/inv_1#frag").is_err());
+
+        // Reject duplicate query parameters (amount, mint, memo/message/label).
+        assert!(parse_scruple_input(&format!("scruple:{addr}?amount=1&AMOUNT=2")).is_err());
+        assert!(parse_scruple_input(&format!("scruple:{addr}?memo=a&message=b")).is_err());
+        assert!(parse_scruple_input(&format!("scruple-ecash:{fed}?amount=5000&amount=6000")).is_err());
+        assert!(parse_scruple_input(&format!(
+            "scruple-ecash:{fed}?mint=https://a.example.org&mint=https://b.example.org"
+        ))
+        .is_err());
+        assert!(parse_scruple_input(&format!("scruple-ecash:{fed}?amount=+5000")).is_err());
+        assert!(parse_scruple_input(&format!("scruple-ecash:{fed}?amount=")).is_err());
+
+        // Reject unknown mandatory `req-*` parameters (even with empty values).
+        assert!(parse_scruple_input(&format!("scruple:{addr}?req-expires=1")).is_err());
+        assert!(parse_scruple_input(&format!("scruple:{addr}?REQ-FOO=")).is_err());
+        assert!(parse_scruple_input(&format!("scruple-ecash:{fed}?req-unknown=1")).is_err());
+
+        // Reject private/loopback/link-local/local hosts (SSRF protection).
+        for private_url in [
+            "https://127.0.0.1/i/inv_1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/i/inv_1",
+            "https://mint.local/",
+            "https://10.0.0.1/",
+            "http://.onion/",
+        ] {
+            assert!(
+                parse_scruple_input(private_url).is_err(),
+                "must reject private/non-public Scruple URL {private_url}"
+            );
+            assert!(
+                parse_scruple_input(&format!("scruple-ecash:{fed}?mint={private_url}")).is_err(),
+                "must reject private mint= URL {private_url}"
+            );
         }
     }
 }

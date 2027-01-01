@@ -28,15 +28,19 @@ pub enum CropPreset {
     Original,
     Square,
     Portrait4x5,
+    Portrait,
     Landscape16x9,
+    Banner,
 }
 
 impl CropPreset {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::Original,
         Self::Square,
         Self::Portrait4x5,
+        Self::Portrait,
         Self::Landscape16x9,
+        Self::Banner,
     ];
 
     fn label(self) -> &'static str {
@@ -44,7 +48,9 @@ impl CropPreset {
             Self::Original => "Original",
             Self::Square => "1:1",
             Self::Portrait4x5 => "4:5",
+            Self::Portrait => "9:16",
             Self::Landscape16x9 => "16:9",
+            Self::Banner => "3:1",
         }
     }
 
@@ -53,8 +59,28 @@ impl CropPreset {
             Self::Original => None,
             Self::Square => Some((1, 1)),
             Self::Portrait4x5 => Some((4, 5)),
+            Self::Portrait => Some((9, 16)),
             Self::Landscape16x9 => Some((16, 9)),
+            Self::Banner => Some((3, 1)),
         }
+    }
+}
+
+/// Whether `mime` is a still raster image format supported by [`PhotoCropModal`]
+/// on the active platform (excludes animated GIFs and vector SVGs so animations
+/// and vector artwork are never destructively flattened).
+pub fn is_croppable_image_mime(mime: &str) -> bool {
+    let lower = mime.trim().to_ascii_lowercase();
+    #[cfg(target_arch = "wasm32")]
+    {
+        matches!(
+            lower.as_str(),
+            "image/jpeg" | "image/jpg" | "image/png" | "image/webp"
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        matches!(lower.as_str(), "image/jpeg" | "image/jpg" | "image/png")
     }
 }
 
@@ -633,14 +659,18 @@ fn start_crop_drag(
 pub fn PhotoCropModal(
     bytes: Vec<u8>,
     mime_type: String,
+    #[props(default)] initial_preset: Option<CropPreset>,
     on_apply: EventHandler<CroppedImage>,
     on_cancel: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
-    let mut preset = use_signal(|| CropPreset::Original);
+    let resolved_initial = initial_preset.unwrap_or_default();
+    let mut preset = use_signal(move || resolved_initial);
     let mut quarter_turns = use_signal(|| 0u8);
     let mut flip_h = use_signal(|| false);
-    let mut crop_rect = use_signal(CropRect::default);
+    let mut crop_rect = use_signal(move || initial_crop_for_preset(resolved_initial, 4.0 / 3.0));
+    let mut initial_preset_applied_for_dim =
+        use_signal(move || resolved_initial == CropPreset::Original);
     let mut natural_dim = use_signal(|| Option::<(u32, u32)>::None);
     let mut stage_size = use_signal(|| (320.0f64, 320.0f64));
     let mut stage_mounted: Signal<Option<std::rc::Rc<MountedData>>> = use_signal(|| None);
@@ -729,6 +759,7 @@ pub fn PhotoCropModal(
         let dx = ((coords.x - st.start_client_x) / st.stage_w.max(1.0)) as f32;
         let dy = ((coords.y - st.start_client_y) / st.stage_h.max(1.0)) as f32;
         let next = update_crop_rect(st.start_rect, st.mode, dx, dy, norm_aspect);
+        initial_preset_applied_for_dim.set(true);
         crop_rect.set(next);
     };
 
@@ -855,6 +886,23 @@ pub fn PhotoCropModal(
                                         let nh = arr[1].as_u64().unwrap_or(0) as u32;
                                         if nw > 0 && nh > 0 {
                                             natural_dim.set(Some((nw, nh)));
+                                            let needs_initial_fit =
+                                                !*initial_preset_applied_for_dim.peek();
+                                            if needs_initial_fit {
+                                                initial_preset_applied_for_dim.set(true);
+                                                let active_p = *preset.peek();
+                                                if active_p != CropPreset::Original {
+                                                    let cur_turns = *quarter_turns.peek();
+                                                    let eff_ar = if !cur_turns.is_multiple_of(2) {
+                                                        (nh as f32) / (nw as f32)
+                                                    } else {
+                                                        (nw as f32) / (nh as f32)
+                                                    };
+                                                    crop_rect.set(initial_crop_for_preset(
+                                                        active_p, eff_ar,
+                                                    ));
+                                                }
+                                            }
                                         }
                                     }
                                     if let Some(mounted) = mounted_opt
@@ -1012,6 +1060,7 @@ pub fn PhotoCropModal(
                                     "px-3 py-1.5 rounded-full text-xs font-medium bg-muted text-muted-foreground hover:text-foreground transition cursor-pointer"
                                 },
                                 onclick: move |_| {
+                                    initial_preset_applied_for_dim.set(true);
                                     preset.set(opt);
                                     crop_rect.set(initial_crop_for_preset(opt, effective_aspect));
                                 },
@@ -1023,6 +1072,7 @@ pub fn PhotoCropModal(
                                 r#type: "button",
                                 class: "px-2.5 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                                 onclick: move |_| {
+                                    initial_preset_applied_for_dim.set(true);
                                     preset.set(CropPreset::Original);
                                     crop_rect.set(CropRect::default());
                                 },
@@ -1190,6 +1240,60 @@ mod tests {
         )
         .expect("portrait");
         assert_eq!(out.dim, Some((16, 20)));
+
+        // 3:1 banner crop on 60x40 produces 60x20
+        let banner_png = nostrblue_protocol::media_placeholder::encode_rgba_png(
+            60,
+            40,
+            &vec![128u8; 60 * 40 * 4],
+        )
+        .expect("banner png");
+        let banner_out = apply_image_transform(
+            &banner_png,
+            "image/png",
+            0,
+            false,
+            CropPreset::Banner,
+            0.5,
+            0.5,
+        )
+        .expect("banner");
+        assert_eq!(banner_out.dim, Some((60, 20)));
+
+        // 9:16 story portrait crop on 40x32 produces 18x32
+        let story_png = nostrblue_protocol::media_placeholder::encode_rgba_png(
+            40,
+            32,
+            &vec![128u8; 40 * 32 * 4],
+        )
+        .expect("story png");
+        let story_out = apply_image_transform(
+            &story_png,
+            "image/png",
+            0,
+            false,
+            CropPreset::Portrait,
+            0.5,
+            0.5,
+        )
+        .expect("story portrait");
+        assert_eq!(story_out.dim, Some((18, 32)));
+    }
+
+    #[test]
+    fn banner_and_portrait_presets_and_mime_classifier() {
+        assert_eq!(CropPreset::Banner.ratio(), Some((3, 1)));
+        assert_eq!(CropPreset::Portrait.ratio(), Some((9, 16)));
+        let banner_rect = initial_crop_for_preset(CropPreset::Banner, 1.5);
+        assert!((banner_rect.w - 1.0).abs() < 1e-5);
+        assert!((banner_rect.h - 0.5).abs() < 1e-5);
+        assert!((banner_rect.y - 0.25).abs() < 1e-5);
+
+        assert!(is_croppable_image_mime("image/jpeg"));
+        assert!(is_croppable_image_mime("IMAGE/PNG"));
+        assert!(!is_croppable_image_mime("image/gif"));
+        assert!(!is_croppable_image_mime("image/svg+xml"));
+        assert!(!is_croppable_image_mime("video/mp4"));
     }
 
     #[test]

@@ -8,8 +8,9 @@
 //! reference, its media and its passage one button away.
 
 use crate::components::icons::{
-    ArrowLeftIcon, BarChartIcon, BookOpenIcon, CameraIcon, FileVideoIcon, HashIcon, ImageAltIcon,
-    Link2Icon, MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon, ShareIcon, XIcon,
+    ArrowLeftIcon, BarChartIcon, BookOpenIcon, CameraIcon, DownloadIcon, FileVideoIcon, HashIcon,
+    ImageAltIcon, Link2Icon, MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon,
+    ShareIcon, XIcon,
 };
 use crate::components::modal::{DialogDescription, DialogTitle, ModalSize};
 use crate::components::{
@@ -48,6 +49,426 @@ enum ShareMode {
     Main,
     Nostr,
     Dm,
+    ImageCard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QuoteCardTheme {
+    id: &'static str,
+    label: &'static str,
+    bg_start: &'static str,
+    bg_end: &'static str,
+    card_fill: &'static str,
+    border_color: &'static str,
+    text_color: &'static str,
+    muted_color: &'static str,
+    accent_color: &'static str,
+}
+
+const QUOTE_CARD_THEMES: &[QuoteCardTheme] = &[
+    QuoteCardTheme {
+        id: "midnight",
+        label: "Midnight",
+        bg_start: "#0B1120",
+        bg_end: "#1E293B",
+        card_fill: "#111827",
+        border_color: "#334155",
+        text_color: "#F8FAFC",
+        muted_color: "#94A3B8",
+        accent_color: "#38BDF8",
+    },
+    QuoteCardTheme {
+        id: "daylight",
+        label: "Daylight",
+        bg_start: "#F8FAFC",
+        bg_end: "#E2E8F0",
+        card_fill: "#FFFFFF",
+        border_color: "#CBD5E1",
+        text_color: "#0F172A",
+        muted_color: "#475569",
+        accent_color: "#2563EB",
+    },
+    QuoteCardTheme {
+        id: "amber",
+        label: "Bitcoin Amber",
+        bg_start: "#1C140D",
+        bg_end: "#2B1B0E",
+        card_fill: "#23170D",
+        border_color: "#78350F",
+        text_color: "#FEF3C7",
+        muted_color: "#D97706",
+        accent_color: "#F59E0B",
+    },
+    QuoteCardTheme {
+        id: "violet",
+        label: "Nostr Violet",
+        bg_start: "#1E1B4B",
+        bg_end: "#3B0764",
+        card_fill: "#241748",
+        border_color: "#6D28D9",
+        text_color: "#F5F3FF",
+        muted_color: "#C4B5FD",
+        accent_color: "#A78BFA",
+    },
+];
+
+const QUOTE_CARD_WIDTH: u32 = 1200;
+const QUOTE_CARD_HEIGHT: u32 = 720;
+
+/// Escape text strictly for XML/SVG element bodies and attribute values,
+/// stripping ASCII control characters (except tab/newline) so output is always
+/// well-formed XML.
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Word-wrap `text` into at most `max_lines` lines of `max_chars` characters,
+/// preserving explicit line breaks and hard-breaking overlong unspaced tokens
+/// (such as URLs or bech32 identifiers) with a trailing `…` when truncated.
+fn wrap_quote_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let safe_max_chars = max_chars.max(4);
+    let safe_max_lines = max_lines.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    'outer: for raw_para in text.replace("\r\n", "\n").split('\n') {
+        let para = raw_para.trim();
+        if para.is_empty() {
+            if !lines.is_empty() && lines.last().is_some_and(|l| !l.is_empty()) {
+                if lines.len() >= safe_max_lines {
+                    truncated = true;
+                    break 'outer;
+                }
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let mut current = String::new();
+        for word in para.split_whitespace() {
+            let word_len = word.chars().count();
+            if word_len > safe_max_chars {
+                if !current.is_empty() {
+                    if lines.len() >= safe_max_lines {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    lines.push(std::mem::take(&mut current));
+                }
+                let mut chars = word.chars();
+                loop {
+                    let chunk: String = chars.by_ref().take(safe_max_chars).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if lines.len() >= safe_max_lines {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let chunk_len = chunk.chars().count();
+                    if chunk_len == safe_max_chars {
+                        lines.push(chunk);
+                    } else {
+                        current = chunk;
+                    }
+                }
+                continue;
+            }
+            let next_len = if current.is_empty() {
+                word_len
+            } else {
+                current.chars().count() + 1 + word_len
+            };
+            if next_len > safe_max_chars && !current.is_empty() {
+                if lines.len() >= safe_max_lines {
+                    truncated = true;
+                    break 'outer;
+                }
+                lines.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        if !current.is_empty() {
+            if lines.len() >= safe_max_lines {
+                truncated = true;
+                break 'outer;
+            }
+            lines.push(current);
+        }
+    }
+
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if truncated
+        && let Some(last) = lines.last_mut()
+        && !last.ends_with('…')
+    {
+        if last.chars().count() >= safe_max_chars {
+            let shortened: String = last.chars().take(safe_max_chars.saturating_sub(1)).collect();
+            *last = format!("{shortened}…");
+        } else {
+            last.push('…');
+        }
+    }
+    lines
+}
+
+struct QuoteCardParams<'a> {
+    author_name: &'a str,
+    author_handle: &'a str,
+    timestamp: Option<&'a str>,
+    body_text: &'a str,
+    footer_ref: &'a str,
+}
+
+fn build_note_quote_card_svg(params: &QuoteCardParams<'_>, theme: &QuoteCardTheme) -> String {
+    let body_lines = wrap_quote_lines(params.body_text, 56, 8);
+    let font_size: i32 = if body_lines.len() <= 3 {
+        36
+    } else if body_lines.len() <= 5 {
+        31
+    } else {
+        26
+    };
+    let line_height = font_size + 14;
+    let body_start_y: i32 = 246;
+
+    let mut body_svg = String::new();
+    for (idx, line) in body_lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let y = body_start_y + (idx as i32) * line_height;
+        body_svg.push_str(&format!(
+            r#"  <text x="104" y="{y}" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="{font_size}" fill="{color}">{text}</text>
+"#,
+            color = theme.text_color,
+            text = xml_escape(line),
+        ));
+    }
+
+    let author_name_trimmed: String = params.author_name.trim().chars().take(42).collect();
+    let author_handle_trimmed: String = params.author_handle.trim().chars().take(52).collect();
+    let initial: String = author_name_trimmed
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "N".to_string());
+    let timestamp_svg = match params.timestamp.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(ts) => format!(
+            r#"  <text x="1096" y="148" text-anchor="end" font-family="system-ui, -apple-system, sans-serif" font-size="22" fill="{muted}">{ts_esc}</text>"#,
+            muted = theme.muted_color,
+            ts_esc = xml_escape(ts),
+        ),
+        None => String::new(),
+    };
+    let footer_ref_trimmed: String = params.footer_ref.trim().chars().take(58).collect();
+
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+  <defs>
+    <linearGradient id="nb-quote-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="{bg0}" />
+      <stop offset="100%" stop-color="{bg1}" />
+    </linearGradient>
+  </defs>
+  <rect width="{w}" height="{h}" fill="url(#nb-quote-bg)" rx="32" />
+  <rect x="52" y="52" width="1096" height="616" rx="24" fill="{card}" stroke="{border}" stroke-width="2" />
+  <circle cx="136" cy="136" r="34" fill="{accent}" fill-opacity="0.18" stroke="{accent}" stroke-width="2" />
+  <text x="136" y="147" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-weight="700" font-size="30" fill="{accent}">{initial_esc}</text>
+  <text x="190" y="131" font-family="system-ui, -apple-system, sans-serif" font-weight="700" font-size="28" fill="{text}">{author_esc}</text>
+  <text x="190" y="162" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20" fill="{muted}">{handle_esc}</text>
+{timestamp_svg}
+  <line x1="104" y1="194" x2="1096" y2="194" stroke="{border}" stroke-opacity="0.7" stroke-width="1.5" />
+{body_svg}  <line x1="104" y1="586" x2="1096" y2="586" stroke="{border}" stroke-opacity="0.7" stroke-width="1.5" />
+  <text x="104" y="632" font-family="system-ui, -apple-system, sans-serif" font-weight="700" font-size="22" fill="{accent}">nostr.blue</text>
+  <text x="1096" y="632" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="{muted}">{footer_esc}</text>
+</svg>"##,
+        w = QUOTE_CARD_WIDTH,
+        h = QUOTE_CARD_HEIGHT,
+        bg0 = theme.bg_start,
+        bg1 = theme.bg_end,
+        card = theme.card_fill,
+        border = theme.border_color,
+        accent = theme.accent_color,
+        text = theme.text_color,
+        muted = theme.muted_color,
+        initial_esc = xml_escape(&initial),
+        author_esc = xml_escape(&author_name_trimmed),
+        handle_esc = xml_escape(&author_handle_trimmed),
+        timestamp_svg = timestamp_svg,
+        body_svg = body_svg,
+        footer_esc = xml_escape(&footer_ref_trimmed),
+    )
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+async fn rasterize_svg_to_png_web(svg: &str, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    let window = web_sys::window().ok_or("No browser window available")?;
+    let document = window.document().ok_or("No document available")?;
+
+    let obj_url = crate::platform::download::create_object_url(
+        svg.as_bytes(),
+        "image/svg+xml;charset=utf-8",
+    )
+    .ok_or("Failed to allocate SVG object URL")?;
+
+    let img_el = document
+        .create_element("img")
+        .map_err(|e| format!("Failed to create img element: {e:?}"))?;
+    let load_promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let on_load = Closure::once_into_js(move || {
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        let reject_for_err = reject.clone();
+        let on_err = Closure::once_into_js(move || {
+            let _ = reject_for_err.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("Failed to decode SVG for PNG export"),
+            );
+        });
+        let _ = js_sys::Reflect::set(&img_el, &JsValue::from_str("onload"), &on_load);
+        let _ = js_sys::Reflect::set(&img_el, &JsValue::from_str("onerror"), &on_err);
+        if let Err(e) = img_el.set_attribute("src", &obj_url) {
+            let _ = reject.call1(&JsValue::NULL, &e);
+        }
+    });
+
+    let load_res = JsFuture::from(load_promise).await;
+    crate::platform::download::revoke_object_url(Some(&obj_url));
+    load_res.map_err(|e| format!("SVG render error: {e:?}"))?;
+
+    let canvas: web_sys::HtmlCanvasElement = document
+        .create_element("canvas")
+        .map_err(|e| format!("Failed to create canvas: {e:?}"))?
+        .dyn_into()
+        .map_err(|_| "Canvas cast failed".to_string())?;
+    canvas.set_width(width);
+    canvas.set_height(height);
+    let ctx: web_sys::CanvasRenderingContext2d = canvas
+        .get_context("2d")
+        .map_err(|e| format!("Canvas 2D context error: {e:?}"))?
+        .and_then(|c| c.dyn_into().ok())
+        .ok_or("Canvas 2D context unavailable")?;
+
+    let draw_fn: js_sys::Function = js_sys::Reflect::get(&ctx, &JsValue::from_str("drawImage"))
+        .map_err(|e| format!("drawImage missing: {e:?}"))?
+        .dyn_into()
+        .map_err(|_| "drawImage is not callable".to_string())?;
+    let args = js_sys::Array::new();
+    args.push(&img_el);
+    args.push(&JsValue::from_f64(0.0));
+    args.push(&JsValue::from_f64(0.0));
+    args.push(&JsValue::from_f64(f64::from(width)));
+    args.push(&JsValue::from_f64(f64::from(height)));
+    draw_fn
+        .apply(&ctx, &args)
+        .map_err(|e| format!("Canvas drawImage failed: {e:?}"))?;
+
+    let blob_promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let reject_cb = reject.clone();
+        let cb = Closure::once_into_js(move |blob_val: JsValue| {
+            if blob_val.is_null() || blob_val.is_undefined() {
+                let _ = reject_cb.call1(
+                    &JsValue::NULL,
+                    &JsValue::from_str("canvas.toBlob returned null"),
+                );
+            } else {
+                let _ = resolve.call1(&JsValue::NULL, &blob_val);
+            }
+        });
+        let cb_fn: &js_sys::Function = cb.unchecked_ref();
+        if let Err(e) = canvas.to_blob_with_type(cb_fn, "image/png") {
+            let _ = reject.call1(&JsValue::NULL, &e);
+        }
+    });
+    let blob_val = JsFuture::from(blob_promise)
+        .await
+        .map_err(|e| format!("PNG export failed: {e:?}"))?;
+    let blob: web_sys::Blob = blob_val
+        .dyn_into()
+        .map_err(|_| "toBlob result is not a Blob".to_string())?;
+    let ab_val = JsFuture::from(blob.array_buffer())
+        .await
+        .map_err(|e| format!("PNG buffer read failed: {e:?}"))?;
+    let uint8 = js_sys::Uint8Array::new(&ab_val);
+    let mut bytes = vec![0u8; uint8.length() as usize];
+    uint8.copy_to(&mut bytes);
+    Ok(bytes)
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+fn render_quote_card_png_button(
+    svg_for_png_dl: String,
+    is_exporting: bool,
+    mut exporting_png: Signal<bool>,
+    mut card_status: Signal<Option<Result<String, String>>>,
+) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            disabled: is_exporting,
+            class: "flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+            onclick: move |_| {
+                if *exporting_png.peek() {
+                    return;
+                }
+                let svg_text = svg_for_png_dl.clone();
+                exporting_png.set(true);
+                card_status.set(None);
+                spawn(async move {
+                    match rasterize_svg_to_png_web(&svg_text, QUOTE_CARD_WIDTH, QUOTE_CARD_HEIGHT)
+                        .await
+                    {
+                        Ok(png_bytes) => {
+                            match crate::platform::download::save_bytes(
+                                "nostr-quote-card.png",
+                                &png_bytes,
+                                "image/png",
+                            ) {
+                                Ok(()) => card_status.set(Some(Ok(
+                                    "Quote card PNG downloaded".to_string(),
+                                ))),
+                                Err(e) => card_status.set(Some(Err(e))),
+                            }
+                        }
+                        Err(e) => card_status.set(Some(Err(e))),
+                    }
+                    exporting_png.set(false);
+                });
+            },
+            DownloadIcon { class: "w-4 h-4".to_string() }
+            if is_exporting { "Exporting PNG…" } else { "Download PNG" }
+        }
+    }
+}
+
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+fn render_quote_card_png_button(
+    _svg_for_png_dl: String,
+    _is_exporting: bool,
+    _exporting_png: Signal<bool>,
+    _card_status: Signal<Option<Result<String, String>>>,
+) -> Element {
+    rsx! {}
 }
 
 /// Which link is shown and copied: the page, or the thing's Nostr reference.
@@ -163,11 +584,23 @@ pub fn ShareModal(
     /// Show the link as a QR code too, for the things met in person.
     #[props(default)]
     show_qr: bool,
+    /// Optional author display name for the "Share as Image" quote card.
+    #[props(default)]
+    quote_author_name: Option<String>,
+    /// Optional author handle or short npub for the "Share as Image" quote card.
+    #[props(default)]
+    quote_author_handle: Option<String>,
+    /// Optional human-readable timestamp for the "Share as Image" quote card.
+    #[props(default)]
+    quote_timestamp: Option<String>,
     on_close: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
     let mut share_mode = use_signal(|| ShareMode::Main);
     let mut link = use_signal(|| Link::Web);
+    let mut quote_theme_idx = use_signal(|| 0usize);
+    let exporting_png = use_signal(|| false);
+    let mut card_status = use_signal(|| Option::<Result<String, String>>::None);
     let mut nostr_text = use_signal(String::new);
     let mut dm_recipient = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
@@ -199,6 +632,7 @@ pub fn ShareModal(
     let placeholder = target.kind.placeholder();
     // Owned, so that a handler can keep them.
     let passage = target.text.clone();
+    let has_quote_card = passage.as_deref().is_some_and(|t| !t.trim().is_empty());
     let media_url = target.media_url.clone();
     let nostr_uri = target.nostr_uri.clone();
     let pending_image = target.pending_image_attachment.clone();
@@ -380,6 +814,7 @@ pub fn ShareModal(
                             ShareMode::Main => share_title.clone(),
                             ShareMode::Nostr => "Share to Nostr".to_string(),
                             ShareMode::Dm => "Send via DM".to_string(),
+                            ShareMode::ImageCard => "Share as Image".to_string(),
                         }
                     }
                 }
@@ -467,6 +902,23 @@ pub fn ShareModal(
                     }
                     div { class: "space-y-2",
                         p { class: "text-sm font-medium mb-3", "Choose how to share" }
+                        if has_quote_card {
+                            button {
+                                r#type: "button",
+                                class: "w-full flex items-start gap-3 p-3 rounded-lg border border-border hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| {
+                                    card_status.set(None);
+                                    share_mode.set(ShareMode::ImageCard);
+                                },
+                                ImageAltIcon { class: "w-5 h-5 text-blue-500 shrink-0 mt-0.5".to_string() }
+                                div { class: "text-left",
+                                    p { class: "font-medium", "Share as Image" }
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Download a themed quote card"
+                                    }
+                                }
+                            }
+                        }
                         button {
                             class: if has_signer { "w-full flex items-start gap-3 p-3 rounded-lg border border-border hover:bg-accent transition" } else { "w-full flex items-start gap-3 p-3 rounded-lg border border-border opacity-50 cursor-not-allowed" },
                             onclick: move |_| share_mode.set(ShareMode::Nostr),
@@ -488,6 +940,119 @@ pub fn ShareModal(
                                 p { class: "font-medium", "Share via DM" }
                                 p { class: "text-xs text-muted-foreground",
                                     if has_signer { "Send privately to someone" } else { "Login required" }
+                                }
+                            }
+                        }
+                    }
+                }
+                if *share_mode.read() == ShareMode::ImageCard
+                    && let Some(ref quote_body) = passage
+                {
+                    {
+                        let active_theme_idx = (*quote_theme_idx.read()).min(QUOTE_CARD_THEMES.len() - 1);
+                        let theme = &QUOTE_CARD_THEMES[active_theme_idx];
+                        let author_name = quote_author_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&title);
+                        let author_handle = quote_author_handle
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(nostr_uri.as_deref())
+                            .unwrap_or(&url);
+                        let footer_ref = nostr_uri.as_deref().unwrap_or(&url);
+                        let svg = build_note_quote_card_svg(
+                            &QuoteCardParams {
+                                author_name,
+                                author_handle,
+                                timestamp: quote_timestamp.as_deref(),
+                                body_text: quote_body,
+                                footer_ref,
+                            },
+                            theme,
+                        );
+                        let svg_data_uri = {
+                            use base64::Engine as _;
+                            format!(
+                                "data:image/svg+xml;base64,{}",
+                                base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+                            )
+                        };
+                        let svg_for_png_dl = svg.clone();
+                        let svg_for_svg_dl = svg;
+                        let is_exporting = *exporting_png.read();
+                        rsx! {
+                            div { class: "space-y-4",
+                                div { class: "rounded-xl overflow-hidden border border-border bg-muted/30 shadow-xs",
+                                    img {
+                                        src: "{svg_data_uri}",
+                                        alt: "Quote card preview",
+                                        class: "w-full h-auto block",
+                                    }
+                                }
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    span { class: "text-xs font-medium text-muted-foreground mr-1", "Theme:" }
+                                    for (idx, theme_opt) in QUOTE_CARD_THEMES.iter().enumerate() {
+                                        button {
+                                            key: "{theme_opt.id}",
+                                            r#type: "button",
+                                            class: if active_theme_idx == idx {
+                                                "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border border-primary bg-primary/10 text-foreground transition cursor-pointer"
+                                            } else {
+                                                "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                quote_theme_idx.set(idx);
+                                                card_status.set(None);
+                                            },
+                                            span {
+                                                class: "w-3 h-3 rounded-full border border-border/80 shrink-0",
+                                                style: "background: linear-gradient(135deg, {theme_opt.bg_start}, {theme_opt.accent_color});",
+                                            }
+                                            "{theme_opt.label}"
+                                        }
+                                    }
+                                }
+                                div { class: "flex flex-wrap gap-2",
+                                    {render_quote_card_png_button(
+                                        svg_for_png_dl,
+                                        is_exporting,
+                                        exporting_png,
+                                        card_status,
+                                    )}
+                                    button {
+                                        r#type: "button",
+                                        disabled: is_exporting,
+                                        class: if cfg!(all(feature = "web", target_arch = "wasm32")) {
+                                            "inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg border border-border bg-background hover:bg-accent text-foreground text-sm font-medium disabled:opacity-50 transition cursor-pointer"
+                                        } else {
+                                            "flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer"
+                                        },
+                                        onclick: move |_| {
+                                            match crate::platform::download::save_file(
+                                                "nostr-quote-card.svg",
+                                                &svg_for_svg_dl,
+                                                "image/svg+xml",
+                                            ) {
+                                                Ok(()) => card_status.set(Some(Ok(
+                                                    "Quote card SVG saved".to_string(),
+                                                ))),
+                                                Err(e) => card_status.set(Some(Err(e))),
+                                            }
+                                        },
+                                        DownloadIcon { class: "w-4 h-4".to_string() }
+                                        "Download SVG"
+                                    }
+                                }
+                                if let Some(ref status) = *card_status.read() {
+                                    match status {
+                                        Ok(msg) => rsx! {
+                                            p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{msg}" }
+                                        },
+                                        Err(err) => rsx! {
+                                            p { class: "text-xs text-destructive", "{err}" }
+                                        },
+                                    }
                                 }
                             }
                         }
@@ -794,6 +1359,42 @@ mod tests {
             ),
             format!("{base}\n\nhttps://blossom.primal.net/abc123.svg")
         );
+    }
+
+    #[test]
+    fn quote_card_xml_escaping_and_wrapping_are_safe_and_bounded() {
+        assert_eq!(
+            xml_escape("<script>alert(\"x\" & 'y')</script>\x07"),
+            "&lt;script&gt;alert(&quot;x&quot; &amp; &apos;y&apos;)&lt;/script&gt;"
+        );
+
+        let wrapped = wrap_quote_lines("First line\nSecond line with many words that should wrap cleanly", 18, 3);
+        assert_eq!(wrapped.len(), 3);
+        assert_eq!(wrapped[0], "First line");
+        assert!(wrapped[2].ends_with('…'));
+
+        let long_token = "https://example.com/very-long-unspaced-segment-1234567890";
+        let hard_wrapped = wrap_quote_lines(long_token, 20, 4);
+        assert!(hard_wrapped.iter().all(|l| l.chars().count() <= 20));
+        assert!(hard_wrapped.len() >= 2);
+
+        let svg = build_note_quote_card_svg(
+            &QuoteCardParams {
+                author_name: "Alice <Admin> & Co",
+                author_handle: "@alice@example.com",
+                timestamp: Some("2026-01-01 12:00"),
+                body_text: "Hello <world> & \"friends\" — 'nostr' works!",
+                footer_ref: "nostr:note1abc",
+            },
+            &QUOTE_CARD_THEMES[0],
+        );
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.ends_with("</svg>"));
+        assert!(svg.contains("Alice &lt;Admin&gt; &amp; Co"));
+        assert!(svg.contains("Hello &lt;world&gt; &amp; &quot;friends&quot;"));
+        assert!(svg.contains("nostr.blue"));
+        assert!(!svg.contains("<world>"));
+        assert!(!svg.contains("<Admin>"));
     }
 
     fn in_runtime(body: impl FnOnce()) {

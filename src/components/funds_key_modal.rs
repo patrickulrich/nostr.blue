@@ -21,6 +21,7 @@ pub fn FundsKeyModal() -> Element {
         crate::components::PrivacyLockGate {
             scope: crate::stores::privacy_lock::LockScope::KeyBackup,
             label: Some("Key Backup".to_string()),
+            on_cancel: move |_| *FUNDS_KEY_MODAL_OPEN.write() = false,
             FundsKeyModalInner {}
         }
     }
@@ -208,6 +209,17 @@ fn FundsKeyModalInner() -> Element {
                         log::warn!("FundsKeyModal: web vault flush failed: {e}");
                     }
                     let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
+                    // Re-key any already-active self-custodial wallet engines against the new
+                    // Funding Key in a detached root task so backdrop dismissal cannot abort it.
+                    let (rekey_tx, rekey_rx) = tokio::sync::oneshot::channel::<()>();
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "funds_key_modal_rekey_wallets",
+                        async move {
+                            nostrblue_core::lifecycle::run_vertical_funds_key_changed_hooks().await;
+                            let _ = rekey_tx.send(());
+                        },
+                    );
+                    let _ = rekey_rx.await;
                     if let Ok(mut g) = generated_phrase.try_write() {
                         g.zeroize();
                     }

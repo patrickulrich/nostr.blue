@@ -123,7 +123,7 @@ pub(super) fn CompactNavRail() -> Element {
             title: "Home",
             aria_label: "Home",
             class: if is_home {
-                "p-2.5 rounded-xl bg-blue-500/15 text-blue-500 transition cursor-pointer"
+                "p-2.5 rounded-xl bg-blue-600/15 text-blue-700 dark:text-blue-400 transition cursor-pointer"
             } else {
                 "p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer"
             },
@@ -150,7 +150,7 @@ pub(super) fn CompactNavRail() -> Element {
             title: "Explore",
             aria_label: "Explore",
             class: if matches!(current_route, Route::Explore { .. }) {
-                "p-2.5 rounded-xl bg-blue-500/15 text-blue-500 transition"
+                "p-2.5 rounded-xl bg-blue-600/15 text-blue-700 dark:text-blue-400 transition"
             } else {
                 "p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition"
             },
@@ -162,13 +162,13 @@ pub(super) fn CompactNavRail() -> Element {
                 title: "Notifications",
                 aria_label: "Notifications",
                 class: if matches!(current_route, Route::Notifications {}) {
-                    "relative p-2.5 rounded-xl bg-blue-500/15 text-blue-500 transition"
+                    "relative p-2.5 rounded-xl bg-blue-600/15 text-blue-700 dark:text-blue-400 transition"
                 } else {
                     "relative p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition"
                 },
                 {render_sidebar_icon(&SidebarItem::Notifications, "w-5 h-5")}
                 if *notif_count.read() > 0 {
-                    span { class: "absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center",
+                    span { class: "absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center",
                         {
                             let c = *notif_count.read();
                             if c > 99 { "99+".to_string() } else { c.to_string() }
@@ -181,13 +181,13 @@ pub(super) fn CompactNavRail() -> Element {
                 title: "Messages",
                 aria_label: "Messages",
                 class: if matches!(current_route, Route::DMs {}) {
-                    "relative p-2.5 rounded-xl bg-blue-500/15 text-blue-500 transition"
+                    "relative p-2.5 rounded-xl bg-blue-600/15 text-blue-700 dark:text-blue-400 transition"
                 } else {
                     "relative p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition"
                 },
                 {render_sidebar_icon(&SidebarItem::Messages, "w-5 h-5")}
                 if *dm_unread.read() > 0 {
-                    span { class: "absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center",
+                    span { class: "absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center",
                         {
                             let c = *dm_unread.read();
                             if c > 99 { "99+".to_string() } else { c.to_string() }
@@ -202,7 +202,7 @@ pub(super) fn CompactNavRail() -> Element {
             aria_label: "All Apps",
             aria_expanded: all_apps_open,
             class: if all_apps_open {
-                "p-2.5 rounded-xl bg-blue-500/15 text-blue-500 transition cursor-pointer"
+                "p-2.5 rounded-xl bg-blue-600/15 text-blue-700 dark:text-blue-400 transition cursor-pointer"
             } else {
                 "p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer"
             },
@@ -455,13 +455,13 @@ pub(super) fn MobileBottomBar(music_bar_active: bool) -> Element {
                         aria_label: "Messages",
                         onclick: close_launcher,
                         class: if matches!(current_route, Route::DMs {}) {
-                            "relative flex flex-col items-center justify-center gap-0.5 py-1 text-blue-500"
+                            "relative flex flex-col items-center justify-center gap-0.5 py-1 text-blue-700 dark:text-blue-400"
                         } else {
                             "relative flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
                         },
                         {render_sidebar_icon(&SidebarItem::Messages, "w-6 h-6")}
                         if *dm_unread.read() > 0 {
-                            span { class: "absolute top-1 right-3 min-w-[16px] h-[16px] px-1 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center",
+                            span { class: "absolute top-1 right-3 min-w-[16px] h-[16px] px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center",
                                 {
                                     let c = *dm_unread.read();
                                     if c > 99 { "99+".to_string() } else { c.to_string() }
@@ -565,13 +565,13 @@ pub(super) fn SidebarNav() -> Element {
                                 key: "{item:?}",
                                 r#type: "button",
                                 class: if is_home_page {
-                                    "flex items-center justify-start gap-3 px-3 py-2 rounded-xl transition text-[15px] w-full cursor-pointer bg-blue-500/12 text-blue-500 font-semibold"
+                                    "flex items-center justify-start gap-3 px-3 py-2 rounded-xl transition text-[15px] w-full cursor-pointer bg-blue-600/12 text-blue-700 dark:text-blue-400 font-semibold"
                                 } else {
                                     "flex items-center justify-start gap-3 px-3 py-2 rounded-xl transition text-[15px] w-full cursor-pointer text-foreground/85 hover:bg-accent font-medium"
                                 },
                                 onclick: open_home,
                                 span {
-                                    class: if is_home_page { "text-blue-500 shrink-0" } else { "text-muted-foreground shrink-0" },
+                                    class: if is_home_page { "text-blue-700 dark:text-blue-400 shrink-0" } else { "text-muted-foreground shrink-0" },
                                     {render_sidebar_icon(&SidebarItem::Home, "w-5 h-5")}
                                 }
                                 span { class: "truncate", "{SidebarItem::Home.label()}" }
@@ -586,7 +586,7 @@ pub(super) fn SidebarNav() -> Element {
                                     icon: render_sidebar_icon(&SidebarItem::Notifications, "w-5 h-5"),
                                     label: SidebarItem::Notifications.label(),
                                     badge: Some(*notif_count.read()),
-                                    badge_class: "bg-red-500 text-white",
+                                    badge_class: "bg-red-600 text-white",
                                 }
                             }
                         },
@@ -601,7 +601,7 @@ pub(super) fn SidebarNav() -> Element {
                                         icon: render_sidebar_icon(&SidebarItem::Messages, "w-5 h-5"),
                                         label: SidebarItem::Messages.label(),
                                         badge: if unread > 0 { Some(unread) } else { None },
-                                        badge_class: "bg-blue-500 text-white",
+                                        badge_class: "bg-blue-600 text-white",
                                     }
                                 }
                             }
@@ -617,7 +617,7 @@ pub(super) fn SidebarNav() -> Element {
                                         icon: render_sidebar_icon(&SidebarItem::Marmot, "w-5 h-5"),
                                         label: SidebarItem::Marmot.label(),
                                         badge: if unread > 0 { Some(unread) } else { None },
-                                        badge_class: "bg-emerald-500 text-white",
+                                        badge_class: "bg-emerald-700 text-white",
                                     }
                                 }
                             }
@@ -670,7 +670,7 @@ pub(super) fn SidebarNav() -> Element {
                 r#type: "button",
                 aria_expanded: all_apps_open,
                 class: if all_apps_open {
-                    "flex items-center justify-start gap-3 px-3 py-2 rounded-xl transition text-[15px] w-full cursor-pointer bg-blue-500/12 text-blue-500 font-semibold"
+                    "flex items-center justify-start gap-3 px-3 py-2 rounded-xl transition text-[15px] w-full cursor-pointer bg-blue-600/12 text-blue-700 dark:text-blue-400 font-semibold"
                 } else {
                     "flex items-center justify-start gap-3 px-3 py-2 rounded-xl transition text-[15px] w-full cursor-pointer text-muted-foreground hover:bg-accent hover:text-foreground font-medium"
                 },
@@ -712,7 +712,7 @@ pub(super) fn SidebarNav() -> Element {
                                             to: Route::SiteBrowser { address: addr },
                                             onclick: move |_| *ALL_APPS_OPEN.write() = false,
                                             class: if is_active {
-                                                "flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-blue-500/12 text-blue-500 font-semibold text-sm transition"
+                                                "flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-blue-600/12 text-blue-700 dark:text-blue-400 font-semibold text-sm transition"
                                             } else {
                                                 "flex items-center gap-2.5 px-3 py-1.5 rounded-xl text-foreground/85 hover:bg-accent font-medium text-sm transition"
                                             },
@@ -864,7 +864,7 @@ pub(super) fn SidebarFooter() -> Element {
                             Link {
                                 to: Route::Welcome {},
                                 onclick: close_all_apps,
-                                class: "flex-1 py-2 px-3 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold text-center transition",
+                                class: "flex-1 py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold text-center transition",
                                 "Sign in"
                             }
                             if roster_count > 0 {

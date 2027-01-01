@@ -12,6 +12,7 @@ mkdir -p "$OUT_DIR"
 
 echo "==> Building nostrblue-bch-wasm (wasm32-unknown-unknown, release)..."
 cargo build \
+  --locked \
   --manifest-path "$BCH_WASM_DIR/Cargo.toml" \
   --target wasm32-unknown-unknown \
   --release

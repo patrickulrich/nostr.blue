@@ -12,6 +12,10 @@ pub fn VoteColumn(post: TopicPost, vote_counts: VoteCounts) -> Element {
     let has_signer = *HAS_SIGNER.read();
     let mut voting = use_signal(|| false);
     let mut local_counts = use_signal(|| vote_counts.clone());
+    let post_id_key = post.id.clone();
+    use_effect(use_reactive((&post_id_key, &vote_counts), move |(_, next)| {
+        local_counts.set(next);
+    }));
 
     let score = local_counts.read().score();
     let user_vote = local_counts.read().user_vote;

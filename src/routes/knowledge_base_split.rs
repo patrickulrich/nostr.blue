@@ -76,13 +76,29 @@ fn render_kb_chunk(args: KbChunkArgs) -> Element {
     match args {
         KbChunkArgs::Articles => rsx! { nostrblue_knowledge_base::routes::articles::Articles {} },
         KbChunkArgs::ArticleNew { edit } => {
-            rsx! { nostrblue_knowledge_base::routes::articles::ArticleNew { edit } }
+            let scope_key = format!("article-new::{}", edit.as_deref().unwrap_or(""));
+            rsx! {
+                for (scope_key, edit) in std::iter::once((scope_key, edit)) {
+                    nostrblue_knowledge_base::routes::articles::ArticleNew {
+                        key: "{scope_key}",
+                        edit,
+                    }
+                }
+            }
         }
         KbChunkArgs::PublicationsHome => {
             rsx! { nostrblue_knowledge_base::routes::articles::PublicationsHome {} }
         }
         KbChunkArgs::PublicationNew { edit } => {
-            rsx! { nostrblue_knowledge_base::routes::articles::PublicationNew { edit } }
+            let scope_key = format!("publication-new::{}", edit.as_deref().unwrap_or(""));
+            rsx! {
+                for (scope_key, edit) in std::iter::once((scope_key, edit)) {
+                    nostrblue_knowledge_base::routes::articles::PublicationNew {
+                        key: "{scope_key}",
+                        edit,
+                    }
+                }
+            }
         }
         KbChunkArgs::PublicationSearch { query } => {
             rsx! { nostrblue_knowledge_base::routes::articles::PublicationSearch { query } }
@@ -92,14 +108,37 @@ fn render_kb_chunk(args: KbChunkArgs) -> Element {
         }
         KbChunkArgs::NipsHome => rsx! { nostrblue_knowledge_base::routes::nips::NipsHome {} },
         KbChunkArgs::NipNew { edit } => {
-            rsx! { nostrblue_knowledge_base::routes::nips::NipNew { edit } }
+            let scope_key = format!("nip-new::{}", edit.as_deref().unwrap_or(""));
+            rsx! {
+                for (scope_key, edit) in std::iter::once((scope_key, edit)) {
+                    nostrblue_knowledge_base::routes::nips::NipNew {
+                        key: "{scope_key}",
+                        edit,
+                    }
+                }
+            }
         }
         KbChunkArgs::NipDetail { nip_id } => {
             rsx! { nostrblue_knowledge_base::routes::nips::NipDetail { nip_id } }
         }
         KbChunkArgs::WikiHome => rsx! { nostrblue_knowledge_base::routes::wiki::WikiHome {} },
         KbChunkArgs::WikiNew { edit, fork, topic } => {
-            rsx! { nostrblue_knowledge_base::routes::wiki::WikiNew { edit, fork, topic } }
+            let scope_key = format!(
+                "wiki-new::{}::{}::{}",
+                edit.as_deref().unwrap_or(""),
+                fork.as_deref().unwrap_or(""),
+                topic.as_deref().unwrap_or(""),
+            );
+            rsx! {
+                for (scope_key, edit, fork, topic) in std::iter::once((scope_key, edit, fork, topic)) {
+                    nostrblue_knowledge_base::routes::wiki::WikiNew {
+                        key: "{scope_key}",
+                        edit,
+                        fork,
+                        topic,
+                    }
+                }
+            }
         }
         KbChunkArgs::WikiDetail { npub, identifier } => {
             rsx! { nostrblue_knowledge_base::routes::wiki::WikiDetail { npub, identifier } }

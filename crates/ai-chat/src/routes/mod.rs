@@ -4,6 +4,7 @@ mod logic;
 mod tests;
 mod types;
 
+use crate::components::ai_report_modal::{AiReportModal, AiReportSubmission};
 use crate::components::icons::{
     CameraIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, CpuIcon, EditIcon, FlagIcon,
     GlobeIcon, ImageAltIcon, LockIcon, PanelsIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon,
@@ -31,15 +32,17 @@ use crate::stores::ai_chat_store::{
     self, PersistedAiContext, PersistedChatMessage, PersistedChatState, PersistedConversation,
 };
 use crate::stores::ai_provider_store::{
-    self, ppq_provider, resolve_providers, routstr_provider, AiProviderKind, AiProviderState,
-    PpqAccountState, PROVIDER_STATE_SAVE_EVENT,
+    self, ppq_provider, resolve_providers, routstr_provider, AiProviderConfig, AiProviderKind,
+    AiProviderState, PpqAccountState, PROVIDER_STATE_SAVE_EVENT,
 };
 use crate::stores::nostr_client;
 use crate::utils::markdown::render_markdown_no_images;
 use dioxus::document;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_core::prefs_types::Nip78LoadState;
 
+pub(crate) use logic::{trim_api_messages_to_budget, wrap_attached_context};
 use logic::*;
 use types::*;
 use components::*;
@@ -97,7 +100,7 @@ pub fn AIChat() -> Element {
     let mut editing_msg_id = use_signal(|| None::<String>);
     let mut editing_msg_text = use_signal(String::new);
     let mut provider_state = use_signal(AiProviderState::default);
-    let mut providers = use_signal(|| vec![ppq_provider(None)]);
+    let mut providers = use_signal(|| resolve_providers(&AiProviderState::default()));
     let mut provider_state_loaded = use_signal(|| false);
     let mut provider_state_loading = use_signal(|| false);
     let mut ppq_bootstrap_loading = use_signal(|| false);
@@ -159,12 +162,7 @@ pub fn AIChat() -> Element {
             match outcome {
                 Ok(mut loaded_state) => {
                     let resolved = resolve_providers(&loaded_state);
-                    if !resolved
-                        .iter()
-                        .any(|provider| provider.id == loaded_state.selected_provider_id)
-                    {
-                        loaded_state.selected_provider_id = ppq_provider(None).id;
-                    }
+                    ai_provider_store::normalize_selected_provider_id(&mut loaded_state, &resolved);
                     providers.set(resolve_providers(&loaded_state));
                     provider_state.set(loaded_state);
                 }
@@ -649,6 +647,9 @@ pub fn AIChat() -> Element {
                 .into_iter()
                 .find(|provider| provider.id == selected_provider_id)
             else {
+                models.set(Vec::new());
+                selected_model.set(String::new());
+                error.set(None);
                 return;
             };
 
@@ -792,7 +793,17 @@ pub fn AIChat() -> Element {
     let current_state_snapshot = provider_state.read().clone();
     let available_providers_snapshot = providers.read().clone();
     let active_provider = current_provider(&available_providers_snapshot, &current_state_snapshot);
-    let needs_setup = active_provider.requires_setup();
+    let needs_setup = active_provider
+        .as_ref()
+        .is_none_or(AiProviderConfig::requires_setup);
+    let active_provider_id = active_provider
+        .as_ref()
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
+    let active_provider_name = active_provider
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Choose Provider".to_string());
     let active_model = current_model(&models.read(), selected_model.read().as_str());
     let supports_image_attachments = active_model
         .as_ref()
@@ -865,11 +876,13 @@ pub fn AIChat() -> Element {
     let provider_for_chips = active_provider.clone();
     let provider_for_regen = active_provider.clone();
     let provider_for_edit = active_provider.clone();
-    let is_ppq_active = active_provider.provider_kind == AiProviderKind::Ppq;
+    let is_ppq_active = active_provider
+        .as_ref()
+        .is_some_and(|p| p.provider_kind == AiProviderKind::Ppq);
     let ppq_opts = current_state_snapshot.ppq_options.clone();
     let pinned_for_provider = current_state_snapshot
         .pinned_models_by_provider
-        .get(&active_provider.id)
+        .get(&active_provider_id)
         .cloned()
         .unwrap_or_default();
 
@@ -925,7 +938,7 @@ pub fn AIChat() -> Element {
                             class: "w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 cursor-pointer",
                             onclick: move |_| start_new_chat(),
                             PlusIcon { class: "w-4 h-4".to_string() }
-                            "New Chat"
+                            {tr("ai.new_chat")}
                         }
                     }
                 }
@@ -970,7 +983,7 @@ pub fn AIChat() -> Element {
                                     show_provider_menu.set(next);
                                 },
                                 SparklesIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
-                                span { class: "max-w-[92px] truncate", "{active_provider.name}" }
+                                span { class: "max-w-[92px] truncate", "{active_provider_name}" }
                                 ChevronDownIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
                             }
                             if *show_provider_menu.read() {
@@ -984,7 +997,7 @@ pub fn AIChat() -> Element {
                                         for prov in available_providers_snapshot.iter() {
                                             {
                                                 let pid = prov.id.clone();
-                                                let is_cur = prov.id == active_provider.id;
+                                                let is_cur = prov.id == active_provider_id;
                                                 let needs = prov.requires_setup();
                                                 rsx! {
                                                     button {
@@ -1069,8 +1082,8 @@ pub fn AIChat() -> Element {
                         }
                         button {
                             r#type: "button",
-                            title: "New chat",
-                            aria_label: "New chat",
+                            title: "{tr(\"ai.new_chat\")}",
+                            aria_label: "{tr(\"ai.new_chat\")}",
                             disabled: *loading.read(),
                             class: "inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| start_new_chat(),
@@ -1119,7 +1132,7 @@ pub fn AIChat() -> Element {
                                 class: "w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
                                 onclick: move |_| start_new_chat(),
                                 PlusIcon { class: "w-4 h-4".to_string() }
-                                "New Chat"
+                                {tr("ai.new_chat")}
                             }
                         }
                         ConversationRailBody {
@@ -1151,111 +1164,116 @@ pub fn AIChat() -> Element {
                         class: "flex-1 overflow-y-auto scrollbar-minimal",
                         div { class: "mx-auto flex min-h-full w-full max-w-4xl flex-col gap-5 px-4 sm:px-6 lg:px-8 py-6",
                             if needs_setup {
-                                if active_provider.id == ppq_provider(None).id {
-                                    PpqSetupGate {
-                                        loading: ppq_bootstrap_loading,
-                                        on_create_account: move |_| {
-                                            if *ppq_bootstrap_loading.peek() {
-                                                return;
-                                            }
-                                            let session_gen = crate::stores::auth_store::session_generation();
-                                            let load_stamp = provider_state_load_guard.current();
-                                            ppq_bootstrap_loading.set(true);
-                                            error.set(None);
-                                            spawn(async move {
-                                                match ppq::create_account().await {
-                                                    Ok(account) => {
-                                                        if !crate::stores::auth_store::session_current(session_gen)
-                                                            || provider_state_load_guard.is_stale(load_stamp)
-                                                        {
-                                                            return;
-                                                        }
-                                                        let mut next_state = provider_state.peek().clone();
-                                                        next_state.selected_provider_id = ppq_provider(None).id;
-                                                        next_state.ppq_account = Some(PpqAccountState {
-                                                            credit_id: account.credit_id,
-                                                            api_key: account.api_key,
-                                                            managed_api_key: None,
-                                                            active_api_key_id: None,
-                                                        });
-                                                        if let Err(err) = ai_provider_store::cache_provider_state_for_session(&next_state, session_gen) {
-                                                            error.set(Some(err));
-                                                            ppq_bootstrap_loading.set(false);
-                                                            return;
-                                                        }
-                                                        providers.set(resolve_providers(&next_state));
-                                                        provider_state.set(next_state.clone());
-                                                        pending_provider_save_snapshot.set(Some(next_state.clone()));
-                                                        pending_provider_save_min_event_id.set(
-                                                            PROVIDER_STATE_SAVE_EVENT
-                                                                .peek()
-                                                                .as_ref()
-                                                                .map(|e| e.event_id)
-                                                                .unwrap_or(0),
-                                                        );
-                                                        pending_provider_save_action.set(PendingProviderSaveAction::BootstrapPpq);
-                                                        ai_provider_store::schedule_provider_state_save_for_session(next_state, session_gen);
-                                                    }
-                                                    Err(err) => {
-                                                        if crate::stores::auth_store::session_current(session_gen)
-                                                            && !provider_state_load_guard.is_stale(load_stamp)
-                                                        {
-                                                            error.set(Some(err));
-                                                            ppq_bootstrap_loading.set(false);
-                                                        }
-                                                    }
+                                match active_provider.as_ref() {
+                                    None => rsx! { ByokSetupGate {} },
+                                    Some(prov) if prov.id == ppq_provider(None).id => rsx! {
+                                        PpqSetupGate {
+                                            loading: ppq_bootstrap_loading,
+                                            on_create_account: move |_| {
+                                                if *ppq_bootstrap_loading.peek() {
+                                                    return;
                                                 }
-                                            });
-                                        },
-                                        on_import_account: move |account: PpqAccountState| {
-                                            let session_gen = crate::stores::auth_store::session_generation();
-                                            let mut next_state = provider_state.peek().clone();
-                                            next_state.selected_provider_id = ppq_provider(None).id;
-                                            next_state.ppq_account = Some(account);
-                                            if let Err(err) = ai_provider_store::cache_provider_state_for_session(&next_state, session_gen) {
-                                                error.set(Some(err));
-                                                return;
-                                            }
-                                            providers.set(resolve_providers(&next_state));
-                                            provider_state.set(next_state.clone());
-                                            pending_provider_save_snapshot.set(Some(next_state.clone()));
-                                            pending_provider_save_min_event_id.set(
-                                                PROVIDER_STATE_SAVE_EVENT
-                                                    .peek()
-                                                    .as_ref()
-                                                    .map(|e| e.event_id)
-                                                    .unwrap_or(0),
-                                            );
-                                            ai_provider_store::schedule_provider_state_save_for_session(next_state, session_gen);
-                                        },
-                                    }
-                                } else if active_provider.id == routstr_provider(None).id {
-                                    RoutstrSetupGate {
-                                        base_url: current_state_snapshot.routstr_base_url.clone(),
-                                        on_key_received: move |api_key: String| {
-                                            let session_gen = crate::stores::auth_store::session_generation();
-                                            let mut next_state = provider_state.peek().clone();
-                                            next_state.selected_provider_id = routstr_provider(None).id;
-                                            next_state.routstr_api_key = Some(api_key);
-                                            if let Err(err) = ai_provider_store::cache_provider_state_for_session(&next_state, session_gen) {
-                                                error.set(Some(err));
-                                                return;
-                                            }
-                                            providers.set(resolve_providers(&next_state));
-                                            provider_state.set(next_state.clone());
-                                            pending_provider_save_snapshot.set(Some(next_state.clone()));
-                                            pending_provider_save_min_event_id.set(
-                                                PROVIDER_STATE_SAVE_EVENT
-                                                    .peek()
-                                                    .as_ref()
-                                                    .map(|e| e.event_id)
-                                                    .unwrap_or(0),
-                                            );
-                                            ai_provider_store::schedule_provider_state_save_for_session(next_state, session_gen);
-                                        },
-                                    }
-                                } else {
-                                    ProviderSetupGate { provider_name: active_provider.name.clone() }
+                                                let session_gen = crate::stores::auth_store::session_generation();
+                                                let load_stamp = provider_state_load_guard.current();
+                                                ppq_bootstrap_loading.set(true);
+                                                error.set(None);
+                                                spawn(async move {
+                                                    match ppq::create_account().await {
+                                                        Ok(account) => {
+                                                            if !crate::stores::auth_store::session_current(session_gen)
+                                                                || provider_state_load_guard.is_stale(load_stamp)
+                                                            {
+                                                                return;
+                                                            }
+                                                            let mut next_state = provider_state.peek().clone();
+                                                            next_state.selected_provider_id = ppq_provider(None).id;
+                                                            next_state.ppq_account = Some(PpqAccountState {
+                                                                credit_id: account.credit_id,
+                                                                api_key: account.api_key,
+                                                                managed_api_key: None,
+                                                                active_api_key_id: None,
+                                                            });
+                                                            if let Err(err) = ai_provider_store::cache_provider_state_for_session(&next_state, session_gen) {
+                                                                error.set(Some(err));
+                                                                ppq_bootstrap_loading.set(false);
+                                                                return;
+                                                            }
+                                                            providers.set(resolve_providers(&next_state));
+                                                            provider_state.set(next_state.clone());
+                                                            pending_provider_save_snapshot.set(Some(next_state.clone()));
+                                                            pending_provider_save_min_event_id.set(
+                                                                PROVIDER_STATE_SAVE_EVENT
+                                                                    .peek()
+                                                                    .as_ref()
+                                                                    .map(|e| e.event_id)
+                                                                    .unwrap_or(0),
+                                                            );
+                                                            pending_provider_save_action.set(PendingProviderSaveAction::BootstrapPpq);
+                                                            ai_provider_store::schedule_provider_state_save_for_session(next_state, session_gen);
+                                                        }
+                                                        Err(err) => {
+                                                            if crate::stores::auth_store::session_current(session_gen)
+                                                                && !provider_state_load_guard.is_stale(load_stamp)
+                                                            {
+                                                                error.set(Some(err));
+                                                                ppq_bootstrap_loading.set(false);
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                            on_import_account: move |account: PpqAccountState| {
+                                                let session_gen = crate::stores::auth_store::session_generation();
+                                                let mut next_state = provider_state.peek().clone();
+                                                next_state.selected_provider_id = ppq_provider(None).id;
+                                                next_state.ppq_account = Some(account);
+                                                if let Err(err) = ai_provider_store::cache_provider_state_for_session(&next_state, session_gen) {
+                                                    error.set(Some(err));
+                                                    return;
+                                                }
+                                                providers.set(resolve_providers(&next_state));
+                                                provider_state.set(next_state.clone());
+                                                pending_provider_save_snapshot.set(Some(next_state.clone()));
+                                                pending_provider_save_min_event_id.set(
+                                                    PROVIDER_STATE_SAVE_EVENT
+                                                        .peek()
+                                                        .as_ref()
+                                                        .map(|e| e.event_id)
+                                                        .unwrap_or(0),
+                                                );
+                                                ai_provider_store::schedule_provider_state_save_for_session(next_state, session_gen);
+                                            },
+                                        }
+                                    },
+                                    Some(prov) if prov.id == routstr_provider(None).id => rsx! {
+                                        RoutstrSetupGate {
+                                            base_url: current_state_snapshot.routstr_base_url.clone(),
+                                            on_key_received: move |api_key: String| {
+                                                let session_gen = crate::stores::auth_store::session_generation();
+                                                let mut next_state = provider_state.peek().clone();
+                                                next_state.selected_provider_id = routstr_provider(None).id;
+                                                next_state.routstr_api_key = Some(api_key);
+                                                if let Err(err) = ai_provider_store::cache_provider_state_for_session(&next_state, session_gen) {
+                                                    error.set(Some(err));
+                                                    return;
+                                                }
+                                                providers.set(resolve_providers(&next_state));
+                                                provider_state.set(next_state.clone());
+                                                pending_provider_save_snapshot.set(Some(next_state.clone()));
+                                                pending_provider_save_min_event_id.set(
+                                                    PROVIDER_STATE_SAVE_EVENT
+                                                        .peek()
+                                                        .as_ref()
+                                                        .map(|e| e.event_id)
+                                                        .unwrap_or(0),
+                                                );
+                                                ai_provider_store::schedule_provider_state_save_for_session(next_state, session_gen);
+                                            },
+                                        }
+                                    },
+                                    Some(prov) => rsx! {
+                                        ProviderSetupGate { provider_name: prov.name.clone() }
+                                    },
                                 }
                             } else {
                                 // Pinned Context Card (if conversation was promoted or seeded)
@@ -1265,6 +1283,9 @@ pub fn AIChat() -> Element {
                                         show_chips: messages.read().is_empty() && !*loading.read(),
                                         disabled: selected_model.read().is_empty() || *loading.read(),
                                         on_pick_prompt: move |prompt: String| {
+                                            let Some(prov) = provider_for_chips.clone() else {
+                                                return;
+                                            };
                                             submit_message(
                                                 input,
                                                 Some(prompt),
@@ -1283,8 +1304,8 @@ pub fn AIChat() -> Element {
                                                 active_conversation_id,
                                                 persisted_messages_dirty,
                                                 pending_mcp_approval,
-                                                provider_for_chips.clone(),
-                                                provider_state.read().clone(),
+                                                prov,
+                                                provider_state.peek().clone(),
                                                 false,
                                             );
                                         },
@@ -1293,13 +1314,14 @@ pub fn AIChat() -> Element {
 
                                 if messages.read().is_empty() && active_pinned_context.is_none() {
                                     EmptyState {
-                                        provider_name: active_provider.name.clone(),
+                                        provider_name: active_provider_name.clone(),
                                         model_name: active_model_label.clone(),
                                     }
                                 } else {
                                     {
                                         let msg_list = messages.read().clone();
                                         let last_idx = msg_list.len().saturating_sub(1);
+                                        let current_model_id = selected_model.read().clone();
                                         rsx! {
                                             for (idx, message) in msg_list.into_iter().enumerate() {
                                                 {
@@ -1318,6 +1340,8 @@ pub fn AIChat() -> Element {
                                                             can_regenerate: is_last_assistant && !*loading.read(),
                                                             is_editing: is_editing_this,
                                                             editing_text: editing_msg_text,
+                                                            provider_name: active_provider_name.clone(),
+                                                            model_id: current_model_id.clone(),
                                                             on_start_edit: move |_| {
                                                                 editing_msg_id.set(Some(msg_id_for_edit.clone()));
                                                                 editing_msg_text.set(msg_content_for_edit.clone());
@@ -1327,13 +1351,16 @@ pub fn AIChat() -> Element {
                                                                 editing_msg_text.set(String::new());
                                                             },
                                                             on_submit_edit: move |_| {
-                                                                let edited = editing_msg_text.read().trim().to_string();
-                                                                if edited.is_empty() || *loading.read() {
+                                                                let Some(prov) = prov_edit.clone() else {
+                                                                    return;
+                                                                };
+                                                                let edited = editing_msg_text.peek().trim().to_string();
+                                                                if edited.is_empty() || *loading.peek() {
                                                                     return;
                                                                 }
                                                                 let mut trimmed_msgs: Vec<DisplayMessage> =
-                                                                    messages.read().iter().take(idx).cloned().collect();
-                                                                if let Some(orig) = messages.read().get(idx) {
+                                                                    messages.peek().iter().take(idx).cloned().collect();
+                                                                if let Some(orig) = messages.peek().get(idx) {
                                                                     let mut updated = orig.clone();
                                                                     updated.content = edited;
                                                                     trimmed_msgs.push(updated);
@@ -1360,16 +1387,19 @@ pub fn AIChat() -> Element {
                                                                     active_conversation_id,
                                                                     persisted_messages_dirty,
                                                                     pending_mcp_approval,
-                                                                    prov_edit.clone(),
-                                                                    provider_state.read().clone(),
+                                                                    prov,
+                                                                    provider_state.peek().clone(),
                                                                     true,
                                                                 );
                                                             },
                                                             on_regenerate: move |_| {
-                                                                if *loading.read() {
+                                                                let Some(prov) = prov_regen.clone() else {
+                                                                    return;
+                                                                };
+                                                                if *loading.peek() {
                                                                     return;
                                                                 }
-                                                                let mut next = messages.read().clone();
+                                                                let mut next = messages.peek().clone();
                                                                 while next.last().is_some_and(|m| m.role == DisplayRole::Assistant) {
                                                                     next.pop();
                                                                 }
@@ -1396,10 +1426,16 @@ pub fn AIChat() -> Element {
                                                                     active_conversation_id,
                                                                     persisted_messages_dirty,
                                                                     pending_mcp_approval,
-                                                                    prov_regen.clone(),
-                                                                    provider_state.read().clone(),
+                                                                    prov,
+                                                                    provider_state.peek().clone(),
                                                                     true,
                                                                 );
+                                                            },
+                                                            on_remove_message: move |remove_id: String| {
+                                                                messages.with_mut(|list| {
+                                                                    list.retain(|m| m.id != remove_id);
+                                                                });
+                                                                persisted_messages_dirty.set(true);
                                                             },
                                                         }
                                                     }
@@ -1565,6 +1601,9 @@ pub fn AIChat() -> Element {
                                     onkeydown: move |evt| {
                                         if evt.key() == Key::Enter && !evt.modifiers().shift() {
                                             evt.prevent_default();
+                                            let Some(prov) = provider_for_keydown.clone() else {
+                                                return;
+                                            };
                                             submit_message(
                                                 input,
                                                 None,
@@ -1583,8 +1622,8 @@ pub fn AIChat() -> Element {
                                                 active_conversation_id,
                                                 persisted_messages_dirty,
                                                 pending_mcp_approval,
-                                                provider_for_keydown.clone(),
-                                                provider_state.read().clone(),
+                                                prov,
+                                                provider_state.peek().clone(),
                                                 false,
                                             );
                                         }
@@ -1626,7 +1665,8 @@ pub fn AIChat() -> Element {
                                     } else {
                                         button {
                                             r#type: "button",
-                                            aria_label: "Send message",
+                                            aria_label: "{tr(\"ai.send_message\")}",
+                                            title: "{tr(\"ai.send_message\")}",
                                             class: if !can_submit || selected_model.read().is_empty() || needs_setup {
                                                 "inline-flex h-9 w-9 items-center justify-center rounded-xl bg-muted text-muted-foreground cursor-not-allowed"
                                             } else {
@@ -1634,6 +1674,9 @@ pub fn AIChat() -> Element {
                                             },
                                             disabled: !can_submit || selected_model.read().is_empty() || needs_setup,
                                             onclick: move |_| {
+                                                let Some(prov) = provider_for_click.clone() else {
+                                                    return;
+                                                };
                                                 submit_message(
                                                     input,
                                                     None,
@@ -1652,8 +1695,8 @@ pub fn AIChat() -> Element {
                                                     active_conversation_id,
                                                     persisted_messages_dirty,
                                                     pending_mcp_approval,
-                                                    provider_for_click.clone(),
-                                                    provider_state.read().clone(),
+                                                    prov,
+                                                    provider_state.peek().clone(),
                                                     false,
                                                 );
                                             },
@@ -1668,17 +1711,19 @@ pub fn AIChat() -> Element {
             }
 
             // Command Model Picker Modal
-            if *show_model_picker.read() {
+            if *show_model_picker.read()
+                && let Some(ref active_prov) = active_provider
+            {
                 {
-                    let provider_id_for_select = active_provider.id.clone();
-                    let provider_id_for_pin = active_provider.id.clone();
+                    let provider_id_for_select = active_prov.id.clone();
+                    let provider_id_for_pin = active_prov.id.clone();
                     rsx! {
                         ModelPickerModal {
                             open: show_model_picker,
                             models: models.read().clone(),
                             selected_model_id: selected_model.read().clone(),
                             pinned_ids: pinned_for_provider,
-                            provider_name: active_provider.name.clone(),
+                            provider_name: active_prov.name.clone(),
                             on_select: move |model_id: String| {
                                 selected_model.set(model_id.clone());
                                 compose_notice.set(None);

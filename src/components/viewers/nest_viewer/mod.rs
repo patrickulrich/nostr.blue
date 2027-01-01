@@ -53,6 +53,19 @@ use tabs::{NestRoomTabs, SpeakerInviteDialog};
 #[cfg(feature = "mobile_platform")]
 use crate::platform::pip;
 
+/// Whether `my_pubkey` is explicitly permitted by the `kind:30312` event to
+/// join a `RoomStatus::Private` ("Invite-Listed") room: the host, any moderator
+/// (`admin`), or any participant listed in a `p` tag (`ms.providers`).
+fn can_join_private_room(ms: &MeetingSpace, my_pubkey: &str) -> bool {
+    !my_pubkey.is_empty()
+        && (ms.is_host(my_pubkey)
+            || ms.can_moderate(my_pubkey)
+            || ms
+                .providers
+                .iter()
+                .any(|p| p.pubkey.eq_ignore_ascii_case(my_pubkey)))
+}
+
 #[component]
 pub fn NestViewer(naddr: String) -> Element {
     let nav = navigator();
@@ -139,6 +152,13 @@ pub fn NestViewer(naddr: String) -> Element {
             }
             let pid = NEST_ROOM.resolve().publisher_id().peek().clone();
             let my_pk = my_pubkey.peek().clone();
+            if ms.status == RoomStatus::Private && !can_join_private_room(&ms, &my_pk) {
+                nest_room_store::set_audio_error(Some(
+                    "This room is invite-listed; only the host and listed participants can join here."
+                        .to_string(),
+                ));
+                return;
+            }
             let join_as_host_speaker = ms.is_host(&my_pk);
             let auth_url = ms.service_url.clone();
             let relay_url = ms.endpoint_url.clone().unwrap_or_default();
@@ -226,11 +246,10 @@ pub fn NestViewer(naddr: String) -> Element {
                 live_ms.status = RoomStatus::Open;
                 live_ms.starts = None;
                 let tags = rebuild_meeting_space_tags(&live_ms, RoomStatus::Open);
-                let now_secs = crate::platform::timestamp::now_secs();
-                let ts = nostr::types::time::Timestamp::from_secs(std::cmp::max(
-                    ms.created_at + 1,
-                    now_secs,
-                ));
+                let ts = nostrblue_protocol::event::next_monotonic_created_at(
+                    ms.created_at,
+                    crate::platform::timestamp::now_secs(),
+                );
                 let builder = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(30312), "")
                     .tags(tags)
                     .custom_created_at(ts);
@@ -436,8 +455,13 @@ pub fn NestViewer(naddr: String) -> Element {
         spawn(async move {
             if let Some(ms) = space_opt {
                 let tags = rebuild_meeting_space_tags(&ms, RoomStatus::Closed);
+                let ts = nostrblue_protocol::event::next_monotonic_created_at(
+                    ms.created_at,
+                    crate::platform::timestamp::now_secs(),
+                );
                 let builder = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(30312), "")
-                    .tags(tags);
+                    .tags(tags)
+                    .custom_created_at(ts);
                 let _ = crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
                     builder,
                     crate::stores::publish_queue::types::QueueEventType::Other("nest".to_string()),
@@ -505,6 +529,9 @@ pub fn NestViewer(naddr: String) -> Element {
     let can_moderate = space_ref
         .as_ref()
         .is_some_and(|ms| ms.can_moderate(&my_pk_str));
+    let can_join_private = space_ref
+        .as_ref()
+        .is_some_and(|ms| can_join_private_room(ms, &my_pk_str));
 
     let hand_raised_participants: Vec<RoomPresence> = participants
         .iter()
@@ -719,7 +746,10 @@ pub fn NestViewer(naddr: String) -> Element {
                             if let Some(ref err) = audio_error {
                                 div { class: "p-3 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center justify-between gap-2",
                                     span { "{err}" }
-                                    if !is_joined && ms.status == RoomStatus::Open {
+                                    if !is_joined
+                                        && (ms.status == RoomStatus::Open
+                                            || (ms.status == RoomStatus::Private && can_join_private))
+                                    {
                                         button {
                                             r#type: "button",
                                             class: "px-2.5 py-1 rounded-lg bg-destructive/15 hover:bg-destructive/25 font-semibold shrink-0 inline-flex items-center gap-1 cursor-pointer",
@@ -768,11 +798,35 @@ pub fn NestViewer(naddr: String) -> Element {
                                         }
                                     },
                                     RoomStatus::Private if !is_joined => rsx! {
-                                        div { class: "p-4 rounded-2xl bg-muted/40 border border-border/70 flex items-center gap-3",
-                                            LockIcon { class: "w-5 h-5 text-muted-foreground shrink-0".to_string() }
-                                            div {
-                                                p { class: "text-sm font-semibold text-foreground", "Invite-Only Nest" }
-                                                p { class: "text-xs text-muted-foreground", "This audio room is restricted to invited participants." }
+                                        div { class: "p-4 rounded-2xl bg-muted/40 border border-border/70 space-y-3",
+                                            div { class: "flex items-start gap-3",
+                                                LockIcon { class: "w-5 h-5 text-muted-foreground shrink-0 mt-0.5".to_string() }
+                                                div { class: "space-y-1",
+                                                    p { class: "text-sm font-semibold text-foreground", "Invite-Listed Nest" }
+                                                    p { class: "text-xs text-muted-foreground",
+                                                        "This room lists invited participants on Nostr. Standard moq-auth relays validate NIP-98 identity without server-side p-tag ACL enforcement."
+                                                    }
+                                                }
+                                            }
+                                            if can_join_private {
+                                                if *nostr_client::HAS_SIGNER.read() {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: !caps.can_listen,
+                                                        class: "w-full py-3 px-4 bg-blue-500 hover:bg-blue-600 text-white font-semibold text-sm rounded-2xl shadow-sm transition flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer",
+                                                        onclick: handle_join.clone(),
+                                                        PhoneCallIcon { class: "w-4 h-4".to_string() }
+                                                        if is_host {
+                                                            "Join & Go On Stage (Muted)"
+                                                        } else {
+                                                            "Join Invite-Listed Audio"
+                                                        }
+                                                    }
+                                                } else {
+                                                    div { class: "p-3 rounded-xl bg-muted/60 border border-border text-center text-xs text-muted-foreground",
+                                                        "Sign in with a Nostr account to join live audio"
+                                                    }
+                                                }
                                             }
                                         }
                                     },
@@ -1145,5 +1199,59 @@ fn NestRecordingCard(space: MeetingSpace) -> Element {
                 class: "w-full h-10 rounded-lg",
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod private_room_tests {
+    use super::can_join_private_room;
+    use crate::utils::nips::nip53::{LiveParticipant, MeetingSpace, RoomStatus};
+
+    #[test]
+    fn invite_listed_private_room_allows_host_moderators_and_p_tag_participants() {
+        let host_pk = "aa".repeat(32);
+        let mod_pk = "bb".repeat(32);
+        let invited_pk = "cc".repeat(32);
+        let outsider_pk = "dd".repeat(32);
+
+        let ms = MeetingSpace {
+            d_tag: "priv-1".into(),
+            event_id: "evt".into(),
+            pubkey: host_pk.clone(),
+            naddr: "naddr1priv".into(),
+            coordinate: format!("30312:{host_pk}:priv-1"),
+            created_at: 1_700_000_000,
+            room_name: "Private Jam".into(),
+            summary: None,
+            image: None,
+            status: RoomStatus::Private,
+            service_url: "https://moq-auth.example.com".into(),
+            endpoint_url: Some("https://moq.example.com:4443".into()),
+            recording: None,
+            starts: None,
+            hashtags: vec![],
+            relays: vec![],
+            providers: vec![
+                LiveParticipant {
+                    pubkey: mod_pk.clone(),
+                    relay_hint: None,
+                    role: Some("admin".into()),
+                    proof: None,
+                },
+                LiveParticipant {
+                    pubkey: invited_pk.clone(),
+                    relay_hint: None,
+                    role: None,
+                    proof: None,
+                },
+            ],
+        };
+
+        assert!(can_join_private_room(&ms, &host_pk));
+        assert!(can_join_private_room(&ms, &mod_pk));
+        assert!(can_join_private_room(&ms, &invited_pk));
+        assert!(can_join_private_room(&ms, &invited_pk.to_uppercase()));
+        assert!(!can_join_private_room(&ms, &outsider_pk));
+        assert!(!can_join_private_room(&ms, ""));
     }
 }

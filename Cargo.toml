@@ -34,6 +34,7 @@ members = [
 ]
 exclude = [
     "vendor/*",
+    "crates/openmls-sqlite-stub",
     "crates/scruple-wasm",
     "crates/spark-wasm",
     "crates/qr-wasm",
@@ -548,6 +549,7 @@ strip = "symbols"
 [patch.crates-io]
 ndk-context = { path = "vendor/ndk-context" }
 nostr-blossom = { path = "vendor/nostr-blossom" }
+pulldown-latex = { path = "vendor/pulldown-latex" }
 # Pin hax-lib-macros to upstream removal of unmaintained proc-macro-error2 (matches MDK).
 hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
 

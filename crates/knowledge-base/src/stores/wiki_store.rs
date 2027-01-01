@@ -1455,41 +1455,145 @@ pub async fn publish_wiki_deferral(
     .await
 }
 
-/// Publish a NIP-54 Merge Request (`kind 818`) with the required `"source"` marker on `e`.
+/// Build NIP-54 Merge Request (`kind 818`) tags, including the required `"source"` marker
+/// on the proposed fork's `e` tag and the optional unmarked base-version `e` tag when known.
+pub(crate) fn build_merge_request_tags(
+    target_a_tag: &str,
+    target_pubkey: PublicKey,
+    source_id: EventId,
+    relay_hint: &str,
+    base_event_id: Option<EventId>,
+    base_relay_hint: Option<&str>,
+) -> Vec<Tag> {
+    let mut tags: Vec<Tag> = vec![
+        Tag::custom("a", vec![target_a_tag.to_string(), relay_hint.to_string()]),
+        // NIP-54 requires the `"source"` marker on the `e` tag referencing the proposed fork.
+        Tag::custom(
+            "e",
+            vec![
+                source_id.to_hex(),
+                relay_hint.to_string(),
+                "source".to_string(),
+            ],
+        ),
+        Tag::public_key(target_pubkey),
+        Tag::custom("alt", vec!["Wiki merge request".to_string()]),
+    ];
+    if let Some(base_id) = base_event_id {
+        let base_hint = base_relay_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(relay_hint);
+        // NIP-54 optional base-version `e` tag (without `"source"` marker) for cross-client diffing.
+        tags.push(Tag::custom(
+            "e",
+            vec![base_id.to_hex(), base_hint.to_string()],
+        ));
+    }
+    tags
+}
+
+/// Validate all NIP-54 merge acceptance invariants BEFORE signing a replacement `kind 30818` page.
+///
+/// Fails closed unless:
+/// 1. `source_event` is a cryptographically valid `kind 30818` event that parses cleanly;
+/// 2. `source_event.id` matches `request.source_event_id`;
+/// 3. `active_pubkey` owns `current_page` (`current_page.event.pubkey == *active_pubkey`);
+/// 4. `request.destination` matches `current_page.a_tag` (and `request.destination_author`,
+///    when present, matches `current_page.event.pubkey`).
+pub(crate) fn validate_merge_request_acceptance(
+    current_page: &CachedWikiPage,
+    request: &WikiMergeRequest,
+    source_event: &NostrEvent,
+    active_pubkey: &PublicKey,
+) -> StdResult<WikiArticle, String> {
+    if source_event.kind != Kind::Custom(KIND_WIKI_ARTICLE) {
+        return Err(format!(
+            "Merge source event has invalid kind {} (expected {})",
+            source_event.kind.as_u16(),
+            KIND_WIKI_ARTICLE
+        ));
+    }
+    source_event
+        .verify()
+        .map_err(|e| format!("Merge source event signature verification failed: {e}"))?;
+    let parsed = parse_wiki_article(source_event)
+        .map_err(|e| format!("Merge source event is not a valid wiki article: {e}"))?;
+    if !source_event
+        .id
+        .to_hex()
+        .eq_ignore_ascii_case(request.source_event_id.trim())
+    {
+        return Err("Merge source event ID does not match merge request".to_string());
+    }
+    if current_page.event.pubkey != *active_pubkey {
+        return Err(
+            "Only the destination wiki article's author can accept a merge request".to_string(),
+        );
+    }
+    if request.destination.trim() != current_page.a_tag {
+        return Err(
+            "Merge request destination coordinate does not match the current wiki page".to_string(),
+        );
+    }
+    if !request.destination_author.trim().is_empty()
+        && !request
+            .destination_author
+            .trim()
+            .eq_ignore_ascii_case(&current_page.event.pubkey.to_hex())
+    {
+        return Err(
+            "Merge request destination author does not match the current wiki page".to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
+/// Publish a NIP-54 Merge Request (`kind 818`) with the required `"source"` marker on `e`
+/// and optional unmarked base-version `e` tag when a fork base exists.
 pub async fn publish_merge_request(
     target_a_tag: &str,
     target_pubkey_hex: &str,
     source_event_id: &str,
+    base_event_id: Option<&str>,
+    base_relay_hint: Option<&str>,
     reason: Option<&str>,
 ) -> StdResult<String, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
+    let active_pubkey = nostr_client::get_cached_pubkey()?;
     let target_pubkey = PublicKey::from_hex(target_pubkey_hex)
         .map_err(|e| format!("Invalid target pubkey: {e}"))?;
     let source_id = EventId::from_hex(source_event_id)
         .map_err(|e| format!("Invalid source event ID: {e}"))?;
+    let base_id = base_event_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| EventId::from_hex(raw).ok());
     let relay_hint = relay::nip65::get_write_relays()
         .into_iter()
         .next()
         .unwrap_or_default();
 
-    let tags: Vec<Tag> = vec![
-        Tag::custom("a", vec![target_a_tag.to_string(), relay_hint.clone()]),
-        // NIP-54 requires the `"source"` marker on the `e` tag referencing the proposed fork.
-        Tag::custom(
-            "e",
-            vec![source_id.to_hex(), relay_hint, "source".to_string()],
-        ),
-        Tag::public_key(target_pubkey),
-        Tag::custom("alt", vec!["Wiki merge request".to_string()]),
-    ];
+    let tags = build_merge_request_tags(
+        target_a_tag,
+        target_pubkey,
+        source_id,
+        &relay_hint,
+        base_id,
+        base_relay_hint,
+    );
     let content = reason.unwrap_or("");
     let builder = EventBuilder::new(Kind::Custom(KIND_MERGE_REQUEST), content).tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
+    let event = crate::stores::publish_queue::enqueue_builder_for_session(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("wiki".to_string()),
+        Some(active_pubkey),
+        session_gen,
+        None,
     )
     .await
     .map_err(|e| format!("Failed to sign: {e}"))?;
@@ -1497,44 +1601,77 @@ pub async fn publish_merge_request(
 }
 
 pub async fn fetch_wiki_source_event(event_id_hex: &str) -> StdResult<Option<NostrEvent>, String> {
-    nostr_client::fetch_event_by_id(event_id_hex, FetchProfile::Ui)
+    let located = nostr_client::fetch_event_by_id(event_id_hex, FetchProfile::Ui)
         .await
-        .map(|opt| opt.map(|loc| loc.event))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let Some(loc) = located else {
+        return Ok(None);
+    };
+    if loc.event.kind != Kind::Custom(KIND_WIKI_ARTICLE) {
+        return Err(format!(
+            "Source event has invalid kind {} (expected {})",
+            loc.event.kind.as_u16(),
+            KIND_WIKI_ARTICLE
+        ));
+    }
+    loc.event
+        .verify()
+        .map_err(|e| format!("Source event failed signature verification: {e}"))?;
+    Ok(Some(loc.event))
 }
 
-/// Accept a NIP-54 merge request: publishes an updated `kind 30818` preserving
-/// title/summary/topics/format with `"merge"` attribution tags, warms `WIKI_CACHE`,
-/// AND publishes a NIP-25 `+` reaction on the `kind 818` MR event.
+/// Accept a NIP-54 merge request: fails closed on kind/signature/ownership/coordinate
+/// validation BEFORE signing, publishes a monotonic-timestamp `kind 30818` preserving
+/// title/summary/topics/format with `"merge"` attribution tags via session-guarded
+/// `publish_queue`, warms `WIKI_CACHE`, AND publishes a NIP-25 `+` reaction on the
+/// `kind 818` MR event.
 pub async fn accept_wiki_merge_request(
     current_page: &CachedWikiPage,
     request: &WikiMergeRequest,
     source_event: &NostrEvent,
 ) -> StdResult<CachedWikiPage, String> {
+    accept_wiki_merge_request_with_content(current_page, request, source_event, None).await
+}
+
+/// Accept a NIP-54 merge request using an optional author-reviewed merge buffer
+/// (`merged_content_override`) so concurrent edits on `current_page` are never blindly clobbered.
+pub async fn accept_wiki_merge_request_with_content(
+    current_page: &CachedWikiPage,
+    request: &WikiMergeRequest,
+    source_event: &NostrEvent,
+    merged_content_override: Option<&str>,
+) -> StdResult<CachedWikiPage, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err("No signer attached".to_string());
     }
+    let active_pubkey = nostr_client::get_cached_pubkey()?;
+    let source_parsed =
+        validate_merge_request_acceptance(current_page, request, source_event, &active_pubkey)?;
+
     let d_tag = current_page.article.identifier.clone();
-    let source_parsed = parse_wiki_article(source_event).ok();
-    let title = source_parsed
-        .as_ref()
-        .map(|a| a.title.clone())
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| current_page.article.title.clone());
+    let title = if source_parsed.title.trim().is_empty() {
+        current_page.article.title.clone()
+    } else {
+        source_parsed.title.clone()
+    };
     let summary = source_parsed
-        .as_ref()
-        .and_then(|a| a.summary.clone())
+        .summary
+        .clone()
         .or_else(|| current_page.article.summary.clone());
     let mut topics = current_page.article.topics.clone();
-    if let Some(ref sp) = source_parsed {
-        for t in &sp.topics {
-            if !topics.contains(t) {
-                topics.push(t.clone());
-            }
+    for t in &source_parsed.topics {
+        if !topics.contains(t) {
+            topics.push(t.clone());
         }
     }
-    let merged_content = source_event.content.clone();
+    let merged_content = merged_content_override
+        .map(str::to_string)
+        .unwrap_or_else(|| source_event.content.clone());
+    if merged_content.trim().is_empty() {
+        return Err("Merged content cannot be empty".to_string());
+    }
     let source_mime = source_event
         .tags
         .iter()
@@ -1584,32 +1721,40 @@ pub async fn accept_wiki_merge_request(
         tags.push(Tag::public_key(requester_pk));
     }
 
-    let builder = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), &merged_content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign merged wiki page: {e}"))?;
-    let published = event.clone();
-    crate::stores::publish_queue::enqueue_and_await(
-        event,
+    let created_at = nostrblue_protocol::event::next_monotonic_created_at(
+        current_page.event.created_at.as_secs(),
+        crate::platform::timestamp::now_secs(),
+    );
+    let builder = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), &merged_content)
+        .tags(tags)
+        .custom_created_at(created_at);
+    let published = crate::stores::publish_queue::enqueue_builder_for_session(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("wiki".to_string()),
+        Some(active_pubkey),
+        session_gen,
         None,
-        HashMap::new(),
     )
-    .await?;
+    .await
+    .map_err(|e| format!("Failed to publish merged wiki page: {e}"))?;
 
     // Per NIP-54, publish a `+` reaction tagging the accepted kind 818 merge request.
-    let _ = nostr_client::publish_reaction(
-        request.event_id.clone(),
-        request.pubkey.clone(),
-        "+".to_string(),
-        None,
-    )
-    .await;
+    if crate::stores::auth_store::session_current(session_gen) {
+        let _ = nostr_client::publish_reaction(
+            request.event_id.clone(),
+            request.pubkey.clone(),
+            "+".to_string(),
+            None,
+        )
+        .await;
+    }
 
     let mut updated = parse_wiki_page_event(&published)
         .ok_or_else(|| "Merged wiki event failed to parse".to_string())?;
     updated.backward_links = current_page.backward_links.clone();
-    cache_wiki_page(updated.clone());
+    if crate::stores::auth_store::session_current(session_gen) {
+        cache_wiki_page(updated.clone());
+    }
     Ok(updated)
 }
 
@@ -1726,5 +1871,170 @@ mod tests {
         .unwrap();
         let page = parse_wiki_page_event(&ev).expect("valid wiki event");
         assert_eq!(page.article.title, "Nostr Protocol Overview");
+    }
+
+    #[test]
+    fn test_validate_merge_request_acceptance_fails_closed() {
+        let dest_keys = Keys::generate();
+        let contrib_keys = Keys::generate();
+        let other_keys = Keys::generate();
+
+        let dest_ev = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), "Original body")
+            .tags([
+                Tag::identifier("bitcoin"),
+                Tag::custom("title", vec!["Bitcoin"]),
+            ])
+            .finalize(&dest_keys)
+            .unwrap();
+        let current_page = parse_wiki_page_event(&dest_ev).unwrap();
+
+        let source_ev = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), "Improved body")
+            .tags([
+                Tag::identifier("bitcoin"),
+                Tag::custom("title", vec!["Bitcoin"]),
+            ])
+            .finalize(&contrib_keys)
+            .unwrap();
+
+        let valid_req = WikiMergeRequest {
+            event_id: "a".repeat(64),
+            pubkey: contrib_keys.public_key().to_hex(),
+            destination: current_page.a_tag.clone(),
+            destination_author: dest_keys.public_key().to_hex(),
+            source_event_id: source_ev.id.to_hex(),
+            base_version: Some(dest_ev.id.to_hex()),
+            content: "Fix typo".to_string(),
+            created_at: 1_750_000_000,
+        };
+
+        // 1. Valid signed kind:30818 source owned by destination author succeeds.
+        let parsed = validate_merge_request_acceptance(
+            &current_page,
+            &valid_req,
+            &source_ev,
+            &dest_keys.public_key(),
+        )
+        .expect("valid merge request should pass validation");
+        assert_eq!(parsed.title, "Bitcoin");
+
+        // 2. Non-30818 source event (e.g., kind:1 note) MUST fail closed.
+        let note_ev = EventBuilder::new(Kind::TextNote, "Impersonated note")
+            .finalize(&contrib_keys)
+            .unwrap();
+        let mut req_for_note = valid_req.clone();
+        req_for_note.source_event_id = note_ev.id.to_hex();
+        assert!(
+            validate_merge_request_acceptance(
+                &current_page,
+                &req_for_note,
+                &note_ev,
+                &dest_keys.public_key()
+            )
+            .is_err()
+        );
+
+        // 3. Kind 30818 missing required `d` tag (`parse_wiki_article` error) MUST fail closed.
+        let malformed_wiki_ev =
+            EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), "Missing d tag")
+                .finalize(&contrib_keys)
+                .unwrap();
+        let mut req_malformed = valid_req.clone();
+        req_malformed.source_event_id = malformed_wiki_ev.id.to_hex();
+        assert!(
+            validate_merge_request_acceptance(
+                &current_page,
+                &req_malformed,
+                &malformed_wiki_ev,
+                &dest_keys.public_key()
+            )
+            .is_err()
+        );
+
+        // 4. Tampered source event failing signature verification MUST fail closed.
+        let mut tampered_source = source_ev.clone();
+        tampered_source.content = "Tampered content".to_string();
+        assert!(
+            validate_merge_request_acceptance(
+                &current_page,
+                &valid_req,
+                &tampered_source,
+                &dest_keys.public_key()
+            )
+            .is_err()
+        );
+
+        // 5. Mismatched `source_event_id` MUST fail closed.
+        let mut wrong_source_req = valid_req.clone();
+        wrong_source_req.source_event_id = "f".repeat(64);
+        assert!(
+            validate_merge_request_acceptance(
+                &current_page,
+                &wrong_source_req,
+                &source_ev,
+                &dest_keys.public_key()
+            )
+            .is_err()
+        );
+
+        // 6. Active pubkey not owning `current_page` MUST fail closed.
+        assert!(
+            validate_merge_request_acceptance(
+                &current_page,
+                &valid_req,
+                &source_ev,
+                &other_keys.public_key()
+            )
+            .is_err()
+        );
+
+        // 7. Destination coordinate mismatch MUST fail closed.
+        let mut wrong_dest_req = valid_req.clone();
+        wrong_dest_req.destination =
+            format!("{}:{}:other-slug", KIND_WIKI_ARTICLE, dest_keys.public_key().to_hex());
+        assert!(
+            validate_merge_request_acceptance(
+                &current_page,
+                &wrong_dest_req,
+                &source_ev,
+                &dest_keys.public_key()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_build_merge_request_tags_includes_optional_base_version() {
+        let dest_keys = Keys::generate();
+        let contrib_keys = Keys::generate();
+        let base_ev = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), "Base")
+            .tags([Tag::identifier("nostr")])
+            .finalize(&dest_keys)
+            .unwrap();
+        let fork_ev = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), "Fork")
+            .tags([Tag::identifier("nostr")])
+            .finalize(&contrib_keys)
+            .unwrap();
+        let target_a = format!(
+            "{}:{}:nostr",
+            KIND_WIKI_ARTICLE,
+            dest_keys.public_key().to_hex()
+        );
+
+        let tags = build_merge_request_tags(
+            &target_a,
+            dest_keys.public_key(),
+            fork_ev.id,
+            "wss://write.example.com",
+            Some(base_ev.id),
+            Some("wss://base.example.com"),
+        );
+        let mr_ev = EventBuilder::new(Kind::Custom(KIND_MERGE_REQUEST), "Please merge")
+            .tags(tags)
+            .finalize(&contrib_keys)
+            .unwrap();
+        let parsed = parse_merge_request(&mr_ev).expect("valid kind 818 merge request");
+        assert_eq!(parsed.destination, target_a);
+        assert_eq!(parsed.source_event_id, fork_ev.id.to_hex());
+        assert_eq!(parsed.base_version.as_deref(), Some(base_ev.id.to_hex().as_str()));
     }
 }

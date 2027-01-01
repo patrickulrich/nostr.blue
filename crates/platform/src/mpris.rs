@@ -1,27 +1,67 @@
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 mod imp {
     use mpris_server::{
-        Metadata, PlaybackStatus, PlayerInterface, Property, RootInterface, Server, Time,
-        zbus::fdo,
+        LoopStatus, Metadata, PlaybackStatus, PlayerInterface, Property, RootInterface, Server,
+        Signal, Time, TrackId, zbus::fdo,
     };
     use std::sync::{
         Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, Sender},
     };
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone, PartialEq)]
     pub enum MediaEvent {
         Play,
         Pause,
         Toggle,
         Next,
         Prev,
+        /// Relative seek offset in microseconds (may be negative).
+        Seek(i64),
+        /// Absolute seek position in microseconds.
+        SetPosition(u64),
+        /// Loop status string: `"None"`, `"Track"`, or `"Playlist"`.
+        SetLoopStatus(String),
+        SetShuffle(bool),
+        SetVolume(f64),
+        SetRate(f64),
+    }
+
+    enum NotifyMsg {
+        Properties,
+        Seeked(Time),
+    }
+
+    struct MprisState {
+        metadata: Metadata,
+        status: PlaybackStatus,
+        position: Time,
+        loop_status: LoopStatus,
+        shuffle: bool,
+        volume: f64,
+        rate: f64,
+        can_seek: bool,
+    }
+
+    impl Default for MprisState {
+        fn default() -> Self {
+            Self {
+                metadata: Metadata::new(),
+                status: PlaybackStatus::Stopped,
+                position: Time::ZERO,
+                loop_status: LoopStatus::None,
+                shuffle: false,
+                volume: 1.0,
+                rate: 1.0,
+                can_seek: false,
+            }
+        }
     }
 
     static TX: OnceLock<Sender<MediaEvent>> = OnceLock::new();
     static RX: OnceLock<Mutex<Receiver<MediaEvent>>> = OnceLock::new();
-    static STATE: OnceLock<Arc<Mutex<(Metadata, PlaybackStatus, Time)>>> = OnceLock::new();
-    static NOTIFY: OnceLock<tokio::sync::mpsc::UnboundedSender<bool>> = OnceLock::new();
+    static STATE: OnceLock<Arc<Mutex<MprisState>>> = OnceLock::new();
+    static NOTIFY: OnceLock<tokio::sync::mpsc::UnboundedSender<NotifyMsg>> = OnceLock::new();
 
     fn tx() -> Sender<MediaEvent> {
         TX.get_or_init(|| {
@@ -32,16 +72,18 @@ mod imp {
         .clone()
     }
 
-    fn state() -> Arc<Mutex<(Metadata, PlaybackStatus, Time)>> {
+    fn state() -> Arc<Mutex<MprisState>> {
         STATE
-            .get_or_init(|| {
-                Arc::new(Mutex::new((
-                    Metadata::new(),
-                    PlaybackStatus::Stopped,
-                    Time::ZERO,
-                )))
-            })
+            .get_or_init(|| Arc::new(Mutex::new(MprisState::default())))
             .clone()
+    }
+
+    fn parse_loop_status(status: &str) -> LoopStatus {
+        match status {
+            "Track" => LoopStatus::Track,
+            "Playlist" => LoopStatus::Playlist,
+            _ => LoopStatus::None,
+        }
     }
 
     fn setup() {
@@ -56,16 +98,31 @@ mod imp {
                     .build()
                     .unwrap()
                     .block_on(async {
-                        if let Ok(srv) = Server::new("nostrblue", MprisPlayer(st.clone(), tx())).await {
-                            while let Some(changed) = nrx.recv().await {
-                                if changed {
-                                    let props = {
-                                        let Ok(s) = st.lock() else {
-                                            continue;
+                        if let Ok(srv) =
+                            Server::new("nostrblue", MprisPlayer(st.clone(), tx())).await
+                        {
+                            while let Some(msg) = nrx.recv().await {
+                                match msg {
+                                    NotifyMsg::Properties => {
+                                        let props = {
+                                            let Ok(s) = st.lock() else {
+                                                continue;
+                                            };
+                                            vec![
+                                                Property::Metadata(s.metadata.clone()),
+                                                Property::PlaybackStatus(s.status),
+                                                Property::LoopStatus(s.loop_status),
+                                                Property::Shuffle(s.shuffle),
+                                                Property::Volume(s.volume),
+                                                Property::Rate(s.rate),
+                                                Property::CanSeek(s.can_seek),
+                                            ]
                                         };
-                                        [Property::Metadata(s.0.clone()), Property::PlaybackStatus(s.1)]
-                                    };
-                                    srv.properties_changed(props).await.ok();
+                                        srv.properties_changed(props).await.ok();
+                                    }
+                                    NotifyMsg::Seeked(position) => {
+                                        srv.emit(Signal::Seeked { position }).await.ok();
+                                    }
                                 }
                             }
                         }
@@ -74,10 +131,7 @@ mod imp {
         });
     }
 
-    struct MprisPlayer(
-        Arc<Mutex<(Metadata, PlaybackStatus, Time)>>,
-        Sender<MediaEvent>,
-    );
+    struct MprisPlayer(Arc<Mutex<MprisState>>, Sender<MediaEvent>);
 
     impl RootInterface for MprisPlayer {
         async fn raise(&self) -> fdo::Result<()> {
@@ -149,10 +203,20 @@ mod imp {
             self.1.send(MediaEvent::Play).ok();
             Ok(())
         }
-        async fn seek(&self, _: Time) -> fdo::Result<()> {
+        async fn seek(&self, offset: Time) -> fdo::Result<()> {
+            let can_seek = self.0.lock().map(|s| s.can_seek).unwrap_or(false);
+            if can_seek {
+                self.1.send(MediaEvent::Seek(offset.as_micros())).ok();
+            }
             Ok(())
         }
-        async fn set_position(&self, _: mpris_server::TrackId, _: Time) -> fdo::Result<()> {
+        async fn set_position(&self, _track_id: TrackId, position: Time) -> fdo::Result<()> {
+            let can_seek = self.0.lock().map(|s| s.can_seek).unwrap_or(false);
+            if can_seek && position.as_micros() >= 0 {
+                self.1
+                    .send(MediaEvent::SetPosition(position.as_micros() as u64))
+                    .ok();
+            }
             Ok(())
         }
         async fn open_uri(&self, _: String) -> fdo::Result<()> {
@@ -162,44 +226,84 @@ mod imp {
             Ok(self
                 .0
                 .lock()
-                .map(|s| s.1)
+                .map(|s| s.status)
                 .unwrap_or(PlaybackStatus::Stopped))
         }
-        async fn loop_status(&self) -> fdo::Result<mpris_server::LoopStatus> {
-            Ok(mpris_server::LoopStatus::None)
+        async fn loop_status(&self) -> fdo::Result<LoopStatus> {
+            Ok(self
+                .0
+                .lock()
+                .map(|s| s.loop_status)
+                .unwrap_or(LoopStatus::None))
         }
-        async fn set_loop_status(&self, _: mpris_server::LoopStatus) -> mpris_server::zbus::Result<()> {
+        async fn set_loop_status(&self, loop_status: LoopStatus) -> mpris_server::zbus::Result<()> {
+            if let Ok(mut s) = self.0.lock() {
+                s.loop_status = loop_status;
+            }
+            self.1
+                .send(MediaEvent::SetLoopStatus(loop_status.as_str().to_string()))
+                .ok();
+            if let Some(tx) = NOTIFY.get() {
+                let _ = tx.send(NotifyMsg::Properties);
+            }
             Ok(())
         }
         async fn rate(&self) -> fdo::Result<f64> {
-            Ok(1.0)
+            Ok(self.0.lock().map(|s| s.rate).unwrap_or(1.0))
         }
-        async fn set_rate(&self, _: f64) -> mpris_server::zbus::Result<()> {
+        async fn set_rate(&self, rate: f64) -> mpris_server::zbus::Result<()> {
+            if rate.is_finite() && rate > 0.0 {
+                let clamped = rate.clamp(0.5, 3.0);
+                if let Ok(mut s) = self.0.lock() {
+                    s.rate = clamped;
+                }
+                self.1.send(MediaEvent::SetRate(clamped)).ok();
+                if let Some(tx) = NOTIFY.get() {
+                    let _ = tx.send(NotifyMsg::Properties);
+                }
+            }
             Ok(())
         }
         async fn shuffle(&self) -> fdo::Result<bool> {
-            Ok(false)
+            Ok(self.0.lock().map(|s| s.shuffle).unwrap_or(false))
         }
-        async fn set_shuffle(&self, _: bool) -> mpris_server::zbus::Result<()> {
+        async fn set_shuffle(&self, shuffle: bool) -> mpris_server::zbus::Result<()> {
+            if let Ok(mut s) = self.0.lock() {
+                s.shuffle = shuffle;
+            }
+            self.1.send(MediaEvent::SetShuffle(shuffle)).ok();
+            if let Some(tx) = NOTIFY.get() {
+                let _ = tx.send(NotifyMsg::Properties);
+            }
             Ok(())
         }
         async fn metadata(&self) -> fdo::Result<Metadata> {
-            Ok(self.0.lock().map(|s| s.0.clone()).unwrap_or_default())
+            Ok(self.0.lock().map(|s| s.metadata.clone()).unwrap_or_default())
         }
         async fn volume(&self) -> fdo::Result<f64> {
-            Ok(1.0)
+            Ok(self.0.lock().map(|s| s.volume).unwrap_or(1.0))
         }
-        async fn set_volume(&self, _: f64) -> mpris_server::zbus::Result<()> {
+        async fn set_volume(&self, volume: f64) -> mpris_server::zbus::Result<()> {
+            if volume.is_finite() {
+                let clamped = volume.clamp(0.0, 1.0);
+                if let Ok(mut s) = self.0.lock() {
+                    s.volume = clamped;
+                }
+                self.1.send(MediaEvent::SetVolume(clamped)).ok();
+                if let Some(tx) = NOTIFY.get() {
+                    let _ = tx.send(NotifyMsg::Properties);
+                }
+            }
             Ok(())
         }
         async fn position(&self) -> fdo::Result<Time> {
-            Ok(self.0.lock().map(|s| s.2).unwrap_or(Time::ZERO))
+            Ok(self.0.lock().map(|s| s.position).unwrap_or(Time::ZERO))
         }
         async fn minimum_rate(&self) -> fdo::Result<f64> {
-            Ok(1.0)
+            Ok(0.5)
         }
         async fn maximum_rate(&self) -> fdo::Result<f64> {
-            Ok(1.0)
+            Ok(3.0)
         }
         async fn can_go_next(&self) -> fdo::Result<bool> {
             Ok(true)
@@ -214,7 +318,7 @@ mod imp {
             Ok(true)
         }
         async fn can_seek(&self) -> fdo::Result<bool> {
-            Ok(false)
+            Ok(self.0.lock().map(|s| s.can_seek).unwrap_or(false))
         }
         async fn can_control(&self) -> fdo::Result<bool> {
             Ok(true)
@@ -232,34 +336,111 @@ mod imp {
     ) {
         setup();
         if let Ok(mut s) = state().lock() {
+            let safe_dur = if duration.is_finite() && duration > 0.0 {
+                duration
+            } else {
+                0.0
+            };
+            let safe_pos = if position.is_finite() && position >= 0.0 {
+                position
+            } else {
+                0.0
+            };
             let mut b = Metadata::builder()
                 .title(title)
                 .artist([artist])
                 .album(album)
-                .length(Time::from_micros((duration * 1e6) as i64));
+                .length(Time::from_micros((safe_dur * 1e6) as i64));
+            if let Ok(track_id) = TrackId::try_from("/dev/nostrblue/track/current") {
+                b = b.trackid(track_id);
+            }
             if let Some(art) = super::sanitize_mpris_artwork_url(
                 artwork_url,
                 crate::http::is_full_proxy_active(),
             ) {
                 b = b.art_url(art);
             }
-            *s = (
-                b.build(),
-                if playing {
-                    PlaybackStatus::Playing
-                } else {
-                    PlaybackStatus::Paused
-                },
-                Time::from_micros((position * 1e6) as i64),
-            );
+            s.metadata = b.build();
+            s.status = if playing {
+                PlaybackStatus::Playing
+            } else if title.is_empty() && artist.is_empty() {
+                PlaybackStatus::Stopped
+            } else {
+                PlaybackStatus::Paused
+            };
+            s.position = Time::from_micros((safe_pos * 1e6) as i64);
+            s.can_seek = safe_dur > 0.0;
         }
-        NOTIFY.get().map(|tx| tx.send(true));
+        if let Some(tx) = NOTIFY.get() {
+            let _ = tx.send(NotifyMsg::Properties);
+        }
+    }
+
+    pub fn update_playback_controls(
+        loop_status: &str,
+        shuffle: bool,
+        volume: f64,
+        rate: f64,
+        can_seek: bool,
+    ) {
+        setup();
+        let mut changed = false;
+        if let Ok(mut s) = state().lock() {
+            let parsed_loop = parse_loop_status(loop_status);
+            let clamped_vol = if volume.is_finite() {
+                volume.clamp(0.0, 1.0)
+            } else {
+                s.volume
+            };
+            let clamped_rate = if rate.is_finite() && rate > 0.0 {
+                rate.clamp(0.5, 3.0)
+            } else {
+                s.rate
+            };
+            if s.loop_status != parsed_loop
+                || s.shuffle != shuffle
+                || (s.volume - clamped_vol).abs() > 1e-4
+                || (s.rate - clamped_rate).abs() > 1e-4
+                || s.can_seek != can_seek
+            {
+                s.loop_status = parsed_loop;
+                s.shuffle = shuffle;
+                s.volume = clamped_vol;
+                s.rate = clamped_rate;
+                s.can_seek = can_seek;
+                changed = true;
+            }
+        }
+        if changed && let Some(tx) = NOTIFY.get() {
+            let _ = tx.send(NotifyMsg::Properties);
+        }
     }
 
     pub fn update_position(position: f64) {
         setup();
         if let Ok(mut s) = state().lock() {
-            s.2 = Time::from_micros((position * 1e6) as i64);
+            let safe_pos = if position.is_finite() && position >= 0.0 {
+                position
+            } else {
+                0.0
+            };
+            s.position = Time::from_micros((safe_pos * 1e6) as i64);
+        }
+    }
+
+    pub fn notify_seeked(position: f64) {
+        setup();
+        let safe_pos = if position.is_finite() && position >= 0.0 {
+            position
+        } else {
+            0.0
+        };
+        let t = Time::from_micros((safe_pos * 1e6) as i64);
+        if let Ok(mut s) = state().lock() {
+            s.position = t;
+        }
+        if let Some(tx) = NOTIFY.get() {
+            let _ = tx.send(NotifyMsg::Seeked(t));
         }
     }
 
@@ -270,7 +451,10 @@ mod imp {
 }
 
 #[cfg(all(target_os = "linux", feature = "desktop"))]
-pub use imp::{update_now_playing, update_position, poll_event, MediaEvent};
+pub use imp::{
+    MediaEvent, notify_seeked, poll_event, update_now_playing, update_playback_controls,
+    update_position,
+};
 
 #[cfg(not(all(target_os = "linux", feature = "desktop")))]
 pub enum MediaEvent {}
@@ -279,7 +463,13 @@ pub enum MediaEvent {}
 pub fn update_now_playing(_: &str, _: &str, _: &str, _: f64, _: f64, _: bool, _: Option<&str>) {}
 
 #[cfg(not(all(target_os = "linux", feature = "desktop")))]
+pub fn update_playback_controls(_: &str, _: bool, _: f64, _: f64, _: bool) {}
+
+#[cfg(not(all(target_os = "linux", feature = "desktop")))]
 pub fn update_position(_: f64) {}
+
+#[cfg(not(all(target_os = "linux", feature = "desktop")))]
+pub fn notify_seeked(_: f64) {}
 
 #[cfg(any(test, all(target_os = "linux", feature = "desktop")))]
 fn sanitize_mpris_artwork_url(artwork_url: Option<&str>, full_proxy_active: bool) -> Option<String> {

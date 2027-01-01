@@ -34,6 +34,7 @@ use dioxus::prelude::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ModTab {
     PendingPosts,
+    RemovedPosts,
     JoinRequests,
     Reports,
     Members,
@@ -51,6 +52,7 @@ enum MemberListTab {
 pub fn CommunityModCenter(
     community: Community,
     pending_posts: Vec<CommunityPost>,
+    #[props(default)] removed_posts: Vec<CommunityPost>,
     on_close: EventHandler<()>,
     on_updated: EventHandler<()>,
 ) -> Element {
@@ -266,6 +268,7 @@ pub fn CommunityModCenter(
             div { class: "px-4 py-2 border-b border-border flex items-center gap-1.5 overflow-x-auto scrollbar-hide",
                 for (tab, label, count) in [
                     (ModTab::PendingPosts, "Pending Posts", pending_posts.len()),
+                    (ModTab::RemovedPosts, "Removed", removed_posts.len()),
                     (ModTab::JoinRequests, "Join Requests", join_requests.len()),
                     (ModTab::Reports, "Reports", open_reports_count),
                     (ModTab::Members, "Members", approved_members.len()),
@@ -327,6 +330,28 @@ pub fn CommunityModCenter(
                                 for post in pending_posts.iter() {
                                     CommunityPostCard {
                                         key: "pend-{post.id}",
+                                        post: post.clone(),
+                                        community: community.clone(),
+                                        show_moderation: true,
+                                        on_moderation_complete: move |_| on_updated.call(()),
+                                    }
+                                }
+                            }
+                        }
+                    },
+
+                    ModTab::RemovedPosts => rsx! {
+                        if removed_posts.is_empty() {
+                            div { class: "py-10 text-center text-sm text-muted-foreground space-y-1",
+                                ShieldIcon { class: "w-8 h-8 text-muted-foreground mx-auto".to_string() }
+                                p { class: "font-medium text-foreground", "No removed posts" }
+                                p { class: "text-xs", "Posts removed by moderators or authored by banned members appear here." }
+                            }
+                        } else {
+                            div { class: "space-y-3",
+                                for post in removed_posts.iter() {
+                                    CommunityPostCard {
+                                        key: "rem-{post.id}",
                                         post: post.clone(),
                                         community: community.clone(),
                                         show_moderation: true,

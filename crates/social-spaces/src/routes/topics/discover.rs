@@ -100,12 +100,8 @@ fn DiscoverTopicCard(topic: DiscoverTopic) -> Element {
             class: "bg-card border border-border rounded-lg p-4 hover:border-primary/30 transition",
             div {
                 class: "flex items-center justify-between",
-                a {
-                    href: "/topics/t/{topic_for_link}",
-                    onclick: move |e: MouseEvent| {
-                        e.prevent_default();
-                        navigator().push(crate::route_paths::topic_feed(&(topic_for_link.clone())));
-                    },
+                Link {
+                    to: crate::route_paths::topic_feed(&topic_for_link),
                     class: "flex-1 min-w-0",
                     div {
                         class: "flex items-center gap-2 mb-1",

@@ -30,6 +30,14 @@ fn resolve_display_name(pubkey: &PublicKey) -> String {
     crate::utils::format::truncate_pubkey(&pk_hex)
 }
 
+fn active_chess_pubkey_peek() -> Option<PublicKey> {
+    crate::stores::auth_store::AUTH_STATE
+        .peek()
+        .pubkey
+        .as_deref()
+        .and_then(|pk| PublicKey::from_hex(pk).ok())
+}
+
 #[component]
 pub fn ChessHome() -> Element {
     let nav = navigator();
@@ -44,7 +52,7 @@ pub fn ChessHome() -> Element {
     let guard = use_stale_guard();
 
     // Live subscription for incoming & open Jester `kind 30` game starts
-    let lobby_since = use_pinned_since("chess_lobby_live");
+    let lobby_since = use_pinned_since(("chess_lobby_live", my_pubkey));
     let live_filter = Some(
         Filter::new()
             .kind(Kind::Custom(30))
@@ -58,16 +66,17 @@ pub fn ChessHome() -> Element {
         if content.kind != JESTER_CONTENT_KIND_START || !content.history.is_empty() {
             return;
         }
+        let live_my_pubkey = active_chess_pubkey_peek();
         let is_public = state_reconstructor::is_public_open_challenge(event);
         let game_id = event.id;
         let challenger_pubkey = event.pubkey;
         let opponent_pubkey = state_reconstructor::get_ptag_opponent(event).or_else(|| {
-            my_pubkey.filter(|pk| {
+            live_my_pubkey.filter(|pk| {
                 *pk != challenger_pubkey
                     && state_reconstructor::has_private_start_ref_for(event, pk)
             })
         });
-        let involves_me = my_pubkey.as_ref().is_some_and(|pk| {
+        let involves_me = live_my_pubkey.as_ref().is_some_and(|pk| {
             *pk == challenger_pubkey || opponent_pubkey.as_ref() == Some(pk)
         });
         // Never leak strangers' private/direct challenges into the public lobby.
@@ -117,14 +126,17 @@ pub fn ChessHome() -> Element {
     let reload_stamp = reload_trigger.track();
     let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
     use_effect(use_reactive(
-        (&client_initialized, &reload_stamp),
-        move |(ready, _tick)| {
-            let my_pubkey = my_pubkey;
+        (&client_initialized, &reload_stamp, &my_pubkey),
+        move |(ready, _tick, my_pubkey)| {
+            let stamp = guard.bump();
+            let session_gen = crate::stores::auth_store::session_generation();
             if !ready {
                 return;
             }
-            let stamp = guard.bump();
             spawn(async move {
+                if guard.is_stale(stamp) || !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
                 CHESS_LOBBY.write().is_loading = true;
 
                 let now = crate::platform::timestamp::now_secs();
@@ -139,6 +151,9 @@ pub fn ChessHome() -> Element {
                     std::time::Duration::from_secs(10),
                 )
                 .await;
+                if guard.is_stale(stamp) || !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
 
                 let personal_result: Option<Vec<nostr::event::Event>> =
                     if let Some(filters) = personal_filters {
@@ -152,6 +167,11 @@ pub fn ChessHome() -> Element {
                                 .await
                             {
                                 all_events.extend(events);
+                            }
+                            if guard.is_stale(stamp)
+                                || !crate::stores::auth_store::session_current(session_gen)
+                            {
+                                return;
                             }
                         }
                         if all_events.is_empty() {
@@ -170,7 +190,7 @@ pub fn ChessHome() -> Element {
                 .await
                 .ok();
 
-                if guard.is_stale(stamp) {
+                if guard.is_stale(stamp) || !crate::stores::auth_store::session_current(session_gen) {
                     return;
                 }
 
@@ -336,6 +356,11 @@ pub fn ChessHome() -> Element {
                                 }
                             }
                         }
+                        if guard.is_stale(stamp)
+                            || !crate::stores::auth_store::session_current(session_gen)
+                        {
+                            return;
+                        }
                     }
 
                     if !all_vec.is_empty() {
@@ -485,7 +510,9 @@ pub fn ChessHome() -> Element {
                     }
                 }
 
-                if !guard.is_stale(stamp) {
+                if !guard.is_stale(stamp)
+                    && crate::stores::auth_store::session_current(session_gen)
+                {
                     let mut lobby = CHESS_LOBBY.write();
                     lobby.challenges = challenges;
                     lobby.public_games = public_games;

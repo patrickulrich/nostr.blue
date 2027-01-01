@@ -159,12 +159,18 @@ pub fn select_coins_with_scheme(
             });
         }
 
-        // Sub-dust remainder (or tight 100 KB boundary): omit change output and absorb remainder
-        // into fee if within safe fee ceiling.
+        // Sub-dust remainder only: omit change output and absorb remainder into fee ONLY when the
+        // extra fee above `min_fee_no_change` stays strictly below `BCH_DUST_FLOOR_SATS` (546 sats)
+        // AND within the safe fee ceiling. Near the 100 KB standardness limit where adding a change
+        // output would exceed `MAX_STANDARD_BCH_TX_BYTES`, never silently burn non-dust change as
+        // miner fee — return a clear error guiding UTXO consolidation instead.
         let min_fee_no_change = (bytes_no_change as u64).saturating_mul(rate);
         if total_in >= target_amount_sats.saturating_add(min_fee_no_change) {
             let absorbed_fee = total_in - target_amount_sats;
-            if absorbed_fee <= (bytes_no_change as u64).saturating_mul(MAX_SAFE_FEE_PER_BYTE) {
+            let extra_absorbed = absorbed_fee.saturating_sub(min_fee_no_change);
+            if extra_absorbed < BCH_DUST_FLOOR_SATS
+                && absorbed_fee <= (bytes_no_change as u64).saturating_mul(MAX_SAFE_FEE_PER_BYTE)
+            {
                 return Ok(CoinSelectionResult {
                     selected,
                     total_input_sats: total_in,
@@ -173,6 +179,12 @@ pub fn select_coins_with_scheme(
                     change_sats: 0,
                     estimated_bytes: bytes_no_change,
                 });
+            }
+            if bytes_with_change > MAX_STANDARD_BCH_TX_BYTES {
+                return Err(BchError::InvalidTx(format!(
+                    "transaction with change output would exceed {MAX_STANDARD_BCH_TX_BYTES}-byte BCH standard relay limit ({bytes_with_change} bytes across {} inputs) with {extra_absorbed} sats of non-dust change; run Consolidate UTXOs first or send a smaller amount",
+                    selected.len()
+                )));
             }
         }
     }
@@ -184,7 +196,21 @@ pub fn select_coins_with_scheme(
         output_script_lens,
         false,
     );
-    let required = target_amount_sats.saturating_add((min_bytes as u64).saturating_mul(rate));
+    let mut required = target_amount_sats.saturating_add((min_bytes as u64).saturating_mul(rate));
+    if available >= required {
+        let with_change_bytes = estimate_tx_bytes_with_scheme(
+            selected.len().max(1),
+            false,
+            sig_scheme,
+            output_script_lens,
+            true,
+        );
+        required = required.max(
+            target_amount_sats
+                .saturating_add((with_change_bytes as u64).saturating_mul(rate))
+                .saturating_add(BCH_DUST_FLOOR_SATS),
+        );
+    }
     Err(BchError::InsufficientFunds {
         available,
         required,
@@ -642,5 +668,59 @@ mod tests {
             err_many,
             BchError::InvalidTx(ref msg) if msg.contains("standard relay limit")
         ));
+    }
+
+    #[test]
+    fn refuses_to_burn_non_dust_change_as_fee_at_100kb_boundary() {
+        // 675 ECDSA P2PKH inputs + 2 P2PKH outputs = 99,980 bytes without change (<= 100,000),
+        // and 100,014 bytes with change (> 100,000).
+        let utxos: Vec<SpendableUtxo> = (0..675)
+            .map(|i| mk_utxo(i, 10_000, 880_000, false))
+            .collect();
+        let empty = BTreeSet::new();
+
+        let bytes_no_change =
+            estimate_tx_bytes_with_scheme(675, false, BchSigScheme::Ecdsa, &[25, 25], false);
+        let bytes_with_change =
+            estimate_tx_bytes_with_scheme(675, false, BchSigScheme::Ecdsa, &[25, 25], true);
+        assert!(bytes_no_change <= MAX_STANDARD_BCH_TX_BYTES);
+        assert!(bytes_with_change > MAX_STANDARD_BCH_TX_BYTES);
+
+        // 674 inputs = 6,740,000 sats (insufficient for 6,641,000 + ~99,832 fee);
+        // 675 inputs = 6,750,000 sats -> surplus above min_fee_no_change is 9,020 sats (>= 546).
+        // Must FAIL with consolidation guidance instead of burning 9,020 sats as miner fee!
+        let err = select_coins_with_scheme(
+            &utxos,
+            &empty,
+            &empty,
+            880_010,
+            6_641_000,
+            &[25, 25],
+            1,
+            BchSigScheme::Ecdsa,
+        )
+        .expect_err("non-dust change at 100KB boundary must never be burned as miner fee");
+        assert!(matches!(
+            err,
+            BchError::InvalidTx(ref msg) if msg.contains("Consolidate UTXOs")
+        ));
+
+        // When surplus is genuinely sub-dust (320 sats < 546), absorbing into fee still succeeds.
+        let sub_dust_ok = select_coins_with_scheme(
+            &utxos,
+            &empty,
+            &empty,
+            880_010,
+            6_649_700,
+            &[25, 25],
+            1,
+            BchSigScheme::Ecdsa,
+        )
+        .expect("genuinely sub-dust remainder at 100KB boundary may be absorbed");
+        assert_eq!(sub_dust_ok.change_sats, 0);
+        assert_eq!(sub_dust_ok.fee_sats, 100_300);
+        assert!(
+            sub_dust_ok.fee_sats.saturating_sub(bytes_no_change as u64) < BCH_DUST_FLOOR_SATS
+        );
     }
 }

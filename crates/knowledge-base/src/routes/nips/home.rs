@@ -383,7 +383,7 @@ pub fn NipsHome() -> Element {
                                         key: "chip-{idx}",
                                         r#type: "button",
                                         class: if current_filter == *chip {
-                                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-blue-500 text-white text-xs sm:text-sm font-medium transition whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-blue-600 text-white text-xs sm:text-sm font-medium transition whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
                                         } else {
                                             "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent text-xs sm:text-sm font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
                                         },
@@ -391,9 +391,9 @@ pub fn NipsHome() -> Element {
                                         span { "{chip.label()}" }
                                         span {
                                             class: if current_filter == *chip {
-                                                "text-[11px] font-mono opacity-85"
+                                                "text-[11px] font-mono text-white"
                                             } else {
-                                                "text-[11px] font-mono text-muted-foreground/80"
+                                                "text-[11px] font-mono text-muted-foreground"
                                             },
                                             "{chip.count()}"
                                         }

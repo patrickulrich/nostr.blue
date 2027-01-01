@@ -8,7 +8,6 @@ android_min_sdk_version = 26
 identifier = "com.nostr.blue"
 publisher = "nostr.blue"
 icon = ["public/icons/icon-512.png", "public/icons/icon-192.png"]
-resources = ["public/**/*"]
 short_description = "Decentralized social client for Nostr"
 
 [bundle.deb]

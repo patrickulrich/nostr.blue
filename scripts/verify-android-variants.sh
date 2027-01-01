@@ -428,6 +428,8 @@ def iter_fields(buf):
                 shift += 7
             yield field_num, wire_type, val
         elif wire_type == 1:
+            if pos + 8 > end:
+                raise SystemExit("Truncated 64-bit field while decoding Play Store AAB AndroidManifest.xml")
             yield field_num, wire_type, buf[pos:pos + 8]
             pos += 8
         elif wire_type == 2:
@@ -440,13 +442,19 @@ def iter_fields(buf):
                 if not (b & 0x80):
                     break
                 shift += 7
+            if pos + length > end:
+                raise SystemExit("Truncated length-delimited field while decoding Play Store AAB AndroidManifest.xml")
             yield field_num, wire_type, buf[pos:pos + length]
             pos += length
         elif wire_type == 5:
+            if pos + 4 > end:
+                raise SystemExit("Truncated 32-bit field while decoding Play Store AAB AndroidManifest.xml")
             yield field_num, wire_type, buf[pos:pos + 4]
             pos += 4
         else:
-            break
+            raise SystemExit(
+                f"Unsupported protobuf wire type {wire_type} (field {field_num}) while decoding Play Store AAB AndroidManifest.xml"
+            )
 
 declared_schemes = set()
 
@@ -456,15 +464,21 @@ def walk_xml_node(buf):
             walk_xml_element(val)
 
 def walk_xml_element(buf):
+    # AAPT2 `aapt.pb.XmlElement` field numbers (Resources.proto):
+    #   1 = repeated XmlNamespace namespace_declaration
+    #   2 = string namespace_uri
+    #   3 = string name
+    #   4 = repeated XmlAttribute attribute
+    #   5 = repeated XmlNode child
     el_name = ""
     attrs = []
     children = []
     for fnum, wtype, val in iter_fields(buf):
-        if fnum == 2 and wtype == 2:
+        if fnum == 3 and wtype == 2:
             el_name = val.decode("utf-8", errors="ignore")
-        elif fnum == 3 and wtype == 2:
-            attrs.append(val)
         elif fnum == 4 and wtype == 2:
+            attrs.append(val)
+        elif fnum == 5 and wtype == 2:
             children.append(val)
     if el_name == "data":
         for attr_buf in attrs:
@@ -481,6 +495,14 @@ def walk_xml_element(buf):
         walk_xml_node(child)
 
 walk_xml_node(manifest_bytes)
+
+required_schemes = {"nostr", "https", "nostrsigner", "geo"}
+missing_schemes = sorted(required_schemes - declared_schemes)
+if missing_schemes:
+    raise SystemExit(
+        f"Play Store AAB manifest decoder failed to observe mandatory <data android:scheme> entries "
+        f"{missing_schemes} (decoded schemes: {sorted(declared_schemes)})"
+    )
 
 forbidden = ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash", "scruple-ecash", "bitcoincash", "spark")
 for scheme in forbidden:

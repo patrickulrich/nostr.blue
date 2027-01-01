@@ -178,6 +178,14 @@ pub fn MusicZapDialog() -> Element {
             }) && lightning_dispatch::has_any_ready_instant_rail(false)));
     let generate_invoice = move |e: Event<MouseData>| {
         e.stop_propagation();
+        if nostrblue_core::stores::privacy_lock::is_scope_locked_sync(
+            nostrblue_core::stores::privacy_lock::LockScope::Wallet,
+        ) {
+            error_msg.set(Some(
+                "Wallet is locked. Unlock Privacy Lock before sending a zap or boost.".to_string(),
+            ));
+            return;
+        }
         let track_id = track_id.clone();
         let track_source = track_source.clone();
         let track_value_block = track_value_block.clone();
@@ -263,6 +271,12 @@ pub fn MusicZapDialog() -> Element {
                             value_block.recipients.len() == 1 && has_lnaddress_split;
 
                         if can_direct_pay {
+                            if nostrblue_core::stores::privacy_lock::is_scope_locked_sync(
+                                nostrblue_core::stores::privacy_lock::LockScope::Wallet,
+                            ) {
+                                Err("Wallet is locked. Unlock Privacy Lock before sending a boost."
+                                    .to_string())
+                            } else {
                             match execute_v4v_boost_with_status(
                                 value_block,
                                 amount_value,
@@ -309,6 +323,7 @@ pub fn MusicZapDialog() -> Element {
                                         Err(direct_err)
                                     }
                                 }
+                            }
                             }
                         } else {
                             generate_v4v_single_invoice(value_block, amount_value, &comment_value)

@@ -247,7 +247,12 @@ impl SidebarItem {
             Self::Polls | Self::Marmot => "text-emerald-500",
             Self::Recipes => "text-lime-600 dark:text-lime-400",
             Self::Calendar | Self::Events | Self::Places | Self::Sites | Self::WebBookmarks => "text-cyan-500",
-            Self::Wiki | Self::Publications | Self::Attestations | Self::Faith => "text-indigo-500",
+            Self::Wiki
+            | Self::Publications
+            | Self::Citations
+            | Self::Nips
+            | Self::Attestations
+            | Self::Faith => "text-indigo-500",
             Self::Badges | Self::Bookmarks | Self::Lists => "text-yellow-500",
             Self::Code | Self::Games => "text-slate-600 dark:text-slate-300",
             Self::Notifications => "text-red-500",
@@ -270,6 +275,8 @@ impl SidebarItem {
             | Self::Radio => Some(AppDirectoryGroup::MediaAndLive),
             Self::Articles
             | Self::Publications
+            | Self::Citations
+            | Self::Nips
             | Self::Polls
             | Self::Recipes
             | Self::Calendar
@@ -308,8 +315,6 @@ impl SidebarItem {
             | Self::Messages
             | Self::Profile
             | Self::Settings
-            | Self::Nips
-            | Self::Citations
             | Self::Dvm => None,
         }
     }
@@ -392,7 +397,6 @@ impl SidebarItem {
             | SidebarItem::Workouts
                 | SidebarItem::Lists
                 | SidebarItem::Badges
-                | SidebarItem::Citations
              | SidebarItem::Blossom
              | SidebarItem::AIChat
              | SidebarItem::Groups
@@ -401,6 +405,7 @@ impl SidebarItem {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             ))]
             SidebarItem::WalletHub => true,
@@ -414,6 +419,7 @@ impl SidebarItem {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             )),
             SidebarItem::Mostro => cfg!(feature = "mostro"),
@@ -431,11 +437,7 @@ impl SidebarItem {
     /// Items temporarily hidden from sidebar and customizer (or disabled via
     /// compile-time Cargo feature flags).
     pub fn is_hidden(&self) -> bool {
-        !self.is_feature_enabled()
-            || matches!(
-                self,
-                SidebarItem::Citations | SidebarItem::Nips | SidebarItem::Dvm
-            )
+        !self.is_feature_enabled() || matches!(self, SidebarItem::Dvm)
     }
     /// Localized display label (reactively tracks `ACTIVE_LOCALE`).
     pub fn label(&self) -> String {
@@ -465,6 +467,7 @@ impl SidebarItem {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             ))]
             SidebarItem::WalletHub => tr("nav.wallet_hub"),
@@ -472,6 +475,7 @@ impl SidebarItem {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             )))]
             SidebarItem::WalletHub => String::new(),
@@ -557,6 +561,7 @@ impl SidebarItem {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             ))]
             SidebarItem::WalletHub => Some(Route::WalletHub {
@@ -569,6 +574,7 @@ impl SidebarItem {
                 feature = "cashu",
                 feature = "scruple",
                 feature = "bch",
+                feature = "btc",
                 feature = "spark"
             )))]
             SidebarItem::WalletHub => None,
@@ -932,6 +938,7 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
             feature = "cashu",
             feature = "scruple",
             feature = "bch",
+            feature = "btc",
             feature = "spark"
         ))]
         SidebarItem::WalletHub,
@@ -961,6 +968,8 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::Sites,
         SidebarItem::Faith,
         SidebarItem::Publications,
+        SidebarItem::Citations,
+        SidebarItem::Nips,
         SidebarItem::Bookmarks,
         SidebarItem::WebBookmarks,
         SidebarItem::Highlights,
@@ -1522,5 +1531,32 @@ mod tests {
         // Preserves pinned slots at the front without disturbing user order.
         assert_eq!(migrated.items_order[0], SidebarItem::Home);
         assert_eq!(migrated.items_order[1], SidebarItem::Explore);
+    }
+
+    #[test]
+    fn citations_and_nips_are_discoverable_and_migrated() {
+        assert!(!SidebarItem::Citations.is_hidden());
+        assert!(!SidebarItem::Nips.is_hidden());
+        assert!(!SidebarItem::Citations.requires_auth());
+        assert!(!SidebarItem::Nips.requires_auth());
+        assert_eq!(
+            SidebarItem::Citations.directory_group(),
+            Some(AppDirectoryGroup::CommunityAndReading)
+        );
+        assert_eq!(
+            SidebarItem::Nips.directory_group(),
+            Some(AppDirectoryGroup::CommunityAndReading)
+        );
+
+        let legacy: SidebarPreferencesData = serde_json::from_str(
+            r#"{"items_order": ["home", "explore", "wiki"], "items_per_page": 8, "version": 2}"#,
+        )
+        .unwrap();
+        let migrated = legacy.migrate_to_latest();
+        assert!(migrated.items_order.contains(&SidebarItem::Citations));
+        assert!(migrated.items_order.contains(&SidebarItem::Nips));
+        assert_eq!(migrated.items_order[0], SidebarItem::Home);
+        assert_eq!(migrated.items_order[1], SidebarItem::Explore);
+        assert_eq!(migrated.items_order[2], SidebarItem::Wiki);
     }
 }

@@ -21,6 +21,9 @@ pub use inbox::*;
 pub use search::*;
 pub use sync::*;
 
+#[cfg(test)]
+pub(crate) static DM_STORE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Represents a message in a conversation, handling NIP-04 and NIP-17
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConversationMessage {
@@ -112,20 +115,319 @@ impl ConversationMessage {
     }
     /// True if this message carries a NIP-40 `expiration` tag in the past.
     pub fn is_expired(&self) -> bool {
-        self.expiration_at()
-            .is_some_and(|exp| exp <= crate::platform::timestamp::now_secs())
+        nostrblue_protocol::event::tags_expired_at(
+            self.tags(),
+            crate::platform::timestamp::now_secs(),
+        )
     }
 }
 
 /// Check whether an unwrapped NIP-17 rumor has passed its NIP-40 `expiration`.
 pub(super) fn is_rumor_expired(rumor: &UnsignedEvent) -> bool {
-    rumor
-        .tags
-        .iter()
-        .find(|t| t.kind() == "expiration")
-        .and_then(|t| t.content())
-        .and_then(|s| s.parse::<u64>().ok())
-        .is_some_and(|exp| exp <= crate::platform::timestamp::now_secs())
+    nostrblue_protocol::event::tags_expired_at(
+        &rumor.tags,
+        crate::platform::timestamp::now_secs(),
+    )
+}
+
+/// Bounded in-memory orphan deletion tombstones (`(target_rumor_id, deleter_pubkey)`)
+/// and out-of-order reactions (`target_rumor_id -> Vec<DmReaction>`) stored outside
+/// `CONVERSATIONS` so unsolicited `kind:5` / `kind:7` wraps never fabricate ghost
+/// Message Request rows (`W2-P1-16`). Cleared on logout in `dms::clear_caches()`.
+const MAX_ORPHAN_DELETION_TOMBSTONES: usize = 2_048;
+const MAX_ORPHAN_REACTION_TARGETS: usize = 1_024;
+const MAX_ORPHAN_REACTIONS_PER_TARGET: usize = 64;
+
+static ORPHAN_DELETION_TOMBSTONES: std::sync::OnceLock<
+    std::sync::Mutex<lru::LruCache<(EventId, PublicKey), ()>>,
+> = std::sync::OnceLock::new();
+static ORPHAN_REACTIONS: std::sync::OnceLock<
+    std::sync::Mutex<lru::LruCache<EventId, Vec<DmReaction>>>,
+> = std::sync::OnceLock::new();
+
+fn orphan_deletion_tombstones()
+-> &'static std::sync::Mutex<lru::LruCache<(EventId, PublicKey), ()>> {
+    ORPHAN_DELETION_TOMBSTONES.get_or_init(|| {
+        std::sync::Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(MAX_ORPHAN_DELETION_TOMBSTONES).unwrap(),
+        ))
+    })
+}
+
+fn orphan_reactions() -> &'static std::sync::Mutex<lru::LruCache<EventId, Vec<DmReaction>>> {
+    ORPHAN_REACTIONS.get_or_init(|| {
+        std::sync::Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(MAX_ORPHAN_REACTION_TARGETS).unwrap(),
+        ))
+    })
+}
+
+pub(super) fn record_orphan_deletion_tombstone(target_id: EventId, deleter: PublicKey) {
+    let mut cache = orphan_deletion_tombstones()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.put((target_id, deleter), ());
+}
+
+pub(super) fn is_orphan_rumor_deleted_by(rumor_id: &EventId, author: &PublicKey) -> bool {
+    let cache = orphan_deletion_tombstones()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.peek(&(*rumor_id, *author)).is_some()
+}
+
+fn record_orphan_reaction(target_id: EventId, reaction: DmReaction) {
+    let mut cache = orphan_reactions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = if let Some(existing) = cache.get_mut(&target_id) {
+        existing
+    } else {
+        cache.put(target_id, Vec::new());
+        cache.get_mut(&target_id).unwrap()
+    };
+    let norm = normalize_dm_reaction_emoji(&reaction.emoji);
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|r| r.sender == reaction.sender && normalize_dm_reaction_emoji(&r.emoji) == norm)
+    {
+        if reaction.created_at >= slot.created_at {
+            *slot = reaction;
+        }
+    } else if list.len() < MAX_ORPHAN_REACTIONS_PER_TARGET {
+        list.push(reaction);
+    }
+}
+
+fn take_orphan_reactions(target_id: &EventId) -> Vec<DmReaction> {
+    let mut cache = orphan_reactions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.pop(target_id).unwrap_or_default()
+}
+
+fn prune_orphan_reaction_by_rumor_id(rumor_id: EventId, deleter: PublicKey) {
+    let mut cache = orphan_reactions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (_, list) in cache.iter_mut() {
+        list.retain(|r| !(r.rumor_id == rumor_id && r.sender == deleter));
+    }
+}
+
+pub(super) fn clear_orphan_dm_tombstones_and_reactions() {
+    if let Some(m) = ORPHAN_DELETION_TOMBSTONES.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(m) = ORPHAN_REACTIONS.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Collect lowercased `@handle` identifiers for the signed-in user from their
+/// cached profile (`name`, `display_name`, and `nip05` local-part / full address)
+/// for NIP-17 group DM `MentionsOnly` detection (`Phase 0.2`).
+pub(crate) fn own_mention_handles_for(our_hex: &str) -> Vec<String> {
+    let mut handles: Vec<String> = Vec::new();
+    if our_hex.trim().is_empty() || dioxus::core::Runtime::try_current().is_none() {
+        return handles;
+    }
+    if let Some(prof) = crate::stores::profiles::get_cached_profile(our_hex) {
+        let mut push_handle = |raw: &str| {
+            let trimmed = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+            if trimmed.len() >= 2 && !handles.contains(&trimmed) {
+                handles.push(trimmed);
+            }
+        };
+        if let Some(ref n) = prof.name {
+            push_handle(n);
+        }
+        if let Some(ref d) = prof.display_name {
+            push_handle(d);
+        }
+        if let Some(ref n5) = prof.nip05 {
+            push_handle(n5);
+            if let Some((local, _)) = n5.split_once('@')
+                && !local.eq_ignore_ascii_case("_")
+            {
+                push_handle(local);
+            }
+        }
+    }
+    handles
+}
+
+fn plaintext_mentions_pubkey_or_handle(
+    text: &str,
+    our_hex: &str,
+    own_handles: &[String],
+) -> bool {
+    use nostr::nips::nip19::{FromBech32, Nip19};
+
+    if text.is_empty() || our_hex.is_empty() {
+        return false;
+    }
+    // 1. Explicit `nostr:npub1...` or `nostr:nprofile1...` mentions.
+    let lower = text.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("nostr:") {
+        let rest = &lower[idx + "nostr:".len()..];
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if let Ok(parsed) = Nip19::from_bech32(&token) {
+            let matched = match parsed {
+                Nip19::Pubkey(pk) => pk.to_hex().eq_ignore_ascii_case(our_hex),
+                Nip19::Profile(prof) => prof.public_key.to_hex().eq_ignore_ascii_case(our_hex),
+                _ => false,
+            };
+            if matched {
+                return true;
+            }
+        }
+    }
+    // 2. Explicit `@handle` word-boundary mentions matching our profile handle(s).
+    if !own_handles.is_empty() {
+        for (idx, _) in lower.match_indices('@') {
+            let preceded_by_word = lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if preceded_by_word {
+                continue;
+            }
+            let after = &lower[idx + 1..];
+            for h in own_handles {
+                if let Some(rem) = after.strip_prefix(h.as_str()) {
+                    let followed_by_word = rem
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+                    if !followed_by_word {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a multi-party NIP-17 group DM message explicitly mentions
+/// `our_hex` via `nostr:npub1…` / `nostr:nprofile1…` / `@handle` in its body
+/// OR directly replies (`e` tag) to a message authored by `our_hex` (`Phase 0.2`).
+///
+/// Necessary because NIP-17 requires `p`-tagging every participant on every
+/// group message, so `p`-tag presence cannot distinguish mentions in group DMs.
+pub(crate) fn rumor_explicitly_mentions_us(
+    msg: &ConversationMessage,
+    convo_messages: &[ConversationMessage],
+    our_hex: &str,
+    own_handles: &[String],
+) -> bool {
+    if our_hex.is_empty() {
+        return false;
+    }
+    if let Some(reply_id) = msg.reply_to_id()
+        && convo_messages
+            .iter()
+            .any(|m| m.id() == reply_id && m.sender().to_hex().eq_ignore_ascii_case(our_hex))
+    {
+        return true;
+    }
+    match msg {
+        ConversationMessage::Nip17 { rumor, .. } => {
+            plaintext_mentions_pubkey_or_handle(&rumor.content, our_hex, own_handles)
+        }
+        ConversationMessage::Nip04 { .. } => false,
+    }
+}
+
+/// Sweep expired NIP-40 DM messages across `CONVERSATIONS`, `DECRYPTED_BY_PARTNER`,
+/// `GIFT_WRAP_CACHE`, and persisted `nb_dm_unwrap_index_v1`, recomputing unread
+/// counts and bumping `CONVERSATIONS_REVISION` whenever anything changed (`W2-P1-14`).
+pub fn sweep_expired_messages() -> usize {
+    let now = crate::platform::timestamp::now_secs();
+    let mut removed_count = 0usize;
+
+    if dioxus::core::Runtime::try_current().is_some() {
+        let our_hex = auth_store::get_pubkey()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
+        let prefs = DM_PREFS.peek().clone();
+        let read_store = DM_LAST_READ.resolve();
+        let drafts_store = DM_DRAFTS.resolve();
+        let deliveries = DM_DELIVERY_STATUS.resolve().snapshot_entries();
+        let convo_store = CONVERSATIONS.resolve();
+        let convo_snapshot = convo_store.snapshot_entries();
+        let mut convo_changed = false;
+
+        for (key, mut convo) in convo_snapshot {
+            let before = convo.messages.len();
+            let mut expired_ids: Vec<EventId> = Vec::new();
+            convo.messages.retain(|m| {
+                let expired = nostrblue_protocol::event::tags_expired_at(m.tags(), now);
+                if expired {
+                    expired_ids.push(m.id());
+                }
+                !expired
+            });
+            if convo.messages.len() != before {
+                removed_count += before - convo.messages.len();
+                convo_changed = true;
+                for tid in &expired_ids {
+                    convo.reactions.remove(tid);
+                    convo.reaction_timestamps.retain(|(mid, _, _), _| mid != tid);
+                }
+                let is_pinned = prefs
+                    .pinned_rooms
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&key));
+                let has_draft = drafts_store
+                    .peek_entry(&key)
+                    .is_some_and(|d| !d.trim().is_empty());
+                let has_pending = deliveries.values().any(|rec| {
+                    rec.conversation_key.eq_ignore_ascii_case(&key)
+                        && matches!(rec.status, DmDeliveryStatus::Sending)
+                });
+                if convo.messages.is_empty() && !is_pinned && !has_draft && !has_pending {
+                    convo_store.remove_entry(&key);
+                } else {
+                    let is_active = active_key.as_deref() == Some(key.as_str());
+                    convo.unread_count = if is_active {
+                        0
+                    } else {
+                        let last_read = read_store.peek_entry(&key).unwrap_or(0);
+                        compute_unread_for_messages(&convo.messages, &our_hex, last_read)
+                    };
+                    convo_store.insert_entry(key.clone(), convo);
+                }
+            }
+        }
+
+        let dec_store = DECRYPTED_BY_PARTNER.resolve();
+        let dec_snapshot = dec_store.snapshot_entries();
+        for (partner, mut list) in dec_snapshot {
+            let before = list.len();
+            list.retain(|(m, _)| !nostrblue_protocol::event::tags_expired_at(m.tags(), now));
+            if list.len() != before {
+                convo_changed = true;
+                if list.is_empty() {
+                    dec_store.remove_entry(&partner);
+                } else {
+                    dec_store.insert_entry(partner, list);
+                }
+            }
+        }
+
+        if convo_changed {
+            bump_conversations_revision();
+        }
+    }
+
+    removed_count += crypto::prune_expired_gift_wrap_cache(now);
+    removed_count
 }
 
 /// A single gift-wrapped NIP-17 kind-7 reaction on a DM message.
@@ -349,7 +651,11 @@ impl Conversation {
         }
         removed_msg_ids
     }
-    fn new_for_key(key: String, participants: Vec<String>, subject: Option<String>) -> Self {
+    pub(crate) fn new_for_key(
+        key: String,
+        participants: Vec<String>,
+        subject: Option<String>,
+    ) -> Self {
         let participants = if participants.is_empty() {
             key.split(',')
                 .map(str::trim)
@@ -636,7 +942,7 @@ pub(super) fn upsert_message_with_meta(
     participants: Vec<String>,
     subject: Option<String>,
 ) {
-    if msg.is_expired() {
+    if msg.is_expired() || is_orphan_rumor_deleted_by(&msg.id(), &msg.sender()) {
         return;
     }
     let our_hex = auth_store::get_pubkey()
@@ -704,8 +1010,15 @@ pub(super) fn upsert_message_with_meta(
     }
     convo.messages.retain(|m| !m.is_expired());
     if !convo.messages.iter().any(|m| m.id() == msg.id()) {
+        let msg_id = msg.id();
         convo.messages.push(msg);
         convo.messages.sort_compact_by_key(|m| m.created_at());
+        let max_ts = now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS);
+        for orphan_rxn in take_orphan_reactions(&msg_id) {
+            if !is_orphan_rumor_deleted_by(&orphan_rxn.rumor_id, &orphan_rxn.sender) {
+                let _ = convo.apply_reaction_in_place(msg_id, orphan_rxn, max_ts);
+            }
+        }
     }
     convo.unread_count = if is_active {
         0
@@ -718,15 +1031,21 @@ pub(super) fn upsert_message_with_meta(
 
 pub(super) fn upsert_dm_reaction(
     conversation_key: String,
-    participants: Vec<String>,
+    _participants: Vec<String>,
     target_id: EventId,
     reaction: DmReaction,
 ) {
+    if is_orphan_rumor_deleted_by(&reaction.rumor_id, &reaction.sender) {
+        return;
+    }
     let max_ts = crate::platform::timestamp::now_secs().saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS);
     let convo_store = CONVERSATIONS.resolve();
-    let mut convo = convo_store
-        .peek_entry(&conversation_key)
-        .unwrap_or_else(|| Conversation::new_for_key(conversation_key.clone(), participants, None));
+    // W2-P1-16: Never fabricate a new empty Conversation row for an unsolicited
+    // or out-of-order `kind:7` reaction; hold it in `ORPHAN_REACTIONS` instead.
+    let Some(mut convo) = convo_store.peek_entry(&conversation_key) else {
+        record_orphan_reaction(target_id, reaction);
+        return;
+    };
     if !convo.apply_reaction_in_place(target_id, reaction, max_ts) {
         return;
     }
@@ -737,14 +1056,25 @@ pub(super) fn upsert_dm_reaction(
 /// Apply verified private NIP-09 (`kind:5`) deletion tombstones to one
 /// conversation (when `conversation_key` is known from rumor `p` tags) or across
 /// loaded conversations matching the deleted target IDs (fallback for `p`-tagless
-/// gift-wrapped deletion rumors from third-party clients).
+/// gift-wrapped deletion rumors).
+///
+/// Out-of-order / unsolicited `kind:5` wraps whose conversation does not exist
+/// in `CONVERSATIONS` are recorded in `ORPHAN_DELETION_TOMBSTONES` without ever
+/// fabricating ghost Message Request rows (`W2-P1-16`).
 pub(super) fn apply_dm_deletion_tombstones(
     conversation_key: Option<String>,
-    participants: Vec<String>,
+    _participants: Vec<String>,
     deleter: PublicKey,
     target_ids: &[EventId],
 ) {
-    if target_ids.is_empty() || dioxus::core::Runtime::try_current().is_none() {
+    if target_ids.is_empty() {
+        return;
+    }
+    for &tid in target_ids {
+        record_orphan_deletion_tombstone(tid, deleter);
+        prune_orphan_reaction_by_rumor_id(tid, deleter);
+    }
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let our_hex = auth_store::get_pubkey()
@@ -755,9 +1085,9 @@ pub(super) fn apply_dm_deletion_tombstones(
     let convo_store = CONVERSATIONS.resolve();
 
     if let Some(key) = conversation_key {
-        let mut convo = convo_store
-            .peek_entry(&key)
-            .unwrap_or_else(|| Conversation::new_for_key(key.clone(), participants, None));
+        let Some(mut convo) = convo_store.peek_entry(&key) else {
+            return;
+        };
         let removed_msgs = convo.apply_deletions_in_place(deleter, target_ids);
         let is_active = active_key.as_deref() == Some(convo.pubkey.as_str());
         convo.unread_count = if is_active {
@@ -772,8 +1102,9 @@ pub(super) fn apply_dm_deletion_tombstones(
         return;
     }
 
-    // Fallback when a gift-wrapped `kind:5` rumor omitted `p` tags: scan loaded
-    // conversations for matching messages or reactions authored by `deleter`.
+    // Fallback when a gift-wrapped `kind:5` rumor omitted `p` tags (including
+    // `p`-tagless self deletions): scan loaded conversations for matching
+    // messages or reactions authored by `deleter`.
     let snapshot = convo_store.snapshot_entries();
     let mut matched_any = false;
     for (key, mut convo) in snapshot {
@@ -801,21 +1132,6 @@ pub(super) fn apply_dm_deletion_tombstones(
         };
         convo_store.insert_entry(key.clone(), convo);
         prune_decrypted_messages(&key, &removed_msgs);
-    }
-    if !matched_any {
-        // Out-of-order `p`-tagless deletion from a 1:1 peer: record tombstone
-        // under the peer's canonical 1:1 key so later syncs still honor it.
-        let deleter_hex = deleter.to_hex();
-        if !deleter_hex.eq_ignore_ascii_case(&our_hex) {
-            let mut convo = convo_store
-                .peek_entry(&deleter_hex)
-                .unwrap_or_else(|| {
-                    Conversation::new_for_key(deleter_hex.clone(), vec![deleter_hex.clone()], None)
-                });
-            let _ = convo.apply_deletions_in_place(deleter, target_ids);
-            convo_store.insert_entry(deleter_hex, convo);
-            matched_any = true;
-        }
     }
     if matched_any {
         bump_conversations_revision();

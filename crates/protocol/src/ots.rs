@@ -556,6 +556,14 @@ impl<'a> SliceReader<'a> {
         let mut shift: u32 = 0;
         loop {
             let byte = self.read_u8()?;
+            // Reject non-canonical LEB128 with redundant trailing zero bytes (e.g. [0x80, 0x00]).
+            if shift > 0 && byte == 0 {
+                return Err(OtsError::LimitExceeded("non-canonical varuint"));
+            }
+            // On the 10th byte (shift == 63), only bit 0 fits in u64 (no continuation bit or bits 64..69).
+            if shift == 63 && byte > 1 {
+                return Err(OtsError::LimitExceeded("varuint overflow"));
+            }
             value |= ((byte & 0x7f) as u64)
                 .checked_shl(shift)
                 .ok_or(OtsError::LimitExceeded("varuint overflow"))?;
@@ -823,5 +831,54 @@ mod tests {
             eval_upgraded.bitcoin_commitments,
             vec![(860_000, expected_root)]
         );
+    }
+
+    #[test]
+    fn varuint_rejects_65bit_overflow_and_non_canonical_trailing_zeros() {
+        // 0 and u64::MAX decode cleanly.
+        let mut zero_reader = SliceReader::new(&[0x00]);
+        assert_eq!(zero_reader.read_varuint(), Ok(0));
+
+        let mut max_bytes = Vec::new();
+        write_varuint(&mut max_bytes, u64::MAX);
+        assert_eq!(max_bytes, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        let mut max_reader = SliceReader::new(&max_bytes);
+        assert_eq!(max_reader.read_varuint(), Ok(u64::MAX));
+
+        // 2^64 ([0x80; 9], 0x02) and 2^64 + 1 ([0x81, 0x80..., 0x02]) MUST fail rather than truncating.
+        let two_pow_64 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert!(matches!(
+            SliceReader::new(&two_pow_64).read_varuint(),
+            Err(OtsError::LimitExceeded(_))
+        ));
+
+        let two_pow_64_plus_1 = [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert!(matches!(
+            SliceReader::new(&two_pow_64_plus_1).read_varuint(),
+            Err(OtsError::LimitExceeded(_))
+        ));
+
+        // 11-byte encoding (continuation bit set on 10th byte) MUST fail.
+        let eleven_bytes = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+        assert!(matches!(
+            SliceReader::new(&eleven_bytes).read_varuint(),
+            Err(OtsError::LimitExceeded(_))
+        ));
+
+        // Non-canonical LEB128 with redundant trailing zero bytes MUST fail.
+        for overlong in [
+            &[0x80u8, 0x00][..],
+            &[0x81u8, 0x00][..],
+            &[0x80u8, 0x80, 0x00][..],
+            &[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00][..],
+        ] {
+            assert!(
+                matches!(
+                    SliceReader::new(overlong).read_varuint(),
+                    Err(OtsError::LimitExceeded(_))
+                ),
+                "non-canonical varuint {overlong:02x?} must be rejected"
+            );
+        }
     }
 }

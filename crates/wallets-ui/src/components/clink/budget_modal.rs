@@ -9,6 +9,7 @@ use crate::components::modal::ModalSize;
 use crate::components::wallet_shared::{AmountAsset, WalletAmountInput};
 use crate::components::Modal;
 use crate::stores::clink_store::{self, ClinkDebitEntry};
+use crate::stores::ui::i18n::tr;
 
 #[component]
 pub fn ClinkBudgetModal(
@@ -167,7 +168,7 @@ pub fn ClinkBudgetModal(
                             open.set(false);
                             on_close.call(());
                         },
-                        "Close"
+                        {tr("common.close")}
                     }
                     button {
                         r#type: "button",

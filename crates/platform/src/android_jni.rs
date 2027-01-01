@@ -157,10 +157,10 @@ pub fn with_attached_env<T>(
         |env| Ok(body(env, &context)),
     );
     let result = outcome.map_err(|e| jni_err(&env, e))?;
-    if result.is_err() {
-        // Bodies clear what they raise (through `jni_err` and the helpers);
-        // this is the backstop for a body that returned early.
-        clear_pending_exception(&env);
+    // Unconditional backstop: clear any Java exception left pending on this
+    // attached thread before returning, even when `body` returned `Ok(...)`.
+    if clear_pending_exception(&env) && result.is_ok() {
+        log::warn!("JNI: cleared unexpected pending Java exception after Ok bridge result");
     }
     result
 }

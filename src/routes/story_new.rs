@@ -13,8 +13,11 @@ use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 use crate::components::icons::{
-    CameraIcon, EyeOffIcon, GlobeIcon, LockIcon, PlusIcon, StarFilledIcon, TrashIcon, UploadIcon,
-    VideoIcon,
+    CameraIcon, EditIcon, EyeOffIcon, GlobeIcon, LockIcon, PlusIcon, StarFilledIcon, TrashIcon,
+    UploadIcon, VideoIcon,
+};
+use crate::components::photo_crop_modal::{
+    is_croppable_image_mime, CropPreset, CroppedImage, PhotoCropModal,
 };
 use crate::components::stories::media_measure;
 use crate::components::stories::text_overlay::{StoryStageFrame, StoryTextSticker};
@@ -112,6 +115,7 @@ pub fn StoryNew() -> Element {
     let mut delivery_progress = use_signal(|| Option::<DeliveryProgress>::None);
     let mut error_message = use_signal(|| None::<String>);
     let mut show_cf_modal = use_signal(|| false);
+    let mut show_crop_modal = use_signal(|| false);
 
     let has_signer = *nostr_client::HAS_SIGNER.read();
     use_effect(use_reactive!(|has_signer| {
@@ -571,6 +575,7 @@ pub fn StoryNew() -> Element {
                         }),
                         MediaUploader {
                             accept,
+                            crop_preset: (!video_mode).then_some(CropPreset::Portrait),
                             button_label: if video_mode { "Upload Video".to_string() } else { "Upload Photo".to_string() },
                             max_bytes: if video_mode { 100 * 1024 * 1024 } else { 10 * 1024 * 1024 },
                             on_upload: move |url: String| {
@@ -719,11 +724,26 @@ pub fn StoryNew() -> Element {
                                 "Text Sticker"
                             }
                         }
-                        div { class: "flex items-center justify-center",
+                        div { class: "flex items-center justify-center gap-4",
+                            if !*is_video.read()
+                                && local_media
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|(f, _)| is_croppable_image_mime(&f.mime_type))
+                            {
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 text-xs font-medium text-foreground hover:text-primary transition cursor-pointer",
+                                    onclick: move |_| show_crop_modal.set(true),
+                                    EditIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Crop (9:16)"
+                                }
+                            }
                             button {
                                 r#type: "button",
                                 class: "text-xs font-medium text-muted-foreground hover:text-destructive transition cursor-pointer",
                                 onclick: move |_| {
+                                    show_crop_modal.set(false);
                                     if let Some((_, true)) = local_media.write().take() {
                                         crate::platform::download::revoke_object_url(Some(&media_url.peek()));
                                     }
@@ -805,6 +825,40 @@ pub fn StoryNew() -> Element {
                             }
                         }
                     }
+                }
+            }
+
+            if *show_crop_modal.read()
+                && let Some((picked_file, _)) = local_media.read().clone()
+            {
+                PhotoCropModal {
+                    bytes: picked_file.bytes,
+                    mime_type: picked_file.mime_type,
+                    initial_preset: Some(CropPreset::Portrait),
+                    on_apply: move |cropped: CroppedImage| {
+                        let old_is_obj = matches!(local_media.peek().as_ref(), Some((_, true)));
+                        let old_url = media_url.peek().clone();
+                        let (new_uri, is_obj) =
+                            local_preview_uri(&cropped.bytes, &cropped.mime_type);
+                        if let Some((slot, slot_is_obj)) = local_media.write().as_mut() {
+                            slot.bytes = cropped.bytes;
+                            slot.mime_type = cropped.mime_type;
+                            *slot_is_obj = is_obj;
+                        }
+                        if old_is_obj {
+                            crate::platform::download::revoke_object_url(Some(&old_url));
+                        }
+                        media_url.set(new_uri);
+                        if let Some((w, h)) = cropped.dim
+                            && w > 0
+                            && h > 0
+                        {
+                            media_size.set(Some((w, h)));
+                            aspect.set(Some(f64::from(w) / f64::from(h)));
+                        }
+                        show_crop_modal.set(false);
+                    },
+                    on_cancel: move |_| show_crop_modal.set(false),
                 }
             }
 

@@ -775,7 +775,7 @@ impl MarmotEngineStorage {
         state
             .groups
             .get(edge.predecessor_group_id.as_slice())
-            .is_some_and(|pred| pred.group.is_some() && !pred.confirmation.pending_confirmation)
+            .is_some_and(|pred| pred.group.is_some() && !pred.confirmation.is_unaccepted())
     }
 
     pub fn store_received_sibling_key_packages(

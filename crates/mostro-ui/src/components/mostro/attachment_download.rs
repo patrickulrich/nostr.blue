@@ -11,8 +11,9 @@ use crate::components::icons::{DownloadArrowIcon, FileIcon, ImageAltIcon, Spinne
 use crate::stores::media::{open_lightbox, LightboxImage};
 use crate::stores::mostro::encrypted_attachment::{
     is_safe_inline_image_mime, AttachmentKind, AttachmentMeta, MAX_ATTACHMENT_BYTES,
-    MAX_ENCRYPTED_BLOB_BYTES,
+    MAX_ENCRYPTED_BLOB_BYTES, NONCE_SIZE, TAG_SIZE,
 };
+use crate::stores::mostro::i18n;
 use base64::Engine;
 use dioxus::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -336,6 +337,52 @@ async fn download_attachment_blob(raw_url: &str) -> Result<Vec<u8>, String> {
     Err(format!("Failed to download encrypted attachment: {last_err}"))
 }
 
+/// Validate untrusted metadata-declared attachment sizes strictly in `u64`
+/// (avoiding 32-bit `wasm32` truncation of `u64 as usize`) and reject declared
+/// ciphertext sizes smaller than the minimum ChaCha20-Poly1305 overhead
+/// (`NONCE_SIZE + TAG_SIZE = 28` bytes) (`P2-37`).
+fn validate_declared_attachment_sizes(att: &AttachmentMeta) -> Result<(), String> {
+    let max_plain = MAX_ATTACHMENT_BYTES as u64;
+    if att.original_size > max_plain || usize::try_from(att.original_size).is_err() {
+        return Err(format!(
+            "Attachment exceeds {} MiB limit ({} bytes declared)",
+            MAX_ATTACHMENT_BYTES / (1024 * 1024),
+            att.original_size
+        ));
+    }
+    if let Some(enc_sz) = att.encrypted_size {
+        let min_enc = (NONCE_SIZE + TAG_SIZE) as u64;
+        let max_enc = MAX_ENCRYPTED_BLOB_BYTES as u64;
+        if enc_sz < min_enc {
+            return Err(format!(
+                "Encrypted attachment size ({enc_sz} bytes) is smaller than minimum AEAD overhead ({min_enc} bytes)"
+            ));
+        }
+        if enc_sz > max_enc || usize::try_from(enc_sz).is_err() {
+            return Err(format!(
+                "Encrypted attachment exceeds {} MiB limit ({enc_sz} bytes declared)",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn format_declared_size(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+    let mut value = bytes as f64;
+    let mut unit_index = 0usize;
+    while value >= 1024.0 && unit_index < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit_index += 1;
+    }
+    if unit_index == 0 {
+        format!("{bytes} {}", UNITS[unit_index])
+    } else {
+        format!("{value:.1} {}", UNITS[unit_index])
+    }
+}
+
 /// Download a Blossom blob (bounded to `MAX_ENCRYPTED_BLOB_BYTES`) and decrypt
 /// it into plaintext bytes using the per-attachment `"key"` override (if
 /// present) or the trade/dispute ECDH `shared_key_hex`.
@@ -343,21 +390,7 @@ pub async fn fetch_and_decrypt_attachment_bytes(
     att: &AttachmentMeta,
     shared_key_hex: &str,
 ) -> Result<Vec<u8>, String> {
-    if att.original_size as usize > MAX_ATTACHMENT_BYTES {
-        return Err(format!(
-            "Attachment exceeds {} MiB limit ({} bytes declared)",
-            MAX_ATTACHMENT_BYTES / (1024 * 1024),
-            att.original_size
-        ));
-    }
-    if let Some(enc_sz) = att.encrypted_size
-        && enc_sz as usize > MAX_ENCRYPTED_BLOB_BYTES
-    {
-        return Err(format!(
-            "Encrypted attachment exceeds {} MiB limit",
-            MAX_ATTACHMENT_BYTES / (1024 * 1024)
-        ));
-    }
+    validate_declared_attachment_sizes(att)?;
 
     let key: Zeroizing<[u8; 32]> = if let Some(override_key) = att.parse_key_override()? {
         Zeroizing::new(override_key)
@@ -600,7 +633,7 @@ pub fn InlineAttachmentPreview(
         .as_deref()
         .map(|raw| sanitize_remote_filename(raw, &att.mime_type))
         .unwrap_or_else(|| att.mime_type.clone());
-    let size_label = crate::utils::format::format_bytes(att.original_size as usize);
+    let size_label = format_declared_size(att.original_size);
     let card_surface = if is_me {
         "bg-primary-foreground/12 border-primary-foreground/20 text-primary-foreground"
     } else {
@@ -671,7 +704,7 @@ pub fn InlineAttachmentPreview(
                                     state,
                                 );
                             },
-                            "Retry"
+                            {i18n::tr("common.retry")}
                         }
                     }
                 } else {
@@ -775,7 +808,11 @@ pub fn AttachmentDownloadButton(props: AttachmentDownloadButtonProps) -> Element
                 });
             },
             DownloadArrowIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
-            if *downloading.read() { "Downloading…" } else { "Save" }
+            if *downloading.read() {
+                {i18n::tr("mostro.downloading")}
+            } else {
+                {i18n::tr("mostro.download")}
+            }
         }
     }
 }
@@ -1084,5 +1121,49 @@ mod tests {
         assert_eq!(sniff_safe_raster_image_mime(b"RIFF\x24\x00\x00\x00WAVEfmt "), None);
         assert_eq!(sniff_safe_raster_image_mime(b""), None);
         assert_eq!(sniff_safe_raster_image_mime(&[0xFF, 0xD8, 0xFF]), None);
+    }
+
+    #[test]
+    fn declared_attachment_sizes_prevent_u64_truncation_and_sub_overhead_ciphertext() {
+        let mk_meta = |original_size: u64, encrypted_size: Option<u64>| AttachmentMeta {
+            kind: AttachmentKind::File,
+            blossom_url: "https://cdn.example/blob".to_string(),
+            nonce: String::new(),
+            mime_type: "application/octet-stream".to_string(),
+            original_size,
+            key: None,
+            filename: Some("test.bin".to_string()),
+            encrypted_size,
+            file_type: None,
+            width: None,
+            height: None,
+        };
+
+        // Valid boundary values pass.
+        assert!(validate_declared_attachment_sizes(&mk_meta(0, Some((NONCE_SIZE + TAG_SIZE) as u64))).is_ok());
+        assert!(validate_declared_attachment_sizes(&mk_meta(
+            MAX_ATTACHMENT_BYTES as u64,
+            Some(MAX_ENCRYPTED_BLOB_BYTES as u64),
+        ))
+        .is_ok());
+
+        // 32-bit wasm32 truncation attacks (`(1u64 << 32) + 100` truncates to 100 under `as usize`) MUST fail.
+        let truncated_attack = (1u64 << 32) + 100;
+        assert!(validate_declared_attachment_sizes(&mk_meta(truncated_attack, None)).is_err());
+        assert!(validate_declared_attachment_sizes(&mk_meta(100, Some(truncated_attack))).is_err());
+        assert_eq!(format_declared_size(truncated_attack), "4.0 GB");
+        assert_eq!(format_declared_size(512), "512 B");
+
+        // Exceeding 25 MiB plaintext or 25 MiB + 28 ciphertext fails.
+        assert!(validate_declared_attachment_sizes(&mk_meta(MAX_ATTACHMENT_BYTES as u64 + 1, None)).is_err());
+        assert!(validate_declared_attachment_sizes(&mk_meta(100, Some(MAX_ENCRYPTED_BLOB_BYTES as u64 + 1))).is_err());
+
+        // Declared encrypted_size smaller than NONCE_SIZE + TAG_SIZE (28 bytes) MUST fail.
+        for too_small in [0u64, 1, 15, (NONCE_SIZE + TAG_SIZE - 1) as u64] {
+            assert!(
+                validate_declared_attachment_sizes(&mk_meta(0, Some(too_small))).is_err(),
+                "encrypted_size={too_small} must be rejected"
+            );
+        }
     }
 }

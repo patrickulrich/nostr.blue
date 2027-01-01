@@ -17,6 +17,20 @@ struct GeoPosition {
 }
 
 #[cfg_attr(
+    not(any(feature = "web", feature = "mobile_platform", feature = "desktop")),
+    allow(dead_code)
+)]
+fn validate_coords(lat: f64, lon: f64) -> Result<(f64, f64), String> {
+    if !lat.is_finite() || !lon.is_finite() {
+        return Err("Non-finite coordinates".to_string());
+    }
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("Coordinates out of valid range".to_string());
+    }
+    Ok((lat, lon))
+}
+
+#[cfg_attr(
     not(any(feature = "web", feature = "mobile_platform")),
     allow(dead_code)
 )]
@@ -28,7 +42,7 @@ impl GeoPosition {
             return Err(err);
         }
         match (self.lat, self.lon) {
-            (Some(lat), Some(lon)) => Ok((lat, lon)),
+            (Some(lat), Some(lon)) => validate_coords(lat, lon),
             (None, _) => Err("Missing latitude".to_string()),
             (_, None) => Err("Missing longitude".to_string()),
         }
@@ -150,10 +164,9 @@ async fn geoclue2_current_position() -> Result<(f64, f64), String> {
                     loc.get_property::<f64>("Latitude").await,
                     loc.get_property::<f64>("Longitude").await,
                 )
-                && lat.is_finite()
-                && lon.is_finite()
+                && let Ok(coords) = validate_coords(lat, lon)
             {
-                resolved = Some((lat, lon));
+                resolved = Some(coords);
                 break;
             }
             crate::timer::sleep_ms(250).await;
@@ -168,13 +181,17 @@ async fn geoclue2_current_position() -> Result<(f64, f64), String> {
 }
 
 #[cfg(feature = "desktop")]
+const MAX_IP_GEO_JSON_BYTES: usize = 64 * 1024;
+
+#[cfg(feature = "desktop")]
 async fn ip_geolocation_fallback() -> Result<(f64, f64), String> {
     let client = crate::http::http_client().map_err(|e| format!("HTTP client error: {e}"))?;
-    let resp = client
-        .get("https://get.geojs.io/v1/ip/geo.json")
-        .send()
-        .await
-        .map_err(|e| format!("IP geolocation fallback failed: {e}"))?;
+    let resp = crate::http::send_with_timeout(
+        client.get("https://get.geojs.io/v1/ip/geo.json"),
+        "IP geolocation fallback",
+    )
+    .await
+    .map_err(|e| format!("IP geolocation fallback failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("IP geolocation returned HTTP {}", resp.status()));
     }
@@ -183,8 +200,7 @@ async fn ip_geolocation_fallback() -> Result<(f64, f64), String> {
         latitude: String,
         longitude: String,
     }
-    let body: GeoJsResp = resp
-        .json()
+    let body: GeoJsResp = crate::http::read_response_json_bounded(resp, MAX_IP_GEO_JSON_BYTES)
         .await
         .map_err(|e| format!("Invalid IP geolocation payload: {e}"))?;
     let lat = body
@@ -197,10 +213,7 @@ async fn ip_geolocation_fallback() -> Result<(f64, f64), String> {
         .trim()
         .parse::<f64>()
         .map_err(|_| "Invalid longitude from IP geolocation".to_string())?;
-    if !lat.is_finite() || !lon.is_finite() {
-        return Err("Non-finite coordinates from IP geolocation".to_string());
-    }
-    Ok((lat, lon))
+    validate_coords(lat, lon)
 }
 
 #[cfg(any(feature = "web", feature = "mobile_platform"))]
@@ -300,5 +313,26 @@ mod tests {
 
         let empty: GeoPosition = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(empty.into_coords(), Err("Missing latitude".to_string()));
+
+        let nan_pos = GeoPosition {
+            lat: Some(f64::NAN),
+            lon: Some(0.0),
+            error: None,
+        };
+        assert!(nan_pos.into_coords().is_err());
+
+        let oob_pos = GeoPosition {
+            lat: Some(95.0),
+            lon: Some(0.0),
+            error: None,
+        };
+        assert!(oob_pos.into_coords().is_err());
+
+        let oob_lon = GeoPosition {
+            lat: Some(0.0),
+            lon: Some(-185.0),
+            error: None,
+        };
+        assert!(oob_lon.into_coords().is_err());
     }
 }

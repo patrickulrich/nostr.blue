@@ -32,9 +32,6 @@ use nostr::event::{EventId, Kind};
 use std::num::NonZeroUsize;
 
 #[cfg(feature = "native")]
-use dioxus::core::spawn_forever;
-
-#[cfg(feature = "native")]
 use dioxus::prelude::*;
 
 #[cfg(feature = "native")]
@@ -56,16 +53,58 @@ pub fn set_ndb(db: NdbDatabase) -> Result<(), NdbDatabase> {
 #[cfg(feature = "native")]
 pub fn start_ndb_event_processor() {
     use crate::stores::ndb::commands::NdbEvent;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let mut receiver = match take_event_receiver() {
+    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    static RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+
+    struct NdbEventProcessorGuard {
+        my_gen: u64,
+        receiver: Option<tokio::sync::mpsc::UnboundedReceiver<NdbEvent>>,
+    }
+
+    impl Drop for NdbEventProcessorGuard {
+        fn drop(&mut self) {
+            // Return the receiver BEFORE clearing `RUNNING_GEN` so any next
+            // `VirtualDom` winning the latch immediately finds `Some(rx)` (`W3-P1-03`).
+            if let Some(rx) = self.receiver.take() {
+                worker::put_event_receiver(rx);
+            }
+            let _ = RUNNING_GEN.compare_exchange(
+                self.my_gen,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let mut my_gen = NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if my_gen == 0 {
+        my_gen = NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if RUNNING_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let receiver = match take_event_receiver() {
         Some(rx) => rx,
         None => {
+            let _ = RUNNING_GEN.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::SeqCst);
             log::warn!("NDB event receiver already taken");
             return;
         }
     };
 
-    spawn_forever(async move {
+    let mut guard = NdbEventProcessorGuard {
+        my_gen,
+        receiver: Some(receiver),
+    };
+
+    crate::platform::spawn::spawn_forever_catch_unwind("ndb_event_processor", async move {
         let process_event = |event: NdbEvent, out: &mut Vec<nostr::event::Event>| {
             match event {
                 NdbEvent::SubscriptionUpdated { key, new_notes } => {
@@ -89,6 +128,10 @@ pub fn start_ndb_event_processor() {
                     }
                 }
             }
+        };
+
+        let Some(receiver) = guard.receiver.as_mut() else {
+            return;
         };
 
         while let Some(first) = receiver.recv().await {

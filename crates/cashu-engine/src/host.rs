@@ -1246,6 +1246,32 @@ impl CashuEngineHost {
         Ok(CashuWorkerResponse::Unit)
     }
 
+    async fn fetch_mint_info_respecting_proxy(
+        &self,
+        parsed: &MintUrl,
+        proxy_override: Option<&str>,
+    ) -> Result<MintInfo, CashuEngineError> {
+        let proxy = proxy_override.or(self.proxy_url.as_deref());
+        let bypass_repo = should_bypass_repo_fetch_mint_info(
+            proxy_override,
+            self.proxy_url.as_deref(),
+            &parsed.to_string(),
+        );
+        if !bypass_repo
+            && let Some(repo) = &self.repo
+        {
+            return repo
+                .fetch_mint_info(parsed)
+                .await
+                .map_err(|e| cdk_err_to_engine("Failed to fetch mint info", e));
+        }
+        let client = read_only_mint_http_client(parsed, proxy)?;
+        client
+            .get_mint_info()
+            .await
+            .map_err(|e| cdk_err_to_engine("Failed to fetch mint info", e))
+    }
+
     async fn handle_fetch_mint_info(
         &self,
         mint_url: &str,
@@ -1254,27 +1280,18 @@ impl CashuEngineHost {
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let norm = normalize_mint_url(mint_url);
         let parsed = parse_mint_url(&norm)?;
-        let proxy = proxy_override.or(self.proxy_url.as_deref());
         let info_opt: Option<MintInfo> = if !read_only
+            && proxy_override.is_none()
             && let Ok(wallet) = self.get_any_existing_wallet_for_mint(&norm).await
         {
             wallet
                 .fetch_mint_info()
                 .await
                 .map_err(|e| cdk_err_to_engine("Failed to fetch mint info", e))?
-        } else if let Some(repo) = &self.repo {
-            Some(
-                repo.fetch_mint_info(&parsed)
-                    .await
-                    .map_err(|e| cdk_err_to_engine("Failed to fetch mint info", e))?,
-            )
         } else {
-            let client = read_only_mint_http_client(&parsed, proxy)?;
             Some(
-                client
-                    .get_mint_info()
-                    .await
-                    .map_err(|e| cdk_err_to_engine("Failed to fetch mint info", e))?,
+                self.fetch_mint_info_respecting_proxy(&parsed, proxy_override)
+                    .await?,
             )
         };
         Ok(CashuWorkerResponse::MintInfo {
@@ -3630,7 +3647,7 @@ impl CashuEngineHost {
                 }
             }
         }
-        if let Ok(info) = repo.fetch_mint_info(&parsed).await {
+        if let Ok(info) = self.fetch_mint_info_respecting_proxy(&parsed, None).await {
             for u in info.supported_units() {
                 if *u != CurrencyUnit::Auth {
                     let norm_u = normalize_cashu_unit(&u.to_string());
@@ -4045,7 +4062,7 @@ impl CashuEngineHost {
             };
             let info_opt = match cached_info {
                 Some(info) => Some(info),
-                None => repo.fetch_mint_info(&parsed).await.ok(),
+                None => self.fetch_mint_info_respecting_proxy(&parsed, None).await.ok(),
             };
             if let Some(info) = info_opt {
                 for u in info.supported_units() {
@@ -4331,8 +4348,32 @@ fn url_host_is_onion(raw_url: &str) -> bool {
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .is_some_and(|h| {
             let trimmed = h.trim_end_matches('.');
-            trimmed.ends_with(".onion") || trimmed == "onion"
+            trimmed.ends_with(".onion") && trimmed.len() > ".onion".len()
         })
+}
+
+/// Decide whether `fetch_mint_info` MUST bypass `WalletRepository::fetch_mint_info`
+/// and route through `read_only_mint_http_client` instead (`W1-P1-04`).
+///
+/// CDK's `WalletRepository::fetch_mint_info` builds a temporary `HttpClient` from
+/// `repo.proxy_config` alone (which is intentionally unset in `.onion`-only mode
+/// and has no per-request `proxy_override`), so any configured proxy, override,
+/// or `.onion` target must use `read_only_mint_http_client`.
+fn should_bypass_repo_fetch_mint_info(
+    proxy_override: Option<&str>,
+    configured_proxy: Option<&str>,
+    mint_url: &str,
+) -> bool {
+    if proxy_override.is_some() || configured_proxy.is_some() {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if url_host_is_onion(mint_url) {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = mint_url;
+    false
 }
 
 /// Native `MintConnector` wrapper that delegates all HTTP, auth, and OIDC calls
@@ -4591,12 +4632,22 @@ fn read_only_mint_http_client(
     proxy_url: Option<&str>,
 ) -> Result<HttpClient, CashuEngineError> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(spec) = proxy_url
-        && let Some(parsed) = parse_native_proxy_url(spec)?
     {
-        let host_matcher = parsed.onion_only.then_some(ONION_HOST_MATCHER);
-        return HttpClient::with_proxy(mint_url.clone(), parsed.url, host_matcher, false)
-            .map_err(|e| cdk_err_to_engine("Failed to configure proxied mint client", e));
+        let parsed_proxy = match proxy_url {
+            Some(spec) => parse_native_proxy_url(spec)?,
+            None => None,
+        };
+        if let Some(parsed) = parsed_proxy {
+            let host_matcher = parsed.onion_only.then_some(ONION_HOST_MATCHER);
+            return HttpClient::with_proxy(mint_url.clone(), parsed.url, host_matcher, false)
+                .map_err(|e| cdk_err_to_engine("Failed to configure proxied mint client", e));
+        }
+        if url_host_is_onion(&mint_url.to_string()) {
+            return Err(CashuEngineError::generic(
+                "Onion (.onion) Cashu mints require an active Tor/SOCKS5 proxy (refusing clearnet DNS leak)"
+                    .to_string(),
+            ));
+        }
     }
     #[cfg(target_arch = "wasm32")]
     let _ = proxy_url;
@@ -8564,5 +8615,46 @@ mod tests {
         assert!(url_host_is_onion("ws://foo.onion/v1/ws"));
         assert!(url_host_is_onion("https://foo.ONION./v1/info"));
         assert!(!url_host_is_onion("https://mint.example.com/v1/info"));
+        assert!(!url_host_is_onion("http://onion/v1/info"));
+        assert!(!url_host_is_onion("http://.onion/v1/info"));
+
+        // W1-P1-04: bypass `repo.fetch_mint_info` whenever a proxy override, configured
+        // proxy (including `.onion`-only), or `.onion` target is present.
+        assert!(should_bypass_repo_fetch_mint_info(
+            Some("onion://127.0.0.1:9050"),
+            None,
+            "https://mint.example.com"
+        ));
+        assert!(should_bypass_repo_fetch_mint_info(
+            None,
+            Some("onion://127.0.0.1:9050"),
+            "https://mint.example.com"
+        ));
+        assert!(should_bypass_repo_fetch_mint_info(
+            None,
+            Some("socks5h://127.0.0.1:9050"),
+            "https://mint.example.com"
+        ));
+        assert!(should_bypass_repo_fetch_mint_info(
+            None,
+            None,
+            "http://examplemintabcdef.onion"
+        ));
+        assert!(!should_bypass_repo_fetch_mint_info(
+            None,
+            None,
+            "https://mint.example.com"
+        ));
+
+        // Fail closed on unproxied `.onion` read-only client creation (no clearnet DNS leak).
+        let unproxied_onion = MintUrl::from_str("http://examplemintabcdef.onion").unwrap();
+        assert!(
+            read_only_mint_http_client(&unproxied_onion, None).is_err(),
+            "read_only_mint_http_client must refuse unproxied .onion mint"
+        );
+        assert!(
+            read_only_mint_http_client(&unproxied_onion, Some("onion://127.0.0.1:9050")).is_ok(),
+            "read_only_mint_http_client must accept proxied .onion mint"
+        );
     }
 }

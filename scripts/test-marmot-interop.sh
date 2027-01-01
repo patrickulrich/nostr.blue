@@ -6,10 +6,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-MDK_REPO="${MDK_REPO:-/home/patrick/mdk}"
+MDK_REPO="${MDK_REPO:-${PROJECT_ROOT}/../mdk}"
 
 if [ ! -d "$MDK_REPO/crates/cli" ]; then
-    echo "ERROR: MDK checkout not found at $MDK_REPO (set MDK_REPO=/path/to/mdk)" >&2
+    echo "ERROR: MDK checkout not found at $MDK_REPO" >&2
+    echo "  Usage: MDK_REPO=/path/to/mdk $0" >&2
+    echo "  (Clone https://github.com/marmot-protocol/mdk.git into ${PROJECT_ROOT}/../mdk or set MDK_REPO.)" >&2
     exit 1
 fi
 

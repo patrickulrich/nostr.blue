@@ -105,6 +105,7 @@ pub fn GroupWorkspace(
     let nav = use_navigator();
     let client_ready = *CLIENT_INITIALIZED.read();
     let has_signer = *HAS_SIGNER.read();
+    let auth_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
 
     let mut group = use_signal(|| None::<Group>);
     let mut messages = use_signal(Vec::<GroupMessage>::new);
@@ -112,11 +113,19 @@ pub fn GroupWorkspace(
     let mut members_list = use_signal(Vec::<String>::new);
     let mut admins_list = use_signal(Vec::<GroupAdmin>::new);
     let mut membership = use_signal(|| GroupMembershipStatus::NotInGroup);
+    let mut ts_admins = use_signal(|| 0u64);
+    let mut ts_members = use_signal(|| 0u64);
+    let mut ts_roles = use_signal(|| 0u64);
+    let mut ts_pins = use_signal(|| 0u64);
+    let mut ts_livekit = use_signal(|| 0u64);
     let mut active_tab = use_signal(|| GroupTab::Chat);
     let mut loading = use_signal(|| true);
     let mut loading_older = use_signal(|| false);
     let mut has_more = use_signal(|| true);
     let mut oldest_ts = use_signal(|| None::<u64>);
+    let mut notes_loading_more = use_signal(|| false);
+    let mut notes_has_more = use_signal(|| false);
+    let mut notes_oldest_ts = use_signal(|| None::<u64>);
 
     let mut joining = use_signal(|| false);
     let initial_invite = invite.unwrap_or_default();
@@ -188,23 +197,38 @@ pub fn GroupWorkspace(
 
     // Initial full load (metadata, admins, members, roles, pins, livekit, chat history, threads)
     use_effect(use_reactive(
-        (&relay_url, &group_id, &client_ready),
-        move |(r_url, gid, ready)| {
-            if !ready {
-                return;
-            }
+        (&relay_url, &group_id, &client_ready, &auth_pubkey),
+        move |(r_url, gid, ready, pk_opt)| {
             let stamp = load_guard.bump();
-            loading.set(true);
+            group.set(None);
+            admins_list.set(Vec::new());
+            members_list.set(Vec::new());
+            membership.set(GroupMembershipStatus::NotInGroup);
+            ts_admins.set(0);
+            ts_members.set(0);
+            ts_roles.set(0);
+            ts_pins.set(0);
+            ts_livekit.set(0);
+            active_tab.set(GroupTab::Chat);
             messages.write().clear();
             notes_list.write().clear();
             reply_to.set(None);
             editing.set(None);
             oldest_ts.set(None);
             has_more.set(true);
+            notes_oldest_ts.set(None);
+            notes_has_more.set(false);
+            notes_loading_more.set(false);
+
+            if !ready {
+                return;
+            }
+            let session_gen = auth_store::session_generation();
+            loading.set(true);
 
             spawn(async move {
                 if let Ok(g) = fetch_group_full_fresh(&r_url, &gid).await {
-                    if load_guard.is_stale(stamp) {
+                    if load_guard.is_stale(stamp) || !auth_store::session_current(session_gen) {
                         return;
                     }
                     group.set(Some(g));
@@ -227,17 +251,21 @@ pub fn GroupWorkspace(
                     mems = fetched.into_iter().collect();
                 }
 
-                if load_guard.is_stale(stamp) {
+                if load_guard.is_stale(stamp) || !auth_store::session_current(session_gen) {
                     return;
                 }
-                admins_list.set(adms.clone());
-                members_list.set(mems.clone());
+                admins_list.set(adms);
+                members_list.set(mems);
 
-                if let Some(pk) = auth_store::get_pubkey()
-                    && let Ok(status) = check_membership_status(&r_url, &gid, &pk).await
-                    && !load_guard.is_stale(stamp)
-                {
-                    membership.set(status);
+                if let Some(ref pk) = pk_opt {
+                    if let Ok(status) = check_membership_status(&r_url, &gid, pk).await
+                        && !load_guard.is_stale(stamp)
+                        && auth_store::session_current(session_gen)
+                    {
+                        membership.set(status);
+                    }
+                } else {
+                    membership.set(GroupMembershipStatus::NotInGroup);
                 }
 
                 // Fetch chat history & threads in parallel (even for non-members on public groups!)
@@ -245,13 +273,14 @@ pub fn GroupWorkspace(
                     fetch_group_messages(&r_url, &gid, MESSAGES_PAGE_SIZE, None),
                     fetch_group_notes(&r_url, &gid, 50, None),
                 );
-                if load_guard.is_stale(stamp) {
+                if load_guard.is_stale(stamp) || !auth_store::session_current(session_gen) {
                     return;
                 }
                 if let Ok(mut fetched_msgs) = msgs_res {
                     fetched_msgs.sort_compact_by_key(|m| (m.created_at, m.id.clone()));
-                    has_more.set(fetched_msgs.len() >= MESSAGES_PAGE_SIZE / 2);
-                    oldest_ts.set(fetched_msgs.first().map(|m| m.created_at));
+                    let oldest_msg_ts = fetched_msgs.first().map(|m| m.created_at);
+                    has_more.set(!fetched_msgs.is_empty() && oldest_msg_ts.is_some_and(|t| t > 1));
+                    oldest_ts.set(oldest_msg_ts);
                     let pks: Vec<PublicKey> = fetched_msgs
                         .iter()
                         .filter_map(|m| PublicKey::from_hex(&m.author).ok())
@@ -262,6 +291,11 @@ pub fn GroupWorkspace(
                     });
                 }
                 if let Ok(fetched_notes) = notes_res {
+                    let min_note_ts = fetched_notes.iter().map(|n| n.created_at).min();
+                    notes_oldest_ts.set(min_note_ts);
+                    notes_has_more.set(
+                        !fetched_notes.is_empty() && min_note_ts.is_some_and(|t| t > 1),
+                    );
                     notes_list.set(fetched_notes);
                 }
                 loading.set(false);
@@ -288,12 +322,6 @@ pub fn GroupWorkspace(
         crate::stores::social::group_store::group_subscription_filter(&group_id)
             .since(live_events_since)
     });
-
-    let mut ts_admins = use_signal(|| 0u64);
-    let mut ts_members = use_signal(|| 0u64);
-    let mut ts_roles = use_signal(|| 0u64);
-    let mut ts_pins = use_signal(|| 0u64);
-    let mut ts_livekit = use_signal(|| 0u64);
 
     {
         let sub_relay = relay_url.clone();
@@ -336,17 +364,52 @@ pub fn GroupWorkspace(
                         }
                     }
                     39001 if ev_ts >= *ts_admins.peek() => {
+                        // Fail closed on live admin list updates unless verified against NIP-11 relay pubkey.
+                        if relay_pk.is_none_or(|pk| event.pubkey != pk) {
+                            return;
+                        }
                         ts_admins.set(ev_ts);
                         let adms = parse_group_admins(event);
                         cache_admins(&sub_relay, &sub_gid, adms.clone());
+                        let current_me = auth_store::AUTH_STATE.peek().pubkey.clone();
+                        if let Some(me) = current_me {
+                            if let Some(adm) =
+                                adms.iter().find(|a| a.pubkey.eq_ignore_ascii_case(&me))
+                            {
+                                membership.set(GroupMembershipStatus::Admin {
+                                    role: adm.role.clone(),
+                                });
+                            } else {
+                                let was_admin = matches!(
+                                    *membership.peek(),
+                                    GroupMembershipStatus::Admin { .. }
+                                );
+                                if was_admin {
+                                    let is_still_member = members_list
+                                        .peek()
+                                        .iter()
+                                        .any(|m| m.eq_ignore_ascii_case(&me));
+                                    membership.set(if is_still_member {
+                                        GroupMembershipStatus::Member
+                                    } else {
+                                        GroupMembershipStatus::NotInGroup
+                                    });
+                                }
+                            }
+                        }
                         admins_list.set(adms);
                     }
                     39002 if ev_ts >= *ts_members.peek() => {
+                        // Fail closed on live member list updates unless verified against NIP-11 relay pubkey.
+                        if relay_pk.is_none_or(|pk| event.pubkey != pk) {
+                            return;
+                        }
                         ts_members.set(ev_ts);
                         let mems = parse_group_members(event);
                         let set: HashSet<String> = mems.iter().cloned().collect();
                         cache_members(&sub_relay, &sub_gid, set);
-                        if let Some(me) = auth_store::get_pubkey()
+                        let current_me = auth_store::AUTH_STATE.peek().pubkey.clone();
+                        if let Some(me) = current_me
                             && mems.iter().any(|m| m.eq_ignore_ascii_case(&me))
                         {
                             let should_promote = matches!(
@@ -608,7 +671,8 @@ pub fn GroupWorkspace(
                             }
                         } else if event.kind.as_u16() == 9000 {
                             if let Some(p) = event.tags.iter().find(|t| t.kind() == "p").and_then(|t| t.content()) {
-                                if auth_store::get_pubkey()
+                                let current_me = auth_store::AUTH_STATE.peek().pubkey.clone();
+                                if current_me
                                     .as_deref()
                                     .is_some_and(|me| me.eq_ignore_ascii_case(p))
                                 {
@@ -637,7 +701,8 @@ pub fn GroupWorkspace(
                         } else if event.kind.as_u16() == 9001
                             && let Some(p) = event.tags.iter().find(|t| t.kind() == "p").and_then(|t| t.content())
                         {
-                            if auth_store::get_pubkey()
+                            let current_me = auth_store::AUTH_STATE.peek().pubkey.clone();
+                            if current_me
                                 .as_deref()
                                 .is_some_and(|me| me.eq_ignore_ascii_case(p))
                             {
@@ -700,18 +765,26 @@ pub fn GroupWorkspace(
                     if older.is_empty() {
                         has_more.set(false);
                     } else {
+                        let raw_oldest = older.iter().map(|m| m.created_at).min();
+                        match raw_oldest {
+                            Some(next_ts) if next_ts < until_sec && next_ts > 1 => {
+                                oldest_ts.set(Some(next_ts));
+                            }
+                            Some(next_ts) => {
+                                oldest_ts.set(Some(next_ts));
+                                has_more.set(false);
+                            }
+                            None => {
+                                has_more.set(false);
+                            }
+                        }
                         let existing: HashSet<String> =
                             messages.peek().iter().map(|m| m.id.clone()).collect();
                         let fresh: Vec<GroupMessage> = older
                             .into_iter()
                             .filter(|m| !existing.contains(&m.id))
                             .collect();
-                        if fresh.is_empty() {
-                            has_more.set(false);
-                        } else {
-                            if let Some(first) = fresh.first() {
-                                oldest_ts.set(Some(first.created_at));
-                            }
+                        if !fresh.is_empty() {
                             let mut cur = messages.write();
                             let mut merged = fresh;
                             merged.append(&mut *cur);
@@ -728,6 +801,115 @@ pub fn GroupWorkspace(
         });
     });
 
+    // Cursor pagination (`until`) for Group Threads (`kind:11`/`1111`/`12`)
+    let relay_for_older_notes = relay_url.clone();
+    let gid_for_older_notes = group_id.clone();
+    let handle_load_older_notes = use_callback(move |_: ()| {
+        if *notes_loading_more.peek() || !*notes_has_more.peek() {
+            return;
+        }
+        let Some(until_sec) = *notes_oldest_ts.peek() else {
+            notes_has_more.set(false);
+            return;
+        };
+        if until_sec <= 1 {
+            notes_has_more.set(false);
+            return;
+        }
+        let r = relay_for_older_notes.clone();
+        let g = gid_for_older_notes.clone();
+        let stamp = load_guard.current();
+        notes_loading_more.set(true);
+        spawn(async move {
+            match fetch_group_notes(&r, &g, 50, Some(until_sec.saturating_sub(1))).await {
+                Ok(older) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    if older.is_empty() {
+                        notes_has_more.set(false);
+                    } else {
+                        let raw_oldest = older.iter().map(|n| n.created_at).min();
+                        match raw_oldest {
+                            Some(next_ts) if next_ts < until_sec && next_ts > 1 => {
+                                notes_oldest_ts.set(Some(next_ts));
+                            }
+                            Some(next_ts) => {
+                                notes_oldest_ts.set(Some(next_ts));
+                                notes_has_more.set(false);
+                            }
+                            None => {
+                                notes_has_more.set(false);
+                            }
+                        }
+                        let existing: HashSet<String> =
+                            notes_list.peek().iter().map(|n| n.id.clone()).collect();
+                        let fresh: Vec<GroupNote> = older
+                            .into_iter()
+                            .filter(|n| !existing.contains(&n.id))
+                            .collect();
+                        if !fresh.is_empty() {
+                            let mut cur = notes_list.write();
+                            cur.extend(fresh);
+                            cur.sort_compact_by_key(|n| std::cmp::Reverse(n.created_at));
+                        }
+                    }
+                }
+                Err(e) => log::warn!("Failed to load older group threads: {e}"),
+            }
+            if !load_guard.is_stale(stamp) {
+                notes_loading_more.set(false);
+            }
+        });
+    });
+
+    // Shared join action handler
+    let relay_join = relay_url.clone();
+    let gid_join = group_id.clone();
+    let perform_join = use_callback(move |code_opt: Option<String>| {
+        if *joining.peek() {
+            return;
+        }
+        let r = relay_join.clone();
+        let g = gid_join.clone();
+        let toast_c = toast;
+        joining.set(true);
+        spawn(async move {
+            match join_group(&r, &g, None, code_opt.as_deref()).await {
+                Ok(JoinOutcome::AlreadyMember) => {
+                    let _ = add_group_to_user_list(&r, &g).await;
+                    if !matches!(*membership.peek(), GroupMembershipStatus::Admin { .. }) {
+                        membership.set(GroupMembershipStatus::Member);
+                    }
+                    toast_c.success(
+                        "You are already a member — added to My Groups".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                }
+                Ok(JoinOutcome::Accepted { .. }) => {
+                    let _ = add_group_to_user_list(&r, &g).await;
+                    // Re-check membership immediately (open groups admit right away)
+                    if let Some(pk) = auth_store::get_pubkey()
+                        && let Ok(st) = check_membership_status(&r, &g, &pk).await
+                    {
+                        membership.set(st);
+                    }
+                    toast_c.success(
+                        "Join request accepted by relay".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                }
+                Err(err) => {
+                    toast_c.error(
+                        format!("Join rejected: {err}"),
+                        ToastOptions::new().duration(Duration::from_secs(4)),
+                    );
+                }
+            }
+            joining.set(false);
+        });
+    });
+
     if !client_ready {
         return rsx! { ClientInitializing {} };
     }
@@ -739,7 +921,7 @@ pub fn GroupWorkspace(
         GroupMembershipStatus::Admin { .. } | GroupMembershipStatus::Member
     );
     let is_admin = matches!(cur_membership, GroupMembershipStatus::Admin { .. });
-    let my_pk_for_caps = auth_store::get_pubkey().unwrap_or_default();
+    let my_pk_for_caps = auth_pubkey.clone().unwrap_or_default();
     let chat_caps = crate::components::groups::chat::resolve_chat_capabilities(
         &admins_list.read(),
         &my_pk_for_caps,
@@ -788,52 +970,7 @@ pub fn GroupWorkspace(
         .trim_end_matches('/')
         .to_string();
     let cur_tab = *active_tab.read();
-    let user_pk = auth_store::get_pubkey();
-
-    // Shared join action handler
-    let relay_join = relay_url.clone();
-    let gid_join = group_id.clone();
-    let perform_join = use_callback(move |code_opt: Option<String>| {
-        if *joining.peek() {
-            return;
-        }
-        let r = relay_join.clone();
-        let g = gid_join.clone();
-        let toast_c = toast;
-        joining.set(true);
-        spawn(async move {
-            match join_group(&r, &g, None, code_opt.as_deref()).await {
-                Ok(JoinOutcome::AlreadyMember) => {
-                    let _ = add_group_to_user_list(&r, &g).await;
-                    membership.set(GroupMembershipStatus::Member);
-                    toast_c.success(
-                        "You are already a member — added to My Groups".to_string(),
-                        ToastOptions::new().duration(Duration::from_secs(2)),
-                    );
-                }
-                Ok(JoinOutcome::Accepted { .. }) => {
-                    let _ = add_group_to_user_list(&r, &g).await;
-                    // Re-check membership immediately (open groups admit right away)
-                    if let Some(pk) = auth_store::get_pubkey()
-                        && let Ok(st) = check_membership_status(&r, &g, &pk).await
-                    {
-                        membership.set(st);
-                    }
-                    toast_c.success(
-                        "Join request accepted by relay".to_string(),
-                        ToastOptions::new().duration(Duration::from_secs(2)),
-                    );
-                }
-                Err(err) => {
-                    toast_c.error(
-                        format!("Join rejected: {err}"),
-                        ToastOptions::new().duration(Duration::from_secs(4)),
-                    );
-                }
-            }
-            joining.set(false);
-        });
-    });
+    let user_pk = auth_pubkey;
 
     let root_height_cls = if embedded {
         "flex-1 min-h-0 flex flex-col bg-background"
@@ -1168,6 +1305,9 @@ pub fn GroupWorkspace(
                                     editing: editing.read().clone(),
                                     on_clear_reply: move |_| reply_to.set(None),
                                     on_clear_edit: move |_| editing.set(None),
+                                    on_deleted: move |eid: String| {
+                                        messages.write().retain(|m| m.id != eid);
+                                    },
                                     on_sent: move |msg: GroupMessage| {
                                         let mut cur = messages.write();
                                         if !cur.iter().any(|m| m.id == msg.id) {
@@ -1233,6 +1373,9 @@ pub fn GroupWorkspace(
                             relay_url: relay_url.clone(),
                             group_id: group_id.clone(),
                             can_write,
+                            has_more: *notes_has_more.read(),
+                            loading_more: *notes_loading_more.read(),
+                            on_load_more: handle_load_older_notes,
                             on_note_published: move |note: GroupNote| {
                                 let mut cur = notes_list.write();
                                 if !cur.iter().any(|n| n.id == note.id) {

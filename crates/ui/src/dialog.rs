@@ -170,15 +170,82 @@ pub fn DialogContent(props: DialogContentProps) -> Element {
                 document.removeEventListener('keydown', onKeyDown, true);
                 if (window.__nbDialogCleanups) delete window.__nbDialogCleanups[id];
             };
-            const getDialogZ = (node) => {
-                let topZ = 0;
+            const isFlexOrGridParent = (node) => {
+                const parent = node && node.parentElement;
+                if (!parent) return false;
+                const display = window.getComputedStyle(parent).display;
+                return (
+                    display === 'flex' ||
+                    display === 'inline-flex' ||
+                    display === 'grid' ||
+                    display === 'inline-grid'
+                );
+            };
+            const createsStackingContext = (node, style, numericZ, zApplies) => {
+                const pos = style.position;
+                if (pos === 'fixed' || pos === 'sticky') return true;
+                if (numericZ && zApplies) return true;
+                const opacity = Number.parseFloat(style.opacity);
+                if (Number.isFinite(opacity) && opacity < 1) return true;
+                if (
+                    style.isolation === 'isolate' ||
+                    (style.transform && style.transform !== 'none') ||
+                    (style.filter && style.filter !== 'none') ||
+                    (style.backdropFilter && style.backdropFilter !== 'none') ||
+                    (style.perspective && style.perspective !== 'none') ||
+                    (style.clipPath && style.clipPath !== 'none') ||
+                    (style.mask && style.mask !== 'none') ||
+                    (style.mixBlendMode && style.mixBlendMode !== 'normal')
+                ) {
+                    return true;
+                }
+                const contain = style.contain || '';
+                if (/\b(layout|paint|strict|content)\b/.test(contain)) return true;
+                const willChange = style.willChange || '';
+                if (/\b(opacity|transform|filter|backdrop-filter|perspective|clip-path|mask|isolation|mix-blend-mode|z-index)\b/.test(willChange)) {
+                    return true;
+                }
+                return false;
+            };
+            const getStackingPath = (node) => {
+                const chain = [];
                 let cur = node;
                 while (cur && cur !== document.body && cur !== document.documentElement) {
-                    const z = Number.parseInt(window.getComputedStyle(cur).zIndex, 10);
-                    if (Number.isFinite(z)) topZ = z;
+                    chain.push(cur);
                     cur = cur.parentElement;
                 }
-                return topZ;
+                chain.reverse();
+                const path = [];
+                for (let i = 0; i < chain.length; i++) {
+                    const current = chain[i];
+                    const style = window.getComputedStyle(current);
+                    const z = Number.parseInt(style.zIndex, 10);
+                    const numericZ = Number.isFinite(z);
+                    const zApplies = style.position !== 'static' || isFlexOrGridParent(current);
+                    if (createsStackingContext(current, style, numericZ, zApplies)) {
+                        path.push({ el: current, z: (numericZ && zApplies) ? z : 0 });
+                    }
+                }
+                return path;
+            };
+            const compareDialogs = (a, pathA, b, pathB) => {
+                const len = Math.min(pathA.length, pathB.length);
+                for (let i = 0; i < len; i++) {
+                    if (pathA[i].el === pathB[i].el) continue;
+                    if (pathA[i].z !== pathB[i].z) return pathA[i].z - pathB[i].z;
+                    const rel = pathA[i].el.compareDocumentPosition(pathB[i].el);
+                    return (rel & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
+                }
+                if (pathA.length !== pathB.length) {
+                    if (pathA.length > pathB.length) {
+                        return pathA[len].z < 0 ? -1 : 1;
+                    }
+                    return pathB[len].z < 0 ? 1 : -1;
+                }
+                if (a.contains(b)) return -1;
+                if (b.contains(a)) return 1;
+                const rel = a.compareDocumentPosition(b);
+                return (rel & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
             };
             const getTopDialog = () => {
                 const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(
@@ -186,13 +253,13 @@ pub fn DialogContent(props: DialogContentProps) -> Element {
                 );
                 if (!dialogs.length) return null;
                 let best = dialogs[0];
-                let bestZ = getDialogZ(best);
+                let bestPath = getStackingPath(best);
                 for (let i = 1; i < dialogs.length; i++) {
                     const d = dialogs[i];
-                    const z = getDialogZ(d);
-                    if (z > bestZ || best.contains(d) || (z === bestZ && !d.contains(best))) {
+                    const path = getStackingPath(d);
+                    if (compareDialogs(d, path, best, bestPath) > 0) {
                         best = d;
-                        bestZ = z;
+                        bestPath = path;
                     }
                 }
                 return best;

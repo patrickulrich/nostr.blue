@@ -444,6 +444,9 @@ impl MdkAccountSession {
                 Ok::<(), StorageError>(())
             })
             .map_err(|e| format!("failed clearing pending_confirmation: {e}"))?;
+        // P0-27: Initialize `GroupMaintenanceState.enrolled_at` & Post-Join
+        // quiet/grace strictly upon explicit acceptance (never while unanswered).
+        self.enroll_group_maintenance_on_accept(&gid, now);
         let effects = self.drain_effects(now)?;
         let summary = self.extract_group_summary(&gid)?;
         let groups = self.list_groups();
@@ -461,74 +464,204 @@ impl MdkAccountSession {
         })
     }
 
-    /// Decline a pending unsolicited MLS group invitation
-    /// (`pending_confirmation == true`), matching MDK `marmot-app`'s
-    /// `decline_group_invite`: verifies the resolved head group is STILL
-    /// pending (never leaving an already-accepted chat), stages MLS `Leave` /
-    /// `StepDownAndLeave`, clears `pending_confirmation` while preserving
-    /// `via_welcome_message_id_hex` for the replay guard, and records the
-    /// declined generation decision.
-    pub fn decline_pending_group_invitation(
+    /// Phase 1 of declining a pending unsolicited MLS group invitation
+    /// (`W2-P1-11`):
+    /// - Resolves the `ReInit` lineage head and verifies it is STILL unaccepted
+    ///   (`pending_confirmation` or prior unfinished `declined`).
+    /// - Filters `0x8003` `admin_pubkeys` strictly against deduplicated live
+    ///   MLS tree leaves (`Engine::members`) before deciding `StepDownAndLeave`
+    ///   vs `AdminDepletion`, requiring explicit `confirm_admin_step_down` if
+    ///   admin step-down is needed.
+    /// - Marks durable `Declined { leave_pending: true }` (NEVER `Accepted`!)
+    ///   and records `set_invitation_generation_decision(adm.generation, false)`
+    ///   before staging MLS `Leave` / `StepDownAndLeave`, so a failed relay
+    ///   publish can NEVER promote a declined group into Known Chats.
+    pub fn stage_decline_pending_group_invitation(
         &mut self,
         mls_group_id_hex: &str,
+        confirm_admin_step_down: bool,
         now_secs: u64,
-    ) -> Result<MarmotStagedCommitResult, String> {
+    ) -> Result<MarmotDeclinePendingResult, String> {
         let now = self.refresh_now(now_secs);
         let requested_gid = parse_group_id(mls_group_id_hex)?;
         let gid = self.resolve_reinit_head(&requested_gid);
         let conf = self.storage.get_group_confirmation(&gid);
-        if !conf.pending_confirmation {
+        if !conf.is_unaccepted() {
             return Err(
                 "Refusing to decline: group invitation is not pending confirmation".to_string(),
             );
         }
         let resolved_hex = hex::encode(gid.as_slice());
         let summary_before = self.extract_group_summary(&gid)?;
-        let is_admin = summary_before
-            .admin_pubkeys
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&self.pubkey_hex));
-        let step_down_if_admin = is_admin && summary_before.admin_pubkeys.len() > 1;
+
+        // Filter `0x8003` admin_pubkeys strictly against deduplicated live MLS
+        // tree leaves so stale/forged non-member admin entries cannot fool
+        // `StepDownAndLeave` vs `AdminDepletion` classification.
+        let live_members: HashSet<String> = self
+            .engine()?
+            .members(&gid)
+            .map_err(|e| format!("failed reading live MLS tree leaves: {e}"))?
+            .into_iter()
+            .map(|m| hex::encode(m.id.as_slice()).to_ascii_lowercase())
+            .collect();
+        let mut live_admins: BTreeSet<String> = BTreeSet::new();
+        for admin in &summary_before.admin_pubkeys {
+            let lower = admin.trim().to_ascii_lowercase();
+            if live_members.contains(&lower) {
+                live_admins.insert(lower);
+            }
+        }
+        let self_hex = self.pubkey_hex.to_ascii_lowercase();
+        let is_live_admin = live_admins.contains(&self_hex);
+        if is_live_admin && live_admins.len() <= 1 {
+            return Ok(MarmotDeclinePendingResult::AdminDepletion {
+                resolved_group_id_hex: resolved_hex,
+            });
+        }
+        if is_live_admin && live_admins.len() > 1 && !confirm_admin_step_down {
+            return Ok(MarmotDeclinePendingResult::AdminStepDownRequired {
+                resolved_group_id_hex: resolved_hex,
+                active_admin_count: live_admins.len(),
+            });
+        }
 
         self.storage
             .with_transaction(|tx| {
                 tx.apply_group_confirmation(
                     &gid,
-                    crate::mdk_storage::partitions::GroupConfirmationProjection::Accepted,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::Declined {
+                        leave_pending: true,
+                    },
                 )?;
                 if let Some(adm) = tx.invitation_admission(&gid)? {
                     tx.set_invitation_generation_decision(adm.generation, false)?;
                 }
                 Ok::<(), StorageError>(())
             })
-            .map_err(|e| format!("failed clearing pending_confirmation on decline: {e}"))?;
+            .map_err(|e| format!("failed recording Declined state: {e}"))?;
 
-        match self.leave_group(&resolved_hex, step_down_if_admin, now) {
-            Ok(staged) => Ok(staged),
-            Err(_leave_err) => {
-                // Even if the group cannot stage an MLS Leave (e.g. already
-                // removed or sole-admin constraint), forget locally so the
-                // declined unsolicited invite cannot resurface.
-                let _ = self.engine_mut().and_then(|e| {
-                    e.forget_group_local(&gid).map_err(|err| err.to_string())
-                });
-                let effects = self.drain_effects(now)?;
-                let partition_ops = self
-                    .storage
-                    .take_dirty_partition_ops()
-                    .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
-                Ok(MarmotStagedCommitResult {
-                    commit_event: None,
-                    pending_ref: None,
-                    queued_intent_id_hex: None,
-                    no_change: false,
-                    target_epoch: summary_before.epoch,
-                    group_relays: summary_before.relays,
-                    welcomes: Vec::new(),
-                    partition_ops,
-                    effects,
-                })
-            }
+        let staged = self.leave_group(&resolved_hex, is_live_admin, now)?;
+        Ok(MarmotDeclinePendingResult::StagedLeave {
+            resolved_group_id_hex: resolved_hex,
+            staged: Box::new(staged),
+        })
+    }
+
+    /// Phase 2 of declining a pending MLS group invitation (`W2-P1-11`):
+    /// commits terminal `Declined { leave_pending: false }` (preserving the
+    /// `via_welcome` replay guard and declined generation decision) ONLY after
+    /// MLS `Leave` settles on relays.
+    pub fn finalize_declined_group_invitation(
+        &mut self,
+        mls_group_id_hex: &str,
+        now_secs: u64,
+    ) -> Result<MarmotMutationResult, String> {
+        let now = self.refresh_now(now_secs);
+        let requested_gid = parse_group_id(mls_group_id_hex)?;
+        let gid = self.resolve_reinit_head(&requested_gid);
+        let conf = self.storage.get_group_confirmation(&gid);
+        if !conf.is_unaccepted() {
+            return Err(
+                "Refusing to finalize decline: group invitation is already accepted".to_string(),
+            );
+        }
+        self.storage
+            .with_transaction(|tx| {
+                tx.apply_group_confirmation(
+                    &gid,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::Declined {
+                        leave_pending: false,
+                    },
+                )?;
+                if let Some(adm) = tx.invitation_admission(&gid)? {
+                    tx.set_invitation_generation_decision(adm.generation, false)?;
+                }
+                Ok::<(), StorageError>(())
+            })
+            .map_err(|e| format!("failed finalizing Declined state: {e}"))?;
+        let effects = self.drain_effects(now)?;
+        let groups = Some(self.list_groups());
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok(MarmotMutationResult {
+            identity_pubkey_hex: self.pubkey_hex.clone(),
+            groups,
+            pending_welcomes: Some(self.list_pending_welcomes()),
+            partition_ops,
+            effects,
+        })
+    }
+
+    /// Zero-contact local decline ("Ignore & Forget" / unreachable-relay
+    /// fallback) for an unaccepted pending/declined invitation (`W2-P1-11`):
+    /// records durable `set_invitation_generation_decision(gen, false)` and
+    /// calls `Engine::forget_group_local(&gid)` with ZERO relay contact.
+    pub fn decline_pending_group_invitation_local(
+        &mut self,
+        mls_group_id_hex: &str,
+        now_secs: u64,
+    ) -> Result<MarmotMutationResult, String> {
+        let now = self.refresh_now(now_secs);
+        let requested_gid = parse_group_id(mls_group_id_hex)?;
+        let gid = self.resolve_reinit_head(&requested_gid);
+        let conf = self.storage.get_group_confirmation(&gid);
+        if !conf.is_unaccepted() {
+            return Err(
+                "Refusing local invite forget: group invitation is already accepted".to_string(),
+            );
+        }
+        self.storage
+            .with_transaction(|tx| {
+                tx.apply_group_confirmation(
+                    &gid,
+                    crate::mdk_storage::partitions::GroupConfirmationProjection::Declined {
+                        leave_pending: false,
+                    },
+                )?;
+                if let Some(adm) = tx.invitation_admission(&gid)? {
+                    tx.set_invitation_generation_decision(adm.generation, false)?;
+                }
+                Ok::<(), StorageError>(())
+            })
+            .map_err(|e| format!("failed persisting local decline decision: {e}"))?;
+        self.engine_mut()?
+            .forget_group_local(&gid)
+            .map_err(|e| format!("forget_group_local failed: {e}"))?;
+        self.mark_key_packages_due_for_immediate_rotation(now);
+        let effects = self.drain_effects(now)?;
+        let groups = Some(self.list_groups());
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok(MarmotMutationResult {
+            identity_pubkey_hex: self.pubkey_hex.clone(),
+            groups,
+            pending_welcomes: Some(self.list_pending_welcomes()),
+            partition_ops,
+            effects,
+        })
+    }
+
+    /// Legacy convenience wrapper delegating to
+    /// [`Self::stage_decline_pending_group_invitation`] for non-admin declines.
+    pub fn decline_pending_group_invitation(
+        &mut self,
+        mls_group_id_hex: &str,
+        now_secs: u64,
+    ) -> Result<MarmotStagedCommitResult, String> {
+        match self.stage_decline_pending_group_invitation(mls_group_id_hex, false, now_secs)? {
+            MarmotDeclinePendingResult::StagedLeave { staged, .. } => Ok(*staged),
+            MarmotDeclinePendingResult::AdminStepDownRequired { .. } => Err(
+                "Admin step-down confirmation required before declining this group invitation"
+                    .to_string(),
+            ),
+            MarmotDeclinePendingResult::AdminDepletion { .. } => Err(
+                "You are the sole active admin; use local Ignore & Forget to decline without leaving the group adminless"
+                    .to_string(),
+            ),
         }
     }
 
@@ -571,6 +704,9 @@ impl MdkAccountSession {
                     tree_key: RatchetTreeBlobKey::from_bytes(stored.tree_key),
                     reference: stored.reference.clone(),
                     info: stored.info.clone(),
+                    reinit_predecessor_blossom_endpoints: stored
+                        .reinit_predecessor_blossom_endpoints
+                        .clone(),
                 })
             });
         if let Some(pending) = pending_rt
@@ -682,7 +818,9 @@ impl MdkAccountSession {
                     _ => None,
                 };
                 if let Some(rt_ref) = rt_ref_opt {
-                    if rt_ref.validate().is_err() {
+                    if rt_ref.validate().is_err()
+                        || rt_ref.blob_size > MAX_RATCHET_TREE_BLOB_SIZE_BYTES
+                    {
                         if let Ok(engine) = self.engine_mut() {
                             let _ = engine.settle_rejected_welcome_delivery(
                                 &transport_msg,
@@ -740,6 +878,8 @@ impl MdkAccountSession {
                         RatchetTreeFetchInspection::Ready {
                             group_id,
                             tree_key,
+                            reinit_predecessor,
+                            reinit_predecessor_blob_endpoints,
                             unverified_group_name,
                             unverified_group_description,
                             ..
@@ -755,6 +895,24 @@ impl MdkAccountSession {
                                     effects: MarmotDrainedEffects::default(),
                                 });
                             }
+                            // W2-P1-12 / MDK `TreeHosts::DeploymentAndPredecessor`:
+                            // Auto-trust predecessor `encrypted-media.v2` Blossom
+                            // endpoints STRICTLY for `ReInit` Welcomes whose local
+                            // predecessor is already accepted (`!is_unaccepted()`).
+                            // Rejoin/re-add/initial Welcomes MUST NOT trust claimed
+                            // group Blossom endpoints prior to ratchet-tree verification.
+                            let trusted_reinit_endpoints = match reinit_predecessor.as_ref() {
+                                Some(pred_gid)
+                                    if self.storage.get_group(pred_gid).is_ok()
+                                        && !self
+                                            .storage
+                                            .get_group_confirmation(pred_gid)
+                                            .is_unaccepted() =>
+                                {
+                                    reinit_predecessor_blob_endpoints
+                                }
+                                _ => Vec::new(),
+                            };
                             let is_pq = matches!(
                                 &peeled.content,
                                 PeeledContent::Welcome {
@@ -801,6 +959,8 @@ impl MdkAccountSession {
                                 tree_key: *tree_key.as_bytes(),
                                 reference: rt_ref.clone(),
                                 info: info.clone(),
+                                reinit_predecessor_blossom_endpoints: trusted_reinit_endpoints
+                                    .clone(),
                             };
                             let _ = self.storage.put_pending_ratchet_tree_welcome(persisted);
                             self.pending_ratchet_tree_welcomes.insert(
@@ -811,6 +971,7 @@ impl MdkAccountSession {
                                     tree_key,
                                     reference: rt_ref,
                                     info: info.clone(),
+                                    reinit_predecessor_blossom_endpoints: trusted_reinit_endpoints,
                                 },
                             );
                             let partition_ops = self
@@ -1023,6 +1184,12 @@ impl MdkAccountSession {
         let Some(rt_ref) = rt_ref_opt else {
             return Ok((false, Vec::new(), None));
         };
+        if rt_ref.blob_size > MAX_RATCHET_TREE_BLOB_SIZE_BYTES {
+            return Err(format!(
+                "Rejoin external ratchet-tree blob size ({} bytes) exceeds 16 MiB cap",
+                rt_ref.blob_size
+            ));
+        }
         let inspection = self
             .engine()?
             .inspect_rejoin_welcome_for_ratchet_tree_fetch(&stored_msg, &peeled)
@@ -1042,19 +1209,56 @@ impl MdkAccountSession {
         }
     }
 
+    /// Return predecessor-authenticated `ReInit` Blossom endpoints trusted for
+    /// `welcome_id_hex` (`TreeHosts::DeploymentAndPredecessor`). Strictly empty
+    /// for initial invitations, Rejoin Welcomes, or unaccepted predecessors.
+    pub fn get_welcome_trusted_blossom_endpoints(&self, welcome_id_hex: &str) -> Vec<String> {
+        let normalized = welcome_id_hex.trim().to_ascii_lowercase();
+        if let Some(cached) = self.pending_ratchet_tree_welcomes.get(&normalized) {
+            return cached.reinit_predecessor_blossom_endpoints.clone();
+        }
+        self.storage
+            .get_pending_ratchet_tree_welcome(&normalized)
+            .ok()
+            .flatten()
+            .map(|stored| stored.reinit_predecessor_blossom_endpoints.clone())
+            .unwrap_or_default()
+    }
+
     pub fn accept_pending_welcome(
         &mut self,
         welcome_id_hex: &str,
         ratchet_tree_blob_b64: Option<String>,
         rejoin_unwrapped: Option<MarmotRejoinUnwrapped>,
     ) -> Result<MarmotGroupMutationResult, String> {
+        match self.accept_pending_welcome_with_outcome(
+            welcome_id_hex,
+            ratchet_tree_blob_b64,
+            rejoin_unwrapped,
+        )? {
+            AcceptPendingWelcomeOutcome::Joined(res) => Ok(*res),
+            AcceptPendingWelcomeOutcome::RejoinOfferCreated { group_id_hex, .. } => Err(format!(
+                "rejoin_confirmation_required: Welcome targets active local group {group_id_hex}; confirm rejoin separately"
+            )),
+        }
+    }
+
+    pub fn accept_pending_welcome_with_outcome(
+        &mut self,
+        welcome_id_hex: &str,
+        ratchet_tree_blob_b64: Option<String>,
+        rejoin_unwrapped: Option<MarmotRejoinUnwrapped>,
+    ) -> Result<AcceptPendingWelcomeOutcome, String> {
         let normalized = welcome_id_hex.trim().to_ascii_lowercase();
 
         // Case 1: External ratchet-tree Welcome staged in memory OR persisted in
-        // `AccountPartition` across page reloads / worker restarts. Keep both
-        // intact until `join_welcome_with_ratchet_tree` succeeds so transient
-        // fetch/decrypt errors never destroy the invitation.
-        let pending_rt_opt = if let Some(cached) = self.pending_ratchet_tree_welcomes.get(&normalized).cloned() {
+        // `AccountPartition` across page reloads / worker restarts (skipped when
+        // caller supplied `rejoin_unwrapped` to confirm a recorded Rejoin Offer
+        // in Case 2). Keep intact until `join_welcome_with_ratchet_tree` succeeds
+        // so transient fetch/hash errors never destroy the invitation.
+        let pending_rt_opt = if rejoin_unwrapped.is_some() {
+            None
+        } else if let Some(cached) = self.pending_ratchet_tree_welcomes.get(&normalized).cloned() {
             Some(cached)
         } else if let Ok(Some(stored)) = self.storage.get_pending_ratchet_tree_welcome(&normalized) {
             let gift_wrap = Event::from_json(&stored.gift_wrap_json)
@@ -1089,6 +1293,9 @@ impl MdkAccountSession {
                 tree_key: RatchetTreeBlobKey::from_bytes(stored.tree_key),
                 reference: stored.reference.clone(),
                 info: stored.info.clone(),
+                reinit_predecessor_blossom_endpoints: stored
+                    .reinit_predecessor_blossom_endpoints
+                    .clone(),
             })
         } else {
             None
@@ -1096,7 +1303,9 @@ impl MdkAccountSession {
 
         if let Some(pending) = pending_rt_opt {
             let now = self.effective_now_secs();
-            if pending.reference.validate().is_err() {
+            if pending.reference.validate().is_err()
+                || pending.reference.blob_size > MAX_RATCHET_TREE_BLOB_SIZE_BYTES
+            {
                 if let Ok(engine) = self.engine_mut() {
                     let _ = engine.settle_rejected_welcome_delivery(
                         &pending.msg,
@@ -1106,7 +1315,7 @@ impl MdkAccountSession {
                 }
                 self.pending_ratchet_tree_welcomes.remove(&normalized);
                 let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
-                return Err("External ratchet-tree Welcome reference is invalid".to_string());
+                return Err("External ratchet-tree Welcome reference is invalid or exceeds 16 MiB".to_string());
             }
             if is_ratchet_tree_deadline_expired(pending.reference.available_until, now) {
                 self.pending_ratchet_tree_welcomes.remove(&normalized);
@@ -1119,27 +1328,36 @@ impl MdkAccountSession {
             let blob_bytes = BASE64_STANDARD
                 .decode(blob_b64.as_bytes())
                 .map_err(|e| format!("invalid ratchet_tree_blob_b64: {e}"))?;
+            if blob_bytes.len() > MAX_RATCHET_TREE_BLOB_SIZE_BYTES as usize {
+                return Err("Downloaded ratchet-tree blob exceeds 16 MiB cap".to_string());
+            }
             let tree_tls = match decrypt_and_verify_ratchet_tree_blob(
                 &blob_bytes,
                 &pending.reference,
                 &pending.tree_key,
             ) {
                 Ok(tls) => tls,
-                Err(e) => {
-                    if Sha256::digest(&blob_bytes).as_slice()
-                        == pending.reference.blob_sha256.as_slice()
-                    {
-                        if let Ok(engine) = self.engine_mut() {
-                            let _ = engine.settle_rejected_welcome_delivery(
-                                &pending.msg,
-                                Some(&pending.peeled),
-                                EngineError::InvalidWelcome,
-                            );
-                        }
-                        self.pending_ratchet_tree_welcomes.remove(&normalized);
-                        let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
+                Err(RatchetTreeBlobError::InvalidBlob(reason)) => {
+                    // Rule R4: exact `blob_size` AND `blob_sha256` matched, but
+                    // AEAD / canonical padding / TLS framing failed -> permanent.
+                    if let Ok(engine) = self.engine_mut() {
+                        let _ = engine.settle_rejected_welcome_delivery(
+                            &pending.msg,
+                            Some(&pending.peeled),
+                            EngineError::InvalidWelcome,
+                        );
                     }
-                    return Err(format!("ratchet-tree blob verification failed: {e}"));
+                    self.pending_ratchet_tree_welcomes.remove(&normalized);
+                    let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
+                    return Err(format!("ratchet-tree blob failed cryptographic verification: {reason}"));
+                }
+                Err(RatchetTreeBlobError::HashOrSizeMismatch) => {
+                    // Rule R4: transient/unavailable on this server -> do NOT
+                    // reject the Welcome; preserve it for next locator / retry.
+                    return Err(
+                        "ratchet-tree blob length or SHA-256 did not match reference (transient)"
+                            .to_string(),
+                    );
                 }
             };
 
@@ -1159,27 +1377,34 @@ impl MdkAccountSession {
                 Err(EngineError::InvalidTransition(ref t))
                     if t.from == "ActiveMember" && t.to == "JoinWelcome" =>
                 {
-                    // Explicit user acceptance of a `0xF2E1` Welcome targeting an
-                    // existing group: MDK just recorded the rejoin offer token, so
-                    // complete the consented rejoin immediately with the verified tree.
-                    let token = self
+                    // W2-P1-12: Consenting to fetch an external Blossom host
+                    // consents ONLY to the HTTP fetch. Because this verified
+                    // Welcome targets an already-active local group, MDK just
+                    // recorded a Rejoin Offer token; return `RejoinOfferCreated`
+                    // so the user must separately confirm replacing their local
+                    // branch rather than silently overwriting it!
+                    if let Some(cached) = self.pending_ratchet_tree_welcomes.get_mut(&normalized) {
+                        cached.info.is_rejoin = true;
+                    }
+                    if let Ok(Some(mut stored_rt)) =
+                        self.storage.get_pending_ratchet_tree_welcome(&normalized)
+                    {
+                        stored_rt.info.is_rejoin = true;
+                        let _ = self.storage.put_pending_ratchet_tree_welcome(stored_rt);
+                    }
+                    let effects = self.drain_effects(now)?;
+                    let pending_welcomes = self.list_pending_welcomes();
+                    let partition_ops = self
                         .storage
-                        .list_welcomes()
-                        .map_err(|e| format!("failed listing rejoin offer: {e}"))?
-                        .into_iter()
-                        .find(|w| w.message_id == pending.msg.id)
-                        .and_then(|w| w.rejoin.map(|r| r.local_state_token))
-                        .ok_or_else(|| {
-                            "rejoin confirmation required but stored offer missing".to_string()
-                        })?;
-                    self.engine_mut()?
-                        .confirm_group_rejoin_with_ratchet_tree(
-                            &pending.msg.id,
-                            &token,
-                            pending.peeled,
-                            Some(&tree_tls),
-                        )
-                        .map_err(|e| format!("confirm_group_rejoin_with_ratchet_tree failed: {e}"))?
+                        .take_dirty_partition_ops()
+                        .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+                    return Ok(AcceptPendingWelcomeOutcome::RejoinOfferCreated {
+                        group_id_hex: pending.info.mls_group_id_hex,
+                        welcome_id_hex: normalized,
+                        pending_welcomes,
+                        partition_ops,
+                        effects: Box::new(effects),
+                    });
                 }
                 Err(e) => {
                     let msg = format!("join_welcome_with_ratchet_tree failed: {e}");
@@ -1206,18 +1431,7 @@ impl MdkAccountSession {
             // tapped Accept on this `0xF2E1` Welcome, keep `pending_confirmation = true`
             // and raise conflict alerts whenever any peer leaf conflicts with its
             // pinned ML-DSA-44 key until explicitly confirmed.
-            let is_device_group = self
-                .storage
-                .trusted_device_group_id()
-                .ok()
-                .flatten()
-                .as_ref()
-                == Some(&gid)
-                || self.storage.get_group(&gid).ok().is_some_and(|g| {
-                    g.required_capabilities
-                        .app_components
-                        .contains(DEVICE_ROSTER_COMPONENT_ID)
-                });
+            let is_device_group = self.is_device_group_id(&gid);
             let leaves_res = self.peer_pq_leaves(&gid);
             let has_pq_conflict = if is_device_group {
                 false
@@ -1256,6 +1470,7 @@ impl MdkAccountSession {
                     }
                     Ok::<(), StorageError>(())
                 });
+                self.enroll_group_maintenance_on_accept(&gid, now);
             }
             let summary = self.extract_group_summary(&gid)?;
             let groups = self.list_groups();
@@ -1263,14 +1478,16 @@ impl MdkAccountSession {
                 .storage
                 .take_dirty_partition_ops()
                 .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
-            return Ok(MarmotGroupMutationResult {
-                summary,
-                identity_pubkey_hex: self.pubkey_hex.clone(),
-                groups,
-                welcomes: Vec::new(),
-                partition_ops,
-                effects,
-            });
+            return Ok(AcceptPendingWelcomeOutcome::Joined(Box::new(
+                MarmotGroupMutationResult {
+                    summary,
+                    identity_pubkey_hex: self.pubkey_hex.clone(),
+                    groups,
+                    welcomes: Vec::new(),
+                    partition_ops,
+                    effects,
+                },
+            )));
         }
 
         // Case 2: Persisted rejoin Welcome in MDK WelcomeStorage awaiting user consent.
@@ -1340,8 +1557,10 @@ impl MdkAccountSession {
                     );
                 }
             };
-            if rt_ref.validate().is_err() {
-                return Err("Rejoin external ratchet-tree reference is invalid".to_string());
+            if rt_ref.validate().is_err()
+                || rt_ref.blob_size > MAX_RATCHET_TREE_BLOB_SIZE_BYTES
+            {
+                return Err("Rejoin external ratchet-tree reference is invalid or exceeds 16 MiB".to_string());
             }
             if is_ratchet_tree_deadline_expired(rt_ref.available_until, now) {
                 return Err("Rejoin external ratchet-tree Welcome expired past available_until".to_string());
@@ -1363,6 +1582,9 @@ impl MdkAccountSession {
             let blob_bytes = BASE64_STANDARD
                 .decode(blob_b64.as_bytes())
                 .map_err(|e| format!("invalid ratchet_tree_blob_b64: {e}"))?;
+            if blob_bytes.len() > MAX_RATCHET_TREE_BLOB_SIZE_BYTES as usize {
+                return Err("Downloaded rejoin ratchet-tree blob exceeds 16 MiB cap".to_string());
+            }
             Some(
                 decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &rt_ref, &tree_key)
                     .map_err(|e| format!("rejoin ratchet-tree blob verification failed: {e}"))?,
@@ -1380,6 +1602,8 @@ impl MdkAccountSession {
                 tree_tls_opt.as_deref(),
             )
             .map_err(|e| format!("confirm_group_rejoin failed: {e}"))?;
+        self.pending_ratchet_tree_welcomes.remove(&normalized);
+        let _ = self.storage.remove_pending_ratchet_tree_welcome(&normalized);
         let _ = self.storage.mark_welcome_handled(normalized);
         // Drain effects BEFORE `extract_group_summary` (`P2-39`) so device-group
         // activation, confirmation projection, and `0x8011` PQ key conflict gating
@@ -1429,14 +1653,16 @@ impl MdkAccountSession {
             .storage
             .take_dirty_partition_ops()
             .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
-        Ok(MarmotGroupMutationResult {
-            summary,
-            identity_pubkey_hex: self.pubkey_hex.clone(),
-            groups,
-            welcomes: Vec::new(),
-            partition_ops,
-            effects,
-        })
+        Ok(AcceptPendingWelcomeOutcome::Joined(Box::new(
+            MarmotGroupMutationResult {
+                summary,
+                identity_pubkey_hex: self.pubkey_hex.clone(),
+                groups,
+                welcomes: Vec::new(),
+                partition_ops,
+                effects,
+            },
+        )))
     }
 
 }

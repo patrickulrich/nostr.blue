@@ -65,6 +65,7 @@ pub mod workout_merger;
 pub mod zap_splits;
 pub mod zeroize_string;
 
+#[cfg(feature = "chess")]
 pub use nips::chess;
 pub use nips::clink;
 pub use nips::{

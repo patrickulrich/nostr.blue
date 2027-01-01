@@ -8,7 +8,7 @@ use nostrblue_core::lifecycle::{
     marmot_ui_port,
 };
 use nostrblue_core::route_paths;
-use nostrblue_core::stores::auth_store;
+use nostrblue_core::stores::{auth_store, nostr_client, relay};
 use nostrblue_icons::{
     AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, KeyIcon, LockIcon, QrCodeIcon,
     RefreshIcon, RotateCwIcon, ShieldIcon, SpinnerIcon, TrashIcon, XIcon,
@@ -43,6 +43,8 @@ pub fn MarmotDevices() -> Element {
     let toast = consume_toast();
     let is_auth = auth_store::AUTH_STATE.read().is_authenticated;
     let auth_pk = auth_store::AUTH_STATE.read().pubkey.clone().unwrap_or_default();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
     let kp_ref = MARMOT_KEY_PACKAGE_REF.read().clone();
     let pairing_status = MARMOT_PAIRING_STATUS.read().clone();
     let pq_alerts = MARMOT_PEER_PQ_ALERTS.read().clone();
@@ -59,7 +61,8 @@ pub fn MarmotDevices() -> Element {
     let mut linked_devices: Signal<Vec<MarmotLinkedDeviceInfo>> = use_signal(Vec::new);
     let mut loading_details = use_signal(|| false);
     let mut reload_trigger = use_signal(|| 0u64);
-    let mut editing_slot: Signal<Option<(String, String, String, bool)>> = use_signal(|| None);
+    type EditingSlotTuple = (String, String, String, bool, bool);
+    let mut editing_slot: Signal<Option<EditingSlotTuple>> = use_signal(|| None);
     let mut pending_unlink: Signal<Option<(String, String, String)>> = use_signal(|| None);
     let init_stale = use_stale_guard();
 
@@ -67,15 +70,27 @@ pub fn MarmotDevices() -> Element {
     let dg_count = device_groups.len();
     let dg_epoch = device_groups.first().map(|g| g.epoch).unwrap_or(0);
 
-    // Initialize Marmot engine on deep-link mount and hydrate KeyPackage health,
-    // linked device roster, and peer PQ key alerts.
+    // Initialize Marmot engine on deep-link mount once signer & user relays are
+    // ready (`P2-39`), then hydrate KeyPackage health, linked devices, and PQ alerts.
     use_effect(use_reactive(
-        &(is_auth, auth_pk, dg_count, dg_epoch, *reload_trigger.read()),
-        move |(authed, _, _, _, _)| {
+        &(
+            is_auth,
+            has_signer,
+            relays_applied,
+            auth_pk,
+            dg_count,
+            dg_epoch,
+            *reload_trigger.read(),
+        ),
+        move |(authed, signer_ready, relays_ready, _, _, _, _)| {
             if !authed {
                 kp_health.set(None);
                 linked_devices.set(Vec::new());
                 loading_details.set(false);
+                return;
+            }
+            if !signer_ready || !relays_ready {
+                loading_details.set(true);
                 return;
             }
             let stamp = init_stale.bump();
@@ -608,7 +623,7 @@ pub fn MarmotDevices() -> Element {
                                         let is_editing = editing_slot
                                             .read()
                                             .as_ref()
-                                            .is_some_and(|(_, s, _, _)| s == &slot);
+                                            .is_some_and(|(_, s, _, _, _)| s == &slot);
                                         let label_init = dev.label.clone();
                                         let add_all_init = dev.add_to_all_chats;
                                         let bring_hist = dev.bring_history;
@@ -641,6 +656,12 @@ pub fn MarmotDevices() -> Element {
                                                             } else {
                                                                 "Auto-join new chats: Off"
                                                             }
+                                                            " · "
+                                                            if dev.bring_history {
+                                                                "History sync (kind 473): On"
+                                                            } else {
+                                                                "History sync (kind 473): Off"
+                                                            }
                                                         }
                                                     }
                                                     div { class: "flex items-center gap-1 shrink-0",
@@ -661,6 +682,7 @@ pub fn MarmotDevices() -> Element {
                                                                             sl_e.clone(),
                                                                             lb_e.clone(),
                                                                             add_all_init,
+                                                                            bring_hist,
                                                                         )));
                                                                     }
                                                                 }
@@ -695,7 +717,7 @@ pub fn MarmotDevices() -> Element {
                                                     }
                                                 }
                                                 if is_editing
-                                                    && let Some((_, _, ed_label, ed_add_all)) =
+                                                    && let Some((_, _, ed_label, ed_add_all, ed_bring_hist)) =
                                                         editing_slot.read().clone()
                                                 {
                                                     div { class: "pt-2 border-t border-border/60 space-y-2",
@@ -705,7 +727,7 @@ pub fn MarmotDevices() -> Element {
                                                             placeholder: "Device name",
                                                             class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-foreground",
                                                             oninput: move |e| {
-                                                                let next = editing_slot.peek().clone().map(|(dg, sl, _, aa)| (dg, sl, e.value(), aa));
+                                                                let next = editing_slot.peek().clone().map(|(dg, sl, _, aa, bh)| (dg, sl, e.value(), aa, bh));
                                                                 editing_slot.set(next);
                                                             },
                                                         }
@@ -715,11 +737,23 @@ pub fn MarmotDevices() -> Element {
                                                                 checked: ed_add_all,
                                                                 onchange: move |e| {
                                                                     let checked = e.checked();
-                                                                    let next = editing_slot.peek().clone().map(|(dg, sl, lb, _)| (dg, sl, lb, checked));
+                                                                    let next = editing_slot.peek().clone().map(|(dg, sl, lb, _, bh)| (dg, sl, lb, checked, bh));
                                                                     editing_slot.set(next);
                                                                 },
                                                             }
                                                             span { "Automatically include this device in newly created chats" }
+                                                        }
+                                                        label { class: "flex items-center gap-2 text-xs text-foreground cursor-pointer",
+                                                            input {
+                                                                r#type: "checkbox",
+                                                                checked: ed_bring_hist,
+                                                                onchange: move |e| {
+                                                                    let checked = e.checked();
+                                                                    let next = editing_slot.peek().clone().map(|(dg, sl, lb, aa, _)| (dg, sl, lb, aa, checked));
+                                                                    editing_slot.set(next);
+                                                                },
+                                                            }
+                                                            span { "Bring encrypted chat history to this device (kind 473)" }
                                                         }
                                                         button {
                                                             r#type: "button",
@@ -729,7 +763,7 @@ pub fn MarmotDevices() -> Element {
                                                                 if *busy.peek() {
                                                                     return;
                                                                 }
-                                                                let Some((dg, sl, lb, aa)) = editing_slot.peek().clone() else {
+                                                                let Some((dg, sl, lb, aa, bh)) = editing_slot.peek().clone() else {
                                                                     return;
                                                                 };
                                                                 busy.set(true);
@@ -742,7 +776,7 @@ pub fn MarmotDevices() -> Element {
                                                                                 sl,
                                                                                 lb,
                                                                                 aa,
-                                                                                bring_hist,
+                                                                                bh,
                                                                                 keep_inactive,
                                                                             )
                                                                             .await
@@ -750,7 +784,11 @@ pub fn MarmotDevices() -> Element {
                                                                             Ok(()) => {
                                                                                 editing_slot.set(None);
                                                                                 toast.success(
-                                                                                    "Device settings updated".to_string(),
+                                                                                    if bh {
+                                                                                        "Device settings saved — syncing encrypted chat history (kind 473)".to_string()
+                                                                                    } else {
+                                                                                        "Device settings updated".to_string()
+                                                                                    },
                                                                                     ToastOptions::new(),
                                                                                 );
                                                                                 let next = reload_trigger.peek().wrapping_add(1);

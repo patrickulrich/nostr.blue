@@ -39,6 +39,9 @@ use crate::utils::truncate_pubkey;
 const PHOTO_DURATION_MS: f64 = 5000.0;
 const TICK_MS: u32 = 50;
 const VIDEO_POLL_MS: u32 = 140;
+/// Maximum time to wait for a public story `<video>` to emit `loadeddata`/`canplay`
+/// before falling back to the next `imeta` `fallback` URL or showing a retry prompt.
+const VIDEO_LOAD_TIMEOUT_MS: u32 = 20_000;
 /// A press longer than this is a pause, not a tap.
 const HOLD_THRESHOLD_MS: u64 = 250;
 /// Quick emoji palette on the story bottom bar.
@@ -56,6 +59,10 @@ pub fn StoryViewer(
     #[props(default)] start_story: Option<usize>,
     on_close: EventHandler<()>,
 ) -> Element {
+    let groups: Vec<StoryGroup> = groups
+        .into_iter()
+        .filter(|g| !g.stories.is_empty())
+        .collect();
     if groups.is_empty() {
         return rsx! {};
     }
@@ -71,12 +78,26 @@ pub fn StoryViewer(
 
 #[component]
 fn StoryViewerInner(
-    groups: Vec<StoryGroup>,
+    groups: ReadSignal<Vec<StoryGroup>>,
     start_group: usize,
     start_story: Option<usize>,
     on_close: EventHandler<()>,
 ) -> Element {
-    let start_group = start_group.min(groups.len() - 1);
+    let (clamped_start_group, initial_story) = {
+        let initial_groups = groups.peek();
+        let g0 = start_group.min(initial_groups.len().saturating_sub(1));
+        let s0 = match start_story {
+            Some(idx) => initial_groups
+                .get(g0)
+                .map(|g| idx.min(g.stories.len().saturating_sub(1)))
+                .unwrap_or(0),
+            None => initial_groups
+                .get(g0)
+                .map(|g| g.first_unseen(&|id| seen::has_seen(id)))
+                .unwrap_or(0),
+        };
+        (g0, s0)
+    };
     let nav = navigator();
     let toast = consume_toast();
 
@@ -88,25 +109,19 @@ fn StoryViewerInner(
         }
     });
     use_drop(move || {
+        crate::platform::android_push::set_android_secure_screen(false);
         if dioxus::core::Runtime::try_current().is_some() {
             let mut open_sig = crate::stores::back_navigation::STORY_VIEWER_OPEN.signal();
             if let Ok(mut open_flag) = open_sig.try_write() {
                 *open_flag = false;
             }
+            // `receipts::flush` internally spawns via `spawn_forever_catch_unwind`
+            // (never scope-bound `spawn`).
+            receipts::flush(None);
         }
     });
 
-    let mut group_idx = use_signal(|| start_group);
-    let initial_story = match start_story {
-        Some(idx) => groups
-            .get(start_group)
-            .map(|g| idx.min(g.stories.len().saturating_sub(1)))
-            .unwrap_or(0),
-        None => groups
-            .get(start_group)
-            .map(|g| g.first_unseen(&|id| seen::has_seen(id)))
-            .unwrap_or(0),
-    };
+    let mut group_idx = use_signal(|| clamped_start_group);
     let mut story_idx: Signal<usize> = use_signal(|| initial_story);
     let mut progress = use_signal(|| 0.0f64);
     let mut paused = use_signal(|| false);
@@ -120,8 +135,12 @@ fn StoryViewerInner(
     let mut reply_focused = use_signal(|| false);
     let mut sending_reply = use_signal(|| false);
     let mut deleting = use_signal(|| false);
+    let mut video_candidate_idx = use_signal(|| 0usize);
+    let mut video_loaded = use_signal(|| false);
+    let mut video_error = use_signal(|| Option::<String>::None);
 
     let generation = use_stale_guard();
+    let video_load_guard = use_stale_guard();
     let mut run = use_signal(|| 0u64);
     let mut revealed = use_signal(|| {
         use crate::stores::ui::settings_store::AppSettingsStoreExt;
@@ -134,26 +153,26 @@ fn StoryViewerInner(
 
     let _ = *STORIES_TICK.read();
 
-    let mut groups_sig = use_signal(|| groups.clone());
-    if *groups_sig.peek() != groups {
-        groups_sig.set(groups.clone());
-    }
-    let groups_timer = groups.clone();
-    let groups_reset = groups.clone();
-
     let forward: EventHandler<()> = use_callback(move |(): ()| {
-        let groups_nav = groups_sig.peek();
+        let groups_nav = groups.peek();
         if groups_nav.is_empty() {
+            receipts::flush(None);
+            on_close.call(());
             return;
         }
-        let g = (*group_idx.read()).min(groups_nav.len() - 1);
-        let s = (*story_idx.read()).min(groups_nav[g].stories.len().saturating_sub(1));
-        if s + 1 < groups_nav[g].stories.len() {
+        let g = (*group_idx.read()).min(groups_nav.len().saturating_sub(1));
+        let Some(cur_group) = groups_nav.get(g) else {
+            receipts::flush(None);
+            on_close.call(());
+            return;
+        };
+        let s = (*story_idx.read()).min(cur_group.stories.len().saturating_sub(1));
+        if s + 1 < cur_group.stories.len() {
             story_idx.set(s + 1);
-        } else if g + 1 < groups_nav.len() {
-            receipts::flush(Some(&groups_nav[g].author));
+        } else if let Some(next_group) = groups_nav.get(g + 1) {
+            receipts::flush(Some(&cur_group.author));
             group_idx.set(g + 1);
-            let next = groups_nav[g + 1].first_unseen(&|id| seen::has_seen(id));
+            let next = next_group.first_unseen(&|id| seen::has_seen(id));
             story_idx.set(next);
         } else {
             receipts::flush(None);
@@ -162,18 +181,23 @@ fn StoryViewerInner(
     });
 
     let back: EventHandler<()> = use_callback(move |(): ()| {
-        let groups_back = groups_sig.peek();
+        let groups_back = groups.peek();
         if groups_back.is_empty() {
             return;
         }
-        let g = (*group_idx.read()).min(groups_back.len() - 1);
-        let s = (*story_idx.read()).min(groups_back[g].stories.len().saturating_sub(1));
+        let g = (*group_idx.read()).min(groups_back.len().saturating_sub(1));
+        let Some(cur_group) = groups_back.get(g) else {
+            return;
+        };
+        let s = (*story_idx.read()).min(cur_group.stories.len().saturating_sub(1));
         if s > 0 {
             story_idx.set(s - 1);
-        } else if g > 0 {
-            receipts::flush(Some(&groups_back[g].author));
+        } else if g > 0
+            && let Some(prev_group) = groups_back.get(g - 1)
+        {
+            receipts::flush(Some(&cur_group.author));
             group_idx.set(g - 1);
-            let prev = groups_back[g - 1].first_unseen(&|id| seen::has_seen(id));
+            let prev = prev_group.first_unseen(&|id| seen::has_seen(id));
             story_idx.set(prev);
         } else {
             run.with_mut(|r| *r += 1);
@@ -181,15 +205,19 @@ fn StoryViewerInner(
     });
 
     let next_creator: EventHandler<()> = use_callback(move |(): ()| {
-        let groups_next_creator = groups_sig.peek();
+        let groups_next_creator = groups.peek();
         if groups_next_creator.is_empty() {
+            receipts::flush(None);
+            on_close.call(());
             return;
         }
-        let g = (*group_idx.read()).min(groups_next_creator.len() - 1);
-        if g + 1 < groups_next_creator.len() {
-            receipts::flush(Some(&groups_next_creator[g].author));
+        let g = (*group_idx.read()).min(groups_next_creator.len().saturating_sub(1));
+        if let Some(next_group) = groups_next_creator.get(g + 1) {
+            if let Some(cur_group) = groups_next_creator.get(g) {
+                receipts::flush(Some(&cur_group.author));
+            }
             group_idx.set(g + 1);
-            let next = groups_next_creator[g + 1].first_unseen(&|id| seen::has_seen(id));
+            let next = next_group.first_unseen(&|id| seen::has_seen(id));
             story_idx.set(next);
         } else {
             receipts::flush(None);
@@ -198,30 +226,111 @@ fn StoryViewerInner(
     });
 
     let prev_creator: EventHandler<()> = use_callback(move |(): ()| {
-        let groups_prev_creator = groups_sig.peek();
+        let groups_prev_creator = groups.peek();
         if groups_prev_creator.is_empty() {
             return;
         }
-        let g = (*group_idx.read()).min(groups_prev_creator.len() - 1);
-        if g > 0 {
-            receipts::flush(Some(&groups_prev_creator[g].author));
+        let g = (*group_idx.read()).min(groups_prev_creator.len().saturating_sub(1));
+        if g > 0
+            && let Some(prev_group) = groups_prev_creator.get(g - 1)
+        {
+            if let Some(cur_group) = groups_prev_creator.get(g) {
+                receipts::flush(Some(&cur_group.author));
+            }
             group_idx.set(g - 1);
-            let prev = groups_prev_creator[g - 1].first_unseen(&|id| seen::has_seen(id));
+            let prev = prev_group.first_unseen(&|id| seen::has_seen(id));
             story_idx.set(prev);
         } else {
             run.with_mut(|r| *r += 1);
         }
     });
 
-    let g_dep = *group_idx.read();
-    let s_dep = *story_idx.read();
-    let run_dep = *run.read();
+    // Resolve active group/story reactively before effects and hooks so every
+    // hook below executes unconditionally (preserving Dioxus Rules of Hooks).
+    let (g, s, active_pair, next_preload_url) = {
+        let groups_ref = groups.read();
+        if groups_ref.is_empty() {
+            (0usize, 0usize, None, None)
+        } else {
+            let g_clamped = (*group_idx.read()).min(groups_ref.len().saturating_sub(1));
+            if let Some(grp) = groups_ref.get(g_clamped) {
+                let s_clamped = (*story_idx.read()).min(grp.stories.len().saturating_sub(1));
+                let story_opt = grp.stories.get(s_clamped).cloned();
+                let preload = grp
+                    .stories
+                    .get(s_clamped + 1)
+                    .or_else(|| groups_ref.get(g_clamped + 1).and_then(|ng| ng.stories.first()))
+                    .filter(|next_s| !next_s.media.is_video && !next_s.is_private)
+                    .map(|next_s| next_s.media.url.clone());
+                (
+                    g_clamped,
+                    s_clamped,
+                    story_opt.map(|st| (grp.clone(), st)),
+                    preload,
+                )
+            } else {
+                (g_clamped, 0usize, None, None)
+            }
+        }
+    };
 
-    // Per-story reset
+    let active_story_id = active_pair
+        .as_ref()
+        .map(|(_, st)| st.id.clone())
+        .unwrap_or_default();
+    let active_author_hex = active_pair
+        .as_ref()
+        .map(|(_, st)| st.author.clone())
+        .unwrap_or_default();
+    let is_video = active_pair
+        .as_ref()
+        .is_some_and(|(_, st)| st.media.is_video);
+    let is_private = active_pair
+        .as_ref()
+        .is_some_and(|(_, st)| st.is_private);
+    let is_encrypted_media = active_pair
+        .as_ref()
+        .is_some_and(|(_, st)| st.media.encryption.is_some());
+    let video_candidates: Vec<String> = active_pair
+        .as_ref()
+        .map(|(_, st)| {
+            let mut urls = Vec::with_capacity(1 + st.media.fallbacks.len());
+            urls.push(st.media.url.clone());
+            for fb in &st.media.fallbacks {
+                if !urls.iter().any(|existing| existing == fb) {
+                    urls.push(fb.clone());
+                }
+            }
+            urls
+        })
+        .unwrap_or_default();
+    let video_candidate_count = video_candidates.len();
+    let cur_video_idx = (*video_candidate_idx.read()).min(video_candidate_count.saturating_sub(1));
+
+    let g_dep = g;
+    let s_dep = s;
+    let run_dep = *run.read();
+    let story_id_dep = active_story_id.clone();
+
+    // Protect encrypted Close Friends stories with Android `FLAG_SECURE` while active.
+    use_effect(use_reactive(&is_private, move |priv_flag: bool| {
+        crate::platform::android_push::set_android_secure_screen(priv_flag);
+    }));
+
+    // Per-story reset (depends on resolved `story_id` so deleting/updating the current
+    // story cleanly resets playback, reveal state, and video fallback index).
     use_effect(use_reactive(
-        (&g_dep, &s_dep, &run_dep),
-        move |(g, s, _run): (usize, usize, u64)| {
-            let Some(story) = groups_reset.get(g).and_then(|grp| grp.stories.get(s)) else {
+        (&g_dep, &s_dep, &run_dep, &story_id_dep),
+        move |(g_now, s_now, _run, _sid): (usize, usize, u64, String)| {
+            let story_opt = {
+                let groups_now = groups.peek();
+                let g_clamped = g_now.min(groups_now.len().saturating_sub(1));
+                groups_now.get(g_clamped).and_then(|grp| {
+                    let s_clamped = s_now.min(grp.stories.len().saturating_sub(1));
+                    grp.stories.get(s_clamped).cloned()
+                })
+            };
+            let Some(story) = story_opt else {
                 return;
             };
             let show_all = {
@@ -236,6 +345,9 @@ fn StoryViewerInner(
             show_viewers.set(false);
             show_zap.set(false);
             show_report.set(false);
+            video_candidate_idx.set(0);
+            video_loaded.set(false);
+            video_error.set(None);
             if story.media.aspect().is_none() {
                 let id = media_element_id(&story.id, story.media.is_video);
                 spawn(async move {
@@ -251,14 +363,22 @@ fn StoryViewerInner(
     let forward_for_timer = forward;
     let revealed_dep = *revealed.read();
     use_effect(use_reactive(
-        (&g_dep, &s_dep, &run_dep, &revealed_dep),
-        move |(g, s, _run, _may_play): (usize, usize, u64, bool)| {
+        (&g_dep, &s_dep, &run_dep, &story_id_dep, &revealed_dep),
+        move |(g_now, s_now, _run, _sid, _may_play): (usize, usize, u64, String, bool)| {
             let this_generation = generation.bump();
             progress.set(0.0);
             if !*revealed.read() {
                 return;
             }
-            let Some(story) = groups_timer.get(g).and_then(|grp| grp.stories.get(s)) else {
+            let story_opt = {
+                let groups_now = groups.peek();
+                let g_clamped = g_now.min(groups_now.len().saturating_sub(1));
+                groups_now.get(g_clamped).and_then(|grp| {
+                    let s_clamped = s_now.min(grp.stories.len().saturating_sub(1));
+                    grp.stories.get(s_clamped).cloned()
+                })
+            };
+            let Some(story) = story_opt else {
                 return;
             };
             seen::mark_seen(&story.id);
@@ -325,26 +445,48 @@ fn StoryViewerInner(
         },
     ));
 
-    let g = (*group_idx.read()).min(groups.len() - 1);
-    let group = &groups[g];
-    let s = (*story_idx.read()).min(group.stories.len().saturating_sub(1));
-    let story = &group.stories[s];
+    // 20-second public `<video>` load timeout with automatic `imeta` `fallback` URL retry.
+    use_effect(use_reactive(
+        (
+            &story_id_dep,
+            &run_dep,
+            &cur_video_idx,
+            &video_candidate_count,
+            &revealed_dep,
+            &is_video,
+            &is_encrypted_media,
+        ),
+        move |(sid, _run, cand_idx, total_candidates, may_play_now, vid_flag, enc_flag): (
+            String,
+            u64,
+            usize,
+            usize,
+            bool,
+            bool,
+            bool,
+        )| {
+            let load_token = video_load_guard.bump();
+            if !vid_flag || enc_flag || !may_play_now || sid.is_empty() {
+                return;
+            }
+            spawn(async move {
+                crate::platform::timer::sleep_ms(VIDEO_LOAD_TIMEOUT_MS).await;
+                if video_load_guard.is_stale(load_token) || *video_loaded.peek() {
+                    return;
+                }
+                if cand_idx + 1 < total_candidates {
+                    video_loaded.set(false);
+                    video_candidate_idx.set(cand_idx + 1);
+                } else {
+                    video_error.set(Some("Video load timed out".to_string()));
+                }
+            });
+        },
+    ));
 
-    // Next public photo preload URL
-    let next_preload_url: Option<String> = group
-        .stories
-        .get(s + 1)
-        .or_else(|| groups.get(g + 1).and_then(|ng| ng.stories.first()))
-        .filter(|next_s| !next_s.media.is_video && !next_s.is_private)
-        .map(|next_s| next_s.media.url.clone());
-
-    let video_element_id = media_element_id(&story.id, true);
-    let image_element_id = media_element_id(&story.id, false);
-    let is_video = story.media.is_video;
-    let is_sensitive = story.content_warning.is_some();
-    let is_private = story.is_private;
+    let video_element_id = media_element_id(&active_story_id, true);
+    let image_element_id = media_element_id(&active_story_id, false);
     let may_play = *revealed.read();
-    let frame_aspect = story.media.aspect().or(*measured_aspect.read());
 
     let effective_paused = *paused.read()
         || *show_viewers.read()
@@ -353,32 +495,107 @@ fn StoryViewerInner(
         || *reply_focused.read();
     let is_muted = *muted.read();
 
-    // Sync video play/pause and mute state cleanly
-    let vid_id_ctrl = video_element_id.clone();
-    use_effect(use_reactive!(|(effective_paused, is_muted, g_dep, s_dep, revealed_dep)| {
-        let _ = (g_dep, s_dep, revealed_dep);
-        if !is_video {
-            return;
+    // Sync video play/pause and mute state cleanly, handling promise rejection
+    // (`NotAllowedError` -> muted autoplay fallback) without unhandled rejections.
+    let story_id_ctrl = active_story_id.clone();
+    use_effect(use_reactive!(
+        |(effective_paused, is_muted, is_video, g_dep, s_dep, story_id_ctrl, cur_video_idx, revealed_dep)| {
+            let _ = (g_dep, s_dep, cur_video_idx, revealed_dep);
+            if !is_video || story_id_ctrl.is_empty() {
+                return;
+            }
+            let id = media_element_id(&story_id_ctrl, true);
+            let should_pause = effective_paused || !*revealed.peek();
+            let muted_flag = is_muted;
+            spawn(async move {
+                let id_json = serde_json::to_string(&id).unwrap_or_default();
+                let script = format!(
+                    "const v=document.getElementById({id_json});\
+                     if(!v) return 'missing';\
+                     v.muted={muted_flag};\
+                     if({should_pause}){{\
+                         try{{v.pause();}}catch(_){{}}\
+                         return 'paused';\
+                     }}\
+                     const p=v.play();\
+                     if(p&&typeof p.catch==='function'){{\
+                         return await p.then(()=>'playing').catch(async (err)=>{{\
+                             if(err&&err.name==='NotAllowedError'&&!v.muted){{\
+                                 v.muted=true;\
+                                 try{{await v.play();return 'muted_autoplay';}}catch(_){{return 'play_failed';}}\
+                             }}\
+                             return 'play_failed';\
+                         }});\
+                     }}\
+                     return 'playing';"
+                );
+                if let Ok(val) = document::eval(&script).await
+                    && val.as_str() == Some("muted_autoplay")
+                {
+                    muted.set(true);
+                }
+            });
         }
-        let id = vid_id_ctrl.clone();
-        let should_pause = effective_paused || !*revealed.peek();
-        let muted_flag = is_muted;
-        spawn(async move {
-            let id_json = serde_json::to_string(&id).unwrap_or_default();
-            let action = if should_pause { "pause" } else { "play" };
-            let script = format!(
-                "const v=document.getElementById({id_json});\
-                 if(v){{v.muted={muted_flag};try{{v.{action}()}}catch(_){{}}}}"
-            );
-            let _ = document::eval(&script).await;
-        });
-    }));
+    ));
 
     let on_hashtag: EventHandler<String> = use_callback(move |tag: String| {
         receipts::flush(None);
         on_close.call(());
         navigator().push(Route::Hashtag { tag });
     });
+
+    let author_meta = use_author_metadata(active_author_hex.clone());
+    let on_reveal: EventHandler<bool> = use_callback(move |value: bool| revealed.set(value));
+
+    // Send quick DM reply referencing the currently displayed story (reads live `groups`).
+    let send_story_reply = use_callback(move |_: ()| {
+        let text = reply_draft.read().trim().to_string();
+        if text.is_empty() || *sending_reply.peek() || !*HAS_SIGNER.peek() {
+            return;
+        }
+        let target = {
+            let groups_now = groups.peek();
+            let g_now = (*group_idx.peek()).min(groups_now.len().saturating_sub(1));
+            groups_now.get(g_now).and_then(|grp| {
+                let s_now = (*story_idx.peek()).min(grp.stories.len().saturating_sub(1));
+                grp.stories
+                    .get(s_now)
+                    .map(|st| (st.id.clone(), st.author.clone(), st.is_private))
+            })
+        };
+        let Some((sid, author, priv_story)) = target else {
+            return;
+        };
+        sending_reply.set(true);
+        spawn(async move {
+            let body = if !priv_story
+                && let (Ok(eid), Ok(pk)) = (EventId::from_hex(&sid), PublicKey::parse(&author))
+                && let Ok(nevent) = Nip19Event::new(eid).author(pk).to_bech32()
+            {
+                format!("{text}\n\nnostr:{nevent}")
+            } else {
+                format!("Replied to your story: {text}")
+            };
+            match dms::send_dm(author, body).await {
+                Ok(_) => {
+                    reply_draft.set(String::new());
+                    reply_focused.set(false);
+                    toast.success("Reply sent".to_string(), ToastOptions::new());
+                }
+                Err(e) => {
+                    toast.error(format!("Failed to send reply: {e}"), ToastOptions::new());
+                }
+            }
+            sending_reply.set(false);
+        });
+    });
+
+    let Some((group, story)) = active_pair else {
+        return rsx! {};
+    };
+
+    let is_sensitive = story.content_warning.is_some();
+    let frame_aspect = story.media.aspect().or(*measured_aspect.read());
 
     let progress_now = *progress.read();
     let widths: Vec<f64> = (0..group.stories.len())
@@ -405,7 +622,6 @@ fn StoryViewerInner(
         0
     };
 
-    let author_meta = use_author_metadata(story.author.clone());
     let author_name = author_meta
         .read()
         .as_ref()
@@ -420,7 +636,13 @@ fn StoryViewerInner(
     let forward_for_edge = forward;
     let back_for_edge = back;
     let forward_for_ended = forward;
-    let on_reveal: EventHandler<bool> = use_callback(move |value: bool| revealed.set(value));
+    let forward_for_vid_err = forward;
+
+    let active_video_src = video_candidates
+        .get(cur_video_idx)
+        .cloned()
+        .unwrap_or_else(|| story.media.url.clone());
+    let cur_video_error = video_error.read().clone();
 
     let media_element = rsx! {
         if let Some(enc) = story.media.encryption.clone() {
@@ -464,17 +686,65 @@ fn StoryViewerInner(
                 }
             }
         } else if is_video {
-            for _ in std::iter::once(()) {
-                video {
-                    key: "pub-vid-{story.id}",
-                    id: "{video_element_id}",
-                    class: "w-full h-full object-contain",
-                    src: "{story.media.url}",
-                    autoplay: may_play,
-                    muted: is_muted,
-                    "playsinline": "true",
-                    poster: story.media.preview.clone().unwrap_or_default(),
-                    onended: move |_| forward_for_ended.call(()),
+            if let Some(err_msg) = cur_video_error {
+                div {
+                    class: "w-full h-full flex flex-col items-center justify-center gap-3 px-6 text-center",
+                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                    p { class: "text-sm text-white/80", "{err_msg}" }
+                    div { class: "flex items-center gap-2",
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-xs font-semibold text-white transition cursor-pointer",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                video_candidate_idx.set(0);
+                                video_loaded.set(false);
+                                video_error.set(None);
+                                run.with_mut(|r| *r += 1);
+                            },
+                            "Retry"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-medium text-white/80 transition cursor-pointer",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                forward_for_vid_err.call(());
+                            },
+                            "Skip"
+                        }
+                    }
+                }
+            } else {
+                for _ in std::iter::once(()) {
+                    video {
+                        key: "pub-vid-{story.id}-{cur_video_idx}",
+                        id: "{video_element_id}",
+                        class: "w-full h-full object-contain",
+                        src: "{active_video_src}",
+                        autoplay: may_play,
+                        muted: is_muted,
+                        "playsinline": "true",
+                        poster: story.media.preview.clone().unwrap_or_default(),
+                        onloadeddata: move |_| {
+                            video_loaded.set(true);
+                            video_error.set(None);
+                        },
+                        oncanplay: move |_| {
+                            video_loaded.set(true);
+                            video_error.set(None);
+                        },
+                        onerror: move |_| {
+                            let next_idx = cur_video_idx + 1;
+                            if next_idx < video_candidate_count {
+                                video_loaded.set(false);
+                                video_candidate_idx.set(next_idx);
+                            } else {
+                                video_error.set(Some("Unable to load video".to_string()));
+                            }
+                        },
+                        onended: move |_| forward_for_ended.call(()),
+                    }
                 }
             }
         } else {
@@ -494,42 +764,6 @@ fn StoryViewerInner(
     let story_author_cur = story.author.clone();
     let story_recipients_cur = story.recipients.clone();
     let story_kind_num = if is_video { KIND_SHORT_VIDEO } else { KIND_PICTURE };
-
-    // Send quick DM reply referencing the story
-    let mut reply_target = use_signal(|| (story_id_cur.clone(), story_author_cur.clone(), is_private));
-    let cur_reply_target = (story_id_cur.clone(), story_author_cur.clone(), is_private);
-    if *reply_target.peek() != cur_reply_target {
-        reply_target.set(cur_reply_target);
-    }
-    let send_story_reply = use_callback(move |_: ()| {
-        let text = reply_draft.read().trim().to_string();
-        if text.is_empty() || *sending_reply.peek() || !*HAS_SIGNER.peek() {
-            return;
-        }
-        sending_reply.set(true);
-        let (sid, author, priv_story) = reply_target.peek().clone();
-        spawn(async move {
-            let body = if !priv_story
-                && let (Ok(eid), Ok(pk)) = (EventId::from_hex(&sid), PublicKey::parse(&author))
-                && let Ok(nevent) = Nip19Event::new(eid).author(pk).to_bech32()
-            {
-                format!("{text}\n\nnostr:{nevent}")
-            } else {
-                format!("Replied to your story: {text}")
-            };
-            match dms::send_dm(author, body).await {
-                Ok(_) => {
-                    reply_draft.set(String::new());
-                    reply_focused.set(false);
-                    toast.success("Reply sent".to_string(), ToastOptions::new());
-                }
-                Err(e) => {
-                    toast.error(format!("Failed to send reply: {e}"), ToastOptions::new());
-                }
-            }
-            sending_reply.set(false);
-        });
-    });
 
     // Delete own story (NIP-09 for public, local removal for private)
     let story_id_del = story_id_cur.clone();

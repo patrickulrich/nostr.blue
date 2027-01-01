@@ -62,6 +62,13 @@ pub(super) fn should_sync_group(group: &MarmotGroupSummary) -> bool {
         && group.quarantined_reason.is_none()
 }
 
+pub(super) fn should_sync_group_in_slice(
+    group: &MarmotGroupSummary,
+    all_groups: &[MarmotGroupSummary],
+) -> bool {
+    should_sync_group(group) && !is_group_pending_in_slice(all_groups, &group.mls_group_id_hex)
+}
+
 /// Returns `true` iff NIP-77 Negentropy down-sync should be attempted for this
 /// relay pass (`P1-31`: always bypassed during `recovery_resync`).
 pub(super) fn should_use_nip77(recovery_resync: bool, relay_supports_nip77: bool) -> bool {
@@ -433,7 +440,7 @@ pub(super) async fn sync_group_messages_subset(
         // selection (`LocalGroupCopyRestored`) can restore active membership,
         // while never NIP-11-probing or dialing untrusted relays of
         // `pending_confirmation` groups (`P2-40`).
-        if !should_sync_group(group) {
+        if !should_sync_group_in_slice(group, &groups) {
             continue;
         }
         let target_relays = if group.relays.is_empty() {
@@ -441,15 +448,22 @@ pub(super) async fn sync_group_messages_subset(
         } else {
             group.relays.clone()
         };
-        for r in &target_relays {
+        let safe_target_relays: Vec<String> = target_relays
+            .iter()
+            .filter_map(|r| {
+                let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(r);
+                relay::coverage::is_connectable_public_relay_url(&upgraded).then_some(upgraded)
+            })
+            .collect();
+        for r in &safe_target_relays {
             crate::services::admission_policy::record_relay_purpose(
                 r,
                 crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
             );
         }
-        relay::nip11_info::ensure_nip11_for(target_relays.clone());
+        relay::nip11_info::ensure_nip11_for(safe_target_relays.clone());
         let connected_urls =
-            relay::coverage::ensure_gossip_relays_connected(&client, &target_relays).await;
+            relay::coverage::ensure_gossip_relays_connected(&client, &safe_target_relays).await;
         if !auth_store::session_current(session_gen) {
             return Ok(0);
         }

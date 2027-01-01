@@ -1545,6 +1545,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                         let dest = if kind == PODCAST_EPISODE_F4 {
                             Route::PodcastNostrEpisodeDetail {
                                 naddr: naddr_for_link.clone(),
+                                t: None,
                             }
                         } else {
                             Route::PodcastNostrDetail {

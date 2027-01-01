@@ -46,10 +46,13 @@ pub const KIND_INNER_REACTION: u16 = 7;
 pub const KIND_INNER_CHAT_RUMOR: u16 = 9;
 /// Unified predicate deciding whether an inner decrypted Marmot message counts
 /// toward unread badges and read-cursor advancement (excludes reactions, edits,
-/// deletions, poll votes, reports, system rows, invalidated branch rows, and
-/// expired disappearing messages).
+/// deletions, poll votes, reports, system rows, invalidated branch rows,
+/// scrubbed disappearing-message tombstones, and expired disappearing messages).
 pub fn is_countable_marmot_unread_message(msg: &DecryptedMarmotMessage, now_secs: u64) -> bool {
-    if msg.invalidated || msg.expires_at.is_some_and(|exp| exp <= now_secs) {
+    if msg.invalidated
+        || msg.is_content_scrubbed()
+        || msg.expires_at.is_some_and(|exp| exp <= now_secs)
+    {
         return false;
     }
     matches!(
@@ -63,6 +66,20 @@ pub fn is_countable_marmot_unread_message(msg: &DecryptedMarmotMessage, now_secs
             | 31923
     )
 }
+
+/// Sentinel stored in [`DecryptedMarmotMessage::origin_commit_id`] when an
+/// expired disappearing message has been scrubbed in-place into a durable
+/// zero-content tombstone (preventing relay-backfill resurrection).
+pub const MARMOT_SCRUBBED_TOMBSTONE_MARKER: &str = "scrubbed:expired";
+
+/// Maximum permitted encrypted external `0xF2E1` ratchet-tree blob size (`16 MiB`).
+pub const MAX_RATCHET_TREE_BLOB_SIZE_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Policy A inline Welcome size threshold (`64 KiB` sealed event size).
+pub const RATCHET_TREE_INLINE_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Maximum Blossom upload endpoints for an outbound `0xF2E1` ratchet-tree blob.
+pub const RATCHET_TREE_MAX_UPLOAD_ENDPOINTS: usize = 2;
 pub const KIND_INNER_EDIT: u16 = 1009;
 pub const KIND_INNER_POLL_RESPONSE: u16 = 1018;
 pub const KIND_INNER_POLL: u16 = 1068;
@@ -458,11 +475,38 @@ pub struct DecryptedMarmotMessage {
 }
 
 impl DecryptedMarmotMessage {
+    /// Returns `true` when this row is a durable in-place scrubbed tombstone
+    /// (content, tags, and `media_secret_hex` erased after retention expiry).
+    pub fn is_content_scrubbed(&self) -> bool {
+        self.origin_commit_id.as_deref() == Some(MARMOT_SCRUBBED_TOMBSTONE_MARKER)
+    }
+
+    /// Scrub plaintext content, tags, and `media_secret_hex` in-place while
+    /// retaining minimal routing/ID metadata as a durable tombstone so relay
+    /// backfill or replays can never resurrect an expired message.
+    pub fn scrub_expired_in_place(&mut self) {
+        self.content.clear();
+        self.content.shrink_to_fit();
+        for tag in &mut self.tags {
+            for item in tag.iter_mut() {
+                item.clear();
+            }
+        }
+        self.tags.clear();
+        self.tags.shrink_to_fit();
+        if let Some(ref mut sec) = self.media_secret_hex {
+            sec.clear();
+        }
+        self.media_secret_hex = None;
+        self.invalidated = true;
+        self.origin_commit_id = Some(MARMOT_SCRUBBED_TOMBSTONE_MARKER.to_string());
+    }
+
     /// Build a secret-redacted JSON object for diagnostic inspectors and
-    /// copy-to-clipboard UI. Never emits `media_secret_hex`; tombstoned
-    /// messages also mask `content` and `tags`.
+    /// copy-to-clipboard UI. Never emits `media_secret_hex`; tombstoned or
+    /// scrubbed messages also mask `content` and `tags`.
     pub fn to_redacted_inspector_value(&self, is_deleted: bool) -> serde_json::Value {
-        if is_deleted {
+        if is_deleted || self.is_content_scrubbed() {
             serde_json::json!({
                 "event_id": self.event_id,
                 "outer_event_id": self.outer_event_id,
@@ -988,6 +1032,29 @@ pub struct MarmotReinitReadiness {
     pub offer_ready_leaves: usize,
     pub all_capabilities_ready: bool,
     pub all_offers_ready: bool,
+}
+
+/// Outcome of staging a decline on a pending MLS group invitation (`W2-P1-11`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum MarmotDeclinePendingResult {
+    /// Account is an active MLS-tree admin alongside ≥1 other live admin and
+    /// must explicitly confirm stepping down before publishing `StepDownAndLeave`.
+    AdminStepDownRequired {
+        resolved_group_id_hex: String,
+        active_admin_count: usize,
+    },
+    /// Account is the sole live MLS-tree admin (`AdminDepletion`): MLS `Leave`
+    /// cannot proceed; caller should offer zero-contact local forget.
+    AdminDepletion {
+        resolved_group_id_hex: String,
+    },
+    /// Group is durably marked `Declined` (never `Accepted`) with Leave staged
+    /// for relay confirmation before `FinalizeDeclinedGroupInvitation`.
+    StagedLeave {
+        resolved_group_id_hex: String,
+        staged: Box<MarmotStagedCommitResult>,
+    },
 }
 
 /// Output of `primary_creator`'s Phase-2 `ReInit` successor creation (`G_new`).
@@ -1682,6 +1749,75 @@ pub enum MarmotWorkerRequest {
         old_group_id_hex: String,
         now_secs: u64,
     },
+    /// Measure whether Phase 2 of a settled `0x8010` ReInit should use an
+    /// external `0xF2E1` ratchet tree against the estimated **sealed** Welcome
+    /// event size (Policy A `64 KiB` threshold), returning predecessor tombstone
+    /// `encrypted-media.v2` Blossom endpoints (tier 1) alongside the decision.
+    MeasureReinitPhase2NeedsExternalTree {
+        old_group_id_hex: String,
+        inline_threshold_bytes: usize,
+    },
+    /// Step 1 of external `0xF2E1` ReInit Phase 2: prepare the encrypted
+    /// ratchet-tree blob for Blossom upload before committing `G_new`.
+    PrepareReinitPhase2ExternalTree {
+        old_group_id_hex: String,
+        blossom_endpoints: Vec<String>,
+        now_secs: u64,
+    },
+    /// Step 2 of external `0xF2E1` ReInit Phase 2: attach uploaded Blossom
+    /// locators and commit `G_new` + Epoch-1 Welcomes (returning dirty
+    /// `partition_ops` even on error so Web IndexedDB persists blob condemnation
+    /// and staged `G_new` cleanup).
+    CommitReinitPhase2ExternalTree {
+        blob_sha256_hex: String,
+        uploaded_locators: Vec<String>,
+        now_secs: u64,
+    },
+    /// Abort a prepared external `0xF2E1` ReInit Phase 2, condemning the staged
+    /// blob and exporting dirty `partition_ops`.
+    AbortReinitPhase2ExternalTree {
+        blob_sha256_hex: String,
+        reason: String,
+    },
+    /// Read predecessor-authenticated `ReInit` Blossom endpoints trusted for a
+    /// pending `0xF2E1` Welcome (strictly empty for non-`ReInit` / Rejoin /
+    /// unaccepted-predecessor Welcomes).
+    GetWelcomeTrustedBlossomEndpoints {
+        welcome_id_hex: String,
+    },
+    /// Statelessly validate a MIP-05 `marmot-push-v2` server configuration,
+    /// including a trial `XWingDraft06` HPKE `seal` verifying `enc.len() == 1120`.
+    ValidateMip05ServerConfig {
+        server_pubkey_hex: String,
+        server_kem_pk_hex: String,
+        #[serde(default)]
+        server_key_id_hex: String,
+        #[serde(default)]
+        relay_hint: Option<String>,
+    },
+    /// Evaluate MIP-05 `marmot-push-v2` anti-downgrade & `pending_confirmation`
+    /// gossip policy for a group.
+    PushV2CheckGroupPolicy {
+        mls_group_id_hex: String,
+    },
+    /// Encrypt a platform device token (`"apns"` or `"fcm"`) into an exact
+    /// `2,170`-byte `XWingDraft06` `EncryptedTokenV2` chunk.
+    PushV2EncryptToken {
+        platform: String,
+        token_utf8: String,
+        server_pubkey_hex: String,
+        server_kem_pk_hex: String,
+        #[serde(default)]
+        server_key_id_hex: String,
+        #[serde(default)]
+        relay_hint: Option<String>,
+    },
+    /// Build `8 + 1` CSPRNG-padded anonymous NIP-59 `kind 446` trigger gift wraps.
+    PushV2BuildTriggerGiftWraps {
+        server_pubkey_hex: String,
+        chunks_b64: Vec<String>,
+        now_secs: u64,
+    },
     /// Re-mark partitions dirty in `MarmotEngineStorage` when `commit_partition_ops`
     /// fails so subsequent saves never drop unpersisted mutations.
     RestoreDirtyPartitionOps {
@@ -1739,11 +1875,31 @@ pub enum MarmotWorkerRequest {
         #[serde(default)]
         now_secs: u64,
     },
-    /// Decline an unsolicited MLS group currently awaiting user confirmation
-    /// (`pending_confirmation == true`): stages MLS `Leave` / `StepDownAndLeave`,
-    /// clears `pending_confirmation` (preserving `via_welcome` replay guard),
-    /// and signals the host to archive the room locally.
+    /// Phase 1 of declining an unsolicited MLS group invitation
+    /// (`pending_confirmation == true`): validates live MLS-tree admin status,
+    /// requires explicit `confirm_admin_step_down` if stepping down alongside
+    /// other admins, marks durable `Declined` state (never `Accepted`), and
+    /// stages MLS `Leave` / `StepDownAndLeave`.
     DeclinePendingGroupInvitation {
+        mls_group_id_hex: String,
+        #[serde(default)]
+        confirm_admin_step_down: bool,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Phase 2 of declining a pending MLS group invitation: commits terminal
+    /// `Declined` state and `set_invitation_generation_decision(gen, false)`
+    /// ONLY after MLS Leave settles on relays.
+    FinalizeDeclinedGroupInvitation {
+        mls_group_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Zero-contact local decline ("Ignore & Forget" / unreachable-relay
+    /// fallback) for a pending or declined group invitation: persists
+    /// `set_invitation_generation_decision(gen, false)` and invokes
+    /// `Engine::forget_group_local(&gid)` with zero relay traffic.
+    DeclinePendingGroupInvitationLocal {
         mls_group_id_hex: String,
         #[serde(default)]
         now_secs: u64,
@@ -1826,6 +1982,21 @@ pub enum MarmotWorkerResponse {
         partition_ops: Vec<StoragePartitionOp>,
     },
     GroupMutation(Box<MarmotGroupMutationResult>),
+    /// Returned by `AcceptPendingWelcome` when a fetched `0xF2E1` Welcome
+    /// targets an already-active local MLS group: external host consent only
+    /// consented to the Blossom fetch, so the user must separately confirm
+    /// replacing their active branch via the newly recorded Rejoin Offer.
+    RejoinOfferCreated {
+        group_id_hex: String,
+        welcome_id_hex: String,
+        #[serde(default)]
+        pending_welcomes: Vec<MarmotPendingWelcomeInfo>,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
+        #[serde(default)]
+        effects: Box<MarmotDrainedEffects>,
+    },
+    DeclinePendingInvite(Box<MarmotDeclinePendingResult>),
     StagedAddMember {
         bundle: Box<AddMemberBundle>,
         group_relays: Vec<String>,
@@ -1873,6 +2044,44 @@ pub enum MarmotWorkerResponse {
     DeviceLink(Box<MarmotDeviceLinkResult>),
     ReinitReadiness(MarmotReinitReadiness),
     ReinitPhase2(Box<MarmotReinitPhase2Result>),
+    ReinitPhase2ExternalTreeMeasure {
+        needs_external_tree: bool,
+        max_sealed_welcome_bytes: usize,
+        #[serde(default)]
+        predecessor_blossom_endpoints: Vec<String>,
+    },
+    PreparedReinitPhase2ExternalTree {
+        blob: Box<MarmotPreparedRatchetTreeBlob>,
+        partition_ops: Vec<StoragePartitionOp>,
+    },
+    ReinitPhase2CommitOutcome {
+        result: Result<Box<MarmotReinitPhase2Result>, String>,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
+    },
+    WelcomeTrustedBlossomEndpoints {
+        endpoints: Vec<String>,
+    },
+    Mip05ServerConfigValidated {
+        server_pubkey_hex: String,
+        server_key_id_hex: String,
+        relay_hint: Option<String>,
+    },
+    PushV2GroupPolicy {
+        v1_allowed: bool,
+        gossip_allowed: bool,
+        gossip_reason: Option<String>,
+        is_pq_ciphersuite: bool,
+        all_leaves_advertise_push_v2: bool,
+    },
+    PushV2EncryptedToken {
+        encrypted_token_b64: String,
+        server_key_id_hex: String,
+        chunk_bytes: usize,
+    },
+    PushV2TriggerGiftWraps {
+        gift_wrap_events: Vec<Event>,
+    },
     OutstandingSentWelcomes {
         welcomes: Vec<MarmotOutstandingSentWelcome>,
         /// Classical (`kind 444`) unsealed owed Welcomes recovered from storage
@@ -1894,6 +2103,200 @@ pub enum MarmotWorkerResponse {
     LinkedDevices {
         devices: Vec<MarmotLinkedDeviceInfo>,
     },
+}
+
+/// Sanitize a hostname string by stripping Unicode BiDi control characters and
+/// ASCII/Unicode control characters.
+fn sanitize_host_display_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            ) && !c.is_control()
+        })
+        .collect()
+}
+
+/// Pure-Rust RFC 3492 Punycode label decoder for the body after `xn--`.
+fn decode_punycode_label(encoded: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    const INITIAL_BIAS: u32 = 72;
+    const INITIAL_N: u32 = 128;
+
+    fn adapt(mut delta: u32, num_points: u32, first_time: bool) -> u32 {
+        delta = if first_time { delta / DAMP } else { delta >> 1 };
+        delta += delta / num_points;
+        let mut k = 0u32;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k += BASE;
+        }
+        k + (((BASE - TMIN + 1) * delta) / (delta + SKEW))
+    }
+
+    let (basic, rest) = match encoded.rfind('-') {
+        Some(pos) => (&encoded[..pos], &encoded[pos + 1..]),
+        None => ("", encoded),
+    };
+    if !basic.is_ascii() {
+        return None;
+    }
+    let mut output: Vec<char> = basic.chars().collect();
+    let bytes = rest.as_bytes();
+    let mut idx = 0usize;
+    let mut n = INITIAL_N;
+    let mut i = 0u32;
+    let mut bias = INITIAL_BIAS;
+
+    while idx < bytes.len() {
+        let oldi = i;
+        let mut w = 1u32;
+        let mut k = BASE;
+        loop {
+            if idx >= bytes.len() {
+                return None;
+            }
+            let b = bytes[idx];
+            idx += 1;
+            let digit = match b {
+                b'a'..=b'z' => u32::from(b - b'a'),
+                b'A'..=b'Z' => u32::from(b - b'A'),
+                b'0'..=b'9' => u32::from(b - b'0') + 26,
+                _ => return None,
+            };
+            i = i.checked_add(digit.checked_mul(w)?)?;
+            let t = if k <= bias {
+                TMIN
+            } else if k >= bias + TMAX {
+                TMAX
+            } else {
+                k - bias
+            };
+            if digit < t {
+                break;
+            }
+            w = w.checked_mul(BASE - t)?;
+            k = k.checked_add(BASE)?;
+        }
+        let out_len_plus_1 = u32::try_from(output.len().checked_add(1)?).ok()?;
+        bias = adapt(i - oldi, out_len_plus_1, oldi == 0);
+        n = n.checked_add(i / out_len_plus_1)?;
+        i %= out_len_plus_1;
+        let ch = char::from_u32(n)?;
+        output.insert(i as usize, ch);
+        i = i.checked_add(1)?;
+    }
+
+    Some(output.into_iter().collect())
+}
+
+fn decode_idn_host_unicode(ascii_host: &str) -> String {
+    ascii_host
+        .split('.')
+        .map(|label| {
+            if label.len() > 4 && label[..4].eq_ignore_ascii_case("xn--") {
+                decode_punycode_label(&label[4..])
+                    .map(|decoded| sanitize_host_display_chars(&decoded))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| label.to_string())
+            } else {
+                label.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Format an untrusted remote host label (`host` or `host:port`) for explicit
+/// click-to-load / `0xF2E1` consent prompts (`W2-P1-12`):
+/// - Strips Unicode BiDi and control characters,
+/// - Wraps in LTR isolation marks (`\u{2066}...\u{2069}`),
+/// - Displays **both** Unicode and ASCII punycode (`unicode (xn--...)`) whenever
+///   an IDN label differs from its ASCII punycode form so homograph domains are
+///   always immediately visible.
+pub fn format_untrusted_host_display(raw_url: &str) -> Option<String> {
+    let parsed = crate::validation::parse_http_url(raw_url.trim())?;
+    let host_raw = parsed.host_str()?;
+    let ascii_sanitized = sanitize_host_display_chars(host_raw);
+    if ascii_sanitized.is_empty() {
+        return None;
+    }
+    let unicode_sanitized = decode_idn_host_unicode(&ascii_sanitized);
+    let ascii_host_port = match parsed.port() {
+        Some(port) => format!("{ascii_sanitized}:{port}"),
+        None => ascii_sanitized.clone(),
+    };
+    if !unicode_sanitized.eq_ignore_ascii_case(&ascii_sanitized) {
+        let unicode_host_port = match parsed.port() {
+            Some(port) => format!("{unicode_sanitized}:{port}"),
+            None => unicode_sanitized,
+        };
+        Some(format!("\u{2066}{unicode_host_port} ({ascii_host_port})\u{2069}"))
+    } else {
+        Some(format!("\u{2066}{ascii_host_port}\u{2069}"))
+    }
+}
+
+/// Canonical `(scheme, lowercase_host, port)` origin tuple for HTTPS Blossom URLs.
+pub fn normalized_https_origin_key(raw_url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    Some((scheme, host, port))
+}
+
+/// Returns `true` iff `raw_url` is a public HTTPS URL whose canonical origin
+/// matches any entry in `trusted_servers`.
+pub fn is_url_on_trusted_blossom_origin(raw_url: &str, trusted_servers: &[String]) -> bool {
+    let trimmed = raw_url.trim();
+    if !crate::validation::is_public_media_url(trimmed) {
+        return false;
+    }
+    let Some(origin) = normalized_https_origin_key(trimmed) else {
+        return false;
+    };
+    trusted_servers
+        .iter()
+        .filter_map(|s| normalized_https_origin_key(s))
+        .any(|trusted| trusted == origin)
+}
+
+/// Extract deduplicated, punycode- and BiDi-safe untrusted host labels for an
+/// external-tree (`0xF2E1`) Welcome's `ratchet_tree_urls` (`W2-P1-12`).
+///
+/// Any dial-safe public HTTPS locator whose canonical origin is NOT in
+/// `trusted_servers` is returned so `/marmot` and `/dms` share identical
+/// untrusted-host consent behavior.
+pub fn untrusted_ratchet_tree_hosts(urls: &[String], trusted_servers: &[String]) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if !crate::validation::is_public_media_url(trimmed) {
+            continue;
+        }
+        if is_url_on_trusted_blossom_origin(trimmed, trusted_servers) {
+            continue;
+        }
+        if let Some(display_host) = format_untrusted_host_display(trimmed)
+            && !hosts.contains(&display_host)
+        {
+            hosts.push(display_host);
+        }
+    }
+    hosts
 }
 
 #[cfg(test)]
@@ -1965,5 +2368,42 @@ mod tests {
         assert!(!deleted_json.contains(sentinel));
         assert!(!deleted_json.contains("media_secret_hex"));
         assert!(!deleted_json.contains("imeta"));
+    }
+
+    #[test]
+    fn format_untrusted_host_display_shows_both_unicode_and_ascii_punycode() {
+        let plain = format_untrusted_host_display("https://blossom.example/blob")
+            .expect("plain ascii host");
+        assert_eq!(plain, "\u{2066}blossom.example\u{2069}");
+
+        let puny = format_untrusted_host_display("https://xn--pple-43d.example:8443/blob.png")
+            .expect("punycode host");
+        assert_eq!(
+            puny,
+            "\u{2066}\u{0430}pple.example:8443 (xn--pple-43d.example:8443)\u{2069}"
+        );
+
+        let unicode_input = format_untrusted_host_display("https://m\u{00fc}nchen.example/tree")
+            .expect("unicode idn host");
+        assert_eq!(
+            unicode_input,
+            "\u{2066}m\u{00fc}nchen.example (xn--mnchen-3ya.example)\u{2069}"
+        );
+    }
+
+    #[test]
+    fn untrusted_ratchet_tree_hosts_filters_trusted_and_non_public_urls() {
+        let urls = vec![
+            "https://trusted.example/abc".to_string(),
+            "https://xn--pple-43d.example:9443/tree".to_string(),
+            "https://127.0.0.1/local".to_string(),
+            "http://plain.example/insecure".to_string(),
+        ];
+        let trusted = vec!["https://trusted.example".to_string()];
+        let untrusted = untrusted_ratchet_tree_hosts(&urls, &trusted);
+        assert_eq!(
+            untrusted,
+            vec!["\u{2066}\u{0430}pple.example:9443 (xn--pple-43d.example:9443)\u{2069}".to_string()]
+        );
     }
 }

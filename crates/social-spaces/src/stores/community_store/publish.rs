@@ -196,21 +196,40 @@ pub async fn approve_post(
     let hint = community
         .primary_relay_hint(Some(CommunityRelayMarker::Approvals))
         .and_then(|u| RelayUrl::parse(&u).ok());
-    let tags: Vec<Tag> = vec![
+    let mut tags: Vec<Tag> = vec![
         Tag::coordinate(coord, hint),
         Tag::event(EventId::from_hex(&post.id).map_err(|e| e.to_string())?),
         Tag::public_key(PublicKey::from_hex(&post.pubkey).map_err(|e| e.to_string())?),
         Tag::custom("k", vec![post.kind.to_string()]),
     ];
-    let builder = EventBuilder::new(Kind::Custom(KIND_APPROVAL), &post_json).tags(tags);
+    if let Some(target_coord) = post_target_coordinate(&post.event)
+        && let Ok(coord_tag) = Tag::parse(["a", target_coord.as_str()])
+    {
+        tags.push(coord_tag);
+    }
+    let prev_removal_ts = REMOVALS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&(community.a_tag.clone(), post.id.to_ascii_lowercase()))
+        .map(|r| r.removed_at);
+    let mut builder = EventBuilder::new(Kind::Custom(KIND_APPROVAL), &post_json).tags(tags);
+    if let Some(prev_ts) = prev_removal_ts {
+        let ts = nostrblue_protocol::event::next_monotonic_created_at(
+            prev_ts,
+            crate::platform::timestamp::now_secs(),
+        );
+        builder = builder.custom_created_at(ts);
+    }
     let relays = community.relays_for(Some(CommunityRelayMarker::Approvals));
     let event = enqueue_community_event(builder, &relays)
         .await
         .map_err(|e| format!("Failed to sign approval: {}", e))?;
     let event_id = event.id.to_hex();
-    if let Some((pid, approval)) = parse_approval_event(&event) {
+    if let Some((target_keys, approval, _)) = parse_approval_for_community(&event, community) {
         let mut cache = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache_validated_approval(&mut cache, community, pid, approval);
+        for key in target_keys {
+            cache_validated_approval(&mut cache, community, key, approval.clone());
+        }
     }
     log::info!("Post approved: {}", event_id);
     Ok(event_id)
@@ -234,21 +253,40 @@ pub async fn remove_post(
     let hint = community
         .primary_relay_hint(Some(CommunityRelayMarker::Approvals))
         .and_then(|u| RelayUrl::parse(&u).ok());
-    let tags: Vec<Tag> = vec![
+    let mut tags: Vec<Tag> = vec![
         Tag::coordinate(coord, hint),
         Tag::event(EventId::from_hex(&post.id).map_err(|e| e.to_string())?),
         Tag::public_key(PublicKey::from_hex(&post.pubkey).map_err(|e| e.to_string())?),
         Tag::custom("k", vec![post.kind.to_string()]),
     ];
-    let builder = EventBuilder::new(Kind::Custom(KIND_REMOVAL), content).tags(tags);
+    if let Some(target_coord) = post_target_coordinate(&post.event)
+        && let Ok(coord_tag) = Tag::parse(["a", target_coord.as_str()])
+    {
+        tags.push(coord_tag);
+    }
+    let prev_approval_ts = APPROVALS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&(community.a_tag.clone(), post.id.to_ascii_lowercase()))
+        .and_then(|list| list.iter().map(|a| a.approved_at).max());
+    let mut builder = EventBuilder::new(Kind::Custom(KIND_REMOVAL), content).tags(tags);
+    if let Some(prev_ts) = prev_approval_ts {
+        let ts = nostrblue_protocol::event::next_monotonic_created_at(
+            prev_ts,
+            crate::platform::timestamp::now_secs(),
+        );
+        builder = builder.custom_created_at(ts);
+    }
     let relays = community.relays_for(Some(CommunityRelayMarker::Approvals));
     let event = enqueue_community_event(builder, &relays)
         .await
         .map_err(|e| format!("Failed to sign removal: {}", e))?;
     let event_id = event.id.to_hex();
-    if let Some((pid, removal)) = parse_removal_event(&event) {
+    if let Some((target_keys, removal)) = parse_removal_for_community(&event, community) {
         let mut cache = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache_validated_removal(&mut cache, community, pid, removal);
+        for key in target_keys {
+            cache_validated_removal(&mut cache, community, key, removal.clone());
+        }
     }
     log::info!("Post removed: {}", event_id);
     Ok(event_id)

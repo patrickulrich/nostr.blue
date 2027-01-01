@@ -1,5 +1,6 @@
 package dev.dioxus.main
 
+import android.app.Activity
 import android.content.Context
 import android.os.Build
 import android.os.Looper
@@ -32,9 +33,26 @@ object BiometricLockHelper {
      * reference for callers that only hold an application `Context`.
      */
     @JvmStatic
+    @Synchronized
     fun setActiveActivity(activity: FragmentActivity?) {
         activeActivityRef = activity?.let { WeakReference(it) }
     }
+
+    /**
+     * Clear the tracked active `FragmentActivity` only when it still points to
+     * [activity], preventing an older destroyed Activity from clearing a newly
+     * created replacement Activity during configuration changes.
+     */
+    @JvmStatic
+    @Synchronized
+    fun clearActiveActivity(activity: Activity) {
+        if (activeActivityRef?.get() === activity) {
+            activeActivityRef = null
+        }
+    }
+
+    @Synchronized
+    private fun getActiveActivity(): FragmentActivity? = activeActivityRef?.get()
 
     /**
      * Allowed authenticators: `BIOMETRIC_STRONG or DEVICE_CREDENTIAL` on API 30+,
@@ -170,8 +188,12 @@ object BiometricLockHelper {
     ): Boolean {
         val activity = when {
             context is FragmentActivity -> context
-            else -> activeActivityRef?.get()
+            else -> getActiveActivity()
         } ?: return false
+        if (activity.isFinishing || activity.isDestroyed) {
+            Log.w(TAG, "authenticateWithActiveActivityBlocking skipped: Activity is finishing or destroyed")
+            return false
+        }
         return authenticateBlocking(activity, title, subtitle)
     }
 

@@ -8,7 +8,7 @@ description = "Pure Nostr protocol, NIP/NKBIP parsers, content parsing, validati
 license = "MIT"
 
 [features]
-default = ["chess"]
+default = []
 cashu = ["dep:ur"]
 chess = []
 

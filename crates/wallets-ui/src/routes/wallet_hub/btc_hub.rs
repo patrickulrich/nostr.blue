@@ -18,6 +18,7 @@ use nostrblue_protocol::cashu_types::{
 use nostrblue_protocol::clink::{ClinkPointer, ClinkPointerParser};
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::spark_uri::ParsedSparkInput;
+use nostrblue_protocol::wallet_keys::{rail_ids, PaymentAssetKind};
 use nostrblue_protocol::wallet_uri::{
     classify_universal_input, ParsedCashuInput, ParsedLightningInput, UniversalWalletInput,
 };
@@ -42,6 +43,8 @@ use crate::components::wallet_shared::{
     WalletContactPicker,
 };
 use crate::components::{CopyButton, QrCodeSvg};
+use crate::stores::ui::i18n::tr;
+use crate::stores::ui::settings_store::SETTINGS;
 use crate::stores::wallet_balance_cache::{CachedWalletBalancesStoreExt, CACHED_WALLET_BALANCES};
 use crate::stores::{auth_store, clink_store, nwc_store, profiles};
 
@@ -104,6 +107,21 @@ impl BitcoinSubWallet {
             Self::Nwc => "NWC",
             Self::Clink => "CLINK",
             Self::Move => "Move",
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Overview => tr("wallets.overview"),
+            #[cfg(feature = "btc")]
+            Self::OnChain => tr("wallets.onchain"),
+            #[cfg(feature = "spark")]
+            Self::Spark => tr("nav.spark_wallet"),
+            #[cfg(feature = "cashu")]
+            Self::Cashu => tr("nav.cashu"),
+            Self::Nwc => "NWC".to_string(),
+            Self::Clink => "CLINK".to_string(),
+            Self::Move => "Move".to_string(),
         }
     }
 }
@@ -388,7 +406,8 @@ pub fn BitcoinHub(
             cashu_ready: false,
             clink_active: has_clink_active,
         };
-        match plan_btc_destination_route(classified, avail) {
+        let ordered_rails = current_btc_spend_priority_rails();
+        match plan_btc_destination_route(classified, avail, &ordered_rails) {
             BtcDestinationRoute::BtcOnChainSend {
                 target,
                 amount_sats,
@@ -502,7 +521,7 @@ pub fn BitcoinHub(
                             BitcoinIcon { class: "w-5 h-5".to_string() }
                         }
                         div { class: "min-w-0",
-                            div { class: "text-xs font-medium text-muted-foreground", "Bitcoin (BTC) · All Providers" }
+                            div { class: "text-xs font-medium text-muted-foreground", {format!("{} (BTC)", tr("wallets.bitcoin"))} }
                             div { class: "flex flex-wrap items-baseline gap-2",
                                 span { class: "text-xl sm:text-2xl font-bold font-mono tabular-nums text-foreground",
                                     if hide_balances { "••••" } else { "{format_sats_exact(total_btc_sats)}" }
@@ -546,7 +565,7 @@ pub fn BitcoinHub(
                                         "px-3.5 py-1.5 rounded-full border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition whitespace-nowrap cursor-pointer"
                                     },
                                     onclick: move |_| on_select_sub.call(st),
-                                    "{st.label()}"
+                                    {st.display_label()}
                                 }
                             }
                         }
@@ -565,7 +584,7 @@ pub fn BitcoinHub(
                                 div { class: "flex items-center justify-between gap-2",
                                     div { class: "flex items-center gap-2",
                                         SendIcon { class: "w-4 h-4 text-orange-500".to_string() }
-                                        h3 { class: "text-sm font-bold text-foreground", "Quick Bitcoin Send" }
+                                        h3 { class: "text-sm font-bold text-foreground", {format!("{} · {}", tr("wallets.bitcoin"), tr("wallets.send"))} }
                                     }
                                     button {
                                         r#type: "button",
@@ -583,8 +602,17 @@ pub fn BitcoinHub(
                                             offer_sheet_bech32.set(offer);
                                             offer_sheet_recipient.set(Some(contact.pubkey));
                                             offer_sheet_open.set(true);
+                                        } else if let Some(b12) = contact.bolt12_offer
+                                            && cfg!(feature = "cashu")
+                                        {
+                                            route_btc_destination.call(b12);
                                         } else if let Some(lud16) = contact.lud16 {
                                             route_btc_destination.call(lud16);
+                                        } else {
+                                            #[cfg(feature = "btc")]
+                                            if let Some(nipbc_addr) = contact.nipbc_address {
+                                                route_btc_destination.call(nipbc_addr);
+                                            }
                                         }
                                     },
                                 }
@@ -609,7 +637,7 @@ pub fn BitcoinHub(
                                             let val = quick_send_input.peek().clone();
                                             route_btc_destination.call(val);
                                         },
-                                        "Go"
+                                        {tr("wallets.send")}
                                     }
                                 }
 
@@ -622,7 +650,7 @@ pub fn BitcoinHub(
                             section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
                                 div { class: "flex items-center gap-2",
                                     DownloadIcon { class: "w-4 h-4 text-emerald-500".to_string() }
-                                    h3 { class: "text-sm font-bold text-foreground", "Quick Bitcoin Receive" }
+                                    h3 { class: "text-sm font-bold text-foreground", {format!("{} · {}", tr("wallets.bitcoin"), tr("wallets.receive"))} }
                                 }
 
                                 {
@@ -671,7 +699,7 @@ pub fn BitcoinHub(
                                                 }
                                                 CopyButton {
                                                     value: payload.clone(),
-                                                    label: Some("Copy".to_string()),
+                                                    label: Some(tr("common.copy")),
                                                 }
                                             }
                                         } else {
@@ -719,7 +747,7 @@ pub fn BitcoinHub(
                                                             on_select_sub.call(BitcoinSubWallet::Clink);
                                                         }
                                                     },
-                                                    "Open Receive Flow"
+                                                    {tr("wallets.receive")}
                                                 }
                                             }
                                         }
@@ -738,7 +766,7 @@ pub fn BitcoinHub(
                                                                 "px-2.5 py-1 rounded-full border border-border bg-background text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                                                             },
                                                             onclick: move |_| receive_type.set(ReceiveTransferType::OnChainBitcoin),
-                                                            "On-Chain"
+                                                            {tr("wallets.onchain")}
                                                         }
                                                     }
                                                 }
@@ -780,7 +808,7 @@ pub fn BitcoinHub(
                                                                 "px-2.5 py-1 rounded-full border border-border bg-background text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                                                             },
                                                             onclick: move |_| receive_type.set(ReceiveTransferType::CashuLightning),
-                                                            "Cashu"
+                                                            {tr("nav.cashu")}
                                                         }
                                                     }
                                                 }
@@ -830,7 +858,7 @@ pub fn BitcoinHub(
                                                     BitcoinIcon { class: "w-4 h-4".to_string() }
                                                 }
                                                 div { class: "min-w-0",
-                                                    div { class: "text-sm font-semibold text-foreground", "Bitcoin On-Chain (L1)" }
+                                                    div { class: "text-sm font-semibold text-foreground", {format!("{} {} (L1)", tr("wallets.bitcoin"), tr("wallets.onchain"))} }
                                                     div { class: "text-xs text-muted-foreground truncate",
                                                         if btc_onchain_syncing {
                                                             "Syncing Esplora…"
@@ -880,7 +908,7 @@ pub fn BitcoinHub(
                                                     BoltIcon { class: "w-4 h-4".to_string() }
                                                 }
                                                 div { class: "min-w-0",
-                                                    div { class: "text-sm font-semibold text-foreground", "Spark Lightning" }
+                                                    div { class: "text-sm font-semibold text-foreground", {format!("{} ({})", tr("nav.spark_wallet"), tr("wallets.lightning"))} }
                                                     div { class: "text-xs text-muted-foreground truncate",
                                                         if spark_ready { "Self-custodial L2 · Ready" } else { "Tap to set up" }
                                                     }
@@ -914,7 +942,7 @@ pub fn BitcoinHub(
                                                     WalletIcon { class: "w-4 h-4".to_string() }
                                                 }
                                                 div { class: "min-w-0",
-                                                    div { class: "text-sm font-semibold text-foreground", "Cashu eCash" }
+                                                    div { class: "text-sm font-semibold text-foreground", {format!("{} eCash", tr("nav.cashu"))} }
                                                     div { class: "text-xs text-muted-foreground truncate",
                                                         if cashu_loading {
                                                             "Syncing NIP-60 proofs…"
@@ -987,7 +1015,11 @@ pub fn BitcoinHub(
                                     div { class: "min-w-0",
                                         div { class: "text-sm font-semibold text-foreground truncate", "{nwc_alias}" }
                                         div { class: "text-xs text-muted-foreground",
-                                            if nwc_connected { "NIP-47 · Connected" } else { "Not connected" }
+                                            if nwc_connected {
+                                                {format!("{} · NIP-47", tr("wallets.lightning"))}
+                                            } else {
+                                                "Not connected"
+                                            }
                                         }
                                     }
                                 }
@@ -1097,19 +1129,19 @@ pub fn BitcoinHub(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BtcRouteAvailability {
-    btc_onchain_enabled: bool,
-    btc_onchain_ready: bool,
-    spark_enabled: bool,
-    spark_ready: bool,
-    nwc_connected: bool,
-    cashu_enabled: bool,
-    cashu_ready: bool,
-    clink_active: bool,
+pub(super) struct BtcRouteAvailability {
+    pub(super) btc_onchain_enabled: bool,
+    pub(super) btc_onchain_ready: bool,
+    pub(super) spark_enabled: bool,
+    pub(super) spark_ready: bool,
+    pub(super) nwc_connected: bool,
+    pub(super) cashu_enabled: bool,
+    pub(super) cashu_ready: bool,
+    pub(super) clink_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum BtcDestinationRoute {
+pub(super) enum BtcDestinationRoute {
     ClinkOffer(String),
     ClinkDebit(String),
     BtcOnChainSend {
@@ -1125,27 +1157,88 @@ enum BtcDestinationRoute {
     Error(String),
 }
 
-fn route_bolt11_by_readiness(inv: String, avail: BtcRouteAvailability) -> BtcDestinationRoute {
+/// Snapshot the user's configured BTC rail spend-priority list without subscribing.
+pub(super) fn current_btc_spend_priority_rails() -> Vec<String> {
+    let settings = SETTINGS.peek().clone();
+    settings
+        .payments
+        .effective_ordered_rails_for_asset(PaymentAssetKind::BtcSats, &settings)
+}
+
+fn route_btc_lightning_target(
+    target: String,
+    avail: BtcRouteAvailability,
+    ordered_rails: &[String],
+    empty_err: &str,
+) -> BtcDestinationRoute {
+    for rail_id in ordered_rails {
+        match rail_id.as_str() {
+            rail_ids::SPARK if avail.spark_enabled && avail.spark_ready => {
+                return BtcDestinationRoute::SparkSend(target);
+            }
+            rail_ids::NWC if avail.nwc_connected => {
+                return BtcDestinationRoute::NwcPayInvoice(target);
+            }
+            rail_ids::CASHU_LIGHTNING if avail.cashu_enabled && avail.cashu_ready => {
+                return BtcDestinationRoute::CashuSendLightning(target);
+            }
+            rail_ids::CLINK_DEBIT if avail.clink_active => {
+                return BtcDestinationRoute::ClinkPayInvoice(target);
+            }
+            _ => {}
+        }
+    }
+    // Fallback if the ready rail was not listed in `ordered_rails` (e.g. legacy/default config).
     if avail.spark_enabled && avail.spark_ready {
-        return BtcDestinationRoute::SparkSend(inv);
+        return BtcDestinationRoute::SparkSend(target);
     }
     if avail.nwc_connected {
-        return BtcDestinationRoute::NwcPayInvoice(inv);
+        return BtcDestinationRoute::NwcPayInvoice(target);
     }
     if avail.cashu_enabled && avail.cashu_ready {
-        return BtcDestinationRoute::CashuSendLightning(inv);
+        return BtcDestinationRoute::CashuSendLightning(target);
     }
     if avail.clink_active {
-        return BtcDestinationRoute::ClinkPayInvoice(inv);
+        return BtcDestinationRoute::ClinkPayInvoice(target);
     }
-    BtcDestinationRoute::Error(
-        "Connect Spark, Cashu, NWC, or CLINK Debit first to pay this invoice.".to_string(),
+    BtcDestinationRoute::Error(empty_err.to_string())
+}
+
+pub(super) fn route_bolt11_by_readiness(
+    inv: String,
+    avail: BtcRouteAvailability,
+    ordered_rails: &[String],
+) -> BtcDestinationRoute {
+    route_btc_lightning_target(
+        inv,
+        avail,
+        ordered_rails,
+        "Connect Spark, Cashu, NWC, or CLINK Debit first to pay this invoice.",
     )
 }
 
-fn plan_btc_destination_route(
+pub(super) fn route_lnurl_by_readiness(
+    target: String,
+    avail: BtcRouteAvailability,
+    ordered_rails: &[String],
+) -> BtcDestinationRoute {
+    match route_btc_lightning_target(
+        target.clone(),
+        avail,
+        ordered_rails,
+        "Connect Spark, NWC, Cashu, or CLINK Debit first to pay this Lightning Address or LNURL.",
+    ) {
+        BtcDestinationRoute::Error(_) if avail.spark_enabled => {
+            BtcDestinationRoute::SparkSend(target)
+        }
+        other => other,
+    }
+}
+
+pub(super) fn plan_btc_destination_route(
     input: UniversalWalletInput,
     avail: BtcRouteAvailability,
+    ordered_rails: &[String],
 ) -> BtcDestinationRoute {
     match input {
         UniversalWalletInput::Clink(ClinkPointer::Offer(offer)) => match offer.encode() {
@@ -1158,7 +1251,7 @@ fn plan_btc_destination_route(
         },
         UniversalWalletInput::Lightning(ParsedLightningInput::Bolt11 { invoice: inv })
         | UniversalWalletInput::Spark(ParsedSparkInput::Bolt11Invoice { invoice: inv }) => {
-            route_bolt11_by_readiness(inv, avail)
+            route_bolt11_by_readiness(inv, avail, ordered_rails)
         }
         UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer { offer }) => {
             if avail.cashu_enabled {
@@ -1200,22 +1293,37 @@ fn plan_btc_destination_route(
             address: addr,
         })
         | UniversalWalletInput::Lightning(ParsedLightningInput::Lnurl { lnurl: addr })
-        | UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: addr, .. })
         | UniversalWalletInput::Spark(ParsedSparkInput::LightningAddress { address: addr })
-        | UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: addr })
-        | UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: addr }) => {
+        | UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: addr }) => {
+            route_lnurl_by_readiness(addr, avail, ordered_rails)
+        }
+        UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: addr, .. }) => {
             if avail.spark_enabled {
                 BtcDestinationRoute::SparkSend(addr)
             } else {
                 BtcDestinationRoute::Error(
-                    "Enable Spark Lightning to pay Lightning Addresses, LNURL, or Bitcoin L1 directly."
+                    "Enable Spark Lightning to pay Spark addresses directly.".to_string(),
+                )
+            }
+        }
+        UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: addr }) => {
+            if avail.btc_onchain_enabled && (avail.btc_onchain_ready || !avail.spark_enabled) {
+                BtcDestinationRoute::BtcOnChainSend {
+                    target: addr,
+                    amount_sats: None,
+                }
+            } else if avail.spark_enabled {
+                BtcDestinationRoute::SparkSend(addr)
+            } else {
+                BtcDestinationRoute::Error(
+                    "Enable Bitcoin On-Chain or Spark Lightning to pay Bitcoin L1 addresses."
                         .to_string(),
                 )
             }
         }
         UniversalWalletInput::BitcoinUnified(uri) => {
             if let Some(inv) = uri.lightning {
-                match route_bolt11_by_readiness(inv.clone(), avail) {
+                match route_bolt11_by_readiness(inv.clone(), avail, ordered_rails) {
                     BtcDestinationRoute::Error(_) if avail.spark_enabled => {
                         return BtcDestinationRoute::SparkSend(inv);
                     }
@@ -1276,6 +1384,15 @@ mod tests {
     use super::*;
     use nostrblue_protocol::wallet_uri::Bip321Uri;
 
+    fn default_order() -> Vec<String> {
+        vec![
+            rail_ids::SPARK.to_string(),
+            rail_ids::NWC.to_string(),
+            rail_ids::CASHU_LIGHTNING.to_string(),
+            rail_ids::CLINK_DEBIT.to_string(),
+        ]
+    }
+
     #[test]
     fn bolt12_offer_and_bip321_lno_route_to_cashu_not_spark() {
         let avail = BtcRouteAvailability {
@@ -1288,12 +1405,14 @@ mod tests {
             cashu_ready: true,
             clink_active: true,
         };
+        let order = default_order();
         assert_eq!(
             plan_btc_destination_route(
                 UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer {
                     offer: "lno1example".to_string(),
                 }),
                 avail,
+                &order,
             ),
             BtcDestinationRoute::CashuSendLightning("lno1example".to_string())
         );
@@ -1308,7 +1427,7 @@ mod tests {
             message: None,
         };
         assert_eq!(
-            plan_btc_destination_route(UniversalWalletInput::BitcoinUnified(bip_lno), avail),
+            plan_btc_destination_route(UniversalWalletInput::BitcoinUnified(bip_lno), avail, &order),
             BtcDestinationRoute::CashuSendLightning("lno1example".to_string())
         );
     }
@@ -1324,6 +1443,7 @@ mod tests {
             label: None,
             message: None,
         };
+        let order = default_order();
         assert_eq!(
             plan_btc_destination_route(
                 UniversalWalletInput::BitcoinUnified(bip_ln.clone()),
@@ -1337,6 +1457,7 @@ mod tests {
                     cashu_ready: true,
                     clink_active: true,
                 },
+                &order,
             ),
             BtcDestinationRoute::NwcPayInvoice("lnbc10u1p".to_string())
         );
@@ -1353,6 +1474,7 @@ mod tests {
                     cashu_ready: true,
                     clink_active: true,
                 },
+                &order,
             ),
             BtcDestinationRoute::CashuSendLightning("lnbc10u1p".to_string())
         );
@@ -1369,8 +1491,86 @@ mod tests {
                     cashu_ready: false,
                     clink_active: true,
                 },
+                &order,
             ),
             BtcDestinationRoute::ClinkPayInvoice("lnbc10u1p".to_string())
+        );
+    }
+
+    #[test]
+    fn bolt11_and_lnurl_honor_custom_spend_priority_and_work_without_spark() {
+        let all_ready = BtcRouteAvailability {
+            btc_onchain_enabled: true,
+            btc_onchain_ready: true,
+            spark_enabled: true,
+            spark_ready: true,
+            nwc_connected: true,
+            cashu_enabled: true,
+            cashu_ready: true,
+            clink_active: true,
+        };
+        let nwc_first = vec![
+            rail_ids::NWC.to_string(),
+            rail_ids::CASHU_LIGHTNING.to_string(),
+            rail_ids::SPARK.to_string(),
+            rail_ids::CLINK_DEBIT.to_string(),
+        ];
+        assert_eq!(
+            route_bolt11_by_readiness("lnbc10u1p".to_string(), all_ready, &nwc_first),
+            BtcDestinationRoute::NwcPayInvoice("lnbc10u1p".to_string())
+        );
+        assert_eq!(
+            plan_btc_destination_route(
+                UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress {
+                    address: "alice@example.com".to_string(),
+                }),
+                all_ready,
+                &nwc_first,
+            ),
+            BtcDestinationRoute::NwcPayInvoice("alice@example.com".to_string())
+        );
+
+        let cashu_first = vec![
+            rail_ids::CASHU_LIGHTNING.to_string(),
+            rail_ids::CLINK_DEBIT.to_string(),
+        ];
+        let no_spark = BtcRouteAvailability {
+            spark_enabled: false,
+            spark_ready: false,
+            ..all_ready
+        };
+        assert_eq!(
+            plan_btc_destination_route(
+                UniversalWalletInput::Lightning(ParsedLightningInput::Lnurl {
+                    lnurl: "lnurl1dp68gurn8ghj7mrww4exctnxd9shg6npvchxxmmd9akxuatjd3cz7".to_string(),
+                }),
+                no_spark,
+                &cashu_first,
+            ),
+            BtcDestinationRoute::CashuSendLightning(
+                "lnurl1dp68gurn8ghj7mrww4exctnxd9shg6npvchxxmmd9akxuatjd3cz7".to_string()
+            )
+        );
+
+        let clink_only = BtcRouteAvailability {
+            btc_onchain_enabled: false,
+            btc_onchain_ready: false,
+            spark_enabled: false,
+            spark_ready: false,
+            nwc_connected: false,
+            cashu_enabled: false,
+            cashu_ready: false,
+            clink_active: true,
+        };
+        assert_eq!(
+            plan_btc_destination_route(
+                UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress {
+                    address: "bob@example.com".to_string(),
+                }),
+                clink_only,
+                &default_order(),
+            ),
+            BtcDestinationRoute::ClinkPayInvoice("bob@example.com".to_string())
         );
     }
 
@@ -1383,6 +1583,7 @@ mod tests {
             label: None,
             message: None,
         };
+        let order = default_order();
         assert_eq!(
             plan_btc_destination_route(
                 onchain_input,
@@ -1396,6 +1597,7 @@ mod tests {
                     cashu_ready: false,
                     clink_active: false,
                 },
+                &order,
             ),
             BtcDestinationRoute::BtcOnChainSend {
                 target: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(),

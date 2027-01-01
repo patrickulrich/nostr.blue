@@ -3,13 +3,20 @@ pub mod auth_store;
 pub mod bolt12_store;
 pub mod bookmarks;
 pub mod call_store;
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(
+    feature = "btc",
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
 pub mod clink_store;
 pub mod content;
 pub mod edit_cache;
 pub mod entity_store;
 pub mod eose_tracker;
 pub mod event_cache;
+pub mod list_backup_guard;
 pub mod map_store;
 pub mod media;
 pub mod memory_trim;

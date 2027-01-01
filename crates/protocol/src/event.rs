@@ -5,7 +5,7 @@
 //! name it is filed under. Reads go through [`Tag::kind`] and
 //! [`Tag::content`]: a tag the SDK parsed always has a name.
 
-use nostr::event::{Event, Kind, Tag};
+use nostr::event::{Event, Kind, Tag, Tags};
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip10::Nip10Tag;
@@ -28,16 +28,29 @@ pub fn tag_is_reply(tag: &Tag) -> bool {
     Nip10Tag::try_from(tag).map(|t| t.is_reply()).unwrap_or(false)
 }
 
-/// Check NIP-40 expiration using inclusive `exp <= now_secs` comparison
-/// (working around `nostr` 0.45's strict `<` comparison).
-pub fn is_event_expired_at(event: &Event, now_secs: u64) -> bool {
-    event.tags.iter().any(|tag| {
+/// Check NIP-40 expiration on a tag collection using inclusive `exp <= now_secs`
+/// comparison (working around `nostr` 0.45's strict `<` comparison).
+pub fn tags_expired_at(tags: &Tags, now_secs: u64) -> bool {
+    tags.iter().any(|tag| {
         tag.kind() == "expiration"
             && tag
                 .content()
                 .and_then(|s| s.parse::<u64>().ok())
                 .is_some_and(|exp| exp <= now_secs)
     })
+}
+
+/// Check NIP-40 expiration using inclusive `exp <= now_secs` comparison
+/// (working around `nostr` 0.45's strict `<` comparison).
+pub fn is_event_expired_at(event: &Event, now_secs: u64) -> bool {
+    tags_expired_at(&event.tags, now_secs)
+}
+
+/// Compute a strictly monotonic `created_at` timestamp (`max(now_secs, prev_secs.saturating_add(1))`)
+/// so replaceable/addressable updates and NIP-88 vote changes published within
+/// the same wall-clock second always supersede the previous event.
+pub fn next_monotonic_created_at(prev_secs: u64, now_secs: u64) -> nostr::types::Timestamp {
+    nostr::types::Timestamp::from(now_secs.max(prev_secs.saturating_add(1)))
 }
 
 /// Check if an event is a thread reply:
@@ -379,5 +392,13 @@ mod tests {
         assert!(!is_event_expired_at(&exp_note, 999));
         assert!(is_event_expired_at(&exp_note, 1000));
         assert!(is_event_expired_at(&exp_note, 1001));
+        assert!(!tags_expired_at(&exp_note.tags, 999));
+        assert!(tags_expired_at(&exp_note.tags, 1000));
+        assert!(tags_expired_at(&exp_note.tags, 1001));
+
+        // Non-numeric or absent expiration tags never expire
+        let invalid_exp = Tags::from_list(vec![Tag::parse(["expiration", "not-a-number"]).unwrap()]);
+        assert!(!tags_expired_at(&invalid_exp, u64::MAX));
+        assert!(!tags_expired_at(&Tags::new(), u64::MAX));
     }
 }

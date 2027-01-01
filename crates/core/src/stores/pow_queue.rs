@@ -896,6 +896,24 @@ pub fn enqueue_pow_event(
             });
 
             let signed = blue_signer.sign_event(to_sign).await?;
+            if control.is_cancelled() {
+                if auth_store::session_current(session_gen) {
+                    let now = timestamp::now_secs();
+                    update_job_snapshot(&job_id_task, |slot| {
+                        slot.status = PowJobStatus::Cancelled;
+                        slot.eta_secs = None;
+                        slot.finished_at_secs = Some(now);
+                    });
+                }
+                unregister_control(&job_id_task);
+                return Err(String::new());
+            }
+            if !auth_store::session_current(session_gen) {
+                return Err("Session changed while signing event".to_string());
+            }
+            if signed.pubkey != pubkey || signed.verify().is_err() {
+                return Err("Signed event failed pubkey or signature verification".to_string());
+            }
             let _queue_id =
                 publish_queue::enqueue(signed.clone(), event_type, None, HashMap::new()).await;
             Ok((signed, without_pow))
@@ -903,6 +921,10 @@ pub fn enqueue_pow_event(
         .await;
 
         unregister_control(&job_id_task);
+
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
 
         match result {
             Ok((event, without_pow)) => {

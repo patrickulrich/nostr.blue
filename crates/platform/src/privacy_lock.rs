@@ -264,7 +264,7 @@ pub fn authenticate_biometric(title: &str, subtitle: &str) -> Result<bool, Strin
     #[cfg(all(feature = "mobile_platform", target_os = "android"))]
     {
         use crate::android_jni::{find_app_class, jni_err, with_attached_env};
-        use jni::objects::{JObject, JValue, JValueGen};
+        use jni::objects::{JValue, JValueGen};
 
         with_attached_env(|env, context| {
             let helper_class = find_app_class(env, context, BIOMETRIC_HELPER_CLASS)
@@ -272,52 +272,16 @@ pub fn authenticate_biometric(title: &str, subtitle: &str) -> Result<bool, Strin
             let j_title = env.new_string(title).map_err(|e| jni_err(env, e))?;
             let j_subtitle = env.new_string(subtitle).map_err(|e| jni_err(env, e))?;
 
-            let raw_ctx = ndk_context::android_context().context();
-            let raw_obj = if raw_ctx.is_null() {
-                JObject::null()
-            } else {
-                // SAFETY: `ndk_context` owns the current Activity/Context handle for
-                // the Activity lifecycle; we only borrow it within this JNI call.
-                unsafe { JObject::from_raw(raw_ctx.cast()) }
-            };
-            let is_fragment_activity = if !raw_obj.is_null() {
-                match find_app_class(env, context, "androidx.fragment.app.FragmentActivity") {
-                    Some(fa_cls) => match env.is_instance_of(&raw_obj, &fa_cls) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = jni_err(env, e);
-                            false
-                        }
-                    },
-                    None => false,
-                }
-            } else {
-                false
-            };
-
-            let outcome = if is_fragment_activity {
-                env.call_static_method(
-                    &helper_class,
-                    "authenticateBlocking",
-                    "(Landroidx/fragment/app/FragmentActivity;Ljava/lang/String;Ljava/lang/String;)Z",
-                    &[
-                        JValue::Object(&raw_obj),
-                        JValue::Object(&j_title),
-                        JValue::Object(&j_subtitle),
-                    ],
-                )
-            } else {
-                env.call_static_method(
-                    &helper_class,
-                    "authenticateWithActiveActivityBlocking",
-                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
-                    &[
-                        JValue::Object(context),
-                        JValue::Object(&j_title),
-                        JValue::Object(&j_subtitle),
-                    ],
-                )
-            };
+            let outcome = env.call_static_method(
+                &helper_class,
+                "authenticateWithActiveActivityBlocking",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
+                &[
+                    JValue::Object(context),
+                    JValue::Object(&j_title),
+                    JValue::Object(&j_subtitle),
+                ],
+            );
 
             match outcome {
                 Ok(JValueGen::Bool(v)) => Ok(v != 0),

@@ -15,6 +15,7 @@ use crate::components::{
 };
 use crate::map_query::MapQuery;
 use crate::services::btc_price;
+use crate::stores::mostro::i18n;
 use crate::stores::{auth_store, mostro, nostr_client, profiles};
 use crate::utils::duration::format_duration_verbose;
 use crate::utils::format::{format_sats_with_unit, truncate_pubkey};
@@ -45,7 +46,7 @@ fn OrderExpiryCountdown(expires_at: u64) -> Element {
     let remaining = expires_at.saturating_sub(*now_secs.read());
     if remaining == 0 {
         rsx! {
-            p { class: "font-semibold text-destructive", "Expired" }
+            p { class: "font-semibold text-destructive", {i18n::tr("mostro.expired")} }
         }
     } else {
         rsx! {
@@ -383,7 +384,7 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                 section { class: "rounded-2xl border border-border bg-card p-5 flex items-center justify-between gap-4 flex-wrap",
                     div { class: "space-y-0.5",
                         h3 { class: "text-sm font-semibold text-foreground",
-                            if is_taker_buying_btc { "Ready to buy BTC?" } else { "Ready to sell BTC?" }
+                            {i18n::tr("mostro.take_with_mostro")}
                         }
                         p { class: "text-xs text-muted-foreground",
                             if has_signer {

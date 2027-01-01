@@ -1,23 +1,27 @@
 //! Cross-asset unified transaction feed for `/wallet` Portfolio Overview.
 //!
-//! Aggregates chronological activity across Spark, Cashu, Bitcoin Cash, and
-//! Scruple, sorts using [`nostrblue_protocol::CompactSortExt`] to keep WASM
-//! monomorphization compact, respects `hide_wallet_balances`, and opens
-//! [`TxReceiptSheet`] on click.
+//! Aggregates chronological activity across Bitcoin L1, Spark, NWC, Cashu,
+//! Bitcoin Cash, and Root-compartment Scruple (eCash + L1), sorts using
+//! [`nostrblue_protocol::CompactSortExt`] to keep WASM monomorphization compact,
+//! respects `hide_wallet_balances`, and opens [`TxReceiptSheet`] on click.
 
 use dioxus::prelude::*;
+use nostr::nips::nip47::{LookupInvoiceResponse, TransactionState, TransactionType};
 #[cfg(feature = "cashu")]
 use nostrblue_protocol::cashu_types::{
     format_cashu_amount, format_cashu_unit_label, normalize_cashu_unit,
 };
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::CompactSortExt;
+use nostrblue_ui::use_stale_guard;
 
 use crate::components::icons::ClockIcon;
 use crate::components::wallet_shared::{
     format_bch_fiat_reactive, format_btc_fiat_reactive, format_relative_timestamp,
     is_balance_hidden, TxReceiptDetails, TxReceiptSheet,
 };
+use crate::stores::nwc_store;
+use crate::stores::ui::i18n::{tr, tr_plural};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivityFilter {
@@ -79,9 +83,185 @@ pub fn UnifiedActivityFeed() -> Element {
     let mut filter = use_signal(|| ActivityFilter::All);
     let mut receipt_open = use_signal(|| false);
     let mut active_receipt = use_signal(|| Option::<TxReceiptDetails>::None);
+    let mut nwc_txs = use_signal(Vec::<LookupInvoiceResponse>::new);
+    let nwc_fetch_guard = use_stale_guard();
     let hide_balances = is_balance_hidden();
 
+    // Hydrate NWC activity asynchronously without blocking Portfolio render.
+    use_effect(move || {
+        let connected = nwc_store::is_connected();
+        let _conn_gen = *nwc_store::NWC_CONNECTION_GEN.read();
+        if !connected {
+            nwc_fetch_guard.bump();
+            nwc_txs.set(Vec::new());
+            return;
+        }
+        let stamp = nwc_fetch_guard.bump();
+        spawn(async move {
+            match nwc_store::list_transactions(20, 0, false).await {
+                Ok(list) => {
+                    if !nwc_fetch_guard.is_stale(stamp) {
+                        nwc_txs.set(list);
+                    }
+                }
+                Err(e) => {
+                    log::debug!("UnifiedActivityFeed NWC list_transactions skipped: {e}");
+                }
+            }
+        });
+    });
+
     let mut rows: Vec<UnifiedActivityItem> = Vec::new();
+
+    // ── Bitcoin On-Chain L1 (Funding Key SegWit + NIP-BC Taproot) ──
+    #[cfg(feature = "btc")]
+    {
+        use crate::stores::btc::{BtcOnChainStoreStateStoreExt, BTC_ONCHAIN_WALLET};
+        use nostrblue_core::stores::ui::settings_store::OnchainBtcWalletMode;
+        let history = BTC_ONCHAIN_WALLET.resolve().tx_history().read().clone();
+        for tx in history.into_iter().take(25) {
+            let is_in = tx.direction == "incoming";
+            let is_self = tx.direction == "self_transfer";
+            let rail_label = match tx.mode {
+                OnchainBtcWalletMode::FundingKey => "Bitcoin L1 (SegWit)",
+                OnchainBtcWalletMode::NipBc => "Bitcoin L1 (NIP-BC)",
+            };
+            let title = if is_self {
+                "Self-transfer (Bitcoin L1)".to_string()
+            } else if is_in {
+                "Received Bitcoin L1".to_string()
+            } else {
+                "Sent Bitcoin L1".to_string()
+            };
+            let status_label = if tx.ambiguous {
+                "Unconfirmed (Ambiguous)"
+            } else if tx.confirmed {
+                "Confirmed"
+            } else if tx.is_rbf {
+                "Mempool (RBF)"
+            } else {
+                "Mempool"
+            };
+            let amt_str = if is_self {
+                format_sats_exact(tx.amount_sats)
+            } else {
+                format!(
+                    "{}{}",
+                    if is_in { "+" } else { "-" },
+                    format_sats_exact(tx.amount_sats)
+                )
+            };
+            let ts = tx.timestamp.unwrap_or(0);
+            let mode_key = match tx.mode {
+                OnchainBtcWalletMode::FundingKey => "fk",
+                OnchainBtcWalletMode::NipBc => "nb",
+            };
+            rows.push(UnifiedActivityItem {
+                key: format!("btc-{mode_key}-{}", tx.txid),
+                asset: ActivityFilter::Btc,
+                asset_badge: "BTC".to_string(),
+                rail_label: rail_label.to_string(),
+                title,
+                amount_display: amt_str.clone(),
+                is_incoming: is_in,
+                timestamp: ts,
+                receipt: TxReceiptDetails {
+                    id: tx.txid.clone(),
+                    direction_label: if is_self {
+                        "Self-transfer"
+                    } else if is_in {
+                        "Incoming"
+                    } else {
+                        "Outgoing"
+                    }
+                    .to_string(),
+                    status_label: status_label.to_string(),
+                    is_incoming: is_in,
+                    asset_badge: "BTC".to_string(),
+                    rail_label: rail_label.to_string(),
+                    amount_display: amt_str,
+                    fiat_display: format_btc_fiat_reactive(tx.amount_sats),
+                    fee_display: (tx.fee_sats > 0).then(|| format_sats_exact(tx.fee_sats)),
+                    timestamp: ts,
+                    memo: None,
+                    counterparty_pubkey: None,
+                    note_event_id: None,
+                    preimage: None,
+                    txid: Some(tx.txid.clone()),
+                    mint_or_server: None,
+                    explorer_url: Some(format!("https://mempool.space/tx/{}", tx.txid)),
+                },
+            });
+        }
+    }
+
+    // ── NWC (NIP-47) Lightning transactions (async hydrated) ──
+    {
+        let nwc_alias = nwc_store::NWC_INFO
+            .read()
+            .as_ref()
+            .and_then(|i| i.alias.clone())
+            .unwrap_or_else(|| "NWC Wallet".to_string());
+        for tx in nwc_txs.read().iter().take(25) {
+            let is_in = matches!(tx.transaction_type, Some(TransactionType::Incoming));
+            let sats = tx.amount / 1000;
+            let fee_sats = tx.fees_paid / 1000;
+            let ts = tx.settled_at.unwrap_or(tx.created_at).as_secs();
+            let title = tx
+                .description
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if is_in {
+                        "Received via NWC".to_string()
+                    } else {
+                        "Sent via NWC".to_string()
+                    }
+                });
+            let status_label = match tx.state {
+                Some(TransactionState::Pending) => "Pending",
+                Some(TransactionState::Failed) => "Failed",
+                Some(TransactionState::Expired) => "Expired",
+                _ => "Settled",
+            };
+            let payee_pk = crate::stores::clink_store::lookup_clink_offer_payee(&tx.payment_hash)
+                .map(|r| r.recipient_pubkey);
+            let amt_str = format!(
+                "{}{}",
+                if is_in { "+" } else { "-" },
+                format_sats_exact(sats)
+            );
+            rows.push(UnifiedActivityItem {
+                key: format!("nwc-{}-{ts}", tx.payment_hash),
+                asset: ActivityFilter::Btc,
+                asset_badge: "BTC".to_string(),
+                rail_label: "NWC (NIP-47)".to_string(),
+                title,
+                amount_display: amt_str.clone(),
+                is_incoming: is_in,
+                timestamp: ts,
+                receipt: TxReceiptDetails {
+                    id: tx.payment_hash.clone(),
+                    direction_label: if is_in { "Incoming" } else { "Outgoing" }.to_string(),
+                    status_label: status_label.to_string(),
+                    is_incoming: is_in,
+                    asset_badge: "BTC".to_string(),
+                    rail_label: "NWC (NIP-47)".to_string(),
+                    amount_display: amt_str,
+                    fiat_display: format_btc_fiat_reactive(sats),
+                    fee_display: (fee_sats > 0).then(|| format_sats_exact(fee_sats)),
+                    timestamp: ts,
+                    memo: tx.description.clone(),
+                    counterparty_pubkey: payee_pk,
+                    note_event_id: None,
+                    preimage: tx.preimage.clone(),
+                    txid: Some(tx.payment_hash.clone()),
+                    mint_or_server: Some(nwc_alias.clone()),
+                    explorer_url: None,
+                },
+            });
+        }
+    }
 
     // ── Spark Bitcoin Lightning payments ──
     #[cfg(feature = "spark")]
@@ -256,64 +436,124 @@ pub fn UnifiedActivityFeed() -> Element {
         }
     }
 
-    // ── Scruple eCash history ──
+    // ── Scruple eCash & L1 history (strictly Root compartment — never leak SIP-0003 sub-seeds) ──
     #[cfg(feature = "scruple")]
     {
         use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
         use nostrblue_protocol::scruple_tips::format_xsl_number;
-        use nostrblue_protocol::scruple_types::EcashTxKind;
-        let history = SCRUPLE_WALLET.resolve().ecash_history().read().clone();
-        for h in history.into_iter().take(25) {
-            let is_in = matches!(
-                h.kind,
-                EcashTxKind::MintDeposit | EcashTxKind::Receive | EcashTxKind::Reclaim | EcashTxKind::Restored
-            );
-            let amt_str = format!(
-                "{}{} XSL",
-                if is_in { "+" } else { "-" },
-                format_xsl_number(h.amount_grains)
-            );
-            let title = if !h.memo.trim().is_empty() {
-                h.memo.clone()
-            } else if is_in {
-                "Received Scruple eCash".to_string()
-            } else {
-                "Sent Scruple eCash".to_string()
-            };
-            rows.push(UnifiedActivityItem {
-                key: format!("xsl-{}", h.id),
-                asset: ActivityFilter::Xsl,
-                asset_badge: "XSL".to_string(),
-                rail_label: "Scruple eCash".to_string(),
-                title,
-                amount_display: amt_str.clone(),
-                is_incoming: is_in,
-                timestamp: h.timestamp,
-                receipt: TxReceiptDetails {
-                    id: h.id,
-                    direction_label: if is_in { "Incoming" } else { "Outgoing" }.to_string(),
-                    status_label: "Settled".to_string(),
-                    is_incoming: is_in,
+        use nostrblue_protocol::scruple_types::{EcashTxKind, ScrupleCompartmentRef};
+        let st = SCRUPLE_WALLET.resolve();
+        let is_root = matches!(*st.active_compartment().read(), ScrupleCompartmentRef::Root);
+        if is_root {
+            let history = st.ecash_history().read().clone();
+            for h in history.into_iter().take(25) {
+                let is_in = matches!(
+                    h.kind,
+                    EcashTxKind::MintDeposit
+                        | EcashTxKind::Receive
+                        | EcashTxKind::Reclaim
+                        | EcashTxKind::Restored
+                );
+                let amt_str = format!(
+                    "{}{} XSL",
+                    if is_in { "+" } else { "-" },
+                    format_xsl_number(h.amount_grains)
+                );
+                let title = if !h.memo.trim().is_empty() {
+                    h.memo.clone()
+                } else if is_in {
+                    "Received Scruple eCash".to_string()
+                } else {
+                    "Sent Scruple eCash".to_string()
+                };
+                rows.push(UnifiedActivityItem {
+                    key: format!("xsl-{}", h.id),
+                    asset: ActivityFilter::Xsl,
                     asset_badge: "XSL".to_string(),
                     rail_label: "Scruple eCash".to_string(),
-                    amount_display: amt_str,
-                    fiat_display: None,
-                    fee_display: (h.fee_grains > 0)
-                        .then(|| format!("{} XSL", format_xsl_number(h.fee_grains))),
+                    title,
+                    amount_display: amt_str.clone(),
+                    is_incoming: is_in,
                     timestamp: h.timestamp,
-                    memo: (!h.memo.trim().is_empty()).then_some(h.memo),
-                    counterparty_pubkey: h.counterparty_pubkey,
-                    note_event_id: None,
-                    preimage: None,
-                    txid: h.reference,
-                    mint_or_server: Some(h.fed_id_hex),
-                    explorer_url: None,
-                },
-            });
+                    receipt: TxReceiptDetails {
+                        id: h.id,
+                        direction_label: if is_in { "Incoming" } else { "Outgoing" }.to_string(),
+                        status_label: "Settled".to_string(),
+                        is_incoming: is_in,
+                        asset_badge: "XSL".to_string(),
+                        rail_label: "Scruple eCash".to_string(),
+                        amount_display: amt_str,
+                        fiat_display: None,
+                        fee_display: (h.fee_grains > 0)
+                            .then(|| format!("{} XSL", format_xsl_number(h.fee_grains))),
+                        timestamp: h.timestamp,
+                        memo: (!h.memo.trim().is_empty()).then_some(h.memo),
+                        counterparty_pubkey: h.counterparty_pubkey,
+                        note_event_id: None,
+                        preimage: None,
+                        txid: h.reference,
+                        mint_or_server: Some(h.fed_id_hex),
+                        explorer_url: None,
+                    },
+                });
+            }
+
+            let l1_history = st.l1_history().read().clone();
+            for h in l1_history.into_iter().take(25) {
+                let is_in = h.net_delta_grains >= 0;
+                let abs_grains = h.net_delta_grains.unsigned_abs();
+                let amt_str = format!(
+                    "{}{} XSL",
+                    if is_in { "+" } else { "-" },
+                    format_xsl_number(abs_grains)
+                );
+                let ts = h.timestamp.unwrap_or(0);
+                let title = if is_in {
+                    "Received Scruple L1".to_string()
+                } else {
+                    "Sent Scruple L1".to_string()
+                };
+                rows.push(UnifiedActivityItem {
+                    key: format!("xsl-l1-{}", h.txid),
+                    asset: ActivityFilter::Xsl,
+                    asset_badge: "XSL".to_string(),
+                    rail_label: "Scruple L1".to_string(),
+                    title,
+                    amount_display: amt_str.clone(),
+                    is_incoming: is_in,
+                    timestamp: ts,
+                    receipt: TxReceiptDetails {
+                        id: h.txid.clone(),
+                        direction_label: if is_in { "Incoming" } else { "Outgoing" }.to_string(),
+                        status_label: if h.confirmed { "Confirmed" } else { "0-conf" }.to_string(),
+                        is_incoming: is_in,
+                        asset_badge: "XSL".to_string(),
+                        rail_label: "Scruple L1".to_string(),
+                        amount_display: amt_str,
+                        fiat_display: None,
+                        fee_display: h
+                            .fee_grains
+                            .filter(|&f| f > 0)
+                            .map(|f| format!("{} XSL", format_xsl_number(f))),
+                        timestamp: ts,
+                        memo: None,
+                        counterparty_pubkey: None,
+                        note_event_id: None,
+                        preimage: None,
+                        txid: Some(h.txid),
+                        mint_or_server: None,
+                        explorer_url: None,
+                    },
+                });
+            }
         }
     }
 
-    rows.sort_compact_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    rows.sort_compact_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| a.key.cmp(&b.key))
+    });
 
     let cur_filter = *filter.read();
     #[cfg(feature = "cashu")]
@@ -341,7 +581,22 @@ pub fn UnifiedActivityFeed() -> Element {
             div { class: "flex flex-wrap items-center justify-between gap-2",
                 div { class: "flex items-center gap-2",
                     ClockIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
-                    h2 { class: "text-sm font-bold tracking-tight text-foreground", "Recent Activity" }
+                    h2 { class: "text-sm font-bold tracking-tight text-foreground", {tr("wallets.activity")} }
+                    if !visible.is_empty() {
+                        {
+                            let count = visible.len() as u64;
+                            let count_label = tr_plural(
+                                "wallets.transactions",
+                                count,
+                                &[("count", &count.to_string())],
+                            );
+                            rsx! {
+                                span { class: "px-2 py-0.5 rounded-full bg-muted text-[11px] font-medium text-muted-foreground tabular-nums",
+                                    "{count_label}"
+                                }
+                            }
+                        }
+                    }
                 }
                 div { class: "flex items-center gap-1",
                     for (f, lbl) in filter_pills {

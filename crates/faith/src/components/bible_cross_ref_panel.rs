@@ -7,6 +7,7 @@ use crate::services::bible_api::{
     CrossRefChapterResponse,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use std::collections::HashSet;
 
 fn format_ref(book: &str, chapter: u32, verse: u32, end_verse: Option<u32>) -> String {
@@ -65,7 +66,7 @@ pub fn BibleCrossRefPanel(
                 match &*cross_ref_data.read() {
                     None => rsx! {
                         div { class: "text-center py-8 text-muted-foreground text-sm",
-                            "Loading cross-references..."
+                            {tr("common.loading")}
                         }
                     },
                     Some(Err(err)) => rsx! {

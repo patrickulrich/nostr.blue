@@ -363,6 +363,32 @@ pub async fn add_feed(medium: Pc20Medium, feed_guid: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Batch-add multiple feeds in a single kind-10333 read-modify-sign-publish cycle.
+pub async fn add_feeds(medium: Pc20Medium, feed_guids: &[String]) -> Result<(), String> {
+    let guids: Vec<String> = feed_guids
+        .iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+    if guids.is_empty() {
+        return Ok(());
+    }
+    mutate_and_publish(false, move |doc| {
+        let mut changed = false;
+        for guid in guids {
+            if doc.insert(Pc20FavoriteItem::Feed {
+                medium,
+                feed_guid: guid,
+            }) {
+                changed = true;
+            }
+        }
+        (changed, Vec::new())
+    })
+    .await?;
+    Ok(())
+}
+
 pub async fn remove_feed(medium: Pc20Medium, feed_guid: &str) -> Result<(), String> {
     let guid = feed_guid.trim().to_string();
     if guid.is_empty() {

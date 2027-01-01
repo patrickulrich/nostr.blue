@@ -11,15 +11,20 @@
 use crate::components::icons::{
     ArrowLeftIcon, MailIcon, RefreshIcon, ShoppingBagIcon, StarFilledIcon, WalletIcon,
 };
+#[cfg(feature = "cashu")]
+use crate::components::icons::{ClockIcon, LockIcon};
+use crate::components::modal::{DialogDescription, DialogTitle, ModalSize};
 use crate::components::shop::{OrderStatusBadge, ReviewForm};
 use crate::components::{
-    flow_kind_badge, order_date, use_shop_orders, CopyButton, LightningInvoicePanel,
-    OrderDigitalDeliveryCard, OrderInlineChatPanel, OrderListRow, OrderPickupQrCard, OrderSide,
-    OrderTimelineView, PanelErrorBoundary, WalletRailPicker,
+    flow_kind_badge, order_date, use_shop_orders, CopyButton, LightningInvoicePanel, Modal,
+    OrderDigitalDeliveryCard, OrderFlowStepper, OrderInlineChatPanel, OrderListRow,
+    OrderPickupQrCard, OrderReturnRequestBanner, OrderSide, OrderTimelineView, PanelErrorBoundary,
+    WalletRailPicker,
 };
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::services::payments::asset::PaymentAsset;
 use crate::services::payments::coordinator::{self, CoordinatorPayOutcome, PaymentTarget};
+use crate::stores::shop_store::ReturnRequestKind;
 use crate::stores::{auth_store, profiles, shop_store};
 use crate::utils::format::{format_npub_short, format_sats_with_separator};
 use crate::utils::nip99::{
@@ -27,6 +32,7 @@ use crate::utils::nip99::{
 };
 use crate::utils::nips::nipa3::PayToTarget;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::{tr, tr_plural};
 use nostr::prelude::ToBech32;
 use nostrblue_protocol::bch_tips::format_bch_auto;
 use nostrblue_protocol::bch_uri::format_bch_payment_uri;
@@ -106,6 +112,11 @@ pub fn ShopOrders() -> Element {
     let manual_bch_txid = use_signal(String::new);
     let mut show_review_for = use_signal(|| Option::<String>::None);
     let mut action_busy = use_signal(|| false);
+    let mut show_return_modal = use_signal(|| false);
+    let mut return_modal_order_key = use_signal(|| Option::<String>::None);
+    let mut return_request_kind = use_signal(|| ReturnRequestKind::Refund);
+    let mut return_request_reason = use_signal(String::new);
+    let mut return_request_error = use_signal(|| Option::<String>::None);
 
     let signed_in = auth_store::is_authenticated();
     use_effect(use_reactive(&signed_in, move |authed| {
@@ -176,7 +187,7 @@ pub fn ShopOrders() -> Element {
                             class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-card hover:bg-accent transition cursor-pointer shrink-0",
                             onclick: move |_| shop_orders.reload.call(()),
                             RefreshIcon { class: "w-3.5 h-3.5" }
-                            if *shop_orders.loading.read() { "Syncing..." } else { "Refresh" }
+                            if *shop_orders.loading.read() { "{tr(\"common.loading\")}" } else { "{tr(\"common.refresh\")}" }
                         }
                     }
 
@@ -187,7 +198,7 @@ pub fn ShopOrders() -> Element {
                                 r#type: "button",
                                 class: "px-3 py-1 rounded-lg bg-destructive text-destructive-foreground font-semibold cursor-pointer",
                                 onclick: move |_| shop_orders.reload.call(()),
-                                "Retry"
+                                {tr("common.retry")}
                             }
                         }
                     }
@@ -279,8 +290,17 @@ pub fn ShopOrders() -> Element {
                                                     OrderStatus::Cancelled | OrderStatus::Completed
                                                 );
                                             let can_cancel = is_unpaid;
-                                            let can_request_refund = order.paid_at.is_some()
-                                                && !order.refund_requested
+                                            let existing_return = shop_store::get_order_return_request(&order);
+                                            let has_pending_return = order.refund_requested
+                                                || existing_return.as_ref().is_some_and(|r| {
+                                                    matches!(
+                                                        r.resolution,
+                                                        shop_store::ReturnRequestResolution::PendingReview
+                                                    )
+                                                });
+                                            let can_request_refund = (order.paid_at.is_some()
+                                                || order.status == OrderStatus::Completed)
+                                                && !has_pending_return
                                                 && order.status != OrderStatus::Cancelled;
 
                                             let order_key = shop_store::order_composite_key(&order);
@@ -339,10 +359,40 @@ pub fn ShopOrders() -> Element {
                                                         }
                                                     }
 
+                                                    // Flow-aware step timeline & causal reopen indicator
+                                                    OrderFlowStepper { order: order.clone() }
+
+                                                    // Structured Return / Refund / Exchange review status banner
+                                                    OrderReturnRequestBanner {
+                                                        order: order.clone(),
+                                                        is_seller_side: false,
+                                                        on_updated: move |_| shop_orders.reload.call(()),
+                                                    }
+
+                                                    // Buyer Timelocked Cashu Escrow countdown & expired reclaim (`#[cfg(feature = "cashu")]`)
+                                                    {
+                                                        #[cfg(feature = "cashu")]
+                                                        {
+                                                            rsx! {
+                                                                BuyerCashuEscrowCard {
+                                                                    order: order.clone(),
+                                                                    on_reclaimed: move |_| shop_orders.reload.call(()),
+                                                                }
+                                                            }
+                                                        }
+                                                        #[cfg(not(feature = "cashu"))]
+                                                        {
+                                                            rsx! {}
+                                                        }
+                                                    }
+
                                                     // Ordered Items
                                                     div { class: "space-y-2",
                                                         h3 { class: "text-xs font-bold uppercase tracking-wider text-muted-foreground",
-                                                            "Items ({order.items.len()})"
+                                                            {
+                                                                let count = order.items.len();
+                                                                tr_plural("marketplace.items", count as u64, &[("count", &count.to_string())])
+                                                            }
                                                         }
                                                         div { class: "rounded-2xl border border-border/70 bg-background/60 divide-y divide-border/50",
                                                             for (idx, item) in order.items.iter().enumerate() {
@@ -530,30 +580,13 @@ pub fn ShopOrders() -> Element {
                                                                 disabled: *action_busy.read(),
                                                                 class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50 transition cursor-pointer",
                                                                 onclick: move |_| {
-                                                                    let oid = oid_refund.clone();
-                                                                    let t = toast;
-                                                                    action_busy.set(true);
-                                                                    spawn(async move {
-                                                                        match shop_store::send_order_chat_message(
-                                                                            &oid,
-                                                                            "Buyer requested a refund on this order.",
-                                                                            false,
-                                                                            true,
-                                                                        )
-                                                                        .await
-                                                                        {
-                                                                            Ok(_) => {
-                                                                                t.success("Refund request sent to seller".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
-                                                                                shop_orders.reload.call(());
-                                                                            }
-                                                                            Err(e) => {
-                                                                                t.error(e, ToastOptions::new().duration(Duration::from_secs(3)));
-                                                                            }
-                                                                        }
-                                                                        action_busy.set(false);
-                                                                    });
+                                                                    return_modal_order_key.set(Some(oid_refund.clone()));
+                                                                    return_request_kind.set(ReturnRequestKind::Refund);
+                                                                    return_request_reason.set(String::new());
+                                                                    return_request_error.set(None);
+                                                                    show_return_modal.set(true);
                                                                 },
-                                                                "Request Refund"
+                                                                "Return / Refund / Exchange"
                                                             }
                                                         }
                                                     }
@@ -597,6 +630,225 @@ pub fn ShopOrders() -> Element {
                     }
                 }
             }
+
+            if *show_return_modal.read() {
+                Modal {
+                    open: show_return_modal,
+                    on_close: move |_| show_return_modal.set(false),
+                    size: ModalSize::Md,
+                    div { class: "p-5 space-y-4 text-xs",
+                        DialogTitle { "Return / Refund / Exchange Request" }
+                        DialogDescription {
+                            "Send an encrypted Kind-16 request to the seller. This places the order into RefundRequested review until the merchant accepts or declines."
+                        }
+                        div { class: "space-y-1.5",
+                            label { class: "text-[11px] font-bold uppercase tracking-wider text-muted-foreground",
+                                "Request Type"
+                            }
+                            div { class: "grid grid-cols-3 gap-2",
+                                for kind in [
+                                    ReturnRequestKind::Return,
+                                    ReturnRequestKind::Refund,
+                                    ReturnRequestKind::Exchange,
+                                ] {
+                                    button {
+                                        key: "rk-{kind.as_str()}",
+                                        r#type: "button",
+                                        class: if *return_request_kind.read() == kind {
+                                            "py-2 px-3 rounded-xl font-semibold border-2 border-primary bg-primary/10 text-primary cursor-pointer transition"
+                                        } else {
+                                            "py-2 px-3 rounded-xl font-medium border border-border bg-background text-foreground hover:bg-accent cursor-pointer transition"
+                                        },
+                                        onclick: move |_| return_request_kind.set(kind),
+                                        "{kind.label()}"
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "space-y-1.5",
+                            label { class: "text-[11px] font-bold uppercase tracking-wider text-muted-foreground",
+                                "Reason & Details"
+                            }
+                            textarea {
+                                class: "w-full min-h-[100px] px-3 py-2.5 rounded-xl border border-border bg-background text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
+                                placeholder: "Describe the issue, desired replacement item/size, or refund details...",
+                                disabled: *action_busy.read(),
+                                value: "{return_request_reason}",
+                                oninput: move |e| return_request_reason.set(e.value()),
+                            }
+                        }
+                        if let Some(ref err) = *return_request_error.read() {
+                            p { class: "text-xs text-destructive", "{err}" }
+                        }
+                        div { class: "flex items-center justify-end gap-2 pt-2 border-t border-border/70",
+                            button {
+                                r#type: "button",
+                                class: "px-3.5 py-2 rounded-xl text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| show_return_modal.set(false),
+                                {tr("common.cancel")}
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *action_busy.read() || return_request_reason.read().trim().is_empty(),
+                                class: "px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                                onclick: move |_| {
+                                    if *action_busy.peek() {
+                                        return;
+                                    }
+                                    let Some(oid) = return_modal_order_key.peek().clone() else {
+                                        return;
+                                    };
+                                    let kind = *return_request_kind.peek();
+                                    let reason = return_request_reason.peek().trim().to_string();
+                                    if reason.is_empty() {
+                                        return_request_error.set(Some("Please enter a reason for your request.".to_string()));
+                                        return;
+                                    }
+                                    let t = toast;
+                                    action_busy.set(true);
+                                    return_request_error.set(None);
+                                    spawn(async move {
+                                        match shop_store::submit_buyer_return_request(&oid, kind, &reason).await {
+                                            Ok(_) => {
+                                                show_return_modal.set(false);
+                                                return_request_reason.set(String::new());
+                                                t.success(
+                                                    format!("{} request sent to seller", kind.label()),
+                                                    ToastOptions::new().duration(Duration::from_secs(3)),
+                                                );
+                                                shop_orders.reload.call(());
+                                            }
+                                            Err(e) => {
+                                                return_request_error.set(Some(e));
+                                            }
+                                        }
+                                        action_busy.set(false);
+                                    });
+                                },
+                                if *action_busy.read() { "Submitting…" } else { "Submit Request" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cashu")]
+#[component]
+fn BuyerCashuEscrowCard(order: ShopOrder, on_reclaimed: EventHandler<()>) -> Element {
+    let toast = consume_toast();
+    let mut escrow = use_signal(|| Option::<crate::stores::shop_database::CashuEscrowRecord>::None);
+    let mut reclaiming = use_signal(|| false);
+    let mut reclaim_error = use_signal(|| Option::<String>::None);
+    let load_guard = crate::hooks::use_stale_guard();
+
+    let order_id = order.order_id.clone();
+    let merchant_pk = order.merchant_pubkey.clone();
+    use_effect(use_reactive((&order_id, &merchant_pk), move |(oid, mpk)| {
+        let token = load_guard.bump();
+        reclaim_error.set(None);
+        spawn(async move {
+            match shop_store::get_cashu_escrow_for_order(&oid, &mpk).await {
+                Ok(found) if !load_guard.is_stale(token) => escrow.set(found),
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("Failed to load Cashu escrow record for order {oid}: {e}");
+                }
+            }
+        });
+    }));
+
+    let Some(record) = escrow.read().clone() else {
+        return rsx! {};
+    };
+    let now = crate::platform::timestamp::now_secs();
+    let expired = record.is_expired_at(now);
+    let can_reclaim = record.can_reclaim_at(now);
+    let countdown = shop_store::format_escrow_countdown(record.seconds_remaining_at(now));
+    let oid_reclaim = record.order_id.clone();
+    let mpk_reclaim = record.merchant_pubkey.clone();
+
+    rsx! {
+        div { class: "rounded-2xl border border-primary/35 bg-primary/8 p-4 space-y-2.5 text-xs",
+            div { class: "flex flex-wrap items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 font-bold text-primary",
+                    LockIcon { class: "w-4 h-4 shrink-0" }
+                    span { "Timelocked Cashu Escrow (NUT-11)" }
+                }
+                if record.reclaimed {
+                    span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                        "Reclaimed"
+                    }
+                } else if expired {
+                    span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                        "Expired — Reclaim Eligible"
+                    }
+                } else {
+                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary/15 text-primary",
+                        ClockIcon { class: "w-3 h-3" }
+                        "{countdown}"
+                    }
+                }
+            }
+            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-muted-foreground",
+                p {
+                    "Locked Amount: "
+                    span { class: "font-mono font-semibold text-foreground",
+                        "{format_sats_with_separator(record.amount_sats)} sats"
+                    }
+                }
+                p {
+                    "Locktime: "
+                    span { class: "font-medium text-foreground", "{order_date(record.locktime)}" }
+                }
+                p { class: "sm:col-span-2 truncate",
+                    "Mint: "
+                    span { class: "font-mono text-foreground", "{record.mint_url}" }
+                }
+            }
+            if let Some(ref err) = *reclaim_error.read() {
+                p { class: "text-[11px] text-destructive", "{err}" }
+            }
+            if can_reclaim {
+                button {
+                    r#type: "button",
+                    disabled: *reclaiming.read(),
+                    class: "w-full py-2 rounded-xl text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50 transition cursor-pointer",
+                    onclick: move |_| {
+                        if *reclaiming.peek() {
+                            return;
+                        }
+                        let oid = oid_reclaim.clone();
+                        let mpk = mpk_reclaim.clone();
+                        let t = toast;
+                        reclaiming.set(true);
+                        reclaim_error.set(None);
+                        spawn(async move {
+                            match shop_store::reclaim_expired_cashu_escrow(&oid, &mpk).await {
+                                Ok((sats, updated)) => {
+                                    escrow.set(Some(updated));
+                                    t.success(
+                                        format!("Reclaimed {} sats from expired Cashu escrow", format_sats_with_separator(sats)),
+                                        ToastOptions::new().duration(Duration::from_secs(4)),
+                                    );
+                                    on_reclaimed.call(());
+                                }
+                                Err(e) => {
+                                    reclaim_error.set(Some(e));
+                                }
+                            }
+                            reclaiming.set(false);
+                        });
+                    },
+                    if *reclaiming.read() { "Reclaiming Escrow…" } else { "Reclaim Expired Escrow" }
+                }
+            } else if !record.reclaimed {
+                p { class: "text-[11px] text-muted-foreground",
+                    "Proofs are P2PK-locked to the merchant until {order_date(record.locktime)}. If unfulfilled after locktime, you can reclaim them directly into your Cashu wallet."
+                }
+            }
         }
     }
 }
@@ -617,65 +869,133 @@ fn BuyerPendingPaymentBox(
 ) -> Element {
     let is_scruple_order = order.is_scruple();
     let is_bch_order = order.is_bch();
-    let scruple_ecash = order.scruple_ecash_option();
-    let scruple_l1 = order.scruple_l1_option();
-    let parsed_scruple_req = order
-        .payment_request
-        .as_deref()
-        .and_then(|r| nostrblue_protocol::scruple_uri::parse_scruple_input(r).ok());
-    let scruplepay_checkout = match &parsed_scruple_req {
-        Some(nostrblue_protocol::scruple_uri::ParsedScrupleInput::ScruplePayCheckoutUrl {
-            origin,
-            invoice_id,
-            raw_url,
-        }) => Some((origin.clone(), invoice_id.clone(), raw_url.clone())),
-        _ => None,
+    let scruple_ecash = if is_scruple_order {
+        order.scruple_ecash_option()
+    } else {
+        None
     };
-    let scruple_ecash_uri = match &parsed_scruple_req {
-        Some(nostrblue_protocol::scruple_uri::ParsedScrupleInput::EcashPaymentRequest {
-            fed_id,
-            amount_grains,
-            mint_url,
-            memo,
-        }) => Some((fed_id.clone(), *amount_grains, mint_url.clone(), memo.clone())),
-        _ => None,
+    let scruple_l1 = if is_scruple_order {
+        order.scruple_l1_option()
+    } else {
+        None
     };
-    let scruple_l1_from_req = match &parsed_scruple_req {
-        Some(nostrblue_protocol::scruple_uri::ParsedScrupleInput::L1PaymentRequest {
-            address,
-            ..
-        }) => Some(address.clone()),
-        _ => None,
+    // Strictly isolate Scruple / ScruplePay parsing to Scruple orders (`P0-20`).
+    let parsed_scruple_req = if is_scruple_order {
+        order
+            .payment_request
+            .as_deref()
+            .and_then(|r| nostrblue_protocol::scruple_uri::parse_scruple_input(r).ok())
+    } else {
+        None
+    };
+    let scruplepay_checkout = if is_scruple_order {
+        match &parsed_scruple_req {
+            Some(nostrblue_protocol::scruple_uri::ParsedScrupleInput::ScruplePayCheckoutUrl {
+                origin,
+                invoice_id,
+                raw_url,
+            }) if nostrblue_protocol::nip99_commerce::sanitize_public_https_commerce_url(raw_url)
+                .is_some() =>
+            {
+                Some((origin.clone(), invoice_id.clone(), raw_url.clone()))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let scruple_ecash_uri = if is_scruple_order {
+        match &parsed_scruple_req {
+            Some(nostrblue_protocol::scruple_uri::ParsedScrupleInput::EcashPaymentRequest {
+                fed_id,
+                amount_grains,
+                mint_url,
+                memo,
+            }) => Some((fed_id.clone(), *amount_grains, mint_url.clone(), memo.clone())),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (scruple_l1_from_req, scruple_l1_uri_amount) = if is_scruple_order {
+        match &parsed_scruple_req {
+            Some(nostrblue_protocol::scruple_uri::ParsedScrupleInput::L1PaymentRequest {
+                address,
+                amount_grains,
+                ..
+            }) => (Some(address.clone()), *amount_grains),
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
     };
     let effective_scruple_l1 = scruple_l1.clone().or(scruple_l1_from_req);
-    let bch_addr = order.bch_onchain_option();
-    let has_scruple_request = scruple_ecash.is_some()
-        || effective_scruple_l1.is_some()
-        || scruplepay_checkout.is_some()
-        || scruple_ecash_uri.is_some();
+    let bch_addr = if is_bch_order {
+        order.bch_onchain_option()
+    } else {
+        None
+    };
+    let has_scruple_request = is_scruple_order
+        && (scruple_ecash.is_some()
+            || effective_scruple_l1.is_some()
+            || scruplepay_checkout.is_some()
+            || scruple_ecash_uri.is_some());
     #[cfg(feature = "scruple")]
     let mut scruplepay_modal_open = use_signal(|| false);
-    let has_bch_request = bch_addr.is_some();
-    let raw_bolt11 = order
-        .payment_request
-        .as_deref()
-        .map(str::trim)
-        .map(|s| {
-            s.strip_prefix("lightning:")
-                .or_else(|| s.strip_prefix("LIGHTNING:"))
-                .unwrap_or(s)
-                .trim()
-        })
-        .filter(|s| {
-            let l = s.to_ascii_lowercase();
-            l.starts_with("lnbc")
-                || l.starts_with("lntb")
-                || l.starts_with("lnbcrt")
-                || l.starts_with("lnbs")
-        });
+    let has_bch_request = is_bch_order && bch_addr.is_some();
+    // Gate BOLT11 strictly on BTC orders (`!is_scruple_order && !is_bch_order`, `P0-20`).
+    let raw_bolt11 = if !is_scruple_order && !is_bch_order {
+        order
+            .payment_request
+            .as_deref()
+            .map(str::trim)
+            .map(|s| {
+                s.strip_prefix("lightning:")
+                    .or_else(|| s.strip_prefix("LIGHTNING:"))
+                    .unwrap_or(s)
+                    .trim()
+            })
+            .filter(|s| {
+                let l = s.to_ascii_lowercase();
+                l.starts_with("lnbc")
+                    || l.starts_with("lntb")
+                    || l.starts_with("lnbcrt")
+                    || l.starts_with("lnbs")
+            })
+    } else {
+        None
+    };
     let pending_amount_update = shop_store::pending_type2_amount_update(&order);
     let mut approving_amount = use_signal(|| false);
     let mut manual_alt_proof = use_signal(String::new);
+
+    // Fail closed if a Scruple payment URI embeds an amount_grains that differs from the order total (`P0-20`).
+    let scruple_uri_amount_error: Option<String> = if is_scruple_order {
+        let uri_amt = scruple_ecash_uri
+            .as_ref()
+            .and_then(|(_, amt, _, _)| *amt)
+            .or(scruple_l1_uri_amount);
+        if let Some(amt) = uri_amt {
+            let expected_g = pending_amount_update
+                .as_ref()
+                .filter(|(_, u)| u == "grains")
+                .map(|(v, _)| *v)
+                .or(order.amount_grains)
+                .unwrap_or(0);
+            if expected_g == 0 || amt != expected_g {
+                Some(format!(
+                    "Merchant Scruple payment URI requested {} grains, which does not match the order total ({} grains).",
+                    amt, expected_g
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let (bolt11, bolt11_validation_error): (Option<String>, Option<String>) = match raw_bolt11 {
         Some(raw) => {
@@ -705,49 +1025,26 @@ fn BuyerPendingPaymentBox(
         }
         None => (None, None),
     };
-    // Recognize foreign Type-2 payment requests (BTC on-chain, LUD-16, LNURL, BOLT12, Cashu `creq`)
-    // when no Scruple/BCH/BOLT11 handler claims the request (`P1-114`).
-    let alt_type2_request: Option<(&'static str, String, &'static str)> = if !has_scruple_request
+    // Recognize foreign BTC Type-2 payment requests (mainnet BTC on-chain, LUD-16, LNURL,
+    // BOLT12, Cashu `creq`) ONLY on BTC orders — never on Scruple/BCH orders and never `tb1` (`P0-20`).
+    let alt_type2_request: Option<(&'static str, String, &'static str)> = if !is_scruple_order
+        && !is_bch_order
+        && !has_scruple_request
         && !has_bch_request
         && scruplepay_checkout.is_none()
         && bolt11.is_none()
         && bolt11_validation_error.is_none()
     {
-        order.payment_request.as_deref().and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let low = trimmed.to_ascii_lowercase();
-            let stripped_btc = trimmed
-                .strip_prefix("bitcoin:")
-                .or_else(|| trimmed.strip_prefix("BITCOIN:"))
-                .map(|r| r.split('?').next().unwrap_or(r))
-                .unwrap_or(trimmed);
-            let low_btc = stripped_btc.to_ascii_lowercase();
-            if low.starts_with("bitcoin:")
-                || low_btc.starts_with("bc1")
-                || low_btc.starts_with("tb1")
-                || ((stripped_btc.starts_with('1') || stripped_btc.starts_with('3'))
-                    && (25..=35).contains(&stripped_btc.len()))
-            {
-                Some(("bitcoin", trimmed.to_string(), "Bitcoin On-Chain Address"))
-            } else if low.starts_with("lno1") {
-                Some(("lightning", trimmed.to_string(), "BOLT12 Lightning Offer"))
-            } else if low.starts_with("lnurl1") {
-                Some(("lightning", trimmed.to_string(), "LNURL Payment Request"))
-            } else if nostrblue_protocol::nip99_commerce::is_valid_fee_lightning_address(trimmed) {
-                Some(("lightning", trimmed.to_string(), "Lightning Address (LUD-16)"))
-            } else if low.starts_with("creq") || low.starts_with("cashu:") {
-                Some(("ecash", trimmed.to_string(), "Cashu eCash Payment Request"))
-            } else {
-                None
-            }
-        })
+        order
+            .payment_request
+            .as_deref()
+            .and_then(classify_btc_alt_type2_request)
     } else {
         None
     };
     let mut pending_proof_retry = use_signal(|| Option::<(String, String, String)>::None);
+    let mut retrying_proof = use_signal(|| false);
+    let mut submitting_manual_proof = use_signal(|| false);
 
     let target = if is_scruple_order {
         let recipient_feds = if let Some((fid, _)) = scruple_ecash.as_ref() {
@@ -759,9 +1056,7 @@ fn BuyerPendingPaymentBox(
         };
         PaymentTarget {
             asset: PaymentAsset::ScrupleGrains,
-            amount_grains: order
-                .amount_grains
-                .or_else(|| scruple_ecash_uri.as_ref().and_then(|(_, amt, _, _)| *amt)),
+            amount_grains: order.amount_grains,
             recipient_pubkey: Some(order.merchant_pubkey.clone()),
             recipient_scruple_federations: recipient_feds,
             recipient_scruple_lock_pubkey: scruple_ecash.as_ref().map(|(_, pk)| pk.clone()),
@@ -854,6 +1149,9 @@ fn BuyerPendingPaymentBox(
                                 disabled: *approving_amount.read(),
                                 class: "px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 disabled:opacity-50 cursor-pointer",
                                 onclick: move |_| {
+                                    if *approving_amount.peek() {
+                                        return;
+                                    }
                                     let k = okey_accept.clone();
                                     approving_amount.set(true);
                                     spawn(async move {
@@ -881,6 +1179,16 @@ fn BuyerPendingPaymentBox(
                 }
             }
 
+            if let Some(ref xsl_err) = scruple_uri_amount_error {
+                div { class: "text-xs text-destructive bg-destructive/10 border border-destructive/30 p-3 rounded-xl space-y-1",
+                    p { class: "font-semibold", "Merchant Scruple Request Rejected" }
+                    p { "{xsl_err}" }
+                    p { class: "text-[11px] opacity-85",
+                        "Payment is blocked until the merchant sends a Scruple request matching the exact order grain total."
+                    }
+                }
+            }
+
             if let Some((ref retry_oid, ref retry_med, ref retry_proof)) = *pending_proof_retry.read()
                 && retry_oid == &order_id_for_pay
             {
@@ -894,8 +1202,13 @@ fn BuyerPendingPaymentBox(
                             p { "Your wallet payment succeeded and was saved locally, but delivering the encrypted proof to the merchant failed. Click below to resend without paying again." }
                             button {
                                 r#type: "button",
-                                class: "px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 cursor-pointer",
+                                disabled: *retrying_proof.read(),
+                                class: "px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 disabled:opacity-50 cursor-pointer",
                                 onclick: move |_| {
+                                    if *retrying_proof.peek() {
+                                        return;
+                                    }
+                                    retrying_proof.set(true);
                                     let roid_c = roid.clone();
                                     let rmed_c = rmed.clone();
                                     let rprf_c = rprf.clone();
@@ -923,10 +1236,13 @@ fn BuyerPendingPaymentBox(
                                                     }
                                                 }
                                             }
+                                            if let Ok(mut w) = retrying_proof.try_write() {
+                                                *w = false;
+                                            }
                                         },
                                     );
                                 },
-                                "Resend Payment Proof"
+                                if *retrying_proof.read() { "Resending..." } else { "Resend Payment Proof" }
                             }
                         }
                     }
@@ -934,17 +1250,29 @@ fn BuyerPendingPaymentBox(
             }
 
             if let Some(ref ambig) = ambiguous_reason {
-                div { class: "text-xs text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/40 p-3 rounded-xl space-y-2",
-                    p { class: "font-semibold", "Payment Retry Locked — Verify Wallet First" }
-                    p { "{ambig}" }
-                    button {
-                        r#type: "button",
-                        class: "px-2.5 py-1 rounded border border-amber-500/50 text-[11px] font-semibold hover:bg-amber-500/20 cursor-pointer",
-                        onclick: move |_| {
-                            ambiguous_order_lock.set(None);
-                            pay_order_error.set(None);
-                        },
-                        "I've Checked My Wallet — Unlock Retry"
+                {
+                    let unlock_oid = order_id_for_pay.clone();
+                    rsx! {
+                        div { class: "text-xs text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/40 p-3 rounded-xl space-y-2",
+                            p { class: "font-semibold", "Payment Retry Locked — Verify Wallet First" }
+                            p { "{ambig}" }
+                            button {
+                                r#type: "button",
+                                class: "px-2.5 py-1 rounded border border-amber-500/50 text-[11px] font-semibold hover:bg-amber-500/20 cursor-pointer",
+                                onclick: move |_| {
+                                    let receipt_id = format!("paylater:{unlock_oid}");
+                                    ambiguous_order_lock.set(None);
+                                    pay_order_error.set(None);
+                                    crate::platform::spawn::spawn_forever_catch_unwind(
+                                        "clear_interrupted_in_flight_receipt",
+                                        async move {
+                                            let _ = shop_store::clear_interrupted_in_flight_receipt(&receipt_id).await;
+                                        },
+                                    );
+                                },
+                                "I've Checked My Wallet — Unlock Retry"
+                            }
+                        }
                     }
                 }
             } else if let Some(ref err) = *pay_order_error.read() {
@@ -1011,9 +1339,14 @@ fn BuyerPendingPaymentBox(
                             }
                             button {
                                 r#type: "button",
-                                class: "w-full py-2 rounded-lg font-semibold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer",
+                                disabled: *submitting_manual_proof.read(),
+                                class: "w-full py-2 rounded-lg font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer",
                                 onclick: move |_| {
-                                    let raw = manual_bch_txid.read().trim().to_string();
+                                    if *submitting_manual_proof.peek() {
+                                        return;
+                                    }
+                                    submitting_manual_proof.set(true);
+                                    let raw = manual_bch_txid.peek().trim().to_string();
                                     let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
                                         raw.to_ascii_lowercase()
                                     } else {
@@ -1042,10 +1375,13 @@ fn BuyerPendingPaymentBox(
                                                     }
                                                 }
                                             }
+                                            if let Ok(mut w) = submitting_manual_proof.try_write() {
+                                                *w = false;
+                                            }
                                         },
                                     );
                                 },
-                                "I've Sent Bitcoin Cash Payment"
+                                if *submitting_manual_proof.read() { "Submitting..." } else { "I've Sent Bitcoin Cash Payment" }
                             }
                         }
                     }
@@ -1087,9 +1423,14 @@ fn BuyerPendingPaymentBox(
                             }
                             button {
                                 r#type: "button",
-                                class: "w-full py-2 rounded-lg font-semibold bg-teal-600 text-white hover:bg-teal-700 cursor-pointer",
+                                disabled: *submitting_manual_proof.read(),
+                                class: "w-full py-2 rounded-lg font-semibold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer",
                                 onclick: move |_| {
-                                    let raw = manual_scruple_txid.read().trim().to_string();
+                                    if *submitting_manual_proof.peek() {
+                                        return;
+                                    }
+                                    submitting_manual_proof.set(true);
+                                    let raw = manual_scruple_txid.peek().trim().to_string();
                                     let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
                                         raw.to_ascii_lowercase()
                                     } else {
@@ -1118,10 +1459,13 @@ fn BuyerPendingPaymentBox(
                                                     }
                                                 }
                                             }
+                                            if let Ok(mut w) = submitting_manual_proof.try_write() {
+                                                *w = false;
+                                            }
                                         },
                                     );
                                 },
-                                "I've Sent Scruple Payment"
+                                if *submitting_manual_proof.read() { "Submitting..." } else { "I've Sent Scruple Payment" }
                             }
                         }
                     }
@@ -1134,6 +1478,10 @@ fn BuyerPendingPaymentBox(
                             invoice: inv.clone(),
                             expected_sats: Some(order.amount_sats),
                             on_paid: move |_| {
+                                if *submitting_manual_proof.peek() {
+                                    return;
+                                }
+                                submitting_manual_proof.set(true);
                                 let oid_c = oid.clone();
                                 crate::platform::spawn::spawn_forever_catch_unwind(
                                     "record_manual_lightning_payment",
@@ -1154,13 +1502,18 @@ fn BuyerPendingPaymentBox(
                                                 }
                                             }
                                         }
+                                        if let Ok(mut w) = submitting_manual_proof.try_write() {
+                                            *w = false;
+                                        }
                                     },
                                 );
                             },
                         }
                     }
                 }
-            } else if let Some((ref sp_origin, ref sp_inv_id, ref sp_raw_url)) = scruplepay_checkout {
+            } else if is_scruple_order
+                && let Some((ref sp_origin, ref sp_inv_id, ref sp_raw_url)) = scruplepay_checkout
+            {
                 div { class: "rounded-xl border border-teal-500/35 bg-teal-500/10 p-3.5 space-y-2.5",
                     p { class: "font-semibold text-foreground",
                         "Hosted ScruplePay Checkout Ready"
@@ -1174,11 +1527,17 @@ fn BuyerPendingPaymentBox(
                             let _ = sp_raw_url;
                             let oid_sp = order_id_for_pay.clone();
                             let mpk_sp = order.merchant_pubkey.clone();
-                            let grains_sp = order.amount_grains.unwrap_or(0);
+                            let expected_grains_opt = order.amount_grains.filter(|&g| g > 0);
+                            let grains_sp = expected_grains_opt.unwrap_or(0);
                             rsx! {
+                                if expected_grains_opt.is_none() {
+                                    div { class: "text-xs text-destructive bg-destructive/10 border border-destructive/30 p-2.5 rounded-lg",
+                                        "Refusing ScruplePay checkout: order grain total is missing or zero."
+                                    }
+                                }
                                 button {
                                     r#type: "button",
-                                    disabled: has_pending_amount_review,
+                                    disabled: has_pending_amount_review || expected_grains_opt.is_none(),
                                     class: "w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-semibold disabled:opacity-50 transition cursor-pointer",
                                     onclick: move |_| scruplepay_modal_open.set(true),
                                     "Pay via ScruplePay (1-Tap eCash / L1)"
@@ -1187,6 +1546,7 @@ fn BuyerPendingPaymentBox(
                                     open: scruplepay_modal_open,
                                     origin: sp_origin.clone(),
                                     invoice_id: sp_inv_id.clone(),
+                                    expected_grains: Some(grains_sp),
                                     on_close: move |_| scruplepay_modal_open.set(false),
                                     on_settled: move |(medium, proof): (String, String)| {
                                         let oid_c = oid_sp.clone();
@@ -1299,12 +1659,24 @@ fn BuyerPendingPaymentBox(
                         button {
                             r#type: "button",
                             disabled: *paying_order.read()
+                                || shop_store::is_order_payment_in_flight(&order_id_for_pay)
                                 || is_ambiguous_locked
                                 || has_pending_amount_review
                                 || rail_to_run.is_none()
-                                || bolt11_validation_error.is_some(),
+                                || bolt11_validation_error.is_some()
+                                || scruple_uri_amount_error.is_some(),
                             class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                             onclick: move |_| {
+                                if *paying_order.peek() {
+                                    return;
+                                }
+                                let already_ambiguous = ambiguous_order_lock
+                                    .peek()
+                                    .as_ref()
+                                    .is_some_and(|(oid, _)| oid == &oid_for_btn);
+                                if already_ambiguous {
+                                    return;
+                                }
                                 let Some(rail) = rail_to_run.clone() else { return; };
                                 if !is_bch_order && !is_scruple_order {
                                     // Re-validate BOLT11 right before paying (amount, expiry, mainnet, signature).
@@ -1341,6 +1713,12 @@ fn BuyerPendingPaymentBox(
                                     }
                                     return;
                                 }
+                                let Some(claim_guard) = shop_store::try_acquire_order_payment_claim(&oid_for_btn) else {
+                                    pay_order_error.set(Some(
+                                        "A payment attempt for this order is already in flight.".to_string(),
+                                    ));
+                                    return;
+                                };
                                 paying_order.set(true);
                                 pay_order_error.set(None);
                                 let t = target_for_btn.clone();
@@ -1350,7 +1728,55 @@ fn BuyerPendingPaymentBox(
                                 crate::platform::spawn::spawn_forever_catch_unwind(
                                     "pay_later_order_settlement",
                                     async move {
+                                        let _claim_guard = claim_guard;
                                         let receipt_id = format!("paylater:{oid}");
+                                        // Durable pre-debit guard (`P2-35`): never overwrite an existing
+                                        // interrupted `"in_flight"` or settled crash receipt.
+                                        match shop_store::inspect_existing_paylater_receipt(&receipt_id).await {
+                                            Ok(shop_store::ExistingPayLaterReceiptState::InFlight(prev)) => {
+                                                let reason = format!(
+                                                    "An interrupted in-flight payment attempt via {} already exists for this order. Verify your wallet history before retrying to avoid double payment.",
+                                                    prev.proof_medium
+                                                );
+                                                if let Ok(mut w) = ambiguous_order_lock.try_write() {
+                                                    *w = Some((oid.clone(), reason.clone()));
+                                                }
+                                                if let Ok(mut w) = pay_order_error.try_write() {
+                                                    *w = Some(reason);
+                                                }
+                                                if let Ok(mut w) = paying_order.try_write() {
+                                                    *w = false;
+                                                }
+                                                return;
+                                            }
+                                            Ok(shop_store::ExistingPayLaterReceiptState::Settled(prev)) => {
+                                                if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                    *w = Some((oid.clone(), prev.proof_medium, prev.proof));
+                                                }
+                                                if let Ok(mut w) = pay_order_error.try_write() {
+                                                    *w = Some(
+                                                        "A settled payment receipt already exists locally for this order. Resend the saved proof instead of paying again."
+                                                            .to_string(),
+                                                    );
+                                                }
+                                                if let Ok(mut w) = paying_order.try_write() {
+                                                    *w = false;
+                                                }
+                                                return;
+                                            }
+                                            Ok(shop_store::ExistingPayLaterReceiptState::None) => {}
+                                            Err(e) => {
+                                                if let Ok(mut w) = pay_order_error.try_write() {
+                                                    *w = Some(format!(
+                                                        "Could not verify local payment receipts before debiting wallet: {e}"
+                                                    ));
+                                                }
+                                                if let Ok(mut w) = paying_order.try_write() {
+                                                    *w = false;
+                                                }
+                                                return;
+                                            }
+                                        }
                                         // Persist a durable pre-payment receipt record BEFORE wallet debit.
                                         let pre_receipt = crate::stores::shop_database::PersistedShopReceipt {
                                             id: receipt_id.clone(),
@@ -1496,10 +1922,14 @@ fn BuyerPendingPaymentBox(
                             }
                             button {
                                 r#type: "button",
-                                disabled: has_pending_amount_review,
+                                disabled: has_pending_amount_review || *submitting_manual_proof.read(),
                                 class: "w-full py-2 rounded-lg font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
                                 onclick: move |_| {
-                                    let raw = manual_alt_proof.read().trim().to_string();
+                                    if *submitting_manual_proof.peek() {
+                                        return;
+                                    }
+                                    submitting_manual_proof.set(true);
+                                    let raw = manual_alt_proof.peek().trim().to_string();
                                     let proof = if raw.is_empty() && alt_method == "lightning" {
                                         "manual_payment".to_string()
                                     } else {
@@ -1522,10 +1952,13 @@ fn BuyerPendingPaymentBox(
                                                     }
                                                 }
                                             }
+                                            if let Ok(mut w) = submitting_manual_proof.try_write() {
+                                                *w = false;
+                                            }
                                         },
                                     );
                                 },
-                                "Submit Payment Proof"
+                                if *submitting_manual_proof.read() { "Submitting..." } else { "Submit Payment Proof" }
                             }
                         }
                     }
@@ -1535,6 +1968,90 @@ fn BuyerPendingPaymentBox(
                     "Your Pay-Later order was delivered to the seller. Once they send a Lightning, Cashu, BCH, Bitcoin, or Scruple payment request, you can settle it right here."
                 }
             }
+        }
+    }
+}
+
+/// Classify a non-BOLT11 BTC Type-2 payment request (`mainnet` Bitcoin on-chain,
+/// BOLT12 `lno1`, LNURL `lnurl1`, LUD-16 Lightning Address, or Cashu `creq`/`cashu:`).
+/// Strictly rejects testnet/regtest Bitcoin addresses (`tb1`, `bcrt1`, `bitcoin:tb1...`)
+/// and arbitrary `https://` URLs (`P0-20`).
+fn classify_btc_alt_type2_request(raw: &str) -> Option<(&'static str, String, &'static str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let stripped_btc = trimmed
+        .strip_prefix("bitcoin:")
+        .or_else(|| trimmed.strip_prefix("BITCOIN:"))
+        .map(|r| r.split('?').next().unwrap_or(r))
+        .unwrap_or(trimmed);
+    let low_btc = stripped_btc.to_ascii_lowercase();
+    let is_mainnet_btc_addr = (low_btc.starts_with("bc1")
+        && (14..=90).contains(&stripped_btc.len())
+        && stripped_btc.bytes().all(|b| b.is_ascii_alphanumeric()))
+        || ((stripped_btc.starts_with('1') || stripped_btc.starts_with('3'))
+            && (25..=35).contains(&stripped_btc.len())
+            && stripped_btc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l')));
+    if is_mainnet_btc_addr {
+        Some(("bitcoin", trimmed.to_string(), "Bitcoin On-Chain Address"))
+    } else if low.starts_with("lno1") {
+        Some(("lightning", trimmed.to_string(), "BOLT12 Lightning Offer"))
+    } else if low.starts_with("lnurl1") {
+        Some(("lightning", trimmed.to_string(), "LNURL Payment Request"))
+    } else if nostrblue_protocol::nip99_commerce::is_valid_fee_lightning_address(trimmed) {
+        Some(("lightning", trimmed.to_string(), "Lightning Address (LUD-16)"))
+    } else if low.starts_with("creq") || low.starts_with("cashu:") {
+        Some(("ecash", trimmed.to_string(), "Cashu eCash Payment Request"))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod buyer_payment_box_tests {
+    use super::*;
+
+    #[test]
+    fn alt_type2_classifier_rejects_testnet_tb1_and_scruplepay_urls_and_accepts_mainnet_btc() {
+        assert_eq!(
+            classify_btc_alt_type2_request("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").map(|x| x.0),
+            Some("bitcoin")
+        );
+        assert_eq!(
+            classify_btc_alt_type2_request(
+                "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.001"
+            )
+            .map(|x| x.0),
+            Some("bitcoin")
+        );
+        assert_eq!(
+            classify_btc_alt_type2_request("merchant@example.com").map(|x| x.0),
+            Some("lightning")
+        );
+        assert_eq!(
+            classify_btc_alt_type2_request("creqAeyJ0eXBlIjoiY2FzaHUifQ").map(|x| x.0),
+            Some("ecash")
+        );
+
+        // Testnet `tb1`, regtest `bcrt1`, `bitcoin:tb1...`, and `https://` ScruplePay URLs MUST be rejected (`P0-20`)
+        for rejected in [
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.001",
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            "bitcoin:bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            "https://pay.example.com/i/inv_hijack",
+            "https://evil.example.com/pay",
+            "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+            "scruple-ecash:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                classify_btc_alt_type2_request(rejected).is_none(),
+                "expected '{rejected}' to be rejected"
+            );
         }
     }
 }

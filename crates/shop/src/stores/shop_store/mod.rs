@@ -518,7 +518,49 @@ pub(crate) fn ensure_shop_reset_hook_registered() {
         nostrblue_core::lifecycle::register_logout_sync_hook(|account| {
             crate::stores::shop_database::clear_persisted_cart_for_account(account);
         });
+        // Reset guest-scoped or stale-account ShopDatabase handles synchronously at login
+        // start so guest->login and account-switch transitions never retain `:guest` (`P0-19`).
+        nostrblue_core::lifecycle::register_login_start_sync_hook(|| {
+            reset_shop_for_account_transition();
+        });
     });
+}
+
+/// Synchronously drop any `SHOP_DB` handle whose scope no longer matches
+/// `current_account_scope()` (e.g., guest-to-login or account switch) and reset
+/// account-scoped in-memory shop state so the next access or post-login task opens
+/// the newly authenticated account's `ShopDatabase` (`P0-19`).
+pub fn reset_shop_for_account_transition() {
+    let target_scope = crate::stores::shop_database::current_account_scope();
+    let has_rt = dioxus::core::Runtime::try_current().is_some();
+    let needs_reset = if has_rt {
+        let open_scope = SHOP_DB.peek().as_ref().map(|db| db.account_scope().to_string());
+        crate::stores::shop_database::shop_db_needs_reopen(open_scope.as_deref(), &target_scope)
+            || !*SHOP_INITIALIZED.peek()
+    } else {
+        true
+    };
+    if !needs_reset {
+        return;
+    }
+    PROCESSED_ORDER_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    orders::clear_organizer_fee_records();
+    orders::clear_in_flight_order_payments();
+    ORDERS_LOADED_FROM_DB.store(false, AtomicOrdering::SeqCst);
+    if has_rt {
+        *SHOP_DB.write() = None;
+        *SHOP_INITIALIZED.write() = false;
+        BUYER_ORDERS.write().clear();
+        SELLER_ORDERS.write().clear();
+        CART_ITEMS.write().clear();
+        *CART_TOTAL_SATS.write() = 0;
+        *CART_TOTAL_GRAINS.write() = 0;
+        *CART_TOTAL_BCH_SATS.write() = 0;
+        presets::clear_shopper_presets_memory();
+    }
 }
 
 /// Cache a product into both O(1) `PRODUCTS_STORE` and `PRODUCTS_CACHE` (NIP-01 newest-wins).
@@ -1301,6 +1343,8 @@ pub fn clear_caches() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    orders::clear_organizer_fee_records();
+    orders::clear_in_flight_order_payments();
     if dioxus::core::Runtime::try_current().is_some() {
         PRODUCTS_STORE.resolve().clear_entries();
         SHIPPING_STORE.resolve().clear_entries();
@@ -1418,6 +1462,14 @@ pub fn validate_product_form_data(data: &ProductFormData) -> Result<()> {
                     h.currency, h.normalized_currency
                 ));
             }
+            if normalize_currency_identity(&h.currency)
+                != normalize_currency_identity(&data.price_currency)
+            {
+                return Err(format!(
+                    "Shipping handling currency ('{}') must match product price currency ('{}')",
+                    h.currency, data.price_currency
+                ));
+            }
             validate_amount_for_currency(h.amount, &h.currency)?;
         }
         for r in &data.shipping_option_refs {
@@ -1437,11 +1489,6 @@ pub fn validate_product_form_data(data: &ProductFormData) -> Result<()> {
                 validate_amount_for_currency(ec, &data.price_currency)?;
             }
         }
-    } else if let Some(ref dl) = data.download_url
-        && !dl.trim().is_empty()
-        && sanitize_commerce_http_url(dl).is_none()
-    {
-        return Err("Digital download URL must be a valid http:// or https:// URL".to_string());
     }
     Ok(())
 }
@@ -1654,16 +1701,10 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
             }
         }
     } else {
-        if let Some(ref dl) = data.download_url
-            && let Some(safe_dl) = sanitize_commerce_http_url(dl)
-        {
-            tags.push(Tag::custom("download", vec![safe_dl]));
-        }
-        if let Some(ref lic) = data.license_key
-            && !lic.trim().is_empty()
-        {
-            tags.push(Tag::custom("license", vec![lic.trim().to_string()]));
-        }
+        // NEVER emit plaintext `download` or `license` tags on public `kind:30402` events
+        // (`3.14-CRIT`); private fulfillment is delivered via encrypted NIP-17 Kind-16 Type-4
+        // after payment verification. Only non-secret integrity metadata (`hash`, `size`, `mime`)
+        // is published on public listings.
         if let Some(ref hash) = data.content_hash
             && !hash.trim().is_empty()
         {
@@ -2527,15 +2568,15 @@ pub async fn delete_product_family(parent: &Product, variations: &[Product]) -> 
     .map_err(|e| format!("Failed to delete product family: {e}"))?;
 
     let mut removed_coords: HashSet<String> = HashSet::new();
-    removed_coords.insert(parent.coordinate.to_ascii_lowercase());
+    removed_coords.insert(normalize_shop_coord(&parent.coordinate));
     evict_cached_product(&parent.naddr, &parent.coordinate);
     for v in variations {
-        removed_coords.insert(v.coordinate.to_ascii_lowercase());
+        removed_coords.insert(normalize_shop_coord(&v.coordinate));
         evict_cached_product(&v.naddr, &v.coordinate);
     }
     MY_PRODUCTS
         .write()
-        .retain(|p| !removed_coords.contains(&p.coordinate.to_ascii_lowercase()));
+        .retain(|p| !removed_coords.contains(&normalize_shop_coord(&p.coordinate)));
     Ok(())
 }
 
@@ -2623,8 +2664,9 @@ pub async fn set_product_sold_status(product: Product, sold: bool) -> Result<()>
         weight: product.weight.clone(),
         dimensions: product.dimensions.clone(),
         shipping_adjustments: product.shipping_adjustments.clone(),
-        download_url: product.download_url.clone(),
-        license_key: product.license_key.clone(),
+        // Strip any legacy public download/license secrets when republishing (`3.14-CRIT`).
+        download_url: None,
+        license_key: None,
         content_hash: product.content_hash.clone(),
         file_size: product.file_size,
         file_type: product.file_type.clone(),
@@ -2632,6 +2674,76 @@ pub async fn set_product_sold_status(product: Product, sold: bool) -> Result<()>
     };
     update_product(&product.d_tag, data).await?;
     Ok(())
+}
+
+/// Update a listing's NIP-99 `stock` count (setting `status = "sold"` when `next_stock == 0`
+/// and `"active"` otherwise) while preserving all metadata (`30405:` collections, `30409:`
+/// Event Market refs, `imeta`, `price.frequency`, and shipping options) and stripping legacy
+/// public download/license secrets (`3.14e`).
+pub async fn set_product_stock(product: Product, next_stock: u32) -> Result<Product> {
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("No signer attached".to_string());
+    }
+    let event_market_refs =
+        fetch_product_event_market_refs(&product.coordinate, &product.event_id).await;
+    let status = if next_stock == 0 { "sold" } else { "active" };
+    let data = ProductFormData {
+        title: product.title.clone(),
+        description: product
+            .description
+            .clone()
+            .or_else(|| product.summary.clone())
+            .unwrap_or_default(),
+        price_amount: product.price.amount,
+        price_currency: product.price.currency.clone(),
+        price_frequency: product.price.frequency.clone(),
+        images: product.images.iter().map(|i| i.url.clone()).collect(),
+        image_metas: product.images.clone(),
+        categories: product.categories.clone(),
+        is_digital: product.format.is_digital(),
+        stock: Some(next_stock),
+        specs: product
+            .specs
+            .iter()
+            .map(|s| (s.key.clone(), s.value.clone()))
+            .collect(),
+        sku: None,
+        shipping_options: product.shipping_options.clone(),
+        shipping_option_refs: product.shipping_option_refs.clone(),
+        collections: product.collections.clone(),
+        event_market_refs,
+        condition: product.condition.clone(),
+        published_at: product.published_at.or(Some(product.created_at)),
+        status: Some(status.to_string()),
+        location: product.location.clone(),
+        geohash: product.geohash.clone(),
+        summary_override: product.summary.clone(),
+        product_type: product.product_type,
+        parent_product: product.parent_product.clone(),
+        visibility: product.visibility,
+        weight: product.weight.clone(),
+        dimensions: product.dimensions.clone(),
+        shipping_adjustments: product.shipping_adjustments.clone(),
+        download_url: None,
+        license_key: None,
+        content_hash: product.content_hash.clone(),
+        file_size: product.file_size,
+        file_type: product.file_type.clone(),
+        content_warning: product.content_warning.clone(),
+    };
+    let d_tag = product.d_tag.clone();
+    update_product(&d_tag, data).await?;
+    let refreshed = MY_PRODUCTS
+        .peek()
+        .iter()
+        .find(|p| p.d_tag == d_tag)
+        .cloned()
+        .unwrap_or(Product {
+            stock: Some(next_stock),
+            status: Some(status.to_string()),
+            ..product
+        });
+    Ok(refreshed)
 }
 
 static HANDLER_RECS_PUBLISHED: AtomicBool = AtomicBool::new(false);
@@ -2817,6 +2929,39 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_product_form_data(&bad_cur).is_err());
+
+        // Cross-currency handling adjustment MUST fail closed (`W1-P1-17`)
+        let bad_handling_cur = ProductFormData {
+            title: "Widget".into(),
+            price_amount: 25.0,
+            price_currency: "USD".into(),
+            shipping_adjustments: Some(ProductShippingAdjustments {
+                weight_allowance_grams: Some(50),
+                handling: Some(nostrblue_protocol::nip99_commerce::SourcePriceQuote {
+                    amount: 2.0,
+                    currency: "EUR".into(),
+                    normalized_currency: "EUR".into(),
+                }),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_product_form_data(&bad_handling_cur).is_err());
+
+        let ok_handling_cur = ProductFormData {
+            title: "Widget".into(),
+            price_amount: 25.0,
+            price_currency: "USD".into(),
+            shipping_adjustments: Some(ProductShippingAdjustments {
+                weight_allowance_grams: Some(50),
+                handling: Some(nostrblue_protocol::nip99_commerce::SourcePriceQuote {
+                    amount: 2.0,
+                    currency: "usd".into(),
+                    normalized_currency: "USD".into(),
+                }),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_product_form_data(&ok_handling_cur).is_ok());
     }
 
     #[test]
@@ -2898,11 +3043,19 @@ mod tests {
             price_currency: "sats".to_string(),
             is_digital: true,
             published_at: Some(1_700_000_000),
-            download_url: Some("https://example.com/book.pdf".to_string()),
+            // Even if populated on a legacy form struct, public `kind:30402` tags
+            // MUST NEVER emit plaintext `download` or `license` secrets (`3.14-CRIT`).
+            download_url: Some("https://example.com/secret-book.pdf".to_string()),
+            license_key: Some("SECRET-LICENSE-KEY-123".to_string()),
+            content_hash: Some("aa".repeat(32)),
+            file_size: Some(42_000),
             file_type: Some("application/pdf".to_string()),
             ..Default::default()
         };
         let tags = build_product_tags(&data, "ebook");
+        assert!(!tags
+            .iter()
+            .any(|t| matches!(t.kind(), "download" | "license")));
         let keys = Keys::generate();
         let event = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
             .tags(tags)
@@ -2910,11 +3063,12 @@ mod tests {
             .expect("sign");
         let product = parse_product(&event).expect("parse product");
         assert_eq!(product.format, ProductFormat::Digital);
+        assert!(product.has_digital_delivery());
         assert!(product.shipping_options.is_empty());
-        assert_eq!(
-            product.download_url.as_deref(),
-            Some("https://example.com/book.pdf")
-        );
+        assert!(product.download_url.is_none());
+        assert!(product.license_key.is_none());
+        assert_eq!(product.content_hash.as_deref(), Some("aa".repeat(32).as_str()));
+        assert_eq!(product.file_size, Some(42_000));
         assert_eq!(product.file_type.as_deref(), Some("application/pdf"));
     }
 

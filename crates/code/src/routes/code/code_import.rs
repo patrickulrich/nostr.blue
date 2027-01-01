@@ -53,16 +53,6 @@ pub fn CodeImport() -> Element {
     });
     let unsaved = use_unsaved_changes(content_hash);
 
-    if !is_authenticated {
-        return rsx! {
-            ApiAuthRequiredState {
-                description: Some("Connect with your Nostr identity to import repositories.".to_string()),
-                back_to: Some(crate::route_paths::code_home().into()),
-                back_label: "Back to Code".to_string(),
-            }
-        };
-    }
-
     let handle_fetch_repo = use_callback(move |_: ()| {
         let url = url_input.read().trim().to_string();
         if url.is_empty() {
@@ -188,6 +178,16 @@ pub fn CodeImport() -> Element {
             }
         });
     });
+
+    if !is_authenticated {
+        return rsx! {
+            ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to import repositories.".to_string()),
+                back_to: Some(crate::route_paths::code_home().into()),
+                back_label: "Back to Code".to_string(),
+            }
+        };
+    }
 
     let step = *current_step.read();
     let (submit_label, submitting_label, can_submit, is_submitting) = match step {

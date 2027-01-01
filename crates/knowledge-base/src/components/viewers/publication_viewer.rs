@@ -84,16 +84,19 @@ pub fn PublicationViewer(naddr: String) -> Element {
     let mut show_comment_composer = use_signal(|| false);
     let mut shelf_busy = use_signal(|| false);
     let mut continuous_visible = use_signal(|| CONTINUOUS_BATCH_SIZE);
+    let mut continuous_attempted = use_signal(HashSet::<String>::new);
+    let mut continuous_retry_tick = use_signal(|| 0u64);
     let mut highlights = use_signal(Vec::<Highlight>::new);
     let trust_ore_stats = use_signal(|| None);
 
     let load_guard = use_stale_guard();
     let sec_guard = use_stale_guard();
+    let continuous_guard = use_stale_guard();
     let hl_guard = use_stale_guard();
 
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let has_signer = *nostr_client::HAS_SIGNER.read();
-    let current_user_pk = auth_store::get_pubkey();
+    let current_user_pk = auth_store::AUTH_STATE.read().pubkey.clone();
     let reader_prefs = SETTINGS.resolve().articles().cloned();
     let reading_flow = reader_prefs.publication_reading_flow;
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
@@ -104,12 +107,15 @@ pub fn PublicationViewer(naddr: String) -> Element {
             return;
         }
         let stamp = load_guard.bump();
+        sec_guard.bump();
+        continuous_guard.bump();
         tree.set(None);
         selected_section.set(None);
         current_toc_parent.set(None);
         error.set(None);
         section_errors.write().clear();
         section_loading.write().clear();
+        continuous_attempted.write().clear();
         headings.set(Vec::new());
         citation_count.set(0);
         continuous_visible.set(CONTINUOUS_BATCH_SIZE);
@@ -261,6 +267,7 @@ pub fn PublicationViewer(naddr: String) -> Element {
                     })
                     .collect();
                 if !prefetch_refs.is_empty() {
+                    let load_token = load_guard.current();
                     let parent_seen_on = t_snap.root.seen_on.clone();
                     let root_author_hex = t_snap.root.event.pubkey.to_hex();
                     spawn(async move {
@@ -271,6 +278,7 @@ pub fn PublicationViewer(naddr: String) -> Element {
                             Some(&root_author_hex),
                         )
                         .await
+                            && !load_guard.is_stale(load_token)
                             && !prefetched.is_empty()
                         {
                             let mut guard_tree = tree.write();
@@ -286,11 +294,12 @@ pub fn PublicationViewer(naddr: String) -> Element {
         },
     ));
 
-    // 3. Continuous mode progressive batch loader: hydrate visible window on demand.
+    // 3. Continuous mode progressive batch loader: hydrate visible window on demand without looping.
     let vis_count = *continuous_visible.read();
+    let cont_retry = *continuous_retry_tick.read();
     use_effect(use_reactive(
-        (&reading_flow, &vis_count, &tree_rev),
-        move |(flow, count, _)| {
+        (&reading_flow, &vis_count, &tree_rev, &cont_retry),
+        move |(flow, count, _, _)| {
             if flow != PublicationReadingFlow::Continuous {
                 return;
             }
@@ -301,7 +310,12 @@ pub fn PublicationViewer(naddr: String) -> Element {
             let missing: Vec<_> = ordered
                 .into_iter()
                 .take(count)
-                .filter(|a| !t_snap.sections.contains_key(a))
+                .filter(|a| {
+                    !t_snap.sections.contains_key(a)
+                        && !section_loading.peek().contains(a)
+                        && !section_errors.peek().contains_key(a)
+                        && !continuous_attempted.peek().contains(a)
+                })
                 .map(|a| {
                     t_snap.find_section_ref(&a).unwrap_or(
                         publication_store::SectionReference {
@@ -315,23 +329,67 @@ pub fn PublicationViewer(naddr: String) -> Element {
             if missing.is_empty() {
                 return;
             }
+            let missing_addrs: Vec<String> = missing.iter().map(|r| r.address.clone()).collect();
+            {
+                let mut attempted = continuous_attempted.write();
+                let mut loading_set = section_loading.write();
+                for addr in &missing_addrs {
+                    attempted.insert(addr.clone());
+                    loading_set.insert(addr.clone());
+                }
+            }
+            let load_token = load_guard.current();
+            let cont_token = continuous_guard.current();
             let auto_upd = t_snap.root.auto_update;
             let parent_seen_on = t_snap.root.seen_on.clone();
             let root_author_hex = t_snap.root.event.pubkey.to_hex();
             spawn(async move {
-                if let Ok(loaded) = publication_store::fetch_sections_batch_with_fallback(
+                let res = publication_store::fetch_sections_batch_with_fallback(
                     &missing,
                     auto_upd,
                     &parent_seen_on,
                     Some(&root_author_hex),
                 )
-                .await
-                    && !loaded.is_empty()
+                .await;
+                if continuous_guard.is_stale(cont_token) || load_guard.is_stale(load_token) {
+                    return;
+                }
                 {
-                    let mut guard_tree = tree.write();
-                    if let Some(ref mut t) = *guard_tree {
-                        for sec in loaded {
-                            t.resolve_section(sec);
+                    let mut loading_set = section_loading.write();
+                    for addr in &missing_addrs {
+                        loading_set.remove(addr);
+                    }
+                }
+                match res {
+                    Ok(loaded) => {
+                        if !loaded.is_empty() {
+                            let mut guard_tree = tree.write();
+                            if let Some(ref mut t) = *guard_tree {
+                                for sec in loaded {
+                                    t.resolve_section(sec);
+                                }
+                            }
+                        }
+                        let resolved_snapshot = tree.peek().clone();
+                        let mut errs = section_errors.write();
+                        for addr in &missing_addrs {
+                            let resolved = resolved_snapshot
+                                .as_ref()
+                                .is_some_and(|t| t.sections.contains_key(addr));
+                            if resolved {
+                                errs.remove(addr);
+                            } else {
+                                errs.insert(
+                                    addr.clone(),
+                                    "Section not found on relays".to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let mut errs = section_errors.write();
+                        for addr in &missing_addrs {
+                            errs.insert(addr.clone(), e.clone());
                         }
                     }
                 }
@@ -379,13 +437,19 @@ pub fn PublicationViewer(naddr: String) -> Element {
     });
 
     let on_section_select = use_callback(move |address: String| {
-        let maybe_parent = tree
-            .peek()
-            .as_ref()
-            .and_then(|t| t.sections.get(&address).cloned());
+        let maybe_parent = tree.peek().as_ref().and_then(|t| {
+            let has_valid_children = t
+                .nodes
+                .get(&address)
+                .is_some_and(|n| !n.is_leaf && !n.children.is_empty());
+            if has_valid_children {
+                t.sections.get(&address).cloned()
+            } else {
+                None
+            }
+        });
         if let Some(sec) = maybe_parent
             && sec.is_index
-            && !sec.child_addresses.is_empty()
         {
             current_toc_parent.set(Some(sec));
         }
@@ -856,6 +920,33 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                                             highlights: inline_highlight_spans.clone(),
                                                             on_child_select: Some(on_section_select),
                                                             on_children_loaded: Some(on_sections_resolved),
+                                                        }
+                                                    }
+                                                } else if let Some(err_msg) = section_errors.read().get(addr).cloned() {
+                                                    {
+                                                        let retry_addr = addr.clone();
+                                                        rsx! {
+                                                            div {
+                                                                key: "cont-err-{addr}",
+                                                                class: "rounded-2xl bg-destructive/10 border border-destructive/25 p-5 text-center space-y-2.5",
+                                                                div { class: "flex items-center justify-center gap-2 text-destructive font-semibold text-sm",
+                                                                    AlertTriangleIcon { class: "w-4 h-4".to_string() }
+                                                                    span { "Chapter {idx + 1} could not be loaded" }
+                                                                }
+                                                                p { class: "text-xs text-muted-foreground", "{err_msg}" }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary text-primary-foreground text-xs font-medium cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        section_errors.write().remove(&retry_addr);
+                                                                        continuous_attempted.write().remove(&retry_addr);
+                                                                        let next = continuous_retry_tick.peek().wrapping_add(1);
+                                                                        continuous_retry_tick.set(next);
+                                                                    },
+                                                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                    "Retry"
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 } else {

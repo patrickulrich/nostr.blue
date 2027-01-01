@@ -39,6 +39,10 @@ pub const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 300;
 /// Number of consecutive failed PIN attempts before exponential lockout engages.
 pub const LOCKOUT_THRESHOLD_ATTEMPTS: u32 = 5;
 
+/// Duration in seconds that a verified Privacy Lock settings authorization
+/// stays valid for applying weakening configuration changes.
+pub const SETTINGS_AUTH_WINDOW_SECS: u64 = 60;
+
 fn default_true() -> bool {
     true
 }
@@ -144,6 +148,47 @@ impl PrivacyLockConfig {
     }
 }
 
+/// Returns `true` when changing from `prev` to `next` weakens active Privacy
+/// Lock protection (or alters the biometric authentication surface) and
+/// therefore requires recent credential verification.
+pub fn config_change_weakens_protection(
+    prev: &PrivacyLockConfig,
+    next: &PrivacyLockConfig,
+) -> bool {
+    if !prev.enabled {
+        return false;
+    }
+    if !next.enabled {
+        return true;
+    }
+    if (prev.lock_app && !next.lock_app)
+        || (prev.lock_messages && !next.lock_messages)
+        || (prev.lock_wallet && !next.lock_wallet)
+        || (prev.lock_key_backup && !next.lock_key_backup)
+    {
+        return true;
+    }
+    if prev.use_biometrics != next.use_biometrics {
+        return true;
+    }
+    if prev.lock_on_background && !next.lock_on_background {
+        return true;
+    }
+    if prev.inactivity_timeout_secs != next.inactivity_timeout_secs {
+        // Only shortening a positive foreground timeout strictly strengthens
+        // protection. Increasing the timeout, moving off `0` ("Immediate" on
+        // background), or moving from a positive timeout to `0` (disabling
+        // foreground inactivity expiry) requires verification.
+        let strictly_tighter = prev.inactivity_timeout_secs > 0
+            && next.inactivity_timeout_secs > 0
+            && next.inactivity_timeout_secs < prev.inactivity_timeout_secs;
+        if !strictly_tighter {
+            return true;
+        }
+    }
+    false
+}
+
 /// Persisted anti-brute-force failure counter and lockout deadline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockoutState {
@@ -245,6 +290,7 @@ struct PrivacyLockEngine {
     config: PrivacyLockConfig,
     state: PrivacyLockState,
     credential: Option<PrivacyLockCredential>,
+    settings_auth_granted_at_secs: Option<u64>,
 }
 
 impl PrivacyLockEngine {
@@ -311,6 +357,7 @@ impl PrivacyLockEngine {
 
     fn lock_all(&mut self) {
         self.state.clear_all_unlocks();
+        self.settings_auth_granted_at_secs = None;
     }
 
     fn lock_on_background_if_enabled(&mut self) -> bool {
@@ -319,9 +366,75 @@ impl PrivacyLockEngine {
         }
         if self.config.lock_on_background || self.config.inactivity_timeout_secs == 0 {
             self.state.clear_all_unlocks();
+            self.settings_auth_granted_at_secs = None;
             return true;
         }
         false
+    }
+
+    fn has_valid_settings_auth(&self, now_secs: u64) -> bool {
+        let Some(granted_at) = self.settings_auth_granted_at_secs else {
+            return false;
+        };
+        now_secs >= granted_at && now_secs.saturating_sub(granted_at) < SETTINGS_AUTH_WINDOW_SECS
+    }
+
+    fn grant_settings_auth(&mut self, now_secs: u64) {
+        self.settings_auth_granted_at_secs = Some(now_secs);
+        self.state.lockout = LockoutState::default();
+    }
+
+    fn clear_settings_auth(&mut self) {
+        self.settings_auth_granted_at_secs = None;
+    }
+
+    fn apply_settings_verification_outcome(
+        &mut self,
+        valid: bool,
+        now_secs: u64,
+    ) -> (Result<(), String>, bool) {
+        let remaining = self.remaining_lockout_secs(now_secs);
+        if remaining > 0 {
+            return (
+                Err(format!(
+                    "Too many failed attempts. Try again in {remaining}s."
+                )),
+                false,
+            );
+        }
+        if valid {
+            let had_lockout = self.state.lockout != LockoutState::default();
+            self.grant_settings_auth(now_secs);
+            (Ok(()), had_lockout)
+        } else {
+            let err = self.record_failed_attempt(now_secs);
+            (Err(err), true)
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn verify_and_authorize_settings_secret(
+        &mut self,
+        secret: &str,
+        now_secs: u64,
+    ) -> (Result<(), String>, bool) {
+        let remaining = self.remaining_lockout_secs(now_secs);
+        if remaining > 0 {
+            return (
+                Err(format!(
+                    "Too many failed attempts. Try again in {remaining}s."
+                )),
+                false,
+            );
+        }
+        let Some(cred) = self.credential.as_ref() else {
+            return (
+                Err("Privacy Lock credential is missing on this device.".to_string()),
+                false,
+            );
+        };
+        let valid = platform_lock::verify_pin_or_passphrase(secret, cred);
+        self.apply_settings_verification_outcome(valid, now_secs)
     }
 
     fn mark_scope_unlocked(&mut self, scope: LockScope, now_secs: u64) {
@@ -405,6 +518,22 @@ impl PrivacyLockEngine {
         };
         let valid = platform_lock::verify_pin_or_passphrase(secret, cred);
         self.apply_secret_verification_outcome(scope, valid, now_secs)
+    }
+
+    fn apply_config_update_checked(
+        &mut self,
+        next: PrivacyLockConfig,
+        now_secs: u64,
+    ) -> Result<(), String> {
+        if config_change_weakens_protection(&self.config, &next)
+            && !self.has_valid_settings_auth(now_secs)
+        {
+            return Err(
+                "Authentication is required before weakening Privacy Lock settings.".to_string(),
+            );
+        }
+        self.apply_config_update(next, now_secs);
+        Ok(())
     }
 
     fn apply_config_update(&mut self, mut next: PrivacyLockConfig, now_secs: u64) {
@@ -565,6 +694,7 @@ pub fn init_privacy_lock_sync() {
         let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
         guard.config = loaded_config;
         guard.credential = loaded_cred;
+        guard.settings_auth_granted_at_secs = None;
         guard.state = PrivacyLockState {
             app_unlocked_at_secs: None,
             messages_unlocked_at_secs: None,
@@ -897,6 +1027,7 @@ fn commit_configured_credential(
         guard.state.clear_all_unlocks();
         guard.state.lockout = LockoutState::default();
         guard.state.initialized = true;
+        guard.settings_auth_granted_at_secs = if unlock_app_session { Some(now) } else { None };
         if unlock_app_session && guard.config.is_scope_enabled(LockScope::App) {
             guard.mark_scope_unlocked(LockScope::App, now);
         }
@@ -1071,20 +1202,147 @@ fn commit_changed_credential(next_cred: PrivacyLockCredential) -> Result<(), Str
     Ok(())
 }
 
+/// Returns `true` when a short-lived Privacy Lock settings authorization is
+/// currently active (allowing weakening configuration changes).
+pub fn is_settings_authorized() -> bool {
+    ensure_initialized_sync();
+    let now = timestamp::now_secs();
+    let guard = ENGINE.read().unwrap_or_else(|e| e.into_inner());
+    guard.has_valid_settings_auth(now)
+}
+
+/// Immediately clear any active Privacy Lock settings authorization window.
+pub fn revoke_settings_authorization() {
+    let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
+    guard.clear_settings_auth();
+}
+
+/// Verify `secret` against the stored credential (with exponential lockout
+/// enforcement) and grant a short-lived ([`SETTINGS_AUTH_WINDOW_SECS`]) window
+/// to apply weakening Privacy Lock configuration changes.
+pub fn authorize_privacy_settings_with_pin(secret: &str) -> Result<(), String> {
+    ensure_initialized_sync();
+    let now = timestamp::now_secs();
+    let (res, lockout_changed, config, state) = {
+        let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
+        let (res, lockout_changed) = guard.verify_and_authorize_settings_secret(secret, now);
+        (res, lockout_changed, guard.config.clone(), guard.state)
+    };
+    if lockout_changed {
+        persist_lockout(state.lockout);
+    }
+    mirror_signals(config, state);
+    res
+}
+
+/// Async non-blocking variant of [`authorize_privacy_settings_with_pin`] for
+/// Settings UI prompts.
+pub async fn authorize_privacy_settings_with_pin_async(
+    secret: ZeroizeString,
+) -> Result<(), String> {
+    ensure_initialized_sync();
+    let now = timestamp::now_secs();
+    let cred = {
+        let guard = ENGINE.read().unwrap_or_else(|e| e.into_inner());
+        let rem = guard.remaining_lockout_secs(now);
+        if rem > 0 {
+            return Err(format!("Too many failed attempts. Try again in {rem}s."));
+        }
+        match guard.credential.clone() {
+            Some(c) => c,
+            None => {
+                return Err("Privacy Lock credential is missing on this device.".to_string());
+            }
+        }
+    };
+
+    #[cfg(feature = "native")]
+    let valid = tokio::task::spawn_blocking(move || {
+        let ok = platform_lock::verify_pin_or_passphrase(&secret, &cred);
+        drop(secret);
+        ok
+    })
+    .await
+    .map_err(|e| format!("Privacy Lock verification task failed: {e}"))?;
+
+    #[cfg(not(feature = "native"))]
+    let valid = {
+        crate::platform::timer::sleep_ms(10).await;
+        let ok = platform_lock::verify_pin_or_passphrase(&secret, &cred);
+        drop(secret);
+        ok
+    };
+
+    let finish_now = timestamp::now_secs();
+    let (res, lockout_changed, config, state) = {
+        let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
+        let (res, lockout_changed) =
+            guard.apply_settings_verification_outcome(valid, finish_now);
+        (res, lockout_changed, guard.config.clone(), guard.state)
+    };
+    if lockout_changed {
+        persist_lockout(state.lockout);
+    }
+    mirror_signals(config, state);
+    res
+}
+
+/// Authenticate via device biometrics to grant a short-lived
+/// ([`SETTINGS_AUTH_WINDOW_SECS`]) window for weakening Privacy Lock settings.
+pub async fn authorize_privacy_settings_with_biometric_async() -> Result<(), String> {
+    ensure_initialized_sync();
+    {
+        let guard = ENGINE.read().unwrap_or_else(|e| e.into_inner());
+        if !guard.config.enabled {
+            return Ok(());
+        }
+        if !guard.config.use_biometrics {
+            return Err("Biometric unlock is not enabled in Privacy Lock settings.".to_string());
+        }
+    }
+    if !platform_lock::is_biometric_available() {
+        return Err("Biometric authentication is not available on this device.".to_string());
+    }
+    let authed = platform_lock::authenticate_biometric_async(
+        "Verify Privacy Lock".to_string(),
+        "Authenticate to change Privacy Lock settings.".to_string(),
+    )
+    .await?;
+    if !authed {
+        return Err("Biometric authentication was cancelled or did not succeed.".to_string());
+    }
+    let now = timestamp::now_secs();
+    let (had_lockout, config, state) = {
+        let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
+        let had_lockout = guard.state.lockout != LockoutState::default();
+        guard.grant_settings_auth(now);
+        (had_lockout, guard.config.clone(), guard.state)
+    };
+    if had_lockout {
+        persist_lockout(state.lockout);
+    }
+    mirror_signals(config, state);
+    Ok(())
+}
+
 /// Persist updated Privacy Lock scope/timeout/biometric toggles.
 ///
-/// Refuses to activate `config.enabled = true` when no credential exists yet.
-pub fn update_config(config: PrivacyLockConfig) {
+/// Refuses to activate `config.enabled = true` when no credential exists yet,
+/// and rejects any weakening change (`config_change_weakens_protection`) unless
+/// a recent settings authorization (`authorize_privacy_settings_with_pin*` /
+/// `authorize_privacy_settings_with_biometric_async`) is active.
+pub fn update_config(config: PrivacyLockConfig) -> Result<(), String> {
     ensure_initialized_sync();
     let now = timestamp::now_secs();
     let (applied_config, applied_state) = {
         let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
-        guard.apply_config_update(config, now);
+        guard.apply_config_update_checked(config, now)?;
         (guard.config.clone(), guard.state)
     };
     persist_config(&applied_config);
     mirror_signals(applied_config.clone(), applied_state);
     sync_redaction(&applied_config, &applied_state, now);
+    Ok(())
 }
 
 /// Disable Privacy Lock and remove the stored PIN/passphrase credential.
@@ -1190,6 +1448,7 @@ fn commit_disable_privacy_lock() {
         guard.config.enabled = false;
         guard.config.use_biometrics = false;
         guard.credential = None;
+        guard.settings_auth_granted_at_secs = None;
         guard.state.clear_all_unlocks();
         guard.state.lockout = LockoutState::default();
         (guard.config.clone(), guard.state)
@@ -1199,6 +1458,40 @@ fn commit_disable_privacy_lock() {
     delete_credential_from_storage();
     mirror_signals(config, state);
     platform_lock::sync_android_lock_redaction_flag(false);
+}
+
+#[cfg(test)]
+pub(crate) static TEST_ENGINE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestEngineGuard {
+    prev: PrivacyLockEngine,
+}
+
+#[cfg(test)]
+impl Drop for TestEngineGuard {
+    fn drop(&mut self) {
+        let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
+        *guard = self.prev.clone();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_engine(config: PrivacyLockConfig, pin: &str) -> TestEngineGuard {
+    let cred = platform_lock::hash_pin_or_passphrase_with_iterations(pin, 100)
+        .expect("hash test pin");
+    let mut guard = ENGINE.write().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.clone();
+    *guard = PrivacyLockEngine {
+        config,
+        state: PrivacyLockState {
+            initialized: true,
+            ..PrivacyLockState::default()
+        },
+        credential: Some(cred),
+        settings_auth_granted_at_secs: None,
+    };
+    TestEngineGuard { prev }
 }
 
 #[cfg(test)]
@@ -1215,6 +1508,7 @@ mod tests {
                 ..PrivacyLockState::default()
             },
             credential: Some(cred),
+            settings_auth_granted_at_secs: None,
         }
     }
 
@@ -1450,5 +1744,194 @@ mod tests {
         configured.apply_config_update(next_cfg, 1_010);
         assert!(!configured.evaluate_scope_locked(LockScope::App, 1_010));
         assert!(configured.evaluate_scope_locked(LockScope::Wallet, 1_010));
+    }
+
+    #[test]
+    fn config_change_weakens_protection_detects_all_weakening_transitions() {
+        // When Privacy Lock is off, no transition weakens active protection.
+        let off = PrivacyLockConfig {
+            enabled: false,
+            lock_app: true,
+            ..PrivacyLockConfig::default()
+        };
+        let mut on = off.clone();
+        on.enabled = true;
+        assert!(!config_change_weakens_protection(&off, &on));
+        assert!(!config_change_weakens_protection(&off, &PrivacyLockConfig::default()));
+
+        let base = PrivacyLockConfig {
+            enabled: true,
+            use_biometrics: false,
+            lock_app: true,
+            lock_messages: true,
+            lock_wallet: true,
+            lock_key_backup: true,
+            inactivity_timeout_secs: 300,
+            lock_on_background: true,
+        };
+
+        // No-op does not weaken.
+        assert!(!config_change_weakens_protection(&base, &base));
+
+        // Disabling master switch weakens.
+        let mut next = base.clone();
+        next.enabled = false;
+        assert!(config_change_weakens_protection(&base, &next));
+
+        // Disabling any enabled scope weakens.
+        for mutate in [
+            |c: &mut PrivacyLockConfig| c.lock_app = false,
+            |c: &mut PrivacyLockConfig| c.lock_messages = false,
+            |c: &mut PrivacyLockConfig| c.lock_wallet = false,
+            |c: &mut PrivacyLockConfig| c.lock_key_backup = false,
+        ] {
+            let mut next = base.clone();
+            mutate(&mut next);
+            assert!(config_change_weakens_protection(&base, &next));
+        }
+
+        // Enabling additional scopes does NOT weaken.
+        let partial = PrivacyLockConfig {
+            enabled: true,
+            lock_app: true,
+            lock_messages: false,
+            lock_wallet: false,
+            lock_key_backup: false,
+            inactivity_timeout_secs: 300,
+            lock_on_background: false,
+            use_biometrics: false,
+        };
+        let mut strengthened = partial.clone();
+        strengthened.lock_messages = true;
+        strengthened.lock_wallet = true;
+        strengthened.lock_key_backup = true;
+        strengthened.lock_on_background = true;
+        strengthened.inactivity_timeout_secs = 60;
+        assert!(!config_change_weakens_protection(&partial, &strengthened));
+
+        // Changing biometrics policy in either direction requires verification.
+        let mut bio_on = base.clone();
+        bio_on.use_biometrics = true;
+        assert!(config_change_weakens_protection(&base, &bio_on));
+        assert!(config_change_weakens_protection(&bio_on, &base));
+
+        // Disabling lock_on_background weakens.
+        let mut bg_off = base.clone();
+        bg_off.lock_on_background = false;
+        assert!(config_change_weakens_protection(&base, &bg_off));
+
+        // Increasing inactivity timeout weakens.
+        let mut longer = base.clone();
+        longer.inactivity_timeout_secs = 900;
+        assert!(config_change_weakens_protection(&base, &longer));
+
+        // Moving from finite timeout to `0` (disabling foreground expiry) weakens.
+        let mut immediate = base.clone();
+        immediate.inactivity_timeout_secs = 0;
+        assert!(config_change_weakens_protection(&base, &immediate));
+
+        // Moving from `0` (immediate on background) to finite timeout also weakens.
+        assert!(config_change_weakens_protection(&immediate, &base));
+
+        // Tightening positive timeout (300 -> 60) strengthens and does NOT require re-auth.
+        let mut tighter = base.clone();
+        tighter.inactivity_timeout_secs = 60;
+        assert!(!config_change_weakens_protection(&base, &tighter));
+    }
+
+    #[test]
+    fn unauthorized_weakening_update_config_rejected_and_authorized_window_enforced() {
+        let base = PrivacyLockConfig {
+            enabled: true,
+            use_biometrics: false,
+            lock_app: true,
+            lock_messages: true,
+            lock_wallet: false,
+            lock_key_backup: true,
+            inactivity_timeout_secs: 300,
+            lock_on_background: true,
+        };
+        let mut engine = test_engine(base.clone(), "secret-1234");
+
+        // Strengthening without prior settings auth succeeds.
+        let mut tighten = base.clone();
+        tighten.lock_wallet = true;
+        tighten.inactivity_timeout_secs = 60;
+        assert!(engine.apply_config_update_checked(tighten.clone(), 1_000).is_ok());
+        assert_eq!(engine.config, tighten);
+
+        // Weakening without settings auth MUST fail and leave config untouched.
+        let mut weaken_wallet = tighten.clone();
+        weaken_wallet.lock_wallet = false;
+        let err = engine
+            .apply_config_update_checked(weaken_wallet.clone(), 1_005)
+            .expect_err("unauthorized weakening must be rejected");
+        assert!(err.contains("Authentication"), "unexpected error: {err}");
+        assert_eq!(engine.config, tighten);
+
+        // Wrong PIN fails and increments lockout without granting auth.
+        let (bad_auth, changed) = engine.verify_and_authorize_settings_secret("wrong-pin", 1_006);
+        assert!(bad_auth.is_err());
+        assert!(changed);
+        assert!(!engine.has_valid_settings_auth(1_006));
+        assert!(engine.apply_config_update_checked(weaken_wallet.clone(), 1_006).is_err());
+
+        // Correct PIN grants 60s authorization window.
+        let (ok_auth, _) = engine.verify_and_authorize_settings_secret("secret-1234", 1_010);
+        assert!(ok_auth.is_ok());
+        assert!(engine.has_valid_settings_auth(1_010));
+        assert!(engine.has_valid_settings_auth(1_010 + SETTINGS_AUTH_WINDOW_SECS - 1));
+        assert!(!engine.has_valid_settings_auth(1_010 + SETTINGS_AUTH_WINDOW_SECS));
+        // Clock rollback fails closed.
+        assert!(!engine.has_valid_settings_auth(1_009));
+
+        // Weakening succeeds while inside the 60s window.
+        assert!(engine.apply_config_update_checked(weaken_wallet.clone(), 1_030).is_ok());
+        assert_eq!(engine.config, weaken_wallet);
+
+        // Once expired, further weakening is rejected again.
+        let mut weaken_app = weaken_wallet.clone();
+        weaken_app.lock_app = false;
+        assert!(engine
+            .apply_config_update_checked(weaken_app.clone(), 1_010 + SETTINGS_AUTH_WINDOW_SECS)
+            .is_err());
+        assert_eq!(engine.config, weaken_wallet);
+
+        // Locking all scopes or background lock immediately revokes settings authorization.
+        let (re_auth, _) = engine.verify_and_authorize_settings_secret("secret-1234", 2_000);
+        assert!(re_auth.is_ok());
+        assert!(engine.has_valid_settings_auth(2_000));
+        engine.lock_all();
+        assert!(!engine.has_valid_settings_auth(2_001));
+
+        let (re_auth2, _) = engine.verify_and_authorize_settings_secret("secret-1234", 2_010);
+        assert!(re_auth2.is_ok());
+        assert!(engine.lock_on_background_if_enabled());
+        assert!(!engine.has_valid_settings_auth(2_011));
+    }
+
+    #[test]
+    fn public_update_config_rejects_unauthorized_weakening_without_mutating_state() {
+        let _lock = TEST_ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = PrivacyLockConfig {
+            enabled: true,
+            lock_app: true,
+            lock_messages: true,
+            lock_wallet: true,
+            lock_key_backup: true,
+            inactivity_timeout_secs: 300,
+            lock_on_background: true,
+            use_biometrics: false,
+        };
+        let _guard = install_test_engine(base.clone(), "86420");
+
+        let mut weakened = base.clone();
+        weakened.lock_wallet = false;
+        assert!(
+            update_config(weakened).is_err(),
+            "public update_config must reject unauthorized weakening"
+        );
+        assert_eq!(snapshot_config_and_state().0, base);
+        assert!(!is_settings_authorized());
     }
 }

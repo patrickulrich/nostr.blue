@@ -29,11 +29,13 @@ pub use nostrblue_core::lifecycle::{
 use nostrblue_protocol::CompactSortExt;
 use nostrblue_protocol::marmot_types::{
     CIPHERSUITE_CLASSICAL_0X0001, CIPHERSUITE_PQ_0X0020, DecryptedMarmotMessage, GroupLifecycle,
-    KIND_GROUP_RECOVERY_RUMOR, KIND_INNER_CHAT_RUMOR, KIND_INNER_POLL, KIND_INNER_THREAD_REPLY,
-    KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE, KIND_PQ_WELCOME_RUMOR, KIND_WELCOME_RUMOR,
-    MarmotConvergenceRelease, MarmotDiagnosticsSnapshot, MarmotDrainedEffects, MarmotGroupAlert,
-    MarmotGroupSummary, MarmotLinkedDeviceInfo, MarmotOutboundWelcome, MarmotOwnedKeyPackageHealth,
-    MarmotPairingStatus, MarmotPeerPqKeyAlert, MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar,
+    KIND_GROUP_RECOVERY_RUMOR, KIND_INNER_CHAT_RUMOR, KIND_INNER_EDIT, KIND_INNER_POLL,
+    KIND_INNER_REACTION, KIND_INNER_THREAD_REPLY, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE,
+    KIND_PQ_WELCOME_RUMOR, KIND_WELCOME_RUMOR, MAX_RATCHET_TREE_BLOB_SIZE_BYTES,
+    MarmotConvergenceRelease, MarmotDeclinePendingResult, MarmotDiagnosticsSnapshot,
+    MarmotDrainedEffects, MarmotGroupAlert, MarmotGroupSummary, MarmotLinkedDeviceInfo,
+    MarmotOutboundWelcome, MarmotOwnedKeyPackageHealth, MarmotPairingStatus,
+    MarmotPeerPqKeyAlert, MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar,
     MarmotPreparedRatchetTreeBlob, MarmotReinitReadiness, MarmotRejoinUnwrapped,
     MarmotWorkerRequest, MarmotWorkerResponse, StagedKeyPackageData, StoragePartitionOp,
     validate_kind_445_tags,
@@ -509,9 +511,66 @@ fn refresh_group_signal(groups: Vec<MarmotGroupSummary>) {
     *MARMOT_GROUPS.write() = groups;
 }
 
-fn refresh_pending_welcomes_signal(welcomes: Vec<MarmotPendingWelcomeInfo>) {
-    let mapped: Vec<PendingMarmotWelcome> = welcomes.into_iter().map(Into::into).collect();
-    *MARMOT_PENDING_WELCOMES.write() = mapped;
+/// Resolve `reinit_successor_group_id_hex` chain with cycle protection to check
+/// whether `mls_group_id_hex` or its `ReInit` lineage head is still awaiting
+/// explicit user invitation confirmation (`P0-27`).
+pub(super) fn is_group_pending_in_slice(
+    groups: &[MarmotGroupSummary],
+    mls_group_id_hex: &str,
+) -> bool {
+    let mut cur = mls_group_id_hex.trim().to_ascii_lowercase();
+    let mut visited = HashSet::new();
+    let mut any_pending = false;
+    while visited.insert(cur.clone()) {
+        let Some(g) = groups
+            .iter()
+            .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(&cur))
+        else {
+            break;
+        };
+        if g.pending_confirmation {
+            any_pending = true;
+        }
+        match g
+            .reinit_successor_group_id_hex
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            Some(next) => cur = next.to_ascii_lowercase(),
+            None => break,
+        }
+    }
+    any_pending
+}
+
+/// Store-level helper checking whether `mls_group_id_hex` (resolved through any
+/// `ReInit` successor lineage) is still `pending_confirmation` (`P0-27`).
+pub fn is_group_pending_confirmation_resolved(mls_group_id_hex: &str) -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    let groups = MARMOT_GROUPS.peek();
+    is_group_pending_in_slice(&groups, mls_group_id_hex)
+}
+
+pub(super) async fn refresh_pending_welcomes_signal(welcomes: Vec<MarmotPendingWelcomeInfo>) {
+    let mut mapped: Vec<PendingMarmotWelcome> = Vec::with_capacity(welcomes.len());
+    for info in welcomes {
+        let mut pw: PendingMarmotWelcome = info.into();
+        if pw.requires_ratchet_tree_fetch
+            && let Ok(MarmotWorkerResponse::WelcomeTrustedBlossomEndpoints { endpoints }) =
+                call_marmot_engine(MarmotWorkerRequest::GetWelcomeTrustedBlossomEndpoints {
+                    welcome_id_hex: pw.wrap_event_id.clone(),
+                })
+                .await
+        {
+            pw.reinit_predecessor_blossom_endpoints = endpoints;
+        }
+        mapped.push(pw);
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MARMOT_PENDING_WELCOMES.write() = mapped;
+    }
 }
 
 fn fallback_group_relays() -> Vec<String> {
@@ -544,6 +603,7 @@ pub fn active_subscription_targets_by_relay() -> Vec<(String, Vec<String>)> {
         // awaiting explicit user invitation confirmation (`P2-40`).
         if g.lifecycle == GroupLifecycle::Disbanded
             || g.pending_confirmation
+            || is_group_pending_in_slice(&groups, &g.mls_group_id_hex)
             || g.quarantined_reason.is_some()
         {
             continue;
@@ -834,15 +894,64 @@ fn spawn_persist_messages_change(
     });
 }
 
-fn append_decrypted_message(msg: DecryptedMarmotMessage) -> bool {
+/// Evict cached decrypted media bytes for all `imeta` attachments carried by
+/// `msgs` in `gid` (`W2-P1-14`).
+pub(super) fn evict_decrypted_media_for_messages(gid: &str, msgs: &[DecryptedMarmotMessage]) {
+    let mut hashes: Vec<String> = Vec::new();
+    for msg in msgs {
+        for tag in &msg.tags {
+            if tag.first().map(String::as_str) != Some("imeta") {
+                continue;
+            }
+            for field in tag.iter().skip(1) {
+                if let Some((k, v)) = field.split_once(' ')
+                    && matches!(k, "ciphertext_sha256" | "plaintext_sha256" | "x" | "ox")
+                {
+                    let h = v.trim().to_ascii_lowercase();
+                    if !h.is_empty() && !hashes.contains(&h) {
+                        hashes.push(h);
+                    }
+                }
+            }
+        }
+    }
+    if hashes.is_empty() {
+        return;
+    }
+    if let Ok(mut cache) = decrypted_media_cache_lock().lock() {
+        for h in hashes {
+            let _ = cache.pop(&(gid.to_string(), h.clone()));
+            let gid_lower = gid.to_ascii_lowercase();
+            if gid_lower != gid {
+                let _ = cache.pop(&(gid_lower, h));
+            }
+        }
+    }
+}
+
+fn append_decrypted_message(mut msg: DecryptedMarmotMessage) -> bool {
     let now = timestamp::now_secs();
-    if msg.expires_at.is_some_and(|exp| exp <= now) {
-        return false;
+    let incoming_expired = msg.expires_at.is_some_and(|exp| exp <= now);
+    if incoming_expired {
+        evict_decrypted_media_for_messages(&msg.mls_group_id_hex, std::slice::from_ref(&msg));
+        msg.scrub_expired_in_place();
     }
     let store = MARMOT_MESSAGES.resolve();
     let gid = msg.mls_group_id_hex.clone();
     let mut entry = store.peek_entry(&gid).unwrap_or_default();
     if let Some(existing) = entry.iter_mut().find(|m| m.event_id == msg.event_id) {
+        // W2-P1-14: Never allow relay backfill to resurrect an already-scrubbed
+        // disappearing-message tombstone.
+        if existing.is_content_scrubbed() {
+            return false;
+        }
+        if incoming_expired {
+            evict_decrypted_media_for_messages(&gid, std::slice::from_ref(existing));
+            existing.scrub_expired_in_place();
+            store.insert_entry(gid, entry);
+            bump_marmot_messages_revision();
+            return true;
+        }
         let mut updated = false;
         if existing.invalidated != msg.invalidated {
             existing.invalidated = msg.invalidated;
@@ -908,7 +1017,7 @@ pub async fn load_older_group_messages(mls_group_id_hex: &str) -> Result<usize, 
     let mut entry = store.peek_entry(&gid).unwrap_or_default();
     let mut added = 0usize;
     for msg in older_msgs {
-        if msg.expires_at.is_some_and(|exp| exp <= now) {
+        if msg.is_content_scrubbed() || msg.expires_at.is_some_and(|exp| exp <= now) {
             continue;
         }
         if !entry.iter().any(|existing| existing.event_id == msg.event_id) {
@@ -937,6 +1046,14 @@ pub async fn delete_group_message_local(
     let store = MARMOT_MESSAGES.resolve();
     if let Some(mut msgs) = store.peek_entry(mls_group_id_hex) {
         let before = msgs.len();
+        let removed_msgs: Vec<DecryptedMarmotMessage> = msgs
+            .iter()
+            .filter(|m| m.event_id == target_event_id)
+            .cloned()
+            .collect();
+        if !removed_msgs.is_empty() {
+            evict_decrypted_media_for_messages(mls_group_id_hex, &removed_msgs);
+        }
         msgs.retain(|m| m.event_id != target_event_id);
         if msgs.len() != before {
             store.insert_entry(mls_group_id_hex.to_string(), msgs);
@@ -954,34 +1071,77 @@ pub async fn delete_group_message_local(
     Ok(())
 }
 
-
-/// Remove any messages whose source-epoch disappearing timer (`0x8005` `expires_at`)
-/// has elapsed from both reactive UI state and persisted encrypted storage.
-pub async fn sweep_expired_messages() -> usize {
+/// Scrub expired disappearing messages (`0x8005` `expires_at`) in-place into
+/// durable `content_scrubbed` tombstones, cascade-clean edit (`1009`) and
+/// reaction (`7`) modifiers targeting expired IDs, evict their cached decrypted
+/// media bytes from `DECRYPTED_MEDIA_CACHE`, and scrub cold persisted storage
+/// whenever any hot message expired OR `force_cold_prune` is true (`W2-P1-14`).
+pub async fn sweep_expired_messages_with_cold_prune(force_cold_prune: bool) -> usize {
     let Ok(pubkey_hex) = active_pubkey_hex() else {
         return 0;
     };
     let now = timestamp::now_secs();
     let store = MARMOT_MESSAGES.resolve();
     let snapshot = store.snapshot_entries();
-    let mut removed_count = 0usize;
+    let mut scrubbed_count = 0usize;
     for (gid, mut msgs) in snapshot {
-        let before = msgs.len();
-        msgs.retain(|m| !m.expires_at.is_some_and(|exp| exp <= now));
-        if msgs.len() != before {
-            removed_count += before - msgs.len();
+        let mut expired_ids: HashSet<String> = HashSet::new();
+        let mut evicted_msgs: Vec<DecryptedMarmotMessage> = Vec::new();
+        let mut group_changed = false;
+        for m in &mut msgs {
+            if !m.is_content_scrubbed() && m.expires_at.is_some_and(|exp| exp <= now) {
+                expired_ids.insert(m.event_id.clone());
+                evicted_msgs.push(m.clone());
+                m.scrub_expired_in_place();
+                scrubbed_count += 1;
+                group_changed = true;
+            } else if m.is_content_scrubbed() {
+                expired_ids.insert(m.event_id.clone());
+            }
+        }
+        // Cascade-scrub edit (`1009`) and reaction (`7`) modifiers targeting expired IDs.
+        if !expired_ids.is_empty() {
+            for m in &mut msgs {
+                if m.is_content_scrubbed()
+                    || !matches!(m.kind, KIND_INNER_EDIT | KIND_INNER_REACTION)
+                {
+                    continue;
+                }
+                let targets_expired = m.tags.iter().any(|t| {
+                    t.first().map(String::as_str) == Some("e")
+                        && t.get(1).is_some_and(|id| expired_ids.contains(id))
+                });
+                if targets_expired {
+                    evicted_msgs.push(m.clone());
+                    m.scrub_expired_in_place();
+                    scrubbed_count += 1;
+                    group_changed = true;
+                }
+            }
+        }
+        if !evicted_msgs.is_empty() {
+            evict_decrypted_media_for_messages(&gid, &evicted_msgs);
+        }
+        if group_changed {
             store.insert_entry(gid, msgs);
         }
     }
-    if removed_count > 0 {
+    if scrubbed_count > 0 {
         bump_marmot_messages_revision();
-        if let Err(e) =
-            persist_messages_change(&pubkey_hex, Vec::new(), None, None, Some(now)).await
-        {
-            log::error!("Failed persisting expired Marmot message sweep: {e}");
-        }
     }
-    removed_count
+    if (scrubbed_count > 0 || force_cold_prune)
+        && let Err(e) =
+            persist_messages_change(&pubkey_hex, Vec::new(), None, None, Some(now)).await
+    {
+        log::error!("Failed persisting expired Marmot message sweep: {e}");
+    }
+    scrubbed_count
+}
+
+/// Scrub expired disappearing messages (`0x8005` `expires_at`) in-place from
+/// reactive UI state, `DECRYPTED_MEDIA_CACHE`, and persisted encrypted storage.
+pub async fn sweep_expired_messages() -> usize {
+    sweep_expired_messages_with_cold_prune(false).await
 }
 
 
@@ -1104,7 +1264,7 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
     }
 
     refresh_group_signal(init_res.groups);
-    refresh_pending_welcomes_signal(init_res.pending_welcomes);
+    refresh_pending_welcomes_signal(init_res.pending_welcomes).await;
     if let Ok(mut handled) = handled_welcomes_lock().lock() {
         handled.clear();
         for id in init_res.handled_welcome_ids {
@@ -1135,19 +1295,17 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
     if !restored_messages.is_empty() {
         let store = MARMOT_MESSAGES.resolve();
         let mut seen_guard = seen_events_lock().lock().ok();
-        let mut pruned_any = false;
         for (gid, msgs) in restored_messages {
             let mut entry = store.peek_entry(&gid).unwrap_or_default();
-            for msg in msgs {
-                if msg.expires_at.is_some_and(|exp| exp <= now) {
-                    pruned_any = true;
-                    continue;
-                }
+            for mut msg in msgs {
                 if let Some(ref mut seen) = seen_guard {
                     seen.insert(msg.event_id.clone());
                     if !msg.outer_event_id.is_empty() {
                         seen.insert(msg.outer_event_id.clone());
                     }
+                }
+                if msg.expires_at.is_some_and(|exp| exp <= now) {
+                    msg.scrub_expired_in_place();
                 }
                 if !entry.iter().any(|existing| existing.event_id == msg.event_id) {
                     entry.push(msg);
@@ -1162,10 +1320,11 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
             store.insert_entry(gid, entry);
         }
         bump_marmot_messages_revision();
-        if pruned_any {
-            spawn_persist_messages_change(pubkey_hex.clone(), Vec::new(), None, None, Some(now));
-        }
     }
+    // W2-P1-14: Always run a cold-storage expiry scrub on startup so expired
+    // rows that already rolled out of the hot window into SQLite or Web
+    // IndexedDB archive chunks are scrubbed promptly.
+    spawn_persist_messages_change(pubkey_hex.clone(), Vec::new(), None, None, Some(now));
 
     drop(_init_guard);
     apply_drained_effects(&pubkey_hex, init_res.effects, false, session_gen).await;

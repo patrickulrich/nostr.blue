@@ -55,7 +55,7 @@ pub enum AudioChunkArgs {
     MusicPlaylistNew,
     MusicRssAlbum { feed_id: u64 },
     MusicRssArtist { artist: String },
-    MusicTrackDetail { track_id: String },
+    MusicTrackDetail { track_id: String, t: Option<u64> },
     #[cfg(feature = "podcasts")]
     PodcastHome,
     #[cfg(feature = "podcasts")]
@@ -68,6 +68,7 @@ pub enum AudioChunkArgs {
     PodcastRssEpisodeDetail {
         podcast_id: String,
         episode_id: String,
+        t: Option<u64>,
     },
     RadioHome,
     RadioStationNew { edit_naddr: Option<String> },
@@ -77,7 +78,7 @@ pub enum AudioChunkArgs {
     #[cfg(feature = "podcasts")]
     PodcastNostrViewer { naddr: String },
     #[cfg(feature = "podcasts")]
-    PodcastEpisodeViewer { naddr: String },
+    PodcastEpisodeViewer { naddr: String, t: Option<u64> },
     RadioViewer { naddr: String },
     PersistentMusicPlayer,
     MusicZapDialog,
@@ -130,8 +131,8 @@ fn render_audio_chunk(args: AudioChunkArgs) -> Element {
         AudioChunkArgs::MusicRssArtist { artist } => {
             rsx! { nostrblue_audio::routes::music::MusicRssArtist { artist } }
         }
-        AudioChunkArgs::MusicTrackDetail { track_id } => {
-            rsx! { nostrblue_audio::routes::music::MusicTrackDetail { track_id } }
+        AudioChunkArgs::MusicTrackDetail { track_id, t } => {
+            rsx! { nostrblue_audio::routes::music::MusicTrackDetail { track_id, t } }
         }
         #[cfg(feature = "podcasts")]
         AudioChunkArgs::PodcastHome => rsx! { nostrblue_audio::routes::podcast::PodcastHome {} },
@@ -151,8 +152,9 @@ fn render_audio_chunk(args: AudioChunkArgs) -> Element {
         AudioChunkArgs::PodcastRssEpisodeDetail {
             podcast_id,
             episode_id,
+            t,
         } => {
-            rsx! { nostrblue_audio::routes::podcast::PodcastRssEpisodeDetail { podcast_id, episode_id } }
+            rsx! { nostrblue_audio::routes::podcast::PodcastRssEpisodeDetail { podcast_id, episode_id, t } }
         }
         AudioChunkArgs::RadioHome => rsx! { nostrblue_audio::routes::radio::RadioHome {} },
         AudioChunkArgs::RadioStationNew { edit_naddr } => {
@@ -182,8 +184,8 @@ fn render_audio_chunk(args: AudioChunkArgs) -> Element {
             rsx! { nostrblue_audio::components::viewers::podcast_nostr_viewer::PodcastNostrViewer { naddr } }
         }
         #[cfg(feature = "podcasts")]
-        AudioChunkArgs::PodcastEpisodeViewer { naddr } => {
-            rsx! { nostrblue_audio::components::viewers::podcast_episode_viewer::PodcastEpisodeViewer { naddr } }
+        AudioChunkArgs::PodcastEpisodeViewer { naddr, t } => {
+            rsx! { nostrblue_audio::components::viewers::podcast_episode_viewer::PodcastEpisodeViewer { naddr, t } }
         }
         AudioChunkArgs::RadioViewer { naddr } => {
             rsx! { nostrblue_audio::components::viewers::radio_viewer::RadioViewer { naddr } }
@@ -261,7 +263,7 @@ fn render_audio_chunk(args: AudioChunkArgs) -> Element {
                 Err(_) => {
                     rsx! {
                         Link {
-                            to: crate::routes::Route::PodcastNostrEpisodeDetail { naddr },
+                            to: crate::routes::Route::PodcastNostrEpisodeDetail { naddr, t: None },
                             class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
                             crate::components::icons::MusicIcon { class: "w-4 h-4" }
                             "View Episode"
@@ -470,6 +472,7 @@ fn RssPodcastEpisodeEmbedInner(podcast_id: String, episode_id: String) -> Elemen
                             to: crate::routes::Route::PodcastRssEpisodeDetail {
                                 podcast_id: podcast_id_for_link.clone(),
                                 episode_id: episode_id_for_link.clone(),
+                                t: None,
                             },
                             class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
                             crate::components::icons::MusicIcon { class: "w-4 h-4" }
@@ -531,6 +534,7 @@ fn RssPodcastShowEmbedInner(podcast_id: String) -> Element {
                             })
                         })
                         .collect(),
+                    time_splits: Vec::new(),
                 })
             });
             Ok(PodcastShow {
@@ -666,6 +670,7 @@ fn MusicTrackEmbedInner(track_id: String) -> Element {
                     "Track",
                     crate::routes::Route::MusicTrackDetail {
                         track_id: track_id_for_link,
+                        t: None,
                     },
                 ),
                 Some(Ok(track)) => {
@@ -810,8 +815,8 @@ pub fn MusicRssArtist(artist: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: AUDIO_LOADER, args: AudioChunkArgs::MusicRssArtist { artist }, label: "Artist".to_string() } }
 }
 #[component]
-pub fn MusicTrackDetail(track_id: String) -> Element {
-    rsx! { LazyVerticalBoundary { loader: AUDIO_LOADER, args: AudioChunkArgs::MusicTrackDetail { track_id }, label: "Track".to_string() } }
+pub fn MusicTrackDetail(track_id: String, #[props(default)] t: Option<u64>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: AUDIO_LOADER, args: AudioChunkArgs::MusicTrackDetail { track_id, t }, label: "Track".to_string() } }
 }
 #[cfg(feature = "podcasts")]
 #[component]
@@ -835,8 +840,12 @@ pub fn PodcastRssFeedDetail(podcast_id: String) -> Element {
 }
 #[cfg(feature = "podcasts")]
 #[component]
-pub fn PodcastRssEpisodeDetail(podcast_id: String, episode_id: String) -> Element {
-    rsx! { LazyVerticalBoundary { loader: AUDIO_LOADER, args: AudioChunkArgs::PodcastRssEpisodeDetail { podcast_id, episode_id }, label: "Podcast Episode".to_string() } }
+pub fn PodcastRssEpisodeDetail(
+    podcast_id: String,
+    episode_id: String,
+    #[props(default)] t: Option<u64>,
+) -> Element {
+    rsx! { LazyVerticalBoundary { loader: AUDIO_LOADER, args: AudioChunkArgs::PodcastRssEpisodeDetail { podcast_id, episode_id, t }, label: "Podcast Episode".to_string() } }
 }
 #[component]
 pub fn RadioHome() -> Element {
@@ -865,8 +874,8 @@ pub fn PodcastNostrViewerLazy(naddr: String) -> Element {
 }
 #[cfg(feature = "podcasts")]
 #[component]
-pub fn PodcastEpisodeViewerLazy(naddr: String) -> Element {
-    rsx! { LazyVerticalBoundary { loader: AUDIO_LOADER, args: AudioChunkArgs::PodcastEpisodeViewer { naddr }, label: "Podcast Episode".to_string() } }
+pub fn PodcastEpisodeViewerLazy(naddr: String, #[props(default)] t: Option<u64>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: AUDIO_LOADER, args: AudioChunkArgs::PodcastEpisodeViewer { naddr, t }, label: "Podcast Episode".to_string() } }
 }
 #[component]
 pub fn RadioViewerLazy(naddr: String) -> Element {

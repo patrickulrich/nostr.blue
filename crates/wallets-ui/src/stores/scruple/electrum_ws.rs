@@ -57,9 +57,18 @@ static WS_GENERATION: AtomicU64 = AtomicU64::new(0);
 )]
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Outbound dynamic `blockchain.address.subscribe` sender for the currently live WS session.
-static LIVE_WS_CMD_TX: LazyLock<Mutex<Option<mpsc::UnboundedSender<String>>>> =
+type WsGenToken = (u64, u64);
+type TaggedWsCmdTx = (WsGenToken, mpsc::UnboundedSender<String>);
+
+/// Outbound dynamic `blockchain.address.subscribe` sender tagged with its owning
+/// `(session_gen, ws_gen)` token so exiting stale sessions can never wipe a newer session's sender.
+static LIVE_WS_CMD_TX: LazyLock<Mutex<Option<TaggedWsCmdTx>>> =
     LazyLock::new(|| Mutex::new(None));
+
+/// Returns `true` strictly when a generation-tagged global slot currently belongs to `expected`.
+fn should_clear_tagged_slot(stored: Option<WsGenToken>, expected: WsGenToken) -> bool {
+    stored == Some(expected)
+}
 
 /// Dynamically subscribe a newly allocated L1 address hash on the live WS connection (if active).
 pub fn subscribe_address_if_live(addr_hash_hex: String) {
@@ -68,7 +77,8 @@ pub fn subscribe_address_if_live(addr_hash_hex: String) {
         return;
     }
     if let Ok(guard) = LIVE_WS_CMD_TX.lock()
-        && let Some(ref tx) = *guard
+        && let Some(((s_gen, w_gen), ref tx)) = *guard
+        && is_generation_live(s_gen, w_gen)
     {
         let _ = tx.send(norm);
     }
@@ -78,10 +88,52 @@ pub fn subscribe_address_if_live(addr_hash_hex: String) {
     all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
     allow(dead_code)
 )]
-fn set_live_cmd_tx(tx: Option<mpsc::UnboundedSender<String>>) {
+fn install_live_cmd_tx_if_live(
+    session_gen: u64,
+    ws_gen: u64,
+    tx: mpsc::UnboundedSender<String>,
+) -> bool {
     if let Ok(mut guard) = LIVE_WS_CMD_TX.lock() {
-        *guard = tx;
+        if !is_generation_live(session_gen, ws_gen) {
+            return false;
+        }
+        *guard = Some(((session_gen, ws_gen), tx));
+        true
+    } else {
+        false
     }
+}
+
+fn clear_live_cmd_tx_for_gen(session_gen: u64, ws_gen: u64) {
+    if let Ok(mut guard) = LIVE_WS_CMD_TX.lock()
+        && should_clear_tagged_slot(guard.as_ref().map(|(tok, _)| *tok), (session_gen, ws_gen))
+    {
+        *guard = None;
+    }
+}
+
+fn clear_all_live_cmd_tx() {
+    if let Ok(mut guard) = LIVE_WS_CMD_TX.lock() {
+        *guard = None;
+    }
+}
+
+/// Update `electrum_transport_mode` strictly if `(session_gen, ws_gen)` is still the live session.
+fn set_transport_mode_if_live(
+    session_gen: u64,
+    ws_gen: u64,
+    mode: ElectrumTransportMode,
+) -> bool {
+    if !is_generation_live(session_gen, ws_gen) {
+        return false;
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        SCRUPLE_WALLET
+            .resolve()
+            .electrum_transport_mode()
+            .set(mode);
+    }
+    true
 }
 
 /// Convert an HTTP(S) `scruple-electrum` endpoint URL to its canonical WebSocket `/ws` URL.
@@ -109,13 +161,15 @@ pub fn electrum_http_to_ws_url(http_url: &str) -> Option<String> {
 /// Stop any active Electrum WebSocket push connection and release resources (called on logout).
 pub fn stop_electrum_ws() {
     WS_GENERATION.fetch_add(1, Ordering::SeqCst);
-    set_live_cmd_tx(None);
+    clear_all_live_cmd_tx();
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
-    web_ws::close_active_socket();
-    SCRUPLE_WALLET
-        .resolve()
-        .electrum_transport_mode()
-        .set(ElectrumTransportMode::HttpPolling);
+    web_ws::close_active_socket_unconditional();
+    if dioxus::core::Runtime::try_current().is_some() {
+        SCRUPLE_WALLET
+            .resolve()
+            .electrum_transport_mode()
+            .set(ElectrumTransportMode::HttpPolling);
+    }
 }
 
 /// Session termination outcome used by the reconnect supervisor so terminal
@@ -138,9 +192,9 @@ enum WsSessionOutcome {
 pub fn start_electrum_ws() {
     let session_gen = auth_store::session_generation();
     let ws_gen = WS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    set_live_cmd_tx(None);
+    clear_all_live_cmd_tx();
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
-    web_ws::close_active_socket();
+    web_ws::close_active_socket_unconditional();
 
     crate::platform::spawn::spawn_forever_catch_unwind("scruple_electrum_ws", async move {
         let mut backoff_ms: u32 = 2_000;
@@ -155,17 +209,21 @@ pub fn start_electrum_ws() {
 
             let http_url = SCRUPLE_WALLET.resolve().prefs().peek().electrum_url.clone();
             let Some(ws_url) = electrum_http_to_ws_url(&http_url) else {
-                SCRUPLE_WALLET
-                    .resolve()
-                    .electrum_transport_mode()
-                    .set(ElectrumTransportMode::HttpPolling);
+                set_transport_mode_if_live(
+                    session_gen,
+                    ws_gen,
+                    ElectrumTransportMode::HttpPolling,
+                );
                 crate::platform::timer::sleep_ms(30_000).await;
                 continue;
             };
 
             let addr_hashes = collect_prioritized_addr_hashes(DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES).await;
+            if !is_generation_live(session_gen, ws_gen) {
+                break;
+            }
             let outcome = run_ws_session(&ws_url, &addr_hashes, session_gen, ws_gen).await;
-            set_live_cmd_tx(None);
+            clear_live_cmd_tx_for_gen(session_gen, ws_gen);
             if !is_generation_live(session_gen, ws_gen) {
                 break;
             }
@@ -174,10 +232,11 @@ pub fn start_electrum_ws() {
                     log::error!(
                         "Scruple Electrum WS permanently disabled for incompatible endpoint {ws_url} (network/genesis pinning failed); change Electrum URL to reconnect"
                     );
-                    SCRUPLE_WALLET
-                        .resolve()
-                        .electrum_transport_mode()
-                        .set(ElectrumTransportMode::Offline);
+                    set_transport_mode_if_live(
+                        session_gen,
+                        ws_gen,
+                        ElectrumTransportMode::Offline,
+                    );
                     break;
                 }
                 WsSessionOutcome::DisconnectedCleanly => {
@@ -533,7 +592,11 @@ fn spawn_ws_sync_worker(session_gen: u64, ws_gen: u64) -> mpsc::UnboundedSender<
 
             let mut absorb = |msg: WorkerSyncMsg| match msg {
                 WorkerSyncMsg::HeaderTip(h) => {
-                    SCRUPLE_WALLET.resolve().l1_chain_height().set(h);
+                    if is_generation_live(session_gen, ws_gen)
+                        && dioxus::core::Runtime::try_current().is_some()
+                    {
+                        SCRUPLE_WALLET.resolve().l1_chain_height().set(h);
+                    }
                     full_sync = true;
                     include_pending_mints = true;
                 }
@@ -684,10 +747,7 @@ async fn run_ws_session(
     let parsed = match reqwest::Url::parse(ws_url) {
         Ok(u) => u,
         Err(_) => {
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::HttpPolling);
+            set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::HttpPolling);
             return WsSessionOutcome::ConnectFailed;
         }
     };
@@ -708,17 +768,15 @@ async fn run_ws_session(
     match proxy {
         Socks5ProxyTarget::FailedClosed(reason) => {
             log::warn!("Scruple Electrum WS disabled (proxy failed closed): {reason}");
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::Offline);
+            set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::Offline);
             WsSessionOutcome::ConnectFailed
         }
         Socks5ProxyTarget::NonSocksProxy => {
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::ProxiedHttpPolling);
+            set_transport_mode_if_live(
+                session_gen,
+                ws_gen,
+                ElectrumTransportMode::ProxiedHttpPolling,
+            );
             crate::platform::timer::sleep_ms(30_000).await;
             WsSessionOutcome::DisconnectedCleanly
         }
@@ -742,53 +800,64 @@ async fn run_ws_session(
                 Ok(s) => s,
                 Err(e) => {
                     log::debug!("Scruple Electrum WS SOCKS5h connect failed: {e}");
-                    SCRUPLE_WALLET
-                        .resolve()
-                        .electrum_transport_mode()
-                        .set(ElectrumTransportMode::ProxiedHttpPolling);
+                    set_transport_mode_if_live(
+                        session_gen,
+                        ws_gen,
+                        ElectrumTransportMode::ProxiedHttpPolling,
+                    );
                     return WsSessionOutcome::ConnectFailed;
                 }
             };
-            let stream = match tokio_tungstenite::client_async_tls(ws_url, tcp).await {
+            if !is_generation_live(session_gen, ws_gen) {
+                return WsSessionOutcome::DisconnectedCleanly;
+            }
+            let mut stream = match tokio_tungstenite::client_async_tls(ws_url, tcp).await {
                 Ok((ws, _)) => ws,
                 Err(e) => {
                     log::debug!("Scruple Electrum WS TLS handshake over SOCKS5h failed: {e}");
-                    SCRUPLE_WALLET
-                        .resolve()
-                        .electrum_transport_mode()
-                        .set(ElectrumTransportMode::ProxiedHttpPolling);
+                    set_transport_mode_if_live(
+                        session_gen,
+                        ws_gen,
+                        ElectrumTransportMode::ProxiedHttpPolling,
+                    );
                     return WsSessionOutcome::ConnectFailed;
                 }
             };
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::LiveWebSocketTor);
+            if !set_transport_mode_if_live(
+                session_gen,
+                ws_gen,
+                ElectrumTransportMode::LiveWebSocketTor,
+            ) {
+                let _ = stream.close(None).await;
+                return WsSessionOutcome::DisconnectedCleanly;
+            }
             pump_native_ws(stream, addr_hashes, session_gen, ws_gen).await
         }
         Socks5ProxyTarget::Direct | Socks5ProxyTarget::Socks5h { .. } => {
             if is_onion {
-                SCRUPLE_WALLET
-                    .resolve()
-                    .electrum_transport_mode()
-                    .set(ElectrumTransportMode::Offline);
+                set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::Offline);
                 return WsSessionOutcome::ConnectFailed;
             }
-            let stream = match tokio_tungstenite::connect_async(ws_url).await {
+            let mut stream = match tokio_tungstenite::connect_async(ws_url).await {
                 Ok((ws, _)) => ws,
                 Err(e) => {
                     log::debug!("Scruple Electrum WS connect failed: {e}");
-                    SCRUPLE_WALLET
-                        .resolve()
-                        .electrum_transport_mode()
-                        .set(ElectrumTransportMode::HttpPolling);
+                    set_transport_mode_if_live(
+                        session_gen,
+                        ws_gen,
+                        ElectrumTransportMode::HttpPolling,
+                    );
                     return WsSessionOutcome::ConnectFailed;
                 }
             };
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::LiveWebSocket);
+            if !set_transport_mode_if_live(
+                session_gen,
+                ws_gen,
+                ElectrumTransportMode::LiveWebSocket,
+            ) {
+                let _ = stream.close(None).await;
+                return WsSessionOutcome::DisconnectedCleanly;
+            }
             pump_native_ws(stream, addr_hashes, session_gen, ws_gen).await
         }
     }
@@ -817,12 +886,16 @@ where
     let mut genesis_mismatch = false;
     let worker_tx = spawn_ws_sync_worker(session_gen, ws_gen);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
-    set_live_cmd_tx(Some(cmd_tx));
+    if !install_live_cmd_tx_if_live(session_gen, ws_gen, cmd_tx) {
+        let _ = ws.close(None).await;
+        return WsSessionOutcome::DisconnectedCleanly;
+    }
 
     let mut last_ping_ms = crate::platform::timestamp::now_millis();
 
     loop {
         if !is_generation_live(session_gen, ws_gen) {
+            clear_live_cmd_tx_for_gen(session_gen, ws_gen);
             let _ = ws.close(None).await;
             return WsSessionOutcome::DisconnectedCleanly;
         }
@@ -852,6 +925,10 @@ where
                                         for (idx, batch) in batches.into_iter().enumerate() {
                                             if idx > 0 {
                                                 crate::platform::timer::sleep_ms(WS_INTER_BATCH_DELAY_MS).await;
+                                                if !is_generation_live(session_gen, ws_gen) {
+                                                    abort = true;
+                                                    break;
+                                                }
                                             }
                                             if ws.send(Message::Text(batch.into())).await.is_err() {
                                                 abort = true;
@@ -897,6 +974,7 @@ where
             }
             _ = crate::platform::timer::sleep_ms(WS_PING_INTERVAL_MS) => {
                 if !is_generation_live(session_gen, ws_gen) {
+                    clear_live_cmd_tx_for_gen(session_gen, ws_gen);
                     let _ = ws.close(None).await;
                     return WsSessionOutcome::DisconnectedCleanly;
                 }
@@ -915,17 +993,12 @@ where
             last_ping_ms = now_ms;
         }
     }
+    clear_live_cmd_tx_for_gen(session_gen, ws_gen);
     if genesis_mismatch {
-        SCRUPLE_WALLET
-            .resolve()
-            .electrum_transport_mode()
-            .set(ElectrumTransportMode::Offline);
+        set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::Offline);
         return WsSessionOutcome::TerminalGenesisMismatch;
     }
-    SCRUPLE_WALLET
-        .resolve()
-        .electrum_transport_mode()
-        .set(ElectrumTransportMode::HttpPolling);
+    set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::HttpPolling);
     if subscribed {
         WsSessionOutcome::DisconnectedCleanly
     } else {
@@ -943,6 +1016,7 @@ mod web_ws {
 
     #[allow(dead_code)]
     struct ActiveWebSocket {
+        gen_token: WsGenToken,
         socket: WebSocket,
         _onopen: Closure<dyn FnMut(web_sys::Event)>,
         _onmessage: Closure<dyn FnMut(MessageEvent)>,
@@ -954,17 +1028,38 @@ mod web_ws {
         static ACTIVE_WS: RefCell<Option<ActiveWebSocket>> = const { RefCell::new(None) };
     }
 
-    pub fn close_active_socket() {
+    fn detach_and_close_socket(active: ActiveWebSocket) {
+        active.socket.set_onopen(None);
+        active.socket.set_onmessage(None);
+        active.socket.set_onerror(None);
+        active.socket.set_onclose(None);
+        let _ = active.socket.close();
+        wasm_bindgen_futures::spawn_local(async move {
+            drop(active);
+        });
+    }
+
+    pub fn close_active_socket_unconditional() {
         let prev = ACTIVE_WS.with(|cell| cell.borrow_mut().take());
         if let Some(active) = prev {
-            active.socket.set_onopen(None);
-            active.socket.set_onmessage(None);
-            active.socket.set_onerror(None);
-            active.socket.set_onclose(None);
-            let _ = active.socket.close();
-            wasm_bindgen_futures::spawn_local(async move {
-                drop(active);
-            });
+            detach_and_close_socket(active);
+        }
+    }
+
+    pub fn close_active_socket_for_gen(session_gen: u64, ws_gen: u64) {
+        let prev = ACTIVE_WS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if should_clear_tagged_slot(
+                slot.as_ref().map(|a| a.gen_token),
+                (session_gen, ws_gen),
+            ) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(active) = prev {
+            detach_and_close_socket(active);
         }
     }
 
@@ -974,12 +1069,11 @@ mod web_ws {
         session_gen: u64,
         ws_gen: u64,
     ) -> WsSessionOutcome {
-        close_active_socket();
+        if !is_generation_live(session_gen, ws_gen) {
+            return WsSessionOutcome::DisconnectedCleanly;
+        }
         let Ok(ws) = WebSocket::new(ws_url) else {
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::HttpPolling);
+            set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::HttpPolling);
             return WsSessionOutcome::ConnectFailed;
         };
 
@@ -987,15 +1081,21 @@ mod web_ws {
         let (tx, mut rx) = mpsc::unbounded_channel::<Option<String>>();
         let ws_open = ws.clone();
         let onopen = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::LiveWebSocket);
+            if !set_transport_mode_if_live(
+                session_gen,
+                ws_gen,
+                ElectrumTransportMode::LiveWebSocket,
+            ) {
+                return;
+            }
             let _ = ws_open.send_with_str(&features_payload);
         }) as Box<dyn FnMut(web_sys::Event)>);
 
         let tx_msg = tx.clone();
         let onmessage = Closure::wrap(Box::new(move |ev: MessageEvent| {
+            if !is_generation_live(session_gen, ws_gen) {
+                return;
+            }
             if let Some(txt) = ev.data().as_string() {
                 let _ = tx_msg.send(Some(txt));
             }
@@ -1016,26 +1116,37 @@ mod web_ws {
         ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
         ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
 
-        ACTIVE_WS.with(|cell| {
-            *cell.borrow_mut() = Some(ActiveWebSocket {
-                socket: ws.clone(),
-                _onopen: onopen,
-                _onmessage: onmessage,
-                _onerror: onerror,
-                _onclose: onclose,
-            });
-        });
+        let candidate = ActiveWebSocket {
+            gen_token: (session_gen, ws_gen),
+            socket: ws.clone(),
+            _onopen: onopen,
+            _onmessage: onmessage,
+            _onerror: onerror,
+            _onclose: onclose,
+        };
+        if !is_generation_live(session_gen, ws_gen) {
+            detach_and_close_socket(candidate);
+            return WsSessionOutcome::DisconnectedCleanly;
+        }
+        let displaced = ACTIVE_WS.with(|cell| cell.borrow_mut().replace(candidate));
+        if let Some(old) = displaced {
+            detach_and_close_socket(old);
+        }
 
         let mut state = WsSessionState::new(features_id);
         let mut subscribed = false;
         let mut genesis_mismatch = false;
         let worker_tx = spawn_ws_sync_worker(session_gen, ws_gen);
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
-        set_live_cmd_tx(Some(cmd_tx));
+        if !install_live_cmd_tx_if_live(session_gen, ws_gen, cmd_tx) {
+            close_active_socket_for_gen(session_gen, ws_gen);
+            return WsSessionOutcome::DisconnectedCleanly;
+        }
 
         loop {
             if !is_generation_live(session_gen, ws_gen) {
-                close_active_socket();
+                close_active_socket_for_gen(session_gen, ws_gen);
+                clear_live_cmd_tx_for_gen(session_gen, ws_gen);
                 return WsSessionOutcome::DisconnectedCleanly;
             }
             use futures::FutureExt;
@@ -1068,6 +1179,10 @@ mod web_ws {
                                             for (idx, batch) in batches.into_iter().enumerate() {
                                                 if idx > 0 {
                                                     crate::platform::timer::sleep_ms(WS_INTER_BATCH_DELAY_MS).await;
+                                                    if !is_generation_live(session_gen, ws_gen) {
+                                                        abort = true;
+                                                        break;
+                                                    }
                                                 }
                                                 if ws.send_with_str(&batch).is_err() {
                                                     abort = true;
@@ -1120,18 +1235,13 @@ mod web_ws {
             }
         }
 
-        close_active_socket();
+        close_active_socket_for_gen(session_gen, ws_gen);
+        clear_live_cmd_tx_for_gen(session_gen, ws_gen);
         if genesis_mismatch {
-            SCRUPLE_WALLET
-                .resolve()
-                .electrum_transport_mode()
-                .set(ElectrumTransportMode::Offline);
+            set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::Offline);
             return WsSessionOutcome::TerminalGenesisMismatch;
         }
-        SCRUPLE_WALLET
-            .resolve()
-            .electrum_transport_mode()
-            .set(ElectrumTransportMode::HttpPolling);
+        set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::HttpPolling);
         if subscribed {
             WsSessionOutcome::DisconnectedCleanly
         } else {
@@ -1154,13 +1264,10 @@ async fn run_ws_session(
 async fn run_ws_session(
     _ws_url: &str,
     _addr_hashes: &[String],
-    _session_gen: u64,
-    _ws_gen: u64,
+    session_gen: u64,
+    ws_gen: u64,
 ) -> WsSessionOutcome {
-    SCRUPLE_WALLET
-        .resolve()
-        .electrum_transport_mode()
-        .set(ElectrumTransportMode::HttpPolling);
+    set_transport_mode_if_live(session_gen, ws_gen, ElectrumTransportMode::HttpPolling);
     crate::platform::timer::sleep_ms(30_000).await;
     WsSessionOutcome::ConnectFailed
 }
@@ -1314,5 +1421,71 @@ mod tests {
                 max_subscriptions: 200
             }]
         );
+    }
+
+    /// `W1-P1-10`: generation-tagged WS cleanup and transport-mode updates prevent an exiting
+    /// older session from tearing down or clobbering a newer session's live sender or state.
+    #[test]
+    fn generation_token_guards_prevent_stale_session_teardown_and_clobbering() {
+        assert!(should_clear_tagged_slot(Some((1, 2)), (1, 2)));
+        assert!(!should_clear_tagged_slot(Some((1, 3)), (1, 2)));
+        assert!(!should_clear_tagged_slot(Some((2, 2)), (1, 2)));
+        assert!(!should_clear_tagged_slot(None, (1, 2)));
+
+        let session_gen = auth_store::session_generation();
+        let old_ws_gen = WS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let (tx_old, _rx_old) = mpsc::unbounded_channel::<String>();
+        assert!(install_live_cmd_tx_if_live(session_gen, old_ws_gen, tx_old));
+
+        // Newer WS generation supersedes `old_ws_gen`.
+        let new_ws_gen = WS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // Stale session cannot overwrite `LIVE_WS_CMD_TX` or clobber transport mode.
+        let (tx_stale, _rx_stale) = mpsc::unbounded_channel::<String>();
+        assert!(!install_live_cmd_tx_if_live(session_gen, old_ws_gen, tx_stale));
+        assert!(!set_transport_mode_if_live(
+            session_gen,
+            old_ws_gen,
+            ElectrumTransportMode::HttpPolling
+        ));
+
+        // Wrong session generation also fails closed.
+        let stale_session = session_gen.wrapping_add(1);
+        let (tx_wrong_sess, _rx_wrong_sess) = mpsc::unbounded_channel::<String>();
+        assert!(!install_live_cmd_tx_if_live(
+            stale_session,
+            new_ws_gen,
+            tx_wrong_sess
+        ));
+        assert!(!set_transport_mode_if_live(
+            stale_session,
+            new_ws_gen,
+            ElectrumTransportMode::Offline
+        ));
+
+        // Current session installs its live sender and sets transport mode.
+        let (tx_new, mut rx_new) = mpsc::unbounded_channel::<String>();
+        assert!(install_live_cmd_tx_if_live(session_gen, new_ws_gen, tx_new));
+        assert!(set_transport_mode_if_live(
+            session_gen,
+            new_ws_gen,
+            ElectrumTransportMode::LiveWebSocket
+        ));
+
+        // Exiting older generation attempts cleanup — MUST NOT clear the newer generation's sender!
+        clear_live_cmd_tx_for_gen(session_gen, old_ws_gen);
+        clear_live_cmd_tx_for_gen(stale_session, new_ws_gen);
+
+        let sample_addr = "ab".repeat(32);
+        subscribe_address_if_live(sample_addr.clone());
+        assert_eq!(rx_new.try_recv().ok().as_deref(), Some(sample_addr.as_str()));
+
+        // Matching generation cleanup removes and drops the sender cleanly.
+        clear_live_cmd_tx_for_gen(session_gen, new_ws_gen);
+        assert!(matches!(
+            rx_new.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 }

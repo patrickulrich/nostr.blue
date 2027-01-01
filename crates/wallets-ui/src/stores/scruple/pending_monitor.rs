@@ -47,18 +47,49 @@ pub struct PaidDepositTracker {
 
 impl PaidDepositTracker {
     pub fn storage_key(pubkey: &str) -> String {
-        format!(
+        Self::storage_key_for_compartment(pubkey, None)
+    }
+
+    /// Compartment-scoped storage key: Root (`None`/empty) preserves the legacy key while
+    /// SIP-0003 derived/imported sub-seeds append `:{storage_namespace}` for strict isolation.
+    pub fn storage_key_for_compartment(
+        pubkey: &str,
+        compartment_namespace: Option<&str>,
+    ) -> String {
+        let base = format!(
             "nostr_blue_scruple_paid_deposits_{}",
             pubkey.trim().to_ascii_lowercase()
-        )
+        );
+        match compartment_namespace
+            .map(str::trim)
+            .filter(|ns| !ns.is_empty())
+        {
+            Some(ns) => format!("{base}:{}", ns.to_ascii_lowercase()),
+            None => base,
+        }
     }
 
     pub fn load(pubkey: &str) -> Self {
-        crate::platform::storage::get(&Self::storage_key(pubkey)).unwrap_or_default()
+        Self::load_for_compartment(pubkey, None)
+    }
+
+    pub fn load_for_compartment(pubkey: &str, compartment_namespace: Option<&str>) -> Self {
+        crate::platform::storage::get(&Self::storage_key_for_compartment(
+            pubkey,
+            compartment_namespace,
+        ))
+        .unwrap_or_default()
     }
 
     pub fn save(&self, pubkey: &str) {
-        let _ = crate::platform::storage::set(&Self::storage_key(pubkey), self);
+        self.save_for_compartment(pubkey, None);
+    }
+
+    pub fn save_for_compartment(&self, pubkey: &str, compartment_namespace: Option<&str>) {
+        let _ = crate::platform::storage::set(
+            &Self::storage_key_for_compartment(pubkey, compartment_namespace),
+            self,
+        );
     }
 
     pub fn record_paid(&mut self, quote_id: &str, address: &str, txid: &str) {
@@ -164,18 +195,50 @@ pub struct BlockedMintQuoteTracker {
 
 impl BlockedMintQuoteTracker {
     pub fn storage_key(pubkey: &str) -> String {
-        format!(
+        Self::storage_key_for_compartment(pubkey, None)
+    }
+
+    /// Compartment-scoped storage key: Root (`None`/empty) preserves the legacy key while
+    /// SIP-0003 derived/imported sub-seeds append `:{storage_namespace}` so opening a sub-seed
+    /// never wipes Root's blocked-quote entries.
+    pub fn storage_key_for_compartment(
+        pubkey: &str,
+        compartment_namespace: Option<&str>,
+    ) -> String {
+        let base = format!(
             "nostr_blue_scruple_blocked_quotes_{}",
             pubkey.trim().to_ascii_lowercase()
-        )
+        );
+        match compartment_namespace
+            .map(str::trim)
+            .filter(|ns| !ns.is_empty())
+        {
+            Some(ns) => format!("{base}:{}", ns.to_ascii_lowercase()),
+            None => base,
+        }
     }
 
     pub fn load(pubkey: &str) -> Self {
-        crate::platform::storage::get(&Self::storage_key(pubkey)).unwrap_or_default()
+        Self::load_for_compartment(pubkey, None)
+    }
+
+    pub fn load_for_compartment(pubkey: &str, compartment_namespace: Option<&str>) -> Self {
+        crate::platform::storage::get(&Self::storage_key_for_compartment(
+            pubkey,
+            compartment_namespace,
+        ))
+        .unwrap_or_default()
     }
 
     pub fn save(&self, pubkey: &str) {
-        let _ = crate::platform::storage::set(&Self::storage_key(pubkey), self);
+        self.save_for_compartment(pubkey, None);
+    }
+
+    pub fn save_for_compartment(&self, pubkey: &str, compartment_namespace: Option<&str>) {
+        let _ = crate::platform::storage::set(
+            &Self::storage_key_for_compartment(pubkey, compartment_namespace),
+            self,
+        );
     }
 
     pub fn record_if_terminal(
@@ -251,5 +314,54 @@ mod tests {
             detail: "gateway proxy auth".into(),
         };
         assert!(classify_mint_claim_failure(&err_401_1000).is_none());
+    }
+
+    #[test]
+    fn tracker_storage_keys_isolate_sub_seed_compartments_from_root() {
+        let pk = "AA".repeat(32);
+        let pk_lower = "aa".repeat(32);
+
+        // Root (`None` or empty) stays strictly on the legacy storage key.
+        assert_eq!(
+            BlockedMintQuoteTracker::storage_key_for_compartment(&pk, None),
+            format!("nostr_blue_scruple_blocked_quotes_{pk_lower}")
+        );
+        assert_eq!(
+            BlockedMintQuoteTracker::storage_key_for_compartment(&pk, Some("   ")),
+            BlockedMintQuoteTracker::storage_key(&pk)
+        );
+        assert_eq!(
+            PaidDepositTracker::storage_key_for_compartment(&pk, None),
+            format!("nostr_blue_scruple_paid_deposits_{pk_lower}")
+        );
+
+        // Derived and imported sub-seeds use distinct compartment-scoped keys.
+        let derived_blocked =
+            BlockedMintQuoteTracker::storage_key_for_compartment(&pk, Some("sub1"));
+        let imported_blocked =
+            BlockedMintQuoteTracker::storage_key_for_compartment(&pk, Some("imp_deadbeef"));
+        assert_eq!(
+            derived_blocked,
+            format!("nostr_blue_scruple_blocked_quotes_{pk_lower}:sub1")
+        );
+        assert_eq!(
+            imported_blocked,
+            format!("nostr_blue_scruple_blocked_quotes_{pk_lower}:imp_deadbeef")
+        );
+        assert_ne!(derived_blocked, BlockedMintQuoteTracker::storage_key(&pk));
+        assert_ne!(derived_blocked, imported_blocked);
+
+        let derived_paid = PaidDepositTracker::storage_key_for_compartment(&pk, Some("sub1"));
+        let imported_paid =
+            PaidDepositTracker::storage_key_for_compartment(&pk, Some("imp_deadbeef"));
+        assert_eq!(
+            derived_paid,
+            format!("nostr_blue_scruple_paid_deposits_{pk_lower}:sub1")
+        );
+        assert_eq!(
+            imported_paid,
+            format!("nostr_blue_scruple_paid_deposits_{pk_lower}:imp_deadbeef")
+        );
+        assert_ne!(derived_paid, PaidDepositTracker::storage_key(&pk));
     }
 }

@@ -80,8 +80,9 @@ fn headers_content_length(headers: &HeaderMap) -> Option<u64> {
 // nostr.blue: shared bounded same-hash redirect follower for native BUD-01
 // redirecting CDNs across `get_blob_with_payment_or_402`, `head_blob_metadata`,
 // `resolve_uri`, `head_probe`, and `download_blob_checked`.
+/// Returns `true` for HTTP redirect statuses followed by bounded same-hash blob fetches.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_followable_blob_redirect(status: StatusCode) -> bool {
+pub fn is_followable_blob_redirect(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::MOVED_PERMANENTLY
@@ -91,8 +92,9 @@ fn is_followable_blob_redirect(status: StatusCode) -> bool {
     )
 }
 
+/// Strips authorization, cookie, and custom `x-*` headers before cross-origin redirects.
 #[cfg(not(target_arch = "wasm32"))]
-fn strip_sensitive_headers_for_cross_origin(headers: &mut HeaderMap) {
+pub fn strip_sensitive_headers_for_cross_origin(headers: &mut HeaderMap) {
     headers.remove(AUTHORIZATION);
     headers.remove(COOKIE);
     headers.remove(PROXY_AUTHORIZATION);
@@ -106,13 +108,15 @@ fn strip_sensitive_headers_for_cross_origin(headers: &mut HeaderMap) {
     }
 }
 
+/// Validates a same-hash redirect target, optionally permitting `.onion` hosts when Tor is active.
 #[cfg(not(target_arch = "wasm32"))]
-fn validate_same_hash_redirect_target(
+pub fn validate_same_hash_redirect_target_with_onion(
     initial_url: &Url,
     current_url: &Url,
     location: &str,
     expected_sha256: Sha256Hash,
     base_is_public: bool,
+    allow_onion: bool,
 ) -> Result<Url, Error> {
     if location.bytes().any(|b| b.is_ascii_control()) {
         return Err(Error::with_static_message(
@@ -139,7 +143,13 @@ fn validate_same_hash_redirect_target(
             "Redirect downgraded from HTTPS to insecure scheme",
         ));
     }
-    if !BlossomClient::is_public_blossom_host(&next_url)
+    if BlossomClient::is_onion_host(&next_url) && !allow_onion {
+        return Err(Error::with_static_message(
+            ErrorKind::Invalid,
+            "Redirect targeted an unproxied .onion host",
+        ));
+    }
+    if !BlossomClient::is_public_blossom_host_with_onion(&next_url, allow_onion)
         && (base_is_public || next_url.origin() != initial_url.origin())
     {
         return Err(Error::with_static_message(
@@ -156,6 +166,24 @@ fn validate_same_hash_redirect_target(
     Ok(next_url)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn validate_same_hash_redirect_target(
+    initial_url: &Url,
+    current_url: &Url,
+    location: &str,
+    expected_sha256: Sha256Hash,
+    base_is_public: bool,
+) -> Result<Url, Error> {
+    validate_same_hash_redirect_target_with_onion(
+        initial_url,
+        current_url,
+        location,
+        expected_sha256,
+        base_is_public,
+        false,
+    )
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn follow_same_hash_redirects_from_response(
     client: &reqwest::Client,
@@ -165,9 +193,10 @@ async fn follow_same_hash_redirects_from_response(
     mut headers: HeaderMap,
     expected_sha256: Sha256Hash,
     timeout: Option<Duration>,
+    allow_onion: bool,
 ) -> Result<Response, Error> {
     let mut trusted_origin = Some(initial_url.origin());
-    let base_is_public = BlossomClient::is_public_blossom_host(initial_url);
+    let base_is_public = BlossomClient::is_public_blossom_host_with_onion(initial_url, allow_onion);
 
     for _ in 0..MAX_BLOB_REDIRECTS {
         if !is_followable_blob_redirect(response.status()) {
@@ -179,12 +208,13 @@ async fn follow_same_hash_redirects_from_response(
                 "Redirect response missing 'Location' header",
             )
         })?;
-        let next_url = validate_same_hash_redirect_target(
+        let next_url = validate_same_hash_redirect_target_with_onion(
             initial_url,
             response.url(),
             location.to_str()?,
             expected_sha256,
             base_is_public,
+            allow_onion,
         )?;
         let is_trusted = trusted_origin.as_ref() == Some(&next_url.origin());
         if !is_trusted {
@@ -221,6 +251,29 @@ pub async fn send_following_same_hash_redirects(
     expected_sha256: Sha256Hash,
     timeout: Option<Duration>,
 ) -> Result<Response, Error> {
+    send_following_same_hash_redirects_with_onion(
+        client,
+        method,
+        initial_url,
+        headers,
+        expected_sha256,
+        timeout,
+        false,
+    )
+    .await
+}
+
+/// Sends an HTTP request following bounded same-hash redirects with optional `.onion` support.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn send_following_same_hash_redirects_with_onion(
+    client: &reqwest::Client,
+    method: Method,
+    initial_url: Url,
+    headers: HeaderMap,
+    expected_sha256: Sha256Hash,
+    timeout: Option<Duration>,
+    allow_onion: bool,
+) -> Result<Response, Error> {
     let mut req = client
         .request(method.clone(), initial_url.clone())
         .headers(headers.clone());
@@ -236,6 +289,7 @@ pub async fn send_following_same_hash_redirects(
         headers,
         expected_sha256,
         timeout,
+        allow_onion,
     )
     .await
 }
@@ -617,6 +671,30 @@ mod web_manual_fetch {
 #[cfg(target_arch = "wasm32")]
 use web_manual_fetch::BlossomHttpResponse;
 
+// nostr.blue: expose zero-redirect bounded Web Fetch for reactive BUD-11
+// `t=get` read-auth in `blossom_uri.rs` so browsers never silently follow 3xx
+// redirects while carrying signed `Authorization: Nostr` tokens.
+/// Executes a `wasm32` Fetch request with `RequestRedirect::Manual`, rejecting
+/// 3xx / `opaqueredirect` responses and bounding the response body to `max_bytes`.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_no_redirect_bounded(
+    method: Method,
+    url: Url,
+    headers: HeaderMap,
+    timeout: Option<Duration>,
+    max_bytes: u64,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), Error> {
+    let resp = web_manual_fetch::send(method, url, &headers, None, timeout).await?;
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let body = if max_bytes == 0 {
+        Vec::new()
+    } else {
+        resp.read_body_capped(max_bytes).await?
+    };
+    Ok((status, resp_headers, body))
+}
+
 /// Outcome of a Blossom upload request that may surface an inline BUD-07 `402 Payment Required` challenge.
 #[derive(Debug, Clone)]
 pub enum BlossomUploadOutcome {
@@ -764,6 +842,9 @@ impl BlossomClientBuilder {
 pub struct BlossomClient {
     base_url: Url,
     client: reqwest::Client,
+    // nostr.blue: allow `.onion` descriptor/mirror/redirect hosts ONLY when
+    // the caller has an active native SOCKS5h/Tor proxy.
+    allow_onion: bool,
 }
 
 impl BlossomClient {
@@ -775,6 +856,7 @@ impl BlossomClient {
         Self {
             base_url,
             client: Self::build_client().unwrap(),
+            allow_onion: false,
         }
     }
 
@@ -795,6 +877,7 @@ impl BlossomClient {
         Ok(Self {
             base_url,
             client: client_builder.build()?,
+            allow_onion: false,
         })
     }
 
@@ -804,7 +887,19 @@ impl BlossomClient {
         base_url.set_path("/");
         base_url.set_query(None);
         base_url.set_fragment(None);
-        Self { base_url, client }
+        Self {
+            base_url,
+            client,
+            allow_onion: false,
+        }
+    }
+
+    // nostr.blue: explicitly opt into `.onion` host validation when a native
+    // SOCKS5h/Tor proxy is active.
+    /// Configures whether `.onion` hosts are permitted for this client.
+    pub fn with_allow_onion(mut self, allow_onion: bool) -> Self {
+        self.allow_onion = allow_onion;
+        self
     }
 
     /// Returns the normalized base URL of this Blossom server.
@@ -942,12 +1037,11 @@ impl BlossomClient {
         Self::build_auth_header(signer, auth).await
     }
 
-    // nostr.blue: zero-re-sign Base64url fallback helper. Default auth headers
-    // use standard Base64 (`+`, `/`, `=`) which every major Blossom server
-    // accepts (`blossom.primal.net`, Khatru, `blossom.band`, `cdn.satellite.earth`,
-    // `nostr.download`). If a strict BUD-11-only server rejects standard Base64
-    // with `400`/`401`, this re-encodes the exact same signed JSON event as
-    // `URL_SAFE_NO_PAD` without prompting the signer again.
+    // nostr.blue: zero-re-sign Base64 encoding fallback helpers. Primary BUD-11
+    // headers use `URL_SAFE_NO_PAD` per BUD-11. If a legacy server rejects
+    // Base64url with `400`/`401`, this re-encodes the exact same signed JSON
+    // event as standard Base64 (`STANDARD`) — or vice versa if a caller supplied
+    // a legacy standard-Base64 header — without prompting the signer again.
     /// Re-encodes a `"Nostr <standard-base64>"` authorization header as
     /// `"Nostr <base64url-no-pad>"`. Returns `None` if already identical or not
     /// a decodable `Nostr ` standard-Base64 header.
@@ -962,13 +1056,27 @@ impl BlossomClient {
         HeaderValue::try_from(format!("Nostr {reencoded}")).ok()
     }
 
+    /// Re-encodes a `"Nostr <base64url-no-pad>"` authorization header as
+    /// `"Nostr <standard-base64>"` for legacy server compatibility. Returns
+    /// `None` if already identical or not a decodable `Nostr ` Base64url header.
+    pub fn reencode_auth_header_standard(header: &HeaderValue) -> Option<HeaderValue> {
+        let raw = header.to_str().ok()?;
+        let token = raw.strip_prefix("Nostr ")?;
+        let decoded = URL_SAFE_NO_PAD.decode(token.as_bytes()).ok()?;
+        let reencoded = STANDARD.encode(&decoded);
+        if reencoded == token {
+            return None;
+        }
+        HeaderValue::try_from(format!("Nostr {reencoded}")).ok()
+    }
+
     fn retry_auth_headers_if_needed(status: StatusCode, headers: &HeaderMap) -> Option<HeaderMap> {
         if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED) {
             return None;
         }
-        let alt = headers
-            .get(AUTHORIZATION)
-            .and_then(Self::reencode_auth_header_url_safe_no_pad)?;
+        let existing = headers.get(AUTHORIZATION)?;
+        let alt = Self::reencode_auth_header_standard(existing)
+            .or_else(|| Self::reencode_auth_header_url_safe_no_pad(existing))?;
         let mut next = headers.clone();
         next.insert(AUTHORIZATION, alt);
         Some(next)
@@ -1114,7 +1222,11 @@ impl BlossomClient {
                         ),
                     ));
                 }
-                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Self::validate_descriptor_url_with_onion(
+                    &descriptor.url,
+                    &self.base_url,
+                    self.allow_onion,
+                )?;
                 Ok(BlossomUploadOutcome::Uploaded(descriptor))
             }
             StatusCode::PAYMENT_REQUIRED => {
@@ -1170,6 +1282,31 @@ impl BlossomClient {
                         "BUD-13 blossom URI sha256 does not match target path hash",
                     ));
                 }
+                for hint in &parsed.servers {
+                    let hint_trimmed = hint.trim();
+                    let hint_candidate = if hint_trimmed.contains("://") {
+                        hint_trimmed.to_string()
+                    } else {
+                        format!("https://{hint_trimmed}/")
+                    };
+                    let hint_url = Url::parse(&hint_candidate).map_err(|_| {
+                        Error::with_static_message(
+                            ErrorKind::Invalid,
+                            "BUD-13 blossom URI contains an invalid xs server hint",
+                        )
+                    })?;
+                    if !matches!(hint_url.scheme(), "http" | "https")
+                        || hint_url.host().is_none()
+                        || !hint_url.username().is_empty()
+                        || hint_url.password().is_some()
+                        || !Self::is_public_blossom_host_with_onion(&hint_url, self.allow_onion)
+                    {
+                        return Err(Error::with_static_message(
+                            ErrorKind::Invalid,
+                            "BUD-13 blossom URI xs hint targets a private, local, or disallowed host",
+                        ));
+                    }
+                }
                 cleaned.push(parsed.to_string());
             } else {
                 let parsed = Url::parse(trimmed)?;
@@ -1181,6 +1318,12 @@ impl BlossomClient {
                     return Err(Error::with_static_message(
                         ErrorKind::Invalid,
                         "BUD-13 mirror source must be an http(s) URL without credentials or a blossom: URI",
+                    ));
+                }
+                if !Self::is_public_blossom_host_with_onion(&parsed, self.allow_onion) {
+                    return Err(Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "BUD-13 mirror source targets a private, local, or unproxied .onion host",
                     ));
                 }
                 cleaned.push(parsed.to_string());
@@ -1239,7 +1382,11 @@ impl BlossomClient {
                         ),
                     ));
                 }
-                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Self::validate_descriptor_url_with_onion(
+                    &descriptor.url,
+                    &self.base_url,
+                    self.allow_onion,
+                )?;
                 Ok(BlossomTransferOutcome::Ok(descriptor))
             }
             StatusCode::PAYMENT_REQUIRED => {
@@ -1347,7 +1494,11 @@ impl BlossomClient {
                         ),
                     ));
                 }
-                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Self::validate_descriptor_url_with_onion(
+                    &descriptor.url,
+                    &self.base_url,
+                    self.allow_onion,
+                )?;
                 Ok(BlossomUploadOutcome::Uploaded(descriptor))
             }
             StatusCode::PAYMENT_REQUIRED => {
@@ -1435,7 +1586,11 @@ impl BlossomClient {
                 // nostr.blue: the descriptor URL must be absolute http(s) and
                 // served from the upload server's own origin — rejects
                 // javascript:/data:/attacker-origin descriptors.
-                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Self::validate_descriptor_url_with_onion(
+                    &descriptor.url,
+                    &self.base_url,
+                    self.allow_onion,
+                )?;
                 Ok(descriptor)
             }
             _ => Err(response.into_error("Failed to upload blob")),
@@ -1532,7 +1687,11 @@ impl BlossomClient {
                 let descriptors: Vec<BlobDescriptor> =
                     response.json(MAX_LIST_RESPONSE_BYTES).await?;
                 for descriptor in &descriptors {
-                    Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                    Self::validate_descriptor_url_with_onion(
+                        &descriptor.url,
+                        &self.base_url,
+                        self.allow_onion,
+                    )?;
                 }
                 Ok(descriptors)
             }
@@ -1631,7 +1790,11 @@ impl BlossomClient {
                 let descriptors: Vec<BlobDescriptor> =
                     response.json(MAX_LIST_RESPONSE_BYTES).await?;
                 for descriptor in &descriptors {
-                    Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                    Self::validate_descriptor_url_with_onion(
+                        &descriptor.url,
+                        &self.base_url,
+                        self.allow_onion,
+                    )?;
                 }
                 Ok(BlossomTransferOutcome::Ok(descriptors))
             }
@@ -1756,6 +1919,7 @@ impl BlossomClient {
                 headers,
                 sha256,
                 Some(BLOB_FETCH_TIMEOUT),
+                self.allow_onion,
             )
             .await?,
         );
@@ -1898,6 +2062,7 @@ impl BlossomClient {
                 headers,
                 sha256,
                 Some(BLOB_PROBE_TIMEOUT),
+                self.allow_onion,
             )
             .await?,
         );
@@ -2136,6 +2301,19 @@ impl BlossomClient {
             url: &'a Url,
         }
 
+        if !matches!(blob.url.scheme(), "http" | "https")
+            || blob.url.host().is_none()
+            || !blob.url.username().is_empty()
+            || blob.url.password().is_some()
+            || blob.url.as_str().bytes().any(|b| b.is_ascii_control())
+            || !Self::is_public_blossom_host_with_onion(&blob.url, self.allow_onion)
+        {
+            return Err(Error::with_static_message(
+                ErrorKind::Invalid,
+                "BUD-04 mirror source URL must target a public host without credentials",
+            ));
+        }
+
         let url = self.base_url.join("mirror")?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -2186,7 +2364,11 @@ impl BlossomClient {
                         ),
                     ));
                 }
-                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Self::validate_descriptor_url_with_onion(
+                    &descriptor.url,
+                    &self.base_url,
+                    self.allow_onion,
+                )?;
                 Ok(BlossomTransferOutcome::Ok(descriptor))
             }
             StatusCode::PAYMENT_REQUIRED => {
@@ -2335,7 +2517,11 @@ impl BlossomClient {
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
                 let descriptor: BlobDescriptor = response.read_descriptor_bounded().await?;
-                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Self::validate_descriptor_url_with_onion(
+                    &descriptor.url,
+                    &self.base_url,
+                    self.allow_onion,
+                )?;
                 Ok(BlossomTransferOutcome::Ok(descriptor))
             }
             StatusCode::PAYMENT_REQUIRED => {
@@ -2393,21 +2579,23 @@ impl BlossomClient {
         // Content-Length already exceeds the cap, and aborts the streamed
         // read the moment the cap is exceeded.
         let cap = effective_fetch_cap(uri.size, BLOB_FETCH_HARD_CAP);
-        let base_is_public = Self::is_public_blossom_host(&self.base_url);
+        let base_is_public =
+            Self::is_public_blossom_host_with_onion(&self.base_url, self.allow_onion);
         for candidate in uri.candidate_urls(author_servers, fallback_servers) {
-            if !Self::is_public_blossom_host(&candidate)
+            if !Self::is_public_blossom_host_with_onion(&candidate, self.allow_onion)
                 && (base_is_public || candidate.origin() != self.base_url.origin())
             {
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let Ok(response) = send_following_same_hash_redirects(
+            let Ok(response) = send_following_same_hash_redirects_with_onion(
                 &self.client,
                 Method::GET,
                 candidate,
                 HeaderMap::new(),
                 uri.sha256,
                 Some(BLOB_FETCH_TIMEOUT),
+                self.allow_onion,
             )
             .await
             .map(BlossomHttpResponse)
@@ -2452,8 +2640,22 @@ impl BlossomClient {
         ))
     }
 
-    // nostr.blue: SSRF host guard mirroring `nostrblue_protocol::validation::is_public_host`.
-    fn is_public_blossom_host(url: &Url) -> bool {
+    /// Returns `true` when `url` targets a Tor `.onion` hostname.
+    pub fn is_onion_host(url: &Url) -> bool {
+        match url.host_str() {
+            Some(host) => {
+                let normalized = host.trim().trim_end_matches('.');
+                normalized.len() > ".onion".len()
+                    && normalized
+                        .get(normalized.len() - ".onion".len()..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".onion"))
+            }
+            None => false,
+        }
+    }
+
+    /// SSRF host guard checking public hosts, gating `.onion` strictly on `allow_onion`.
+    pub fn is_public_blossom_host_with_onion(url: &Url, allow_onion: bool) -> bool {
         fn is_public_v4(addr: &std::net::Ipv4Addr) -> bool {
             if addr.is_unspecified()
                 || addr.is_loopback()
@@ -2497,6 +2699,9 @@ impl BlossomClient {
                 || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
                 || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0))
         }
+        if Self::is_onion_host(url) {
+            return allow_onion;
+        }
         match url.host() {
             Some(url::Host::Domain(domain)) => {
                 let d = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -2505,6 +2710,10 @@ impl BlossomClient {
                 }
                 !(d == "localhost"
                     || d == "0.0.0.0"
+                    || d == "metadata.goog"
+                    || d.ends_with(".metadata.goog")
+                    || d == "metadata.azure.com"
+                    || d.ends_with(".metadata.azure.com")
                     || d.ends_with(".localhost")
                     || d.ends_with(".local")
                     || d.ends_with(".localdomain")
@@ -2520,6 +2729,11 @@ impl BlossomClient {
             Some(url::Host::Ipv6(addr)) => is_public_v6(&addr),
             None => false,
         }
+    }
+
+    /// SSRF host guard checking public hosts (blocking `.onion` when no Tor proxy is active).
+    pub fn is_public_blossom_host(url: &Url) -> bool {
+        Self::is_public_blossom_host_with_onion(url, false)
     }
 
     // nostr.blue: upstream signature — the preflight endpoint mirrors
@@ -2653,20 +2867,18 @@ impl BlossomClient {
         Ok(())
     }
 
-    // nostr.blue: BUD-02/BUD-05 hardening — a server-returned descriptor
-    // URL must be absolute http(s) (rejects javascript:/data:/relative
-    // URLs). Origin equality was deliberately relaxed to a warning (R3
-    // review): BUD-02's own example descriptor is served from a CDN on a
-    // different origin than the upload server, BUD-01 explicitly allows
-    // GET /<sha256> to redirect/proxy to external URLs, and TLS-
-    // terminating proxies legitimately emit `http://` descriptor URLs
-    // behind an `https://` endpoint — hard origin equality rejected all
-    // of those with no fallback path (the /media -> /upload fallback
-    // enforced the same check). The hostile-descriptor case stays closed
-    // by the BUD-02 sha256 equality check on /upload and the render-side
-    // URL validation; the URL is the server's routing claim, not
-    // attacker-controlled content.
-    fn validate_descriptor_url(descriptor_url: &Url, server: &Url) -> Result<(), Error> {
+    // nostr.blue: BUD-02/BUD-05/BUD-13 SSRF & downgrade hardening — a
+    // server-returned descriptor URL must be absolute http(s) without embedded
+    // credentials or control characters, must never downgrade `https://` to
+    // cleartext `http://`, must never target unproxied `.onion` hosts, and must
+    // satisfy `is_public_blossom_host_with_onion` (allowing local/loopback
+    // descriptors ONLY when the configured upload server itself is that exact
+    // same local dev/test origin).
+    fn validate_descriptor_url_with_onion(
+        descriptor_url: &Url,
+        server: &Url,
+        allow_onion: bool,
+    ) -> Result<(), Error> {
         let scheme = descriptor_url.scheme();
         if (scheme != "http" && scheme != "https")
             || descriptor_url.host().is_none()
@@ -2684,6 +2896,28 @@ impl BlossomClient {
                 ),
             ));
         }
+        if server.scheme() == "https" && scheme != "https" {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                format!(
+                    "Blob descriptor URL downgraded HTTPS upload server {server} to insecure {scheme}: {descriptor_url}"
+                ),
+            ));
+        }
+        if Self::is_onion_host(descriptor_url) && !allow_onion {
+            return Err(Error::with_static_message(
+                ErrorKind::Invalid,
+                "Blob descriptor URL targets an unproxied .onion host",
+            ));
+        }
+        let desc_is_public = Self::is_public_blossom_host_with_onion(descriptor_url, allow_onion);
+        let server_is_public = Self::is_public_blossom_host_with_onion(server, allow_onion);
+        if !desc_is_public && (server_is_public || descriptor_url.origin() != server.origin()) {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                format!("Blob descriptor URL targets a private or local host: {descriptor_url}"),
+            ));
+        }
         if descriptor_url.origin() != server.origin() {
             log::warn!(
                 "Blob descriptor URL is served from a different origin than the upload server \
@@ -2693,6 +2927,11 @@ impl BlossomClient {
             );
         }
         Ok(())
+    }
+
+    /// Validates a server-returned Blossom descriptor URL against SSRF and downgrade rules.
+    pub fn validate_descriptor_url(descriptor_url: &Url, server: &Url) -> Result<(), Error> {
+        Self::validate_descriptor_url_with_onion(descriptor_url, server, false)
     }
 
     // nostr.blue: accumulate a response body while enforcing a hard byte cap,
@@ -2794,10 +3033,11 @@ impl BlossomClient {
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
         let auth_event: Event = authz.finalize_async(signer).await?;
-        // Standard Base64 (RFC 4648 §4) is accepted by every deployed Blossom
-        // server (Primal, Khatru, blossom.band, satellite, nostr.download);
-        // strict BUD-11-only servers fall back via `retry_auth_headers_if_needed`.
-        let encoded_auth: String = STANDARD.encode(auth_event.as_json());
+        // BUD-11 mandates Base64 URL-safe without padding (`URL_SAFE_NO_PAD`)
+        // as the primary encoding for `Authorization: Nostr <token>`.
+        // Legacy servers requiring standard Base64 are retried without
+        // re-signing via `retry_auth_headers_if_needed`.
+        let encoded_auth: String = URL_SAFE_NO_PAD.encode(auth_event.as_json());
         let value: String = format!("Nostr {}", encoded_auth);
         Ok(HeaderValue::try_from(value)?)
     }
@@ -3257,29 +3497,57 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_urls_must_be_absolute_http_any_origin() {
+    fn descriptor_urls_enforce_ssrf_and_no_https_downgrade() {
         let server = Url::parse("https://blossom.example").unwrap();
 
         let ok = Url::parse("https://blossom.example/media/abc.png").unwrap();
         assert!(BlossomClient::validate_descriptor_url(&ok, &server).is_ok());
 
-        // BUD-02's own example descriptor is CDN-served on a different
-        // origin — accepted (warning-logged) since the spec explicitly
-        // permits external/redirected blob URLs.
+        // BUD-02 permits public CDN descriptors on a different HTTPS origin.
         let cdn = Url::parse("https://cdn.example/abc.png").unwrap();
         assert!(BlossomClient::validate_descriptor_url(&cdn, &server).is_ok());
 
-        // TLS-terminating proxies legitimately emit http:// descriptor
-        // URLs behind an https:// endpoint.
+        // HTTPS -> HTTP downgrade MUST be rejected.
         let downgrade = Url::parse("http://blossom.example/abc.png").unwrap();
-        assert!(BlossomClient::validate_descriptor_url(&downgrade, &server).is_ok());
+        assert!(BlossomClient::validate_descriptor_url(&downgrade, &server).is_err());
 
-        // Non-http(s) schemes stay hard rejections.
-        let data = Url::parse("data:image/png;base64,AAAA").unwrap();
-        assert!(BlossomClient::validate_descriptor_url(&data, &server).is_err());
+        // Private, loopback, link-local/IMDS, ULA, and unproxied .onion descriptors MUST be rejected.
+        for bad in [
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/secret.bin",
+            "https://10.0.0.1/internal.bin",
+            "https://[::1]/secret.bin",
+            "https://[fd00:ec2::254]/latest",
+            "https://example123456.onion/abc.png",
+            "https://user:pass@cdn.example/abc.png",
+            "data:image/png;base64,AAAA",
+            "javascript:alert(1)",
+        ] {
+            let parsed = Url::parse(bad).unwrap();
+            assert!(
+                BlossomClient::validate_descriptor_url(&parsed, &server).is_err(),
+                "descriptor URL must be rejected: {bad}"
+            );
+        }
 
-        let script = Url::parse("javascript:alert(1)").unwrap();
-        assert!(BlossomClient::validate_descriptor_url(&script, &server).is_err());
+        // Local dev server allows same-origin local descriptor, but still rejects IMDS/other private hosts.
+        let local_server = Url::parse("http://127.0.0.1:3000").unwrap();
+        let local_same = Url::parse("http://127.0.0.1:3000/abc.png").unwrap();
+        assert!(BlossomClient::validate_descriptor_url(&local_same, &local_server).is_ok());
+        let local_imds = Url::parse("http://169.254.169.254/latest").unwrap();
+        assert!(BlossomClient::validate_descriptor_url(&local_imds, &local_server).is_err());
+
+        // Proxied .onion server accepts .onion descriptor only when allow_onion is enabled.
+        let onion_server = Url::parse("http://example123456.onion").unwrap();
+        let onion_desc = Url::parse("http://example123456.onion/abc.png").unwrap();
+        assert!(
+            BlossomClient::validate_descriptor_url_with_onion(&onion_desc, &onion_server, false)
+                .is_err()
+        );
+        assert!(
+            BlossomClient::validate_descriptor_url_with_onion(&onion_desc, &onion_server, true)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3458,11 +3726,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_list_authorization_uses_standard_base64_and_multi_server_tags() {
+    async fn sign_list_authorization_uses_bud11_url_safe_no_pad_and_multi_server_tags() {
         let keys = Keys::generate();
         let header = BlossomClient::sign_list_authorization(
             &keys,
-            vec!["Blossom.Primal.Net".to_string(), "blossom.band".to_string()],
+            vec!["Blossom.Server1.Example".to_string(), "blossom.server2.example".to_string()],
             Timestamp::from_secs(2_000_000_000),
             "List files",
         )
@@ -3470,17 +3738,23 @@ mod tests {
         .unwrap();
         let raw = header.to_str().unwrap();
         let token = raw.strip_prefix("Nostr ").expect("Nostr prefix expected");
-        let decoded = STANDARD.decode(token.as_bytes()).expect("valid standard base64");
+        assert!(
+            !token.contains('+') && !token.contains('/') && !token.contains('='),
+            "BUD-11 primary encoding must be URL_SAFE_NO_PAD, got {token}"
+        );
+        let decoded = URL_SAFE_NO_PAD
+            .decode(token.as_bytes())
+            .expect("valid base64url");
         let event = Event::from_json(&decoded).expect("valid nostr event JSON");
         assert_eq!(event.kind, Kind::BlossomAuth);
         let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
-        assert!(tags.contains(&vec!["server".to_string(), "blossom.primal.net".to_string()]));
-        assert!(tags.contains(&vec!["server".to_string(), "blossom.band".to_string()]));
+        assert!(tags.contains(&vec!["server".to_string(), "blossom.server1.example".to_string()]));
+        assert!(tags.contains(&vec!["server".to_string(), "blossom.server2.example".to_string()]));
         assert!(tags.contains(&vec!["t".to_string(), "list".to_string()]));
     }
 
     #[tokio::test]
-    async fn list_retries_with_url_safe_no_pad_on_400_without_resigning() {
+    async fn list_sends_url_safe_no_pad_first_and_retries_standard_on_400_without_resigning() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -3513,7 +3787,7 @@ mod tests {
                     .to_string();
                 seen_auths.push(auth_line);
                 let resp = if attempt == 0 {
-                    "HTTP/1.1 400 Bad Request\r\nX-Reason: base64url required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 400 Bad Request\r\nX-Reason: legacy standard base64 required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 } else {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
                 };
@@ -3523,7 +3797,7 @@ mod tests {
         });
 
         let keys = Keys::generate();
-        // Force a JSON payload containing characters whose standard Base64 has `+`/`/`/`=`.
+        // Force a JSON payload whose Base64url encoding differs from padded standard Base64.
         let pre_signed = BlossomClient::sign_list_authorization(
             &keys,
             vec!["127.0.0.1".to_string()],
@@ -3533,8 +3807,8 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            BlossomClient::reencode_auth_header_url_safe_no_pad(&pre_signed).is_some(),
-            "test fixture must exercise standard->base64url re-encoding"
+            BlossomClient::reencode_auth_header_standard(&pre_signed).is_some(),
+            "test fixture must exercise base64url->standard legacy fallback"
         );
 
         let base_url = Url::parse(&format!("http://{address}")).unwrap();
@@ -3555,14 +3829,23 @@ mod tests {
 
         let auths = handle.await.unwrap();
         assert_eq!(auths.len(), 2);
+        let first_token = auths[0]
+            .split_once("Nostr ")
+            .map(|(_, t)| t.trim())
+            .unwrap();
+        assert!(
+            !first_token.contains('+') && !first_token.contains('/') && !first_token.contains('='),
+            "first attempt MUST use BUD-11 URL_SAFE_NO_PAD, got {first_token}"
+        );
         let second_token = auths[1]
             .split_once("Nostr ")
             .map(|(_, t)| t.trim())
             .unwrap();
         assert!(
-            !second_token.contains('+') && !second_token.contains('/') && !second_token.contains('='),
-            "retry header must use URL_SAFE_NO_PAD, got {second_token}"
+            STANDARD.decode(second_token.as_bytes()).is_ok(),
+            "legacy retry header must decode as standard Base64, got {second_token}"
         );
+        assert_ne!(first_token, second_token);
     }
 
     #[test]
@@ -3642,18 +3925,49 @@ mod tests {
             format!("https://a.example/{hash}.bin\r\nhttps://evil.example/{hash}.bin"),
             format!("https://a.example/{hash}.bin\nhttps://evil.example/{hash}.bin"),
             format!("https://user:pass@a.example/{hash}.bin"),
+            format!("http://169.254.169.254/{hash}.bin"),
+            format!("https://127.0.0.1/{hash}.bin"),
+            format!("https://10.0.0.1/{hash}.bin"),
+            format!("https://example123456.onion/{hash}.bin"),
+            format!("blossom:{hash}.bin?xs=169.254.169.254"),
+            format!("blossom:{hash}.bin?xs=127.0.0.1"),
+            format!("blossom:{hash}.bin?xs=example123456.onion"),
         ] {
             let err = client
                 .mirror_blob_at_hash_or_402(
                     hash,
-                    &[bad_source],
+                    &[bad_source.clone()],
                     None,
                     None::<&Keys>,
                     None,
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::Invalid);
+            assert_eq!(err.kind(), ErrorKind::Invalid, "must reject {bad_source}");
+        }
+
+        // BUD-04 mirror_blob_or_402 MUST also reject private/IMDS/unproxied-.onion source URLs.
+        for bad_bud04 in [
+            format!("http://169.254.169.254/{hash}.bin"),
+            format!("https://127.0.0.1/{hash}.bin"),
+            format!("https://example123456.onion/{hash}.bin"),
+        ] {
+            let stub = BlobDescriptor {
+                url: Url::parse(&bad_bud04).unwrap(),
+                sha256: hash,
+                size: 4,
+                mime_type: "application/octet-stream".to_string(),
+                uploaded: Timestamp::from_secs(1),
+                nip94: None,
+                magnet: None,
+                infohash: None,
+                ipfs: None,
+            };
+            let err = client
+                .mirror_blob_or_402(&stub, None, None::<&Keys>, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Invalid, "BUD-04 must reject {bad_bud04}");
         }
     }
 

@@ -258,7 +258,7 @@ pub(super) fn ConversationRailBody(
                                                     r#type: "button",
                                                     class: "rounded-md border border-border bg-background px-2 py-0.5 text-foreground cursor-pointer",
                                                     onclick: move |_| confirm_delete_conversation_id.set(None),
-                                                    "Cancel"
+                                                    {tr("common.cancel")}
                                                 }
                                             }
                                         }
@@ -336,7 +336,7 @@ pub(super) fn ModelPickerModal(
                     }
                     button {
                         r#type: "button",
-                        aria_label: "Close model picker",
+                        aria_label: "{tr(\"common.close\")}",
                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer",
                         onclick: move |_| open.set(false),
                         XIcon { class: "w-4 h-4".to_string() }
@@ -979,7 +979,7 @@ pub(super) fn RoutstrSetupGate(
                                         clear_pending_routstr_invoice("create", &account_key).await;
                                     });
                                 },
-                                "Cancel"
+                                {tr("common.cancel")}
                             }
                         }
                     }
@@ -991,6 +991,54 @@ pub(super) fn RoutstrSetupGate(
                         onclick: move |_| {
                             navigator().push(crate::route_paths::settings_ai());
                         },
+                        "Open AI Settings"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub(super) fn ByokSetupGate() -> Element {
+    rsx! {
+        div { class: "flex-1 flex items-center justify-center p-6",
+            div { class: "max-w-lg w-full rounded-2xl border border-border bg-card p-8 text-center shadow-sm space-y-5",
+                div { class: "mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary",
+                    SparklesIcon { class: "w-7 h-7".to_string() }
+                }
+                div { class: "space-y-2",
+                    h2 { class: "text-2xl font-semibold text-foreground",
+                        "Connect an AI Provider"
+                    }
+                    p { class: "text-sm text-muted-foreground",
+                        "Bring your own API key or connect a local server in AI Settings to start chatting with Nostrich."
+                    }
+                }
+                div { class: "grid grid-cols-2 gap-2 text-left",
+                    for preset in ai_provider_store::CUSTOM_PROVIDER_PRESETS.iter() {
+                        button {
+                            key: "{preset.id}",
+                            r#type: "button",
+                            class: "rounded-xl border border-border bg-background/60 px-3 py-2.5 text-left transition hover:border-primary/40 hover:bg-accent/50 cursor-pointer",
+                            onclick: move |_| {
+                                navigator().push(crate::route_paths::settings_ai());
+                            },
+                            p { class: "text-xs font-semibold text-foreground", "{preset.name}" }
+                            p { class: "text-[11px] text-muted-foreground truncate font-mono",
+                                "{preset.default_model_hint}"
+                            }
+                        }
+                    }
+                }
+                div { class: "pt-1",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 cursor-pointer",
+                        onclick: move |_| {
+                            navigator().push(crate::route_paths::settings_ai());
+                        },
+                        SettingsIcon { class: "w-4 h-4".to_string() }
                         "Open AI Settings"
                     }
                 }
@@ -1122,18 +1170,25 @@ pub(super) fn MessageBubble(
     can_regenerate: bool,
     is_editing: bool,
     mut editing_text: Signal<String>,
+    provider_name: String,
+    model_id: String,
     on_start_edit: EventHandler<MouseEvent>,
     on_cancel_edit: EventHandler<MouseEvent>,
     on_submit_edit: EventHandler<MouseEvent>,
     on_regenerate: EventHandler<MouseEvent>,
+    on_remove_message: EventHandler<String>,
 ) -> Element {
     let is_user = message.role == DisplayRole::User;
     let mut reported = use_signal(|| false);
+    let mut report_category_label = use_signal(|| None::<String>);
+    let mut show_report_modal = use_signal(|| false);
     let mut copied = use_signal(|| false);
     let mut show_thinking = use_signal(|| false);
     let mut expanded_tools = use_signal(|| false);
     let copy_source = message.content.clone();
-    let msg_id = message.id.clone();
+    let msg_id_for_modal = message.id.clone();
+    let msg_id_for_remove = message.id.clone();
+    let preview_for_modal = message.content.clone();
     let md_root_id = format!("ai-msg-md-{}", message.id);
 
     rsx! {
@@ -1146,7 +1201,13 @@ pub(super) fn MessageBubble(
                 },
                 if !is_user && *reported.read() {
                     div { class: "flex items-center justify-between gap-3 text-xs text-muted-foreground",
-                        span { "Response flagged and hidden. You can switch models or providers in AI Settings." }
+                        span {
+                            if let Some(reason) = report_category_label.read().as_ref() {
+                                "Response reported ({reason}) and hidden. You can switch models or providers in AI Settings."
+                            } else {
+                                "Response reported and hidden. You can switch models or providers in AI Settings."
+                            }
+                        }
                         button {
                             r#type: "button",
                             class: "shrink-0 text-primary hover:underline cursor-pointer",
@@ -1167,7 +1228,7 @@ pub(super) fn MessageBubble(
                                     r#type: "button",
                                     class: "rounded-lg bg-background/15 px-2.5 py-1 text-xs font-medium hover:bg-background/25 cursor-pointer",
                                     onclick: move |evt| on_cancel_edit.call(evt),
-                                    "Cancel"
+                                    {tr("common.cancel")}
                                 }
                                 button {
                                     r#type: "button",
@@ -1189,7 +1250,7 @@ pub(super) fn MessageBubble(
                                     r#type: "button",
                                     class: "w-full flex items-center justify-between px-3 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer",
                                     onclick: move |_| {
-                                        let next = !*show_thinking.read();
+                                        let next = !*show_thinking.peek();
                                         show_thinking.set(next);
                                     },
                                     span { "Thinking process" }
@@ -1214,7 +1275,7 @@ pub(super) fn MessageBubble(
                                     r#type: "button",
                                     class: "w-full flex items-center justify-between gap-2 px-3 py-2 text-xs text-muted-foreground hover:text-foreground transition cursor-pointer",
                                     onclick: move |_| {
-                                        let next = !*expanded_tools.read();
+                                        let next = !*expanded_tools.peek();
                                         expanded_tools.set(next);
                                     },
                                     div { class: "flex items-center gap-1.5 min-w-0 truncate",
@@ -1308,7 +1369,7 @@ pub(super) fn MessageBubble(
                         }
                     }
 
-                    // Action footer (Copy + Edit on user; Copy + Regenerate + mandatory Report on assistant)
+                    // Action footer (Copy + Edit on user; Copy + Regenerate + usage + mandatory Report on assistant)
                     if is_user && !is_editing {
                         div { class: "flex items-center justify-end gap-2 pt-1 text-[11px] text-primary-foreground/80",
                             button {
@@ -1336,13 +1397,13 @@ pub(super) fn MessageBubble(
                                     "Copied"
                                 } else {
                                     CopyIcon { class: "w-3 h-3".to_string() }
-                                    "Copy"
+                                    {tr("common.copy")}
                                 }
                             }
                         }
                     } else if !is_user {
-                        div { class: "flex items-center justify-between gap-2 pt-1.5 border-t border-border/50 text-[11px] text-muted-foreground",
-                            div { class: "flex items-center gap-3",
+                        div { class: "flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border/50 text-[11px] text-muted-foreground",
+                            div { class: "flex flex-wrap items-center gap-3",
                                 if !message.content.is_empty() {
                                     button {
                                         r#type: "button",
@@ -1362,7 +1423,7 @@ pub(super) fn MessageBubble(
                                             "Copied"
                                         } else {
                                             CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                                            "Copy"
+                                            {tr("common.copy")}
                                         }
                                     }
                                 }
@@ -1375,21 +1436,71 @@ pub(super) fn MessageBubble(
                                         "Regenerate"
                                     }
                                 }
+                                if let Some(ref usage) = message.usage {
+                                    {
+                                        let mut details = vec![format!(
+                                            "Prompt: {} · Completion: {} · Total: {}",
+                                            usage.prompt_tokens,
+                                            usage.completion_tokens,
+                                            usage.total_tokens
+                                        )];
+                                        if let Some(cached) = usage.cached_tokens {
+                                            details.push(format!("Cached: {cached}"));
+                                        }
+                                        if let Some(created) = usage.cache_creation_tokens {
+                                            details.push(format!("Cache write: {created}"));
+                                        }
+                                        if let Some(ref req_id) = message.routstr_request_id {
+                                            details.push(format!("Request ID: {req_id}"));
+                                        }
+                                        let title_str = details.join(" · ");
+                                        rsx! {
+                                            span {
+                                                title: "{title_str}",
+                                                class: "inline-flex items-center rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-[10px] font-mono text-muted-foreground",
+                                                "{usage.prompt_tokens} in · {usage.completion_tokens} out"
+                                            }
+                                        }
+                                    }
+                                } else if let Some(ref req_id) = message.routstr_request_id {
+                                    span {
+                                        title: "Routstr Request ID: {req_id}",
+                                        class: "text-[10px] font-mono text-muted-foreground/75 truncate max-w-[140px]",
+                                        "req:{req_id}"
+                                    }
+                                }
                             }
-                            // Mandatory AI Report action (Play Store compliance)
+                            // Mandatory AI Report action (Play Store Generative AI compliance)
                             button {
                                 r#type: "button",
-                                aria_label: "Report AI response",
+                                aria_label: "{tr(\"ai.report_response\")}",
                                 class: "inline-flex items-center gap-1 text-muted-foreground/75 hover:text-foreground transition cursor-pointer",
                                 onclick: move |_| {
-                                    log::info!("User flagged AI assistant response id={}", msg_id);
-                                    reported.set(true);
+                                    show_report_modal.set(true);
                                 },
                                 FlagIcon { class: "w-3 h-3".to_string() }
                                 "Report"
                             }
                         }
                     }
+                }
+            }
+            if !is_user && *show_report_modal.read() {
+                AiReportModal {
+                    open: show_report_modal,
+                    message_id: msg_id_for_modal,
+                    message_preview: preview_for_modal,
+                    provider_name,
+                    model_id,
+                    surface: "ai-chat".to_string(),
+                    on_submitted: move |sub: AiReportSubmission| {
+                        if sub.remove_message {
+                            on_remove_message.call(msg_id_for_remove.clone());
+                        } else {
+                            report_category_label.set(Some(sub.category.label().to_string()));
+                            reported.set(true);
+                        }
+                    },
                 }
             }
         }

@@ -22,6 +22,7 @@ use crate::components::icons::{
 use zeroize::Zeroize;
 use crate::components::wallet_shared::{format_btc_fiat_reactive, is_balance_hidden};
 use crate::components::{ConfirmModal, Terms, TermsAcceptanceModal, TokenList, TransactionHistory};
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, cashu, cashu_cdk_bridge, nostr_client};
 
 /// Cross-hub prefill intent routed into [`CashuWalletWorkspace`].
@@ -68,6 +69,15 @@ impl CashuWalletTab {
             Self::Transfer => "Send & Receive",
             Self::Activity => "Activity",
             Self::Settings => "Settings",
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Home => tr("nav.home"),
+            Self::Transfer => format!("{} & {}", tr("wallets.send"), tr("wallets.receive")),
+            Self::Activity => tr("wallets.activity"),
+            Self::Settings => tr("nav.settings"),
         }
     }
 }
@@ -338,7 +348,7 @@ pub fn CashuWalletWorkspace(
                             });
                         },
                         RefreshIcon { class: "w-3.5 h-3.5".to_string() }
-                        "Retry"
+                        {tr("common.retry")}
                     }
                 }
             } else if should_show_wizard {
@@ -466,14 +476,14 @@ pub fn CashuWalletWorkspace(
                             class: "flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
                             onclick: move |_| show_send_modal.set(true),
                             SendIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Send eCash"
+                            {format!("{} eCash", tr("wallets.send"))}
                         }
                         button {
                             r#type: "button",
                             class: "flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs font-semibold transition cursor-pointer",
                             onclick: move |_| show_receive_modal.set(true),
                             DownloadIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Receive eCash"
+                            {format!("{} eCash", tr("wallets.receive"))}
                         }
                         button {
                             r#type: "button",
@@ -490,7 +500,7 @@ pub fn CashuWalletWorkspace(
                                 show_lightning_withdraw_modal.set(true);
                             },
                             BoltIcon { class: "w-3.5 h-3.5 text-orange-500".to_string() }
-                            "Pay Lightning"
+                            {format!("{} {}", tr("wallets.send"), tr("wallets.lightning"))}
                         }
                     }
 
@@ -534,7 +544,7 @@ pub fn CashuWalletWorkspace(
                                         "px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent -mb-px transition whitespace-nowrap cursor-pointer"
                                     },
                                     onclick: move |_| switch_tab(t),
-                                    "{t.label()}"
+                                    {t.display_label()}
                                 }
                             }
                         }

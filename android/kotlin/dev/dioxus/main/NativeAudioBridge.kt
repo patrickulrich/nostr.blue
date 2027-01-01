@@ -13,6 +13,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Metadata
@@ -93,6 +94,8 @@ object NativeAudioBridge {
     private var currentIndex: Int = 0
     private var playWhenReady: Boolean = false
     private var desiredPlaybackSpeed: Float = 1.0f
+    private var desiredRepeatMode: Int = Player.REPEAT_MODE_OFF
+    private var desiredShuffleEnabled: Boolean = false
     private var skipSilenceEnabled: Boolean = false
     private var voiceBoostEnabled: Boolean = false
     private var currentAudioContentType: Int = C.AUDIO_CONTENT_TYPE_MUSIC
@@ -228,9 +231,58 @@ object NativeAudioBridge {
         return runOnMainThread {
             try {
                 val parsed = parseQueue(queueJson, startIndex)
+                val newItems = parsed.items
+                val newIndex = parsed.adjustedStartIndex.coerceIn(0, (newItems.size - 1).coerceAtLeast(0))
+                val prevPlayer = player
+                val prevQueue = queue.toList()
+                val prevIndex = prevPlayer?.currentMediaItemIndex ?: currentIndex
+                val prevActive = prevQueue.getOrNull(prevIndex)
+                val newActive = newItems.getOrNull(newIndex)
+
+                val canDiffInPlace = prevPlayer != null &&
+                    prevPlayer.playbackState != Player.STATE_IDLE &&
+                    prevPlayer.mediaItemCount == prevQueue.size &&
+                    serviceRef?.get() != null &&
+                    !pendingPrepare &&
+                    prevActive != null &&
+                    newActive != null &&
+                    newActive.id == prevActive.id &&
+                    newActive.mediaUrl == prevActive.mediaUrl &&
+                    newActive.startPositionMs == 0L
+
+                if (canDiffInPlace) {
+                    queue.clear()
+                    queue.addAll(newItems)
+                    currentIndex = newIndex
+                    this.playWhenReady = playWhenReady
+                    lastError.set(null)
+
+                    // Mutate surrounding queue items in-place around the active item without
+                    // calling setMediaItems() or prepare(), preserving currentPosition seamlessly.
+                    val oldCount = prevPlayer!!.mediaItemCount
+                    if (prevIndex + 1 < oldCount) {
+                        prevPlayer.removeMediaItems(prevIndex + 1, oldCount)
+                    }
+                    if (prevIndex > 0) {
+                        prevPlayer.removeMediaItems(0, prevIndex)
+                    }
+                    if (newIndex > 0) {
+                        val prefix = newItems.subList(0, newIndex).map(::buildMediaItem)
+                        prevPlayer.addMediaItems(0, prefix)
+                    }
+                    if (newIndex + 1 < newItems.size) {
+                        val suffix = newItems.subList(newIndex + 1, newItems.size).map(::buildMediaItem)
+                        prevPlayer.addMediaItems(newIndex + 1, suffix)
+                    }
+                    prevPlayer.playWhenReady = playWhenReady
+                    applyTrackAttributesAndLayout(newActive)
+                    Log.d(AUDIO_TAG, "setQueue in-place diff: active=${newActive!!.id} prevIdx=$prevIndex newIdx=$newIndex size=${newItems.size} posMs=${prevPlayer.currentPosition}")
+                    return@runOnMainThread "ok"
+                }
+
                 queue.clear()
-                queue.addAll(parsed.items)
-                currentIndex = parsed.adjustedStartIndex.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
+                queue.addAll(newItems)
+                currentIndex = newIndex
                 this.playWhenReady = playWhenReady
                 lastError.set(null)
                 clearLiveMetadata()
@@ -408,6 +460,39 @@ object NativeAudioBridge {
         }
     }
 
+    @JvmStatic
+    fun setRepeatMode(context: Context, mode: Int): String = runOnMainThread {
+        try {
+            ensureInitialized(context)
+            val clamped = when (mode) {
+                Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ONE
+                Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ALL
+                else -> Player.REPEAT_MODE_OFF
+            }
+            desiredRepeatMode = clamped
+            val isPodcast = queue.getOrNull(currentIndex)?.isPodcast == true
+            player?.repeatMode = if (isPodcast) Player.REPEAT_MODE_OFF else clamped
+            "ok"
+        } catch (e: Exception) {
+            Log.e(AUDIO_TAG, "setRepeatMode failed", e)
+            "error:${e.message}"
+        }
+    }
+
+    @JvmStatic
+    fun setShuffleEnabled(context: Context, enabled: Boolean): String = runOnMainThread {
+        try {
+            ensureInitialized(context)
+            desiredShuffleEnabled = enabled
+            val isPodcast = queue.getOrNull(currentIndex)?.isPodcast == true
+            player?.shuffleModeEnabled = if (isPodcast) false else enabled
+            "ok"
+        } catch (e: Exception) {
+            Log.e(AUDIO_TAG, "setShuffleEnabled failed", e)
+            "error:${e.message}"
+        }
+    }
+
     fun clearQueue(context: Context): String = runOnMainThread {
         try {
             ensureInitialized(context)
@@ -499,6 +584,9 @@ object NativeAudioBridge {
             .setSeekForwardIncrementMs(30_000L)
             .build()
         p.setSeekParameters(SeekParameters.EXACT)
+        val isPodcast = queue.getOrNull(currentIndex)?.isPodcast == true
+        p.repeatMode = if (isPodcast) Player.REPEAT_MODE_OFF else desiredRepeatMode
+        p.shuffleModeEnabled = if (isPodcast) false else desiredShuffleEnabled
         p.addListener(playerListener)
         player = p
         return p
@@ -520,6 +608,9 @@ object NativeAudioBridge {
                 .build()
             p.setAudioAttributes(attrs, true)
         }
+        val isPodcast = item?.isPodcast == true
+        p.repeatMode = if (isPodcast) Player.REPEAT_MODE_OFF else desiredRepeatMode
+        p.shuffleModeEnabled = if (isPodcast) false else desiredShuffleEnabled
         p.setPlaybackSpeed(effectiveSpeedFor(item))
         applySpeechDsp(item)
         updateCustomSessionLayout(item)
@@ -601,6 +692,48 @@ object NativeAudioBridge {
         }
     }
 
+    /**
+     * Wraps ExoPlayer for MediaLibrarySession so external Bluetooth / car-stereo
+     * controllers cannot toggle repeat or shuffle while playing a podcast episode,
+     * while app-initiated repeat/shuffle calls still apply to music playback.
+     */
+    @Suppress("UnstableApiUsage")
+    private class SessionGuardPlayer(exoPlayer: ExoPlayer) : ForwardingPlayer(exoPlayer) {
+        private fun isCurrentItemPodcast(): Boolean {
+            return queue.getOrNull(currentIndex)?.isPodcast == true
+        }
+
+        override fun getAvailableCommands(): Player.Commands {
+            val base = super.getAvailableCommands()
+            return if (isCurrentItemPodcast()) {
+                base.buildUpon()
+                    .remove(Player.COMMAND_SET_REPEAT_MODE)
+                    .remove(Player.COMMAND_SET_SHUFFLE_MODE)
+                    .build()
+            } else {
+                base
+            }
+        }
+
+        override fun setRepeatMode(repeatMode: Int) {
+            if (isCurrentItemPodcast()) {
+                Log.d(AUDIO_TAG, "Ignored external setRepeatMode($repeatMode) during podcast playback")
+                return
+            }
+            desiredRepeatMode = repeatMode
+            super.setRepeatMode(repeatMode)
+        }
+
+        override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
+            if (isCurrentItemPodcast()) {
+                Log.d(AUDIO_TAG, "Ignored external setShuffleModeEnabled($shuffleModeEnabled) during podcast playback")
+                return
+            }
+            desiredShuffleEnabled = shuffleModeEnabled
+            super.setShuffleModeEnabled(shuffleModeEnabled)
+        }
+    }
+
     @Suppress("UnstableApiUsage")
     private fun buildSession(
         service: MediaPlaybackService,
@@ -614,7 +747,7 @@ object NativeAudioBridge {
             .setDataSourceFactory(DefaultDataSource.Factory(context, okHttpDataSourceFactory))
             .build()
         return MediaLibraryService.MediaLibrarySession.Builder(
-            service, player, createLibraryCallback()
+            service, SessionGuardPlayer(player), createLibraryCallback()
         )
             .setBitmapLoader(bitmapLoader)
             .setSessionActivity(
@@ -631,7 +764,6 @@ object NativeAudioBridge {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) {
                 playWhenReady = false
-                player?.stop()
             }
         }
 
@@ -801,6 +933,24 @@ object NativeAudioBridge {
             scope = scope,
         )
 
+    private fun buildMediaItem(item: NativeQueueItem): MediaItem {
+        val builder = MediaItem.Builder()
+            .setMediaId(item.id)
+            .setUri(Uri.parse(item.mediaUrl))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(item.title)
+                    .setArtist(item.artist)
+                    .setAlbumTitle(item.album)
+                    .setArtworkUri(item.albumArtUrl?.let { Uri.parse(it) })
+                    .build()
+            )
+        if (item.isHls || item.mediaUrl.lowercase(Locale.ROOT).substringBefore('?').endsWith(".m3u8")) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        return builder.build()
+    }
+
     @Synchronized
     private fun prepareCurrent(playWhenReady: Boolean) {
         if (queue.isEmpty()) return
@@ -809,23 +959,7 @@ object NativeAudioBridge {
         clearLiveMetadata()
         val player = ensurePlayer()
 
-        val mediaItems = queue.map { item ->
-            val builder = MediaItem.Builder()
-                .setMediaId(item.id)
-                .setUri(Uri.parse(item.mediaUrl))
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(item.title)
-                        .setArtist(item.artist)
-                        .setAlbumTitle(item.album)
-                        .setArtworkUri(item.albumArtUrl?.let { Uri.parse(it) })
-                        .build()
-                )
-            if (item.isHls || item.mediaUrl.lowercase(Locale.ROOT).substringBefore('?').endsWith(".m3u8")) {
-                builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            }
-            builder.build()
-        }
+        val mediaItems = queue.map(::buildMediaItem)
 
         val item = queue[currentIndex]
         val startPosMs = if (item.isLiveStream) C.TIME_UNSET else item.startPositionMs.coerceAtLeast(0L)

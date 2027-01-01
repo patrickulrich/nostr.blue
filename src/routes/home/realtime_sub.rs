@@ -61,7 +61,11 @@ pub(super) fn spawn_home_realtime_session(
                 Some(c) => c,
                 None => return,
             };
-            let (targets, added_relays) = crate::feeds::planner::build_custom_feed_live_targets(
+            let crate::feeds::planner::CustomFeedLiveTargets {
+                targets,
+                added_relays,
+                resolved_hashtags,
+            } = crate::feeds::planner::build_custom_feed_live_targets(
                 &client,
                 def,
                 &holder_id,
@@ -82,7 +86,11 @@ pub(super) fn spawn_home_realtime_session(
             let fstate = feed_state;
             let stale_guard = rt_stale;
             let stale_token = rt_token;
-            let rules_for_cb = dynamic_rules.clone();
+            let rules_for_cb =
+                crate::feeds::classify::DynamicFeedRules::from_definition_and_hashtags(
+                    def,
+                    resolved_hashtags,
+                );
             match subscription_manager::spawn_subscription_with_holder(
                 client.clone(),
                 subscription_manager::SubTarget::Targeted(targets),

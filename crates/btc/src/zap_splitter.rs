@@ -215,6 +215,11 @@ impl OnchainZapSplitter {
                 "On-chain zap split requires at least one recipient".into(),
             ));
         }
+        if total_sats == 0 {
+            return Err(BtcError::InvalidArgument(
+                "On-chain zap total_sats must be > 0".into(),
+            ));
+        }
         let mut active: Vec<(OnchainZapSplitRecipient, SplitAddressKind, u64)> = Vec::new();
         for r in recipients {
             if r.weight == 0 {
@@ -353,5 +358,15 @@ mod tests {
         assert_eq!(pruned.allocations.len(), 1);
         assert_eq!(pruned.allocations[0].amount_sats, 10_000);
         assert_eq!(pruned.skipped_below_dust, vec!["bb".repeat(32)]);
+
+        // Zero-amount guard in allocate_pruning_dust must fail closed (never return empty Ok plan)
+        assert!(matches!(
+            OnchainZapSplitter::allocate_pruning_dust(&recipients, 0, true),
+            Err(BtcError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            OnchainZapSplitter::allocate_pruning_dust(&recipients, 0, false),
+            Err(BtcError::InvalidArgument(_))
+        ));
     }
 }

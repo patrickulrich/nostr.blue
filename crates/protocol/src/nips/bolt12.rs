@@ -48,6 +48,9 @@ pub struct Bolt12OfferSummary {
     pub issuer_id: Option<[u8; 33]>,
     /// Whether the offer carries blinded `offer_paths` (TLV 16).
     pub has_paths: bool,
+    /// Terminal hop `blinded_node_id`s (33-byte compressed secp256k1 pubkeys) extracted
+    /// from every `BlindedMessagePath` in `offer_paths` (TLV 16), in wire order.
+    pub path_terminal_node_ids: Vec<[u8; 33]>,
 }
 
 impl Bolt12OfferSummary {
@@ -285,6 +288,104 @@ fn decode_tu64(val: &[u8]) -> Result<u64, &'static str> {
     read_tu64(val)
 }
 
+/// Parse BOLT4/BOLT12 `offer_paths` (TLV 16): a non-empty concatenation of
+/// `BlindedMessagePath` records filling `val` with exact byte boundaries.
+///
+/// Each `BlindedPath` has wire layout:
+/// - `introduction_node`:
+///   - `0x00` / `0x01` + 8-byte big-endian `short_channel_id` (directed SCID), OR
+///   - `0x02` / `0x03` + 32 bytes (33-byte compressed secp256k1 pubkey)
+/// - `blinding_point`: 33-byte compressed secp256k1 pubkey
+/// - `num_hops`: `u8` (`>= 1`)
+/// - `num_hops` × `BlindedHop`:
+///   - `blinded_node_id`: 33-byte compressed secp256k1 pubkey
+///   - `encrypted_payload`: `u16_be` length + payload bytes
+///
+/// Returns every path's final hop `blinded_node_id` (`last_hop.blinded_node_id`)
+/// for BOLT12 `invoice_node_id` signing-key binding.
+fn parse_offer_paths_terminal_node_ids(val: &[u8]) -> Result<Vec<[u8; 33]>, &'static str> {
+    if val.is_empty() {
+        return Err("empty offer_paths");
+    }
+    let mut pos = 0usize;
+    let mut terminals: Vec<[u8; 33]> = Vec::new();
+    while pos < val.len() {
+        let first = val[pos];
+        match first {
+            0x00 | 0x01 => {
+                let end = pos
+                    .checked_add(9)
+                    .filter(|&e| e <= val.len())
+                    .ok_or("truncated blinded path introduction SCID")?;
+                pos = end;
+            }
+            0x02 | 0x03 => {
+                let end = pos
+                    .checked_add(33)
+                    .filter(|&e| e <= val.len())
+                    .ok_or("truncated blinded path introduction pubkey")?;
+                if secp256k1::PublicKey::from_slice(&val[pos..end]).is_err() {
+                    return Err("invalid blinded path introduction pubkey");
+                }
+                pos = end;
+            }
+            _ => return Err("invalid blinded path introduction node tag"),
+        }
+
+        // `blinding_point`: 33-byte compressed secp256k1 pubkey.
+        let bp_end = pos
+            .checked_add(33)
+            .filter(|&e| e <= val.len())
+            .ok_or("truncated blinded path blinding_point")?;
+        if secp256k1::PublicKey::from_slice(&val[pos..bp_end]).is_err() {
+            return Err("invalid blinded path blinding_point pubkey");
+        }
+        pos = bp_end;
+
+        // `num_hops`: u8 >= 1.
+        let num_hops = *val.get(pos).ok_or("truncated blinded path num_hops")?;
+        pos += 1;
+        if num_hops == 0 {
+            return Err("blinded path must contain at least one hop");
+        }
+
+        let mut last_hop_node_id = [0u8; 33];
+        for _ in 0..num_hops {
+            let pk_end = pos
+                .checked_add(33)
+                .filter(|&e| e <= val.len())
+                .ok_or("truncated blinded hop node_id")?;
+            let pk_slice = &val[pos..pk_end];
+            if secp256k1::PublicKey::from_slice(pk_slice).is_err() {
+                return Err("invalid blinded hop node_id pubkey");
+            }
+            last_hop_node_id.copy_from_slice(pk_slice);
+            pos = pk_end;
+
+            let len_end = pos
+                .checked_add(2)
+                .filter(|&e| e <= val.len())
+                .ok_or("truncated blinded hop encrypted_payload length")?;
+            let payload_len = u16::from_be_bytes([val[pos], val[pos + 1]]) as usize;
+            pos = len_end;
+
+            let payload_end = pos
+                .checked_add(payload_len)
+                .filter(|&e| e <= val.len())
+                .ok_or("truncated blinded hop encrypted_payload")?;
+            pos = payload_end;
+        }
+
+        if !terminals.contains(&last_hop_node_id) {
+            terminals.push(last_hop_node_id);
+        }
+    }
+    if terminals.is_empty() {
+        return Err("empty offer_paths");
+    }
+    Ok(terminals)
+}
+
 /// Decode and validate a BOLT12 offer (`lno1…`).
 pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static str> {
     let bytes = decode_bolt12_bech32(input)?;
@@ -302,6 +403,7 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
     let mut quantity_max: Option<u64> = None;
     let mut chains: Vec<[u8; 32]> = Vec::new();
     let mut has_paths = false;
+    let mut path_terminal_node_ids: Vec<[u8; 33]> = Vec::new();
     let mut issuer_id: Option<[u8; 33]> = None;
 
     while pos < bytes.len() {
@@ -369,10 +471,8 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
                 absolute_expiry = Some(decode_tu64(val)?);
             }
             16 => {
-                // offer_paths: non-empty blinded message paths
-                if val.is_empty() {
-                    return Err("empty offer_paths");
-                }
+                // offer_paths: non-empty blinded message paths (BOLT4/BOLT12)
+                path_terminal_node_ids = parse_offer_paths_terminal_node_ids(val)?;
                 has_paths = true;
             }
             18 => {
@@ -430,6 +530,7 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
         chains,
         issuer_id,
         has_paths,
+        path_terminal_node_ids,
     })
 }
 
@@ -689,5 +790,101 @@ mod tests {
         // Fiat-denominated offer rejects conflicting BTC amount=, accepts None.
         assert_eq!(resolve_bip321_bolt12_amount(None, &fiat).unwrap(), None);
         assert!(resolve_bip321_bolt12_amount(Some(10_000), &fiat).is_err());
+    }
+
+    #[test]
+    fn parses_offer_paths_terminal_blinded_node_ids_and_rejects_malformed_paths() {
+        use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
+
+        fn pk_from_seed(seed: u8) -> [u8; 33] {
+            let secp = Secp256k1::new();
+            let sk = SecretKey::from_byte_array(&[seed; 32]).unwrap();
+            let kp = Keypair::from_secret_key(&secp, &sk);
+            PublicKey::from_keypair(&kp).serialize()
+        }
+
+        fn build_blinded_path(
+            intro_scid: Option<(u8, u64)>,
+            intro_pk: Option<[u8; 33]>,
+            blinding_point: [u8; 33],
+            hops: &[([u8; 33], &[u8])],
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            if let Some((dir, scid)) = intro_scid {
+                out.push(dir);
+                out.extend_from_slice(&scid.to_be_bytes());
+            } else if let Some(pk) = intro_pk {
+                out.extend_from_slice(&pk);
+            }
+            out.extend_from_slice(&blinding_point);
+            out.push(hops.len() as u8);
+            for (hop_pk, enc) in hops {
+                out.extend_from_slice(hop_pk);
+                out.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+                out.extend_from_slice(enc);
+            }
+            out
+        }
+
+        let intro_pk = pk_from_seed(0x01);
+        let bp1 = pk_from_seed(0x02);
+        let hop_mid = pk_from_seed(0x03);
+        let term_1 = pk_from_seed(0x04);
+        let bp2 = pk_from_seed(0x05);
+        let term_2 = pk_from_seed(0x06);
+
+        // Two paths: path 1 uses NodeId intro + 2 hops; path 2 uses directed SCID intro + 1 hop.
+        let mut paths_bytes = build_blinded_path(
+            None,
+            Some(intro_pk),
+            bp1,
+            &[(hop_mid, &[0x11; 12]), (term_1, &[0x22; 16])],
+        );
+        paths_bytes.extend_from_slice(&build_blinded_path(
+            Some((0x01, 0x000d_0001_0000_0001)),
+            None,
+            bp2,
+            &[(term_2, &[0x33; 8])],
+        ));
+
+        let mut offer_tlv = Vec::new();
+        offer_tlv.push(10);
+        offer_tlv.push(7);
+        offer_tlv.extend_from_slice(b"blinded");
+        write_bigsize(16, &mut offer_tlv);
+        write_bigsize(paths_bytes.len() as u64, &mut offer_tlv);
+        offer_tlv.extend_from_slice(&paths_bytes);
+
+        let lno = encode_bolt12_bech32_with_hrp("lno", &offer_tlv);
+        let decoded = decode_mainnet_bolt12_offer(&lno).expect("valid blinded-path offer");
+        assert!(decoded.has_paths);
+        assert_eq!(decoded.issuer_id, None);
+        assert_eq!(decoded.path_terminal_node_ids, vec![term_1, term_2]);
+
+        // Malformed offer_paths cases MUST fail closed.
+        // 1. Zero hops
+        let zero_hops = build_blinded_path(None, Some(intro_pk), bp1, &[]);
+        assert!(parse_offer_paths_terminal_node_ids(&zero_hops).is_err());
+
+        // 2. Invalid intro node tag (0x04)
+        let mut bad_tag = vec![0x04];
+        bad_tag.extend_from_slice(&[0u8; 80]);
+        assert!(parse_offer_paths_terminal_node_ids(&bad_tag).is_err());
+
+        // 3. Truncated encrypted payload
+        let mut truncated = build_blinded_path(None, Some(intro_pk), bp1, &[(term_1, &[0xaa; 10])]);
+        truncated.pop();
+        assert!(parse_offer_paths_terminal_node_ids(&truncated).is_err());
+
+        // 4. Invalid secp256k1 point in hop blinded_node_id
+        let mut invalid_point = [0x02; 33];
+        invalid_point[1..].fill(0xff); // x >= field prime p, guaranteed invalid secp256k1 pubkey
+        let bad_hop = build_blinded_path(None, Some(intro_pk), bp1, &[(invalid_point, &[0xbb; 4])]);
+        assert!(parse_offer_paths_terminal_node_ids(&bad_hop).is_err());
+
+        // 5. Trailing garbage byte after valid path
+        let mut with_trailing = build_blinded_path(None, Some(intro_pk), bp1, &[(term_1, &[0xcc; 4])]);
+        with_trailing.push(0x00);
+        assert!(parse_offer_paths_terminal_node_ids(&with_trailing).is_err());
     }
 }

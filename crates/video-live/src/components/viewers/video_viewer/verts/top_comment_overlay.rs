@@ -116,6 +116,13 @@ pub(crate) fn VertsTopCommentOverlay(props: VertsTopCommentOverlayProps) -> Elem
     ));
 
     let comment_opt = top_comment.read().clone();
+    let author_pk = comment_opt
+        .as_ref()
+        .filter(|_| props.visible)
+        .map(|c| c.pubkey.to_hex())
+        .unwrap_or_default();
+    let author_meta = use_author_metadata(author_pk.clone());
+
     if !props.visible {
         return rsx! {};
     }
@@ -123,8 +130,6 @@ pub(crate) fn VertsTopCommentOverlay(props: VertsTopCommentOverlayProps) -> Elem
         return rsx! {};
     };
 
-    let author_pk = comment.pubkey.to_hex();
-    let author_meta = use_author_metadata(author_pk.clone());
     let author_name = author_meta
         .read()
         .as_ref()

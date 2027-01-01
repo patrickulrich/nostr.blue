@@ -86,7 +86,7 @@ jobs:
           export CC_wasm32_unknown_unknown=clang
           for sidecar in scruple spark qr marmot bch btc cashu; do
             echo "==> Clippy: crates/${sidecar}-wasm"
-            cargo clippy --manifest-path "crates/${sidecar}-wasm/Cargo.toml" --target wasm32-unknown-unknown -- -D warnings
+            cargo clippy --locked --manifest-path "crates/${sidecar}-wasm/Cargo.toml" --target wasm32-unknown-unknown -- -D warnings
           done
 
       - name: Clippy
@@ -148,7 +148,7 @@ jobs:
             public/qr-sdk/
             public/scruple-sdk/
             public/spark-sdk/
-          key: ${{ runner.os }}-wasm-sidecars-v1-${{ env.RUST_VERSION }}-${{ env.WASM_BINDGEN_VERSION }}-${{ env.BINARYEN_VERSION }}-${{ hashFiles('crates/*-wasm/**', 'crates/bch/**', 'crates/btc/**', 'crates/cashu-engine/**', 'crates/marmot/**', 'crates/scruple/**', 'crates/spark/**', 'crates/protocol/**', 'crates/openmls-sqlite-stub/**', 'vendor/nostr-blossom/**', 'scripts/build-*-wasm.sh') }}
+          key: ${{ runner.os }}-wasm-sidecars-v2-${{ env.RUST_VERSION }}-${{ env.WASM_BINDGEN_VERSION }}-${{ env.BINARYEN_VERSION }}-${{ hashFiles('Cargo.toml', 'crates/*-wasm/**', 'crates/bch/**', 'crates/btc/**', 'crates/cashu-engine/**', 'crates/marmot/**', 'crates/scruple/**', 'crates/spark/**', 'crates/protocol/**', 'crates/openmls-sqlite-stub/**', 'vendor/nostr-blossom/**', 'scripts/build-*-wasm.sh') }}
 
       - name: Free runner disk space
         if: steps.sidecars-cache.outputs.cache-hit != 'true'
@@ -385,6 +385,7 @@ jobs:
           cargo clippy -p nostrblue-video-live --no-default-features --features desktop,marketplace,nests,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-social-spaces --no-default-features --features desktop,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,direct_digital_payments,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-cashu-engine --no-default-features --features native --all-targets -- -D warnings
           cargo clippy -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,btc,btc_native,spark,spark_native,marketplace,mostro,external_payment_uris --all-targets -- -D warnings
           cargo clippy -p nostrblue-marmot-ui --no-default-features --features desktop,external_payment_uris --all-targets -- -D warnings
@@ -422,6 +423,7 @@ jobs:
           cargo test -p nostrblue-video-live --no-default-features --features desktop,marketplace,nests,external_payment_uris
           cargo test -p nostrblue-social-spaces --no-default-features --features desktop,external_payment_uris
           cargo test -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris
+          cargo test -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,direct_digital_payments,external_payment_uris
           cargo test -p nostrblue-cashu-engine --no-default-features --features native
           cargo test -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,btc,btc_native,spark,spark_native,marketplace,mostro,external_payment_uris
           cargo test -p nostrblue-marmot-ui --no-default-features --features desktop,external_payment_uris
@@ -474,6 +476,9 @@ jobs:
     name: Android APK Build
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    env:
+      # Shared by gradle/actions/setup-gradle@v6 cache restore/save and all Android Gradle steps.
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -542,7 +547,6 @@ jobs:
         env:
           ANDROID_GOOGLE_OAUTH_CLIENT_ID: ${{ vars.ANDROID_GOOGLE_OAUTH_CLIENT_ID }}
         run: |
-          export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/build-android.sh
@@ -563,7 +567,6 @@ jobs:
 
       - name: Build Play Store dry-run AAB (playstore debug)
         run: |
-          export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           export ANDROID_BUILD_MODE=debug

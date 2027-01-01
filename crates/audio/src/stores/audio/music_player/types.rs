@@ -83,10 +83,16 @@ pub struct TrackCapabilities {
     pub android_content_type_speech: bool,
 }
 
+fn default_marker_toc() -> bool {
+    true
+}
+
 /// Unified chapter / verse marker used by both Podcast JSON Chapters and Bible `audioTimings`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlayerMarker {
     pub start_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img: Option<String>,
@@ -94,6 +100,11 @@ pub struct PlayerMarker {
     pub url: Option<String>,
     #[serde(default)]
     pub is_verse: bool,
+    /// Podcasting 2.0 JSON Chapters 1.2 `toc` flag (`false` = silent chapter
+    /// that updates artwork/URL/location without appearing in TOC or triggering
+    /// `EndOfChapter` sleep-timer stops).
+    #[serde(default = "default_marker_toc")]
+    pub toc: bool,
 }
 
 /// Two-mode sleep timer state (countdown clock OR end of current track/chapter).
@@ -643,6 +654,7 @@ impl MusicTrack {
                         fee: d.fee,
                     })
                     .collect(),
+                time_splits: Vec::new(),
             }
         });
         Self {

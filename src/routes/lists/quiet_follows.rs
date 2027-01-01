@@ -4,17 +4,20 @@
 use crate::components::icons::{
     ArrowLeftIcon, LockIcon, RefreshIcon, SparklesIcon, UsersIcon,
 };
-use crate::components::{AuthorHeader, PublishQueueIndicator};
+use crate::components::{AuthorHeader, ConfirmModal, PublishQueueIndicator};
 use crate::hooks::{use_author_metadata, use_stale_guard};
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
+use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation};
 use crate::stores::social::lists_store::{
     create_list_hybrid, scan_quiet_follows, ListPrivacyMode, QuietFollowCandidate,
 };
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
+use nostr::event::Kind;
+use nostr::key::PublicKey;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::list_kinds::NAMED_PEOPLE;
 use std::collections::HashSet;
@@ -29,6 +32,7 @@ pub fn ListsQuietFollows() -> Element {
     let mut selected = use_signal(HashSet::<String>::new);
     let mut loading = use_signal(|| true);
     let mut working = use_signal(|| false);
+    let mut show_unfollow_confirm = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let guard = use_stale_guard();
 
@@ -77,12 +81,12 @@ pub fn ListsQuietFollows() -> Element {
     });
 
     let handle_archive_to_private_list = move |_| {
-        let picked: Vec<String> = selected.read().iter().cloned().collect();
-        if picked.is_empty() || *working.read() {
+        let picked: Vec<String> = selected.peek().iter().cloned().collect();
+        if picked.is_empty() || *working.peek() {
             return;
         }
         working.set(true);
-        let days = *quiet_days.read();
+        let days = *quiet_days.peek();
         let toast_api = toast;
         spawn(async move {
             let tags: Vec<Vec<String>> = picked
@@ -122,6 +126,78 @@ pub fn ListsQuietFollows() -> Element {
         });
     };
 
+    let execute_batch_unfollow = move |_| {
+        show_unfollow_confirm.set(false);
+        let picked: Vec<String> = selected.peek().iter().cloned().collect();
+        if picked.is_empty() || *working.peek() {
+            return;
+        }
+        let target_pks: HashSet<PublicKey> = picked
+            .iter()
+            .filter_map(|raw| {
+                crate::utils::nips::nip19::normalize_pubkey(raw)
+                    .ok()
+                    .and_then(|hex| PublicKey::from_hex(&hex).ok())
+            })
+            .collect();
+        if target_pks.is_empty() {
+            return;
+        }
+        working.set(true);
+        let toast_api = toast;
+        spawn(async move {
+            let removed_hexes: HashSet<String> =
+                target_pks.iter().map(|pk| pk.to_hex()).collect();
+            let mutation = ListMutation::remove_where(move |tag| {
+                tag.kind() == "p"
+                    && tag
+                        .content()
+                        .and_then(|pk| PublicKey::parse(pk).ok())
+                        .is_some_and(|pk| target_pks.contains(&pk))
+            });
+            match publish_verified_replaceable(
+                Kind::ContactList,
+                None,
+                mutation,
+                crate::stores::publish_queue::types::QueueEventType::Contacts,
+            )
+            .await
+            {
+                Ok(published) => {
+                    nostr_client::invalidate_contacts_cache();
+                    if published.changed {
+                        let next_ver = nostr_client::CONTACTS_VERSION.peek().wrapping_add(1);
+                        *nostr_client::CONTACTS_VERSION.write() = next_ver;
+                    }
+                    candidates.with_mut(|list| {
+                        list.retain(|c| !removed_hexes.contains(&c.pubkey.to_ascii_lowercase()));
+                    });
+                    selected.set(HashSet::new());
+                    toast_api.success(
+                        "Unfollowed selected accounts".to_string(),
+                        ToastOptions::new()
+                            .description(format!(
+                                "Removed {} account(s) from your follow list",
+                                removed_hexes.len()
+                            ))
+                            .duration(Duration::from_secs(3))
+                            .permanent(false),
+                    );
+                }
+                Err(e) => {
+                    toast_api.error(
+                        "Unfollow failed".to_string(),
+                        ToastOptions::new()
+                            .description(e.to_string())
+                            .duration(Duration::from_secs(4))
+                            .permanent(false),
+                    );
+                }
+            }
+            working.set(false);
+        });
+    };
+
     let selected_count = selected.read().len();
 
     rsx! {
@@ -148,7 +224,7 @@ pub fn ListsQuietFollows() -> Element {
                             r#type: "button",
                             class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
                             onclick: move |_| {
-                                let d = *quiet_days.read();
+                                let d = *quiet_days.peek();
                                 run_scan.call(d);
                             },
                             RefreshIcon { class: "w-4 h-4".to_string() }
@@ -183,16 +259,25 @@ pub fn ListsQuietFollows() -> Element {
                         }
 
                         if selected_count > 0 && *HAS_SIGNER.read() {
-                            button {
-                                r#type: "button",
-                                disabled: *working.read(),
-                                class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
-                                onclick: handle_archive_to_private_list,
-                                LockIcon { class: "w-3.5 h-3.5".to_string() }
-                                if *working.read() {
-                                    "Archiving..."
-                                } else {
-                                    "Archive {selected_count} to Private List"
+                            div { class: "flex items-center gap-2 flex-wrap",
+                                button {
+                                    r#type: "button",
+                                    disabled: *working.read(),
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                    onclick: handle_archive_to_private_list,
+                                    LockIcon { class: "w-3.5 h-3.5".to_string() }
+                                    if *working.read() {
+                                        "Working..."
+                                    } else {
+                                        "Archive {selected_count} to Private List"
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *working.read(),
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-destructive text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50 cursor-pointer",
+                                    onclick: move |_| show_unfollow_confirm.set(true),
+                                    "Unfollow {selected_count}"
                                 }
                             }
                         }
@@ -223,7 +308,7 @@ pub fn ListsQuietFollows() -> Element {
                                     candidate: cand.clone(),
                                     checked: selected.read().contains(&cand.pubkey),
                                     on_toggle: move |pk: String| {
-                                        let mut next = selected.read().clone();
+                                        let mut next = selected.peek().clone();
                                         if !next.remove(&pk) {
                                             next.insert(pk);
                                         }
@@ -233,6 +318,16 @@ pub fn ListsQuietFollows() -> Element {
                             }
                         }
                     }
+                }
+            }
+            if *show_unfollow_confirm.read() {
+                ConfirmModal {
+                    title: format!("Unfollow {selected_count} account(s)?"),
+                    message: "Selected accounts will be removed from your follow list (kind:3). All other follows, relay hints, and petnames will be preserved.".to_string(),
+                    confirm_text: Some(format!("Unfollow {selected_count}")),
+                    cancel_text: Some("Cancel".to_string()),
+                    on_confirm: execute_batch_unfollow,
+                    on_cancel: move |_| show_unfollow_confirm.set(false),
                 }
             }
         }

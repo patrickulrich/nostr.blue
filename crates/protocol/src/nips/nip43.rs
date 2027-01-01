@@ -60,12 +60,9 @@ impl fmt::Display for Nip43Error {
 
 impl std::error::Error for Nip43Error {}
 
-/// Returns `true` when `event` carries the NIP-70 `["-"]` protected tag.
+/// Returns `true` when `event` carries the exact NIP-70 `["-"]` protected tag.
 pub fn is_protected_event(event: &Event) -> bool {
-    event
-        .tags
-        .iter()
-        .any(|t| t.as_slice().first().map(String::as_str) == Some("-"))
+    event.is_protected()
 }
 
 /// Strictly verify that `event` is authored by the relay's NIP-11 `"self"`
@@ -259,9 +256,11 @@ pub fn build_membership_list(members: &[RelayMemberEntry]) -> EventBuilder {
     for entry in members {
         let mut values = Vec::with_capacity(1 + entry.roles.len());
         values.push(entry.pubkey.to_hex());
+        let mut seen_roles: Vec<&str> = Vec::new();
         for role in &entry.roles {
             let trimmed = role.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !seen_roles.contains(&trimmed) {
+                seen_roles.push(trimmed);
                 values.push(trimmed.to_string());
             }
         }
@@ -291,13 +290,12 @@ pub fn parse_membership_list(event: &Event) -> Result<RelayMembershipList, Nip43
         let Ok(pk) = PublicKey::from_hex(pk_str.trim()) else {
             continue;
         };
-        let tag_roles: Vec<String> = slice
-            .iter()
-            .skip(2)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let mut tag_roles: Vec<String> = Vec::new();
+        for role in slice.iter().skip(2).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !tag_roles.iter().any(|existing| existing == role) {
+                tag_roles.push(role.to_string());
+            }
+        }
         if let Some(existing) = members.iter_mut().find(|m| m.pubkey == pk) {
             for role in tag_roles {
                 if !existing.roles.contains(&role) {
@@ -384,9 +382,11 @@ pub struct AddUserEvent {
 /// Build a relay-authored `kind:8000` Add User notification (`["-"]` protected).
 pub fn build_add_user(user_pubkey: PublicKey, roles: &[String]) -> EventBuilder {
     let mut tags = vec![Tag::protected(), Tag::public_key(user_pubkey)];
+    let mut seen_roles: Vec<&str> = Vec::new();
     for role in roles {
         let trimmed = role.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !seen_roles.contains(&trimmed) {
+            seen_roles.push(trimmed);
             tags.push(Tag::custom("role", vec![trimmed.to_string()]));
         }
     }
@@ -726,5 +726,71 @@ mod tests {
         let leave = parse_leave_request(&leave_ev).expect("valid 28936");
         assert_eq!(leave.user_pubkey, user.public_key());
         assert_eq!(leave.message, "Goodbye");
+    }
+
+    #[test]
+    fn p3_02_membership_list_deduplicates_roles_and_enforces_exact_protected_tag() {
+        let relay_keys = Keys::generate();
+        let alice = Keys::generate().public_key();
+
+        // 1. Builder deduplicates repeated roles preserving first-seen order.
+        let built = build_membership_list(&[RelayMemberEntry {
+            pubkey: alice,
+            roles: vec![
+                "admin".to_string(),
+                "mod".to_string(),
+                " admin ".to_string(),
+                "".to_string(),
+                "mod".to_string(),
+            ],
+        }])
+        .finalize(&relay_keys)
+        .unwrap();
+        let member_tag = built
+            .tags
+            .iter()
+            .find(|t| t.as_slice().first().map(String::as_str) == Some("member"))
+            .unwrap();
+        assert_eq!(
+            member_tag.as_slice(),
+            &["member", &alice.to_hex(), "admin", "mod"]
+        );
+
+        // 2. Parser deduplicates repeated roles on first-occurrence member tag too.
+        let raw_ev = EventBuilder::new(Kind::Custom(KIND_MEMBERSHIP_LIST), "")
+            .tags([
+                Tag::protected(),
+                Tag::custom(
+                    "member",
+                    vec![
+                        alice.to_hex(),
+                        "admin".to_string(),
+                        "admin".to_string(),
+                        "writer".to_string(),
+                        "admin".to_string(),
+                    ],
+                ),
+            ])
+            .finalize(&relay_keys)
+            .unwrap();
+        let parsed = parse_membership_list(&raw_ev).expect("valid membership list");
+        assert_eq!(
+            parsed.roles_for(&alice),
+            Some(&["admin".to_string(), "writer".to_string()][..])
+        );
+
+        // 3. Malformed protected tag `["-", "extra"]` does NOT satisfy NIP-70 `event.is_protected()`.
+        let fake_protected = EventBuilder::new(Kind::Custom(KIND_MEMBERSHIP_LIST), "")
+            .tags([
+                Tag::custom("-", vec!["extra".to_string()]),
+                Tag::custom("member", vec![alice.to_hex()]),
+            ])
+            .finalize(&relay_keys)
+            .unwrap();
+        assert!(!is_protected_event(&fake_protected));
+        assert_eq!(
+            parse_membership_list(&fake_protected),
+            Err(Nip43Error::MissingProtectedTag)
+        );
     }
 }

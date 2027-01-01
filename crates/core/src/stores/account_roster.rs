@@ -302,7 +302,8 @@ pub fn record_active_account(
 /// and persisted local state (credentials, Mostro seed, DM read state, prefs
 /// cache, and encrypted Marmot MLS vault blobs).
 pub fn remove_account(pubkey_hex: &str) {
-    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    let raw_pk = pubkey_hex.trim();
+    let pk = raw_pk.to_ascii_lowercase();
     let mut roster = load_roster();
     roster.retain(|a| !a.pubkey_hex.eq_ignore_ascii_case(&pk));
     save_roster(&roster);
@@ -314,6 +315,18 @@ pub fn remove_account(pubkey_hex: &str) {
     let _ = storage::delete(&format!("nb_dm_prefs_v1:{pk}"));
     let _ = storage::delete(&format!("nb_dm_unwrap_index_v1:{pk}"));
     let _ = storage::delete(&format!("nb_ots_pending_v1:{pk}"));
+    let _ = storage::delete(&format!("nostr.blue/article_progress/{pk}"));
+    if !raw_pk.is_empty() && raw_pk != pk {
+        let _ = storage::delete(&format!("nostr.blue/article_progress/{raw_pk}"));
+    }
+    let removing_active = crate::stores::auth_store::mirrored_pubkey()
+        .as_deref()
+        .is_some_and(|active| active.eq_ignore_ascii_case(&pk));
+    if removing_active || roster.is_empty() {
+        let _ = storage::delete("nostr_blue_places_location");
+        let _ = storage::delete("nostr_blue_places_city");
+        let _ = storage::delete("nostr_blue_pow_difficulty");
+    }
     let _ = secure_storage::delete_secret(&format!("dm_unwrap_index_key_v1:{pk}"));
     let _ = storage::delete(&format!("marmot_kp_ref_{pk}"));
     let _ = storage::delete(&format!("marmot_kp_slots_{pk}"));

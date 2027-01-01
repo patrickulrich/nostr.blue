@@ -7,6 +7,7 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::shop_store::{fetch_my_products, publish_collection, CollectionFormData};
 use crate::utils::nip99::Product;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 /// Collection creation form
 #[component]
@@ -185,7 +186,7 @@ pub fn ShopCollectionNew() -> Element {
                     description: Some("Pick at least one of your listed products to include in this collection.".to_string()),
 
                     if *loading_products.read() {
-                        div { class: "text-muted-foreground text-sm py-4", "Loading products…" }
+                        div { class: "text-muted-foreground text-sm py-4", {tr("common.loading")} }
                     } else if available_products.read().is_empty() {
                         div { class: "bg-muted/40 rounded-xl p-5 text-center space-y-2",
                             p { class: "text-sm text-muted-foreground", "No products available" }

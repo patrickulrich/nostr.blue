@@ -5,7 +5,8 @@ use crate::components::UserAvatar;
 use crate::hooks::use_author_metadata;
 use crate::stores::profiles;
 use crate::stores::social::group_store::{
-    add_user_to_group, fetch_join_requests, ignore_join_request, JoinRequest,
+    add_user_to_group, ensure_plain_join_preserves_admin_roles, fetch_join_requests,
+    get_cached_admins, ignore_join_request, JoinRequest,
 };
 use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::{is_valid_http_url, time, truncate_pubkey};
@@ -127,6 +128,15 @@ fn JoinRequestRow(
                         let toast_c = toast;
                         busy.set(true);
                         spawn(async move {
+                            let admins = get_cached_admins(&r, &g);
+                            if let Err(err) = ensure_plain_join_preserves_admin_roles(&admins, &pk) {
+                                toast_c.error(
+                                    err,
+                                    ToastOptions::new().duration(Duration::from_secs(4)),
+                                );
+                                busy.set(false);
+                                return;
+                            }
                             match add_user_to_group(&r, &g, &pk, Vec::new()).await {
                                 Ok(_) => {
                                     ignore_join_request(&r, &g, &rid);

@@ -13,6 +13,9 @@ use crate::services::podcast_rss::format_duration;
 use crate::stores::music_player;
 use crate::utils::podcast::TranscriptRef;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
+use std::collections::HashMap;
+use std::sync::Arc;
 /// A single transcript cue/line
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptCue {
@@ -39,10 +42,57 @@ pub struct PodcastTranscriptProps {
     #[props(default = false)]
     pub compact: bool,
 }
+fn normalize_transcript_mime(transcript_type: &str) -> String {
+    transcript_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Prefer timed transcript formats (`vtt` > `json` > `srt` > `html`) over `text/plain`.
+fn transcript_format_priority(transcript_type: &str) -> u8 {
+    match normalize_transcript_mime(transcript_type).as_str() {
+        "text/vtt" => 0,
+        "application/json" => 1,
+        "application/x-subrip" | "application/srt" | "text/srt" => 2,
+        "text/html" => 3,
+        "text/plain" => 4,
+        _ => 5,
+    }
+}
+
+fn transcript_format_badge(transcript_type: &str, rel: Option<&str>) -> String {
+    let base = match normalize_transcript_mime(transcript_type).as_str() {
+        "text/vtt" => "VTT",
+        "application/json" => "JSON",
+        "application/x-subrip" | "application/srt" | "text/srt" => "SRT",
+        "text/html" => "HTML",
+        "text/plain" => "TXT",
+        _ => "TEXT",
+    };
+    if rel.is_some_and(|r| r.eq_ignore_ascii_case("captions")) {
+        format!("{base} CC")
+    } else {
+        base.to_string()
+    }
+}
+
+fn preferred_transcript_index(transcripts: &[TranscriptRef]) -> usize {
+    transcripts
+        .iter()
+        .enumerate()
+        .min_by_key(|(idx, t)| (transcript_format_priority(&t.transcript_type), *idx))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
 /// Podcast transcript viewer with synchronized highlighting
 #[component]
 pub fn PodcastTranscript(props: PodcastTranscriptProps) -> Element {
-    let mut selected_lang = use_signal(|| 0usize);
+    let default_idx = preferred_transcript_index(&props.transcripts);
+    let mut selected_lang = use_signal(|| default_idx);
     if props.transcripts.is_empty() {
         return rsx! {
             div { class: "text-center py-4 text-muted-foreground text-sm",
@@ -51,16 +101,52 @@ pub fn PodcastTranscript(props: PodcastTranscriptProps) -> Element {
         };
     }
     let transcripts = props.transcripts.clone();
+    let active_idx = {
+        let cur = *selected_lang.read();
+        if cur < transcripts.len() { cur } else { default_idx }
+    };
     let has_multiple = transcripts.len() > 1;
+    let mut lang_counts: HashMap<String, usize> = HashMap::new();
+    for tr in &transcripts {
+        let lang_key = tr
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Default")
+            .to_ascii_lowercase();
+        *lang_counts.entry(lang_key).or_insert(0) += 1;
+    }
     rsx! {
         div { class: "space-y-3",
             if has_multiple {
-                div { class: "flex items-center gap-2 pb-2 border-b border-border",
-                    span { class: "text-sm text-muted-foreground", "Language:" }
+                div { class: "flex flex-wrap items-center gap-2 pb-2 border-b border-border",
+                    span { class: "text-sm text-muted-foreground", "{tr(\"audio.transcript\")}:" }
                     for (idx , transcript) in transcripts.iter().enumerate() {
                         {
-                            let lang = transcript.language.clone().unwrap_or_else(|| "Default".to_string());
-                            let is_selected = *selected_lang.read() == idx;
+                            let raw_lang = transcript
+                                .language
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Default");
+                            let duplicate_lang = lang_counts
+                                .get(&raw_lang.to_ascii_lowercase())
+                                .copied()
+                                .unwrap_or(0)
+                                > 1;
+                            let pill_label = if duplicate_lang {
+                                format!(
+                                    "{raw_lang} · {}",
+                                    transcript_format_badge(
+                                        &transcript.transcript_type,
+                                        transcript.rel.as_deref(),
+                                    )
+                                )
+                            } else {
+                                raw_lang.to_string()
+                            };
+                            let is_selected = active_idx == idx;
                             let class = if is_selected {
                                 "px-2 py-1 text-xs font-medium rounded-full bg-primary text-primary-foreground"
                             } else {
@@ -69,18 +155,18 @@ pub fn PodcastTranscript(props: PodcastTranscriptProps) -> Element {
                             rsx! {
                                 button {
                                     key: "{idx}",
+                                    r#type: "button",
                                     class: "{class}",
                                     onclick: move |_| selected_lang.set(idx),
-                                    "{lang}"
+                                    "{pill_label}"
                                 }
                             }
                         }
                     }
                 }
             }
-            for transcript in transcripts.get(*selected_lang.read()) {
+            if let Some(transcript) = transcripts.get(active_idx) {
                 TranscriptContent {
-                    key: "{transcript.url}",
                     transcript: transcript.clone(),
                     current_time: props.current_time,
                     on_seek: props.on_seek,
@@ -92,7 +178,7 @@ pub fn PodcastTranscript(props: PodcastTranscriptProps) -> Element {
 }
 #[derive(Props, Clone, PartialEq)]
 struct TranscriptContentProps {
-    transcript: TranscriptRef,
+    transcript: ReadSignal<TranscriptRef>,
     #[props(default = 0.0)]
     current_time: f64,
     #[props(default)]
@@ -102,47 +188,59 @@ struct TranscriptContentProps {
 }
 #[component]
 fn TranscriptContent(props: TranscriptContentProps) -> Element {
-    let mut url_sig = use_signal(|| props.transcript.url.clone());
-    if *url_sig.peek() != props.transcript.url {
-        url_sig.set(props.transcript.url.clone());
-    }
-    let transcript_type_for_parse = props.transcript.transcript_type.clone();
-    let content = use_resource(move || {
-        let url = url_sig();
+    // Parse cues strictly inside `use_resource` returning `Arc<Vec<TranscriptCue>>`
+    // so 4Hz `current_time` updates never re-parse or deep-clone the transcript.
+    let parsed_cues = use_resource(move || {
+        let tr = props.transcript.read().clone();
         async move {
-            #[cfg(feature = "native")]
-            {
-                let cached_id = {
-                    let state = crate::stores::downloads::store::DOWNLOADS.peek();
-                    state.items.iter().find_map(|item| {
-                        if item
-                            .track
-                            .transcripts
-                            .iter()
-                            .any(|t| t.url == url)
-                        {
-                            Some(item.id.clone())
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some(tid) = cached_id
-                    && let Ok(Some(bundle)) =
-                        crate::stores::downloads::db::get_offline_bundle(&tid).await
-                    && let Some(text) = bundle.transcript_text
+            let url = tr.url;
+            let transcript_type = tr.transcript_type;
+            let raw_text: String = {
+                #[allow(unused_mut)]
+                let mut native_text: Option<String> = None;
+                #[cfg(feature = "native")]
                 {
-                    return Ok(text);
+                    let cached_id = {
+                        let state = crate::stores::downloads::store::DOWNLOADS.peek();
+                        state.items.iter().find_map(|item| {
+                            if item.track.transcripts.iter().any(|t| t.url == url) {
+                                Some(item.id.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(tid) = cached_id
+                        && let Ok(Some(bundle)) =
+                            crate::stores::downloads::db::get_offline_bundle(&tid).await
+                        && let Some(text) = bundle.transcript_text
+                    {
+                        native_text = Some(text);
+                    }
+                    // Try direct SSRF-pinned fetch on native before falling back to `/proxy/fetch`.
+                    if native_text.is_none()
+                        && let Ok(text) =
+                            crate::services::podcast_rss::fetch_transcript_text(&url).await
+                    {
+                        native_text = Some(text);
+                    }
                 }
-            }
-            fetch_transcript_proxied(&url).await
+                match native_text {
+                    Some(text) => text,
+                    None => fetch_transcript_proxied(&url).await?,
+                }
+            };
+            Ok::<Arc<Vec<TranscriptCue>>, String>(Arc::new(parse_transcript(
+                &raw_text,
+                &transcript_type,
+            )))
         }
     });
-    let content_read = content.read();
-    match &*content_read {
-        Some(Ok(text)) => {
-            let cues = parse_transcript(text, &transcript_type_for_parse);
-            drop(content_read);
+    let cues_read = parsed_cues.read();
+    match &*cues_read {
+        Some(Ok(cues)) => {
+            let cues = Arc::clone(cues);
+            drop(cues_read);
             rsx! {
                 TranscriptView {
                     cues,
@@ -154,7 +252,7 @@ fn TranscriptContent(props: TranscriptContentProps) -> Element {
         }
         Some(Err(e)) => {
             let err = e.clone();
-            drop(content_read);
+            drop(cues_read);
             rsx! {
                 div { class: "text-center py-4 text-destructive text-sm",
                     "Failed to load transcript: {err}"
@@ -162,7 +260,7 @@ fn TranscriptContent(props: TranscriptContentProps) -> Element {
             }
         }
         None => {
-            drop(content_read);
+            drop(cues_read);
             rsx! {
                 TranscriptSkeleton {}
             }
@@ -171,7 +269,7 @@ fn TranscriptContent(props: TranscriptContentProps) -> Element {
 }
 #[derive(Props, Clone, PartialEq)]
 struct TranscriptViewProps {
-    cues: Vec<TranscriptCue>,
+    cues: Arc<Vec<TranscriptCue>>,
     #[props(default = 0.0)]
     current_time: f64,
     #[props(default)]
@@ -185,11 +283,7 @@ fn TranscriptView(props: TranscriptViewProps) -> Element {
     let mut search_query = use_signal(String::new);
     let mut show_search = use_signal(|| false);
     let prev_idx = use_hook(|| std::cell::RefCell::new(None::<usize>));
-    let mut current_idx_signal = use_signal(|| None::<usize>);
     let current_idx = find_current_cue(&props.cues, props.current_time);
-    if current_idx != *current_idx_signal.peek() {
-        current_idx_signal.set(current_idx);
-    }
     let search_text = search_query.read().to_lowercase();
     let filtered_indices: Vec<usize> = if search_text.is_empty() {
         (0..props.cues.len()).collect()
@@ -214,9 +308,8 @@ fn TranscriptView(props: TranscriptViewProps) -> Element {
     } else {
         filtered_indices.len()
     };
-    use_effect(move || {
+    use_effect(use_reactive((&current_idx,), move |(current,)| {
         let auto_scroll = *auto_scroll_enabled.read();
-        let current = *current_idx_signal.read();
         let previous = *prev_idx.borrow();
         if auto_scroll && current != previous {
             *prev_idx.borrow_mut() = current;
@@ -234,7 +327,7 @@ fn TranscriptView(props: TranscriptViewProps) -> Element {
                 ));
             }
         }
-    });
+    }));
     if props.cues.is_empty() {
         return rsx! {
             div { class: "text-center py-4 text-muted-foreground text-sm", "Transcript is empty." }
@@ -543,64 +636,144 @@ fn parse_transcript(content: &str, transcript_type: &str) -> Vec<TranscriptCue> 
         _ => parse_plain_text(content),
     }
 }
-/// Parse WebVTT format
-fn parse_vtt(content: &str) -> Vec<TranscriptCue> {
-    let mut cues = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
+/// Strip well-formed inline WebVTT tags (`<b>`, `<i>`, `<c.class>`, `<00:01:02.000>`, `</v>`, etc.)
+/// while preserving unmatched literal `<` (e.g. `"2 < 3"`), then decode HTML/VTT entities.
+fn strip_vtt_inline_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
     let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].trim();
-        if line.contains("-->") {
-            let parts: Vec<&str> = line.split("-->").collect();
-            if parts.len() >= 2 {
-                let start_time = parse_vtt_timestamp(parts[0].trim());
-                let end_time =
-                    parse_vtt_timestamp(parts[1].split_whitespace().next().unwrap_or(""));
-                let mut text_lines = Vec::new();
-                i += 1;
-                while i < lines.len() && !lines[i].trim().is_empty() {
-                    text_lines.push(lines[i].trim());
-                    i += 1;
-                }
-                let text = text_lines.join(" ");
-                if !text.is_empty() {
-                    let (speaker, clean_text) = extract_speaker(&text);
-                    cues.push(TranscriptCue {
-                        start_time,
-                        end_time,
-                        text: clean_text,
-                        speaker,
-                    });
-                }
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(rel_end) = input[i + 1..].find('>')
+        {
+            let tag_inner = &input[i + 1..i + 1 + rel_end];
+            // Only strip if it looks like a WebVTT/HTML tag (no inner '<' and valid leading char).
+            let starts_tag = tag_inner
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'/' || b.is_ascii_digit());
+            if starts_tag && !tag_inner.contains('<') {
+                i += rel_end + 2;
+                continue;
             }
         }
-        i += 1;
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_vtt_timing_line(line: &str) -> bool {
+    let Some((lhs, rhs)) = line.split_once("-->") else {
+        return false;
+    };
+    parse_vtt_timestamp_strict(lhs.trim()).is_some()
+        && parse_vtt_timestamp_strict(rhs.split_whitespace().next().unwrap_or("")).is_some()
+}
+
+/// Parse WebVTT format: strips UTF-8 BOM, skips `WEBVTT`/`NOTE`/`STYLE`/`REGION`
+/// blocks, parses `<v.class Name>` voice spans, strips inline VTT markup, and
+/// decodes VTT/HTML entities.
+fn parse_vtt(content: &str) -> Vec<TranscriptCue> {
+    let stripped = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cues = Vec::new();
+
+    for block in normalized.split("\n\n") {
+        let block_lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let Some(&first) = block_lines.first() else {
+            continue;
+        };
+        let header_token = first.split_whitespace().next().unwrap_or("");
+        if header_token == "WEBVTT"
+            || header_token == "NOTE"
+            || header_token == "STYLE"
+            || header_token == "REGION"
+        {
+            continue;
+        }
+        let mut idx = 0;
+        while idx < block_lines.len() {
+            let line = block_lines[idx];
+            if let Some((lhs, rhs)) = line.split_once("-->")
+                && let Some(start_time) = parse_vtt_timestamp_strict(lhs.trim())
+                && let Some(end_time) =
+                    parse_vtt_timestamp_strict(rhs.split_whitespace().next().unwrap_or(""))
+            {
+                let mut text_lines = Vec::new();
+                idx += 1;
+                while idx < block_lines.len() && !is_vtt_timing_line(block_lines[idx]) {
+                    text_lines.push(block_lines[idx]);
+                    idx += 1;
+                }
+                let raw_text = text_lines.join(" ");
+                if !raw_text.is_empty() {
+                    let (speaker, rest) = extract_speaker(&raw_text);
+                    let clean_text = strip_vtt_inline_tags(&rest);
+                    if !clean_text.is_empty() {
+                        cues.push(TranscriptCue {
+                            start_time,
+                            end_time,
+                            text: clean_text,
+                            speaker: speaker.map(|s| decode_html_entities(&s)),
+                        });
+                    }
+                }
+                continue;
+            }
+            idx += 1;
+        }
     }
     cues
 }
-/// Parse VTT timestamp to seconds
-fn parse_vtt_timestamp(ts: &str) -> f64 {
-    let parts: Vec<&str> = ts.split(':').collect();
+
+fn parse_vtt_timestamp_strict(ts: &str) -> Option<f64> {
+    let trimmed = ts.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
     match parts.len() {
         3 => {
-            let hours: f64 = parts[0].parse().unwrap_or(0.0);
-            let mins: f64 = parts[1].parse().unwrap_or(0.0);
-            let secs: f64 = parts[2].replace(',', ".").parse().unwrap_or(0.0);
-            hours * 3600.0 + mins * 60.0 + secs
+            let hours: f64 = parts[0].parse().ok()?;
+            let mins: f64 = parts[1].parse().ok()?;
+            let secs: f64 = parts[2].replace(',', ".").parse().ok()?;
+            if hours.is_finite() && mins.is_finite() && secs.is_finite() && hours >= 0.0 && mins >= 0.0 && secs >= 0.0 {
+                Some(hours * 3600.0 + mins * 60.0 + secs)
+            } else {
+                None
+            }
         }
         2 => {
-            let mins: f64 = parts[0].parse().unwrap_or(0.0);
-            let secs: f64 = parts[1].replace(',', ".").parse().unwrap_or(0.0);
-            mins * 60.0 + secs
+            let mins: f64 = parts[0].parse().ok()?;
+            let secs: f64 = parts[1].replace(',', ".").parse().ok()?;
+            if mins.is_finite() && secs.is_finite() && mins >= 0.0 && secs >= 0.0 {
+                Some(mins * 60.0 + secs)
+            } else {
+                None
+            }
         }
-        _ => 0.0,
+        _ => None,
     }
+}
+
+/// Parse VTT timestamp to seconds
+fn parse_vtt_timestamp(ts: &str) -> f64 {
+    parse_vtt_timestamp_strict(ts).unwrap_or(0.0)
 }
 /// Parse SRT format (similar to VTT)
 fn parse_srt(content: &str) -> Vec<TranscriptCue> {
     parse_vtt(content)
 }
-/// Parse JSON transcript format
+/// Parse JSON transcript format (Podcasting 2.0 `application/json`):
+/// - Clamps missing/non-advancing `endTime` to the next segment's `startTime`.
+/// - Coalesces consecutive same-speaker word-level / short segments into
+///   readable multi-second cues instead of 1 DOM node per word.
 fn parse_json_transcript(content: &str) -> Vec<TranscriptCue> {
     #[derive(serde::Deserialize)]
     struct JsonSegment {
@@ -615,21 +788,92 @@ fn parse_json_transcript(content: &str) -> Vec<TranscriptCue> {
     struct JsonTranscript {
         segments: Option<Vec<JsonSegment>>,
     }
-    if let Ok(transcript) = serde_json::from_str::<JsonTranscript>(content)
-        && let Some(segments) = transcript.segments {
-            return segments
-                .into_iter()
-                .filter_map(|s| {
-                    Some(TranscriptCue {
-                        start_time: s.start_time?,
-                        end_time: s.end_time.unwrap_or(s.start_time? + 5.0),
-                        text: s.body?,
-                        speaker: s.speaker,
-                    })
-                })
-                .collect();
+    let Ok(transcript) = serde_json::from_str::<JsonTranscript>(content) else {
+        return Vec::new();
+    };
+    let Some(segments) = transcript.segments else {
+        return Vec::new();
+    };
+
+    let mut raw: Vec<(f64, Option<f64>, String, Option<String>)> = Vec::with_capacity(segments.len());
+    for s in segments {
+        let Some(start) = s.start_time.filter(|t| t.is_finite() && *t >= 0.0) else {
+            continue;
+        };
+        let Some(body) = s.body else {
+            continue;
+        };
+        let trimmed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.is_empty() {
+            continue;
         }
-    Vec::new()
+        let end = s
+            .end_time
+            .filter(|t| t.is_finite() && *t > start);
+        let speaker = s
+            .speaker
+            .map(|sp| sp.trim().to_string())
+            .filter(|sp| !sp.is_empty());
+        raw.push((start, end, trimmed, speaker));
+    }
+
+    let mut resolved: Vec<TranscriptCue> = Vec::with_capacity(raw.len());
+    for idx in 0..raw.len() {
+        let (start, end_opt, ref text, ref speaker) = raw[idx];
+        let next_start = raw.get(idx + 1).map(|n| n.0);
+        let end_time = match end_opt {
+            Some(e) => e,
+            None => match next_start {
+                Some(ns) if ns > start => ns,
+                _ => start + 5.0,
+            },
+        };
+        resolved.push(TranscriptCue {
+            start_time: start,
+            end_time,
+            text: text.clone(),
+            speaker: speaker.clone(),
+        });
+    }
+
+    // Coalesce consecutive same-speaker short/word-level segments into readable cues.
+    const MAX_COALESCED_DURATION_SECS: f64 = 12.0;
+    const MIN_SENTENCE_BREAK_SECS: f64 = 4.0;
+    const MAX_GAP_SECS: f64 = 1.5;
+    const MAX_COALESCED_CHARS: usize = 220;
+
+    let mut coalesced: Vec<TranscriptCue> = Vec::new();
+    for cue in resolved {
+        let can_merge = coalesced.last().is_some_and(|prev| {
+            let same_speaker = prev.speaker == cue.speaker;
+            let gap = cue.start_time - prev.end_time;
+            let combined_dur = cue.end_time - prev.start_time;
+            let combined_len = prev.text.len() + 1 + cue.text.len();
+            let prev_dur = prev.end_time - prev.start_time;
+            let prev_ends_sentence = prev.text.ends_with(['.', '!', '?']);
+            let looks_like_fragment = prev.text.split_whitespace().count() <= 4
+                || cue.text.split_whitespace().count() <= 4
+                || prev_dur < MIN_SENTENCE_BREAK_SECS;
+            same_speaker
+                && looks_like_fragment
+                && (-0.25..=MAX_GAP_SECS).contains(&gap)
+                && combined_dur <= MAX_COALESCED_DURATION_SECS
+                && combined_len <= MAX_COALESCED_CHARS
+                && !(prev_ends_sentence && prev_dur >= MIN_SENTENCE_BREAK_SECS)
+        });
+        if can_merge {
+            if let Some(prev) = coalesced.last_mut() {
+                if !cue.text.starts_with([',', '.', '!', '?', ';', ':']) {
+                    prev.text.push(' ');
+                }
+                prev.text.push_str(&cue.text);
+                prev.end_time = prev.end_time.max(cue.end_time);
+            }
+        } else {
+            coalesced.push(cue);
+        }
+    }
+    coalesced
 }
 /// Parse plain text (one line = one cue, no timing)
 fn parse_plain_text(content: &str) -> Vec<TranscriptCue> {
@@ -890,15 +1134,26 @@ fn parse_html_transcript(content: &str) -> Vec<TranscriptCue> {
     }
     cues
 }
-/// Extract speaker name from VTT voice tag or "Speaker: " prefix
+/// Extract speaker name from VTT voice tag (`<v Name>` or `<v.class1.class2 Name>`)
+/// or `"Speaker: "` prefix.
 fn extract_speaker(text: &str) -> (Option<String>, String) {
-    if text.starts_with("<v ")
-        && let Some(end_tag) = text.find('>') {
-            let speaker = text[3..end_tag].to_string();
-            let rest = &text[end_tag + 1..];
-            let clean = rest.replace("</v>", "").trim().to_string();
-            return (Some(speaker), clean);
+    if let Some(after_v) = text.strip_prefix("<v")
+        && let Some(end_tag) = after_v.find('>')
+    {
+        let header = &after_v[..end_tag];
+        // Valid voice span begins with whitespace (`<v Name>`) or `.class` (`<v.host Name>`).
+        let valid_v = header.starts_with([' ', '\t']) || header.starts_with('.');
+        if valid_v
+            && let Some(ws_pos) = header.find([' ', '\t'])
+        {
+            let speaker = header[ws_pos..].trim();
+            if !speaker.is_empty() {
+                let rest = &after_v[end_tag + 1..];
+                let clean = rest.replace("</v>", "").trim().to_string();
+                return (Some(speaker.to_string()), clean);
+            }
         }
+    }
     if let Some(colon_pos) = text.find(": ") {
         let potential_speaker = &text[..colon_pos];
         let word_count = potential_speaker.split_whitespace().count();
@@ -960,5 +1215,70 @@ mod tests {
         assert_eq!(vtt_cues.len(), 1);
         assert_eq!(vtt_cues[0].speaker.as_deref(), Some("Jane"));
         assert_eq!(vtt_cues[0].text, "Hello VTT");
+    }
+
+    #[test]
+    fn parse_vtt_skips_note_style_region_and_supports_class_voice_and_entities() {
+        let vtt = "\u{FEFF}WEBVTT\n\n\
+            NOTE\n00:00:00.000 --> 00:00:01.000\nShould not be parsed as a cue\n\n\
+            STYLE\n::cue { color: white; }\n\n\
+            REGION\nid:top\n\n\
+            00:00:02.000 --> 00:00:05.500\n\
+            <v.host.loud Alice Smith>Hello <b>world</b> &amp; 2 < 3!</v>\n";
+        let cues = parse_transcript(vtt, "text/vtt");
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].speaker.as_deref(), Some("Alice Smith"));
+        assert_eq!(cues[0].text, "Hello world & 2 < 3!");
+        assert_eq!(cues[0].start_time, 2.0);
+        assert_eq!(cues[0].end_time, 5.5);
+    }
+
+    #[test]
+    fn parse_json_transcript_coalesces_word_segments_and_clamps_missing_endtime() {
+        let json = r#"{
+            "segments": [
+                {"startTime": 0.0, "body": "Hello", "speaker": "Alice"},
+                {"startTime": 0.5, "endTime": 1.0, "body": "world", "speaker": "Alice"},
+                {"startTime": 1.0, "endTime": 1.6, "body": "today.", "speaker": "Alice"},
+                {"startTime": 2.0, "endTime": 3.0, "body": "Hi", "speaker": "Bob"},
+                {"startTime": 3.1, "body": "Alice!", "speaker": "Bob"}
+            ]
+        }"#;
+        let cues = parse_transcript(json, "application/json");
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].speaker.as_deref(), Some("Alice"));
+        assert_eq!(cues[0].text, "Hello world today.");
+        assert_eq!(cues[0].start_time, 0.0);
+        assert_eq!(cues[0].end_time, 1.6);
+        assert_eq!(cues[1].speaker.as_deref(), Some("Bob"));
+        assert_eq!(cues[1].text, "Hi Alice!");
+        assert_eq!(cues[1].start_time, 2.0);
+        assert_eq!(cues[1].end_time, 8.1);
+    }
+
+    #[test]
+    fn preferred_transcript_prefers_timed_formats_over_plain_text() {
+        let refs = vec![
+            TranscriptRef {
+                url: "https://example.com/a.txt".into(),
+                transcript_type: "text/plain".into(),
+                language: Some("en".into()),
+                rel: None,
+            },
+            TranscriptRef {
+                url: "https://example.com/a.srt".into(),
+                transcript_type: "application/srt".into(),
+                language: Some("en".into()),
+                rel: None,
+            },
+            TranscriptRef {
+                url: "https://example.com/a.vtt".into(),
+                transcript_type: "text/vtt".into(),
+                language: Some("en".into()),
+                rel: Some("captions".into()),
+            },
+        ];
+        assert_eq!(preferred_transcript_index(&refs), 2);
+        assert_eq!(transcript_format_badge("text/vtt", Some("captions")), "VTT CC");
     }
 }

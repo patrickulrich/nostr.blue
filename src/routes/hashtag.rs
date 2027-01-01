@@ -1,8 +1,8 @@
 use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{AlertTriangleIcon, HashIcon, RefreshIcon, ShieldIcon};
 use crate::components::{
-    ClientInitializing, LoadMoreNotice, NewItemsNotice, NoteCard, NoteCardSkeleton,
-    PublishQueueIndicator, WotTogglePill,
+    ArticleCard, CardErrorBoundary, ClientInitializing, LoadMoreNotice, NewItemsNotice, NoteCard,
+    NoteCardSkeleton, PhotoCard, PollCard, PublishQueueIndicator, VideoCard, WotTogglePill,
 };
 use crate::hooks::use_viewport_engagement::{
     spawn_coalesced_count_flush, use_viewport_engagement_observer,
@@ -12,27 +12,89 @@ use crate::hooks::{
     use_windowed_list_scoped, FeedPage, LiveSubscriptionFilter, PagingMode, Paint, WindowConfig,
 };
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
+use crate::routes::Route;
 use crate::stores::nostr_client;
 use crate::stores::social::wot_store;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, EventId, Filter, Kind, Timestamp};
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind, Timestamp, ToBech32};
 use std::time::Duration;
 
 const SPARSE_WOT_MAX_WALKS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HashtagKindFilter {
+    All,
+    Notes,
+    Articles,
+    Photos,
+    Videos,
+    Polls,
+    Wiki,
+}
+
+impl HashtagKindFilter {
+    const ALL_TABS: &'static [Self] = &[
+        Self::All,
+        Self::Notes,
+        Self::Articles,
+        Self::Photos,
+        Self::Videos,
+        Self::Polls,
+        Self::Wiki,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Notes => "Notes",
+            Self::Articles => "Articles",
+            Self::Photos => "Photos",
+            Self::Videos => "Videos",
+            Self::Polls => "Polls",
+            Self::Wiki => "Wiki",
+        }
+    }
+
+    fn kinds(self) -> Vec<Kind> {
+        match self {
+            Self::All => vec![
+                Kind::TextNote,
+                Kind::LongFormTextNote,
+                Kind::Custom(20),
+                Kind::Custom(21),
+                Kind::Custom(22),
+                Kind::Poll,
+                Kind::Custom(30818),
+            ],
+            Self::Notes => vec![Kind::TextNote],
+            Self::Articles => vec![Kind::LongFormTextNote],
+            Self::Photos => vec![Kind::Custom(20)],
+            Self::Videos => vec![Kind::Custom(21), Kind::Custom(22)],
+            Self::Polls => vec![Kind::Poll],
+            Self::Wiki => vec![Kind::Custom(30818)],
+        }
+    }
+
+    fn matches_kind(self, kind: Kind) -> bool {
+        self.kinds().contains(&kind)
+    }
+}
 
 #[component]
 pub fn Hashtag(tag: String) -> Element {
     let tag_display = tag.clone();
     let mut wot_only = use_signal(|| false);
+    let mut kind_filter = use_signal(|| HashtagKindFilter::All);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
-    let feed_key = (tag.clone(), *wot_only.read());
+    let active_kind_filter = *kind_filter.read();
+    let feed_key = (tag.clone(), *wot_only.read(), active_kind_filter);
     let feed = use_paginated_feed_with_local_cache(
         feed_key,
         || true,
-        |(tag, filter_wot): (String, bool)| async move {
+        |(tag, filter_wot, kf): (String, bool, HashtagKindFilter)| async move {
             let filter = Filter::new()
-                .kind(Kind::TextNote)
+                .kinds(kf.kinds())
                 .hashtag(tag.to_lowercase())
                 .limit(50);
             let mut events = nostr_client::query_db(filter).await.unwrap_or_default();
@@ -42,8 +104,10 @@ pub fn Hashtag(tag: String) -> Element {
             events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             events
         },
-        |(tag, filter_wot): (String, bool), until: Option<u64>, _paint: Paint<Event>| async move {
-            load_hashtag_feed_page(&tag, until, filter_wot).await
+        |(tag, filter_wot, kf): (String, bool, HashtagKindFilter),
+         until: Option<u64>,
+         _paint: Paint<Event>| async move {
+            load_hashtag_feed_page(&tag, until, filter_wot, kf).await
         },
         |event: &Event| event.id,
         PagingMode::Sentinel,
@@ -54,16 +118,16 @@ pub fn Hashtag(tag: String) -> Element {
     let live_wot = *wot_only.read();
     let live_filter = Some(LiveSubscriptionFilter::Global(
         Filter::new()
-            .kind(Kind::TextNote)
+            .kinds(active_kind_filter.kinds())
             .hashtag(normalized_tag_live),
     ));
     let new_items = use_new_feed_items(
         &feed,
         live_filter,
-        (tag.to_lowercase(), live_wot),
+        (tag.to_lowercase(), live_wot, active_kind_filter),
         |event: &Event| event.id,
         move |event: &Event| {
-            let matches_tag = event.kind == Kind::TextNote
+            let matches_tag = active_kind_filter.matches_kind(event.kind)
                 && event.tags.iter().any(|t| {
                     t.kind() == "t"
                         && t.content()
@@ -92,7 +156,7 @@ pub fn Hashtag(tag: String) -> Element {
         let nonce = count_flush_nonce.track();
         spawn_coalesced_count_flush(nonce, count_flush_nonce, pending_count_flush, 20);
     });
-    let tag_reset_key = (tag.clone(), *wot_only.read());
+    let tag_reset_key = (tag.clone(), *wot_only.read(), active_kind_filter);
     use_effect(use_reactive(&tag_reset_key, move |_| {
         engagement_observer.reset();
     }));
@@ -160,6 +224,27 @@ pub fn Hashtag(tag: String) -> Element {
                         }
                     }
                 }
+                div { class: "px-3 sm:px-4 pb-2 flex items-center gap-1.5 overflow-x-auto scrollbar-hide",
+                    for tab in HashtagKindFilter::ALL_TABS {
+                        {
+                            let tab = *tab;
+                            let selected = active_kind_filter == tab;
+                            rsx! {
+                                button {
+                                    key: "hashtag-tab-{tab.label()}",
+                                    r#type: "button",
+                                    class: if selected {
+                                        "px-3 py-1 rounded-full text-xs font-semibold bg-primary/15 text-primary whitespace-nowrap transition cursor-pointer"
+                                    } else {
+                                        "px-3 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent whitespace-nowrap transition cursor-pointer"
+                                    },
+                                    onclick: move |_| kind_filter.set(tab),
+                                    "{tab.label()}"
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if let Some(err) = feed.error.read().as_ref() {
@@ -204,15 +289,102 @@ pub fn Hashtag(tag: String) -> Element {
                             key: "{event.id}",
                             class: "nb-virtual-item",
                             "data-virtual-index": "{tag_window.start + offset}",
-                            NoteCard {
-                                event: event.clone(),
-                                collapsible: true,
-                                managed_counts: true,
-                                show_reply_context: true,
-                                show_wot_cue: true,
-                                cached_muted_posts: cached_muted_posts.read().clone(),
-                                cached_blocked_users: cached_blocked_users.read().clone(),
-                                cached_muted_words: cached_muted_words.read().clone(),
+                            CardErrorBoundary {
+                                match event.kind.as_u16() {
+                                    30023 => rsx! {
+                                        div { class: "p-3",
+                                            ArticleCard { event: event.clone() }
+                                        }
+                                    },
+                                    20 => rsx! {
+                                        div { class: "p-3",
+                                            PhotoCard { event: event.clone() }
+                                        }
+                                    },
+                                    21 | 22 => rsx! {
+                                        div { class: "p-3",
+                                            VideoCard { event: event.clone() }
+                                        }
+                                    },
+                                    1068 => rsx! {
+                                        PollCard {
+                                            event: event.clone(),
+                                            show_wot_cue: true,
+                                        }
+                                    },
+                                    30818 => {
+                                        let d_tag = crate::utils::event::tag_value(event, "d")
+                                            .unwrap_or_default();
+                                        let title = crate::utils::event::tag_value(event, "title")
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| {
+                                                if d_tag.is_empty() {
+                                                    "Wiki Article".to_string()
+                                                } else {
+                                                    d_tag.clone()
+                                                }
+                                            });
+                                        let summary = crate::utils::event::tag_value(event, "summary")
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| {
+                                                let trimmed = event.content.trim();
+                                                if trimmed.chars().count() > 200 {
+                                                    format!(
+                                                        "{}…",
+                                                        trimmed.chars().take(200).collect::<String>()
+                                                    )
+                                                } else {
+                                                    trimmed.to_string()
+                                                }
+                                            });
+                                        let npub = event
+                                            .pubkey
+                                            .to_bech32()
+                                            .unwrap_or_else(|_| event.pubkey.to_hex());
+                                        let target_route = if d_tag.is_empty() {
+                                            Route::WikiHome {}
+                                        } else {
+                                            Route::WikiDetail {
+                                                npub,
+                                                identifier: d_tag,
+                                            }
+                                        };
+                                        rsx! {
+                                            div { class: "p-4 hover:bg-accent/30 transition",
+                                                Link {
+                                                    to: target_route,
+                                                    class: "block space-y-1.5",
+                                                    div { class: "flex items-center gap-2 text-xs text-muted-foreground",
+                                                        span { class: "px-2 py-0.5 rounded-full bg-primary/10 text-primary font-medium",
+                                                            "Wiki"
+                                                        }
+                                                        span { "{crate::utils::format::format_relative_time_or(event.created_at.as_secs(), \"now\")}" }
+                                                    }
+                                                    h3 { class: "text-base font-semibold text-foreground",
+                                                        "{title}"
+                                                    }
+                                                    if !summary.is_empty() {
+                                                        p { class: "text-sm text-muted-foreground line-clamp-3",
+                                                            "{summary}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => rsx! {
+                                        NoteCard {
+                                            event: event.clone(),
+                                            collapsible: true,
+                                            managed_counts: true,
+                                            show_reply_context: true,
+                                            show_wot_cue: true,
+                                            cached_muted_posts: cached_muted_posts.read().clone(),
+                                            cached_blocked_users: cached_blocked_users.read().clone(),
+                                            cached_muted_words: cached_muted_words.read().clone(),
+                                        }
+                                    },
+                                }
                             }
                         }
                     }
@@ -293,6 +465,7 @@ async fn load_hashtag_feed_page(
     tag: &str,
     until: Option<u64>,
     wot_only: bool,
+    kind_filter: HashtagKindFilter,
 ) -> Result<FeedPage<Event>, String> {
     let apply_wot = wot_only && wot_store::is_wot_active();
     let max_walks = if apply_wot { SPARSE_WOT_MAX_WALKS } else { 1 };
@@ -302,7 +475,7 @@ async fn load_hashtag_feed_page(
     let mut raw_has_more = false;
 
     for _ in 0..max_walks {
-        let raw_events = load_hashtag_feed_raw(tag, cursor).await?;
+        let raw_events = load_hashtag_feed_raw(tag, cursor, kind_filter).await?;
         let raw_len = raw_events.len();
         let raw_oldest = raw_events.last().map(|e| e.created_at.as_secs());
         raw_has_more = raw_len > 0;
@@ -340,10 +513,14 @@ async fn load_hashtag_feed_page(
     })
 }
 
-async fn load_hashtag_feed_raw(tag: &str, until: Option<u64>) -> Result<Vec<Event>, String> {
+async fn load_hashtag_feed_raw(
+    tag: &str,
+    until: Option<u64>,
+    kind_filter: HashtagKindFilter,
+) -> Result<Vec<Event>, String> {
     let normalized_tag = tag.to_lowercase();
     let mut filter = Filter::new()
-        .kind(Kind::TextNote)
+        .kinds(kind_filter.kinds())
         .hashtag(normalized_tag)
         .limit(50);
     if let Some(until_ts) = until {

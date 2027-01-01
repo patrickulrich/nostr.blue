@@ -454,7 +454,13 @@ pub fn music_rss_artist(artist: &str) -> RoutePath {
 }
 
 pub fn music_track_detail(track_id: &str) -> RoutePath {
-    RoutePath(format!("/music/track/{}", enc(track_id)))
+    music_track_detail_at(track_id, None)
+}
+
+pub fn music_track_detail_at(track_id: &str, t: Option<u64>) -> RoutePath {
+    let base = format!("/music/track/{}", enc(track_id));
+    let t_str = t.map(|s| s.to_string());
+    with_optional_query(&base, &[("t", t_str.as_deref())])
 }
 
 pub fn podcast_home() -> RoutePath {
@@ -478,15 +484,31 @@ pub fn podcast_rss_feed_detail(podcast_id: &str) -> RoutePath {
 }
 
 pub fn podcast_nostr_episode_detail(naddr: &str) -> RoutePath {
-    RoutePath(format!("/podcast/nostr/episode/{}", enc(naddr)))
+    podcast_nostr_episode_detail_at(naddr, None)
+}
+
+pub fn podcast_nostr_episode_detail_at(naddr: &str, t: Option<u64>) -> RoutePath {
+    let base = format!("/podcast/nostr/episode/{}", enc(naddr));
+    let t_str = t.map(|s| s.to_string());
+    with_optional_query(&base, &[("t", t_str.as_deref())])
 }
 
 pub fn podcast_rss_episode_detail(podcast_id: &str, episode_id: &str) -> RoutePath {
-    RoutePath(format!(
+    podcast_rss_episode_detail_at(podcast_id, episode_id, None)
+}
+
+pub fn podcast_rss_episode_detail_at(
+    podcast_id: &str,
+    episode_id: &str,
+    t: Option<u64>,
+) -> RoutePath {
+    let base = format!(
         "/podcast/rss/episode/{}/{}",
         enc(podcast_id),
         enc(episode_id)
-    ))
+    );
+    let t_str = t.map(|s| s.to_string());
+    with_optional_query(&base, &[("t", t_str.as_deref())])
 }
 
 pub fn radio_home() -> RoutePath {

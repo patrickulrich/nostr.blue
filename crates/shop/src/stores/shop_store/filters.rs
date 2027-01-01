@@ -9,15 +9,126 @@ use nostrblue_protocol::nip99_commerce::{
 };
 use std::collections::BTreeMap;
 
+/// Settlement / pricing asset filter facet (`Section 3.14a`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShopAssetFilter {
+    #[default]
+    All,
+    Btc,
+    Bch,
+    Xsl,
+    Fiat,
+}
+
+impl ShopAssetFilter {
+    pub fn matches_price(self, price: &crate::utils::nip99::ProductPrice) -> bool {
+        match self {
+            Self::All => true,
+            Self::Btc => !price.is_bch() && !price.is_scruple() && !price.is_fiat(),
+            Self::Bch => price.is_bch(),
+            Self::Xsl => price.is_scruple(),
+            Self::Fiat => price.is_fiat(),
+        }
+    }
+}
+
+/// Cached FX rate snapshot (`USD per 1 BTC`, `USD per 1 BCH`, optional `USD per 1 XSL`)
+/// used for cross-asset price range filtering and sorting (`Section 3.14a`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShopPriceFxSnapshot {
+    pub btc_usd: Option<f64>,
+    pub bch_usd: Option<f64>,
+    pub xsl_usd: Option<f64>,
+}
+
+impl ShopPriceFxSnapshot {
+    pub fn from_cached_rates() -> Self {
+        if dioxus::core::Runtime::try_current().is_none() {
+            return Self::default();
+        }
+        Self {
+            btc_usd: crate::services::btc_price::get_btc_price("USD"),
+            bch_usd: crate::services::btc_price::get_bch_price("USD"),
+            xsl_usd: None,
+        }
+    }
+}
+
+/// Convert a product price across BTC, Fiat, BCH, and Scruple (XSL) into BTC satoshi
+/// equivalents using cached FX rates when available (`Section 3.14a`).
+pub fn product_price_in_sats_with_fx(
+    price: &crate::utils::nip99::ProductPrice,
+    fx: &ShopPriceFxSnapshot,
+) -> Option<u64> {
+    if !price.amount.is_finite() || price.amount < 0.0 {
+        return None;
+    }
+    let max_sats = nostrblue_protocol::nip99_commerce::MAX_SAFE_MINOR_UNITS as f64;
+    if price.is_bch() {
+        let bch_sats = price.to_bch_sats()?;
+        let bch_usd = fx.bch_usd.filter(|&v| v > 0.0 && v.is_finite())?;
+        let btc_usd = fx.btc_usd.filter(|&v| v > 0.0 && v.is_finite())?;
+        let eq = (bch_sats as f64) * (bch_usd / btc_usd);
+        if !eq.is_finite() || eq < 0.0 || eq > max_sats {
+            return None;
+        }
+        return Some(eq.round() as u64);
+    }
+    if price.is_scruple() {
+        let grains = price.to_grains()?;
+        let xsl_usd = fx.xsl_usd.filter(|&v| v > 0.0 && v.is_finite())?;
+        let btc_usd = fx.btc_usd.filter(|&v| v > 0.0 && v.is_finite())?;
+        let eq = (grains as f64) * (xsl_usd / btc_usd);
+        if !eq.is_finite() || eq < 0.0 || eq > max_sats {
+            return None;
+        }
+        return Some(eq.round() as u64);
+    }
+    if !price.is_fiat() {
+        return price.to_sats();
+    }
+    if price.currency.eq_ignore_ascii_case("usd")
+        && let Some(btc_usd) = fx.btc_usd.filter(|&v| v > 0.0 && v.is_finite())
+    {
+        let eq = (price.amount / btc_usd) * 100_000_000.0;
+        if eq.is_finite() && eq >= 0.0 && eq <= max_sats {
+            return Some(eq.round() as u64);
+        }
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        return price.to_sats();
+    }
+    None
+}
+
+fn price_native_sort_parts(price: &crate::utils::nip99::ProductPrice) -> (u8, u64) {
+    if price.is_bch() {
+        (1u8, price.to_bch_sats().unwrap_or(u64::MAX))
+    } else if price.is_scruple() {
+        (2u8, price.to_grains().unwrap_or(u64::MAX))
+    } else if !price.is_fiat() {
+        (0u8, price.to_sats().unwrap_or(u64::MAX))
+    } else {
+        let cents = if price.amount.is_finite() && price.amount >= 0.0 {
+            (price.amount * 100.0).round() as u64
+        } else {
+            u64::MAX
+        };
+        (3u8, cents)
+    }
+}
+
 /// Filter state for client-side faceted filtering.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShopFilterState {
     /// Filter by category tag
     pub category: Option<String>,
-    /// Minimum price in sats
+    /// Minimum price in sats (or native minor units when filtered to BCH/XSL)
     pub min_price_sats: Option<u64>,
-    /// Maximum price in sats
+    /// Maximum price in sats (or native minor units when filtered to BCH/XSL)
     pub max_price_sats: Option<u64>,
+    /// Filter by settlement / pricing asset (`All / BTC / BCH / XSL / Fiat`)
+    pub asset: Option<ShopAssetFilter>,
     /// Filter by product format (digital / physical)
     pub format: Option<ProductFormat>,
     /// Filter by visibility
@@ -53,6 +164,9 @@ impl ShopFilterState {
         if self.min_price_sats.is_some() || self.max_price_sats.is_some() {
             count += 1;
         }
+        if self.asset.is_some_and(|a| a != ShopAssetFilter::All) {
+            count += 1;
+        }
         if self.format.is_some() {
             count += 1;
         }
@@ -80,6 +194,7 @@ impl ShopFilterState {
         self.category.is_none()
             && self.min_price_sats.is_none()
             && self.max_price_sats.is_none()
+            && self.asset.is_none_or(|a| a == ShopAssetFilter::All)
             && self.format.is_none()
             && self.visibility.is_none()
             && self.merchant_pubkey.is_none()
@@ -147,10 +262,11 @@ pub fn is_product_in_stock_in_catalog(product: &Product, catalog: &[Product]) ->
         if product.is_sold() || !product.is_visible() {
             return false;
         }
+        let parent_norm = super::normalize_shop_coord(&product.coordinate);
         return concrete_family_variations(product, catalog)
             .into_iter()
             .any(|child| {
-                !child.coordinate.eq_ignore_ascii_case(&product.coordinate)
+                super::normalize_shop_coord(&child.coordinate) != parent_norm
                     && child.is_visible()
                     && is_product_directly_purchasable(&child)
                     && child.is_in_stock()
@@ -224,6 +340,21 @@ pub fn filter_products_with_wot<F>(
 where
     F: Fn(&str) -> bool,
 {
+    let fx = ShopPriceFxSnapshot::from_cached_rates();
+    filter_products_with_wot_and_fx(products, filters, wot_predicate, &fx)
+}
+
+/// Filter products with explicit FX rates (`Section 3.14a`) so BCH and Scruple (XSL)
+/// listings convert via FX when available and are never silently dropped when unquoted.
+pub fn filter_products_with_wot_and_fx<F>(
+    products: &[Product],
+    filters: &ShopFilterState,
+    wot_predicate: Option<F>,
+    fx: &ShopPriceFxSnapshot,
+) -> Vec<Product>
+where
+    F: Fn(&str) -> bool,
+{
     let precision = if filters.geohash_precision == 0 {
         4
     } else {
@@ -239,19 +370,31 @@ where
             {
                 return false;
             }
-            if let Some(price_sats) = product.price.to_sats() {
-                if let Some(min) = filters.min_price_sats
-                    && price_sats < min
-                {
-                    return false;
-                }
-                if let Some(max) = filters.max_price_sats
-                    && price_sats > max
-                {
-                    return false;
-                }
-            } else if filters.min_price_sats.is_some() || filters.max_price_sats.is_some() {
+            if let Some(asset_filter) = filters.asset
+                && !asset_filter.matches_price(&product.price)
+            {
                 return false;
+            }
+            if filters.min_price_sats.is_some() || filters.max_price_sats.is_some() {
+                let comparable = match filters.asset {
+                    Some(ShopAssetFilter::Bch) => product.price.to_bch_sats(),
+                    Some(ShopAssetFilter::Xsl) => product.price.to_grains(),
+                    _ => product_price_in_sats_with_fx(&product.price, fx),
+                };
+                if let Some(price_val) = comparable {
+                    if let Some(min) = filters.min_price_sats
+                        && price_val < min
+                    {
+                        return false;
+                    }
+                    if let Some(max) = filters.max_price_sats
+                        && price_val > max
+                    {
+                        return false;
+                    }
+                } else if !product.price.is_bch() && !product.price.is_scruple() {
+                    return false;
+                }
             }
             if let Some(category) = &filters.category
                 && !product
@@ -394,10 +537,21 @@ impl ProductFamilyGroup {
     /// Prefers concrete purchasable variations over a non-purchasable `Variable` parent
     /// when concrete variations exist.
     pub fn lowest_price_variant(&self) -> &Product {
+        let fx = ShopPriceFxSnapshot::from_cached_rates();
         let price_cmp = |a: &&Product, b: &&Product| {
-            let sa = a.price.to_sats().unwrap_or(u64::MAX);
-            let sb = b.price.to_sats().unwrap_or(u64::MAX);
-            sa.cmp(&sb).then_with(|| {
+            let ka = product_price_in_sats_with_fx(&a.price, &fx)
+                .map(|s| (0u8, s, 0u8, 0u64))
+                .unwrap_or_else(|| {
+                    let (rank, minor) = price_native_sort_parts(&a.price);
+                    (1u8, u64::MAX, rank, minor)
+                });
+            let kb = product_price_in_sats_with_fx(&b.price, &fx)
+                .map(|s| (0u8, s, 0u8, 0u64))
+                .unwrap_or_else(|| {
+                    let (rank, minor) = price_native_sort_parts(&b.price);
+                    (1u8, u64::MAX, rank, minor)
+                });
+            ka.cmp(&kb).then_with(|| {
                 a.price
                     .amount
                     .partial_cmp(&b.price.amount)
@@ -559,6 +713,20 @@ pub enum ProductSortBy {
 
 /// Sort products.
 pub fn sort_products(products: &mut Vec<Product>, sort_by: ProductSortBy) {
+    let fx = ShopPriceFxSnapshot::from_cached_rates();
+    sort_products_with_fx(products, sort_by, &fx);
+}
+
+/// Sort products with explicit cross-asset FX rates (`Section 3.14a`).
+///
+/// For `PriceLow` / `PriceHigh`, converts BTC, Fiat, BCH, and Scruple (XSL) listings
+/// to BTC satoshi equivalents when FX rates exist, and deterministically orders any
+/// unquoted BCH/XSL listings by their native minor units after comparable listings.
+pub fn sort_products_with_fx(
+    products: &mut Vec<Product>,
+    sort_by: ProductSortBy,
+    fx: &ShopPriceFxSnapshot,
+) {
     match sort_by {
         ProductSortBy::FreshDiverse => {
             products.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -569,14 +737,30 @@ pub fn sort_products(products: &mut Vec<Product>, sort_by: ProductSortBy) {
             products.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
         }
         ProductSortBy::PriceLow => products.sort_compact_by(|a, b| {
-            let a_sats = a.price.to_sats().unwrap_or(u64::MAX);
-            let b_sats = b.price.to_sats().unwrap_or(u64::MAX);
-            a_sats.cmp(&b_sats)
+            let (a_rank, a_native) = price_native_sort_parts(&a.price);
+            let (b_rank, b_native) = price_native_sort_parts(&b.price);
+            let ka = match product_price_in_sats_with_fx(&a.price, fx) {
+                Some(eq) => (0u8, eq, a_rank, a_native),
+                None => (1u8, 0u64, a_rank, a_native),
+            };
+            let kb = match product_price_in_sats_with_fx(&b.price, fx) {
+                Some(eq) => (0u8, eq, b_rank, b_native),
+                None => (1u8, 0u64, b_rank, b_native),
+            };
+            ka.cmp(&kb).then_with(|| b.created_at.cmp(&a.created_at))
         }),
         ProductSortBy::PriceHigh => products.sort_compact_by(|a, b| {
-            let a_sats = a.price.to_sats().unwrap_or(0);
-            let b_sats = b.price.to_sats().unwrap_or(0);
-            b_sats.cmp(&a_sats)
+            let (a_rank, a_native) = price_native_sort_parts(&a.price);
+            let (b_rank, b_native) = price_native_sort_parts(&b.price);
+            let ka = match product_price_in_sats_with_fx(&a.price, fx) {
+                Some(eq) => (0u8, std::cmp::Reverse(eq), a_rank, std::cmp::Reverse(a_native)),
+                None => (1u8, std::cmp::Reverse(0u64), a_rank, std::cmp::Reverse(a_native)),
+            };
+            let kb = match product_price_in_sats_with_fx(&b.price, fx) {
+                Some(eq) => (0u8, std::cmp::Reverse(eq), b_rank, std::cmp::Reverse(b_native)),
+                None => (1u8, std::cmp::Reverse(0u64), b_rank, std::cmp::Reverse(b_native)),
+            };
+            ka.cmp(&kb).then_with(|| b.created_at.cmp(&a.created_at))
         }),
         ProductSortBy::Rating => {
             products.sort_by_cached_key(|p| {
@@ -800,5 +984,109 @@ mod tests {
         ];
         // Only the visible Simple product + visible Variable parent count (2, NOT 7 or 4).
         assert_eq!(count_merchant_top_level_listings(&catalog), 2);
+    }
+
+    #[test]
+    fn section_3_14a_multi_asset_price_filter_sort_and_asset_facet() {
+        let mpk = "3".repeat(64);
+        let mut p_btc_low = sample_product("btc-low", &mpk, 100);
+        p_btc_low.price = ProductPrice::new(10_000.0, "sats"); // $10 at $100k/BTC
+
+        let mut p_btc_high = sample_product("btc-high", &mpk, 101);
+        p_btc_high.price = ProductPrice::new(100_000.0, "sats"); // $100 at $100k/BTC
+
+        let mut p_fiat = sample_product("fiat-mid", &mpk, 102);
+        p_fiat.price = ProductPrice::new(50.0, "USD"); // 50,000 sats at $100k/BTC
+
+        let mut p_bch = sample_product("bch-mid", &mpk, 103);
+        p_bch.price = ProductPrice::new(0.1, "BCH"); // $40 at $400/BCH -> 40,000 sats at $100k/BTC
+
+        let mut p_xsl = sample_product("xsl-item", &mpk, 104);
+        p_xsl.price = ProductPrice::new(2.0, "XSL"); // 200,000,000 grains; unquoted when xsl_usd=None
+
+        let catalog = vec![
+            p_btc_low.clone(),
+            p_btc_high.clone(),
+            p_fiat.clone(),
+            p_bch.clone(),
+            p_xsl.clone(),
+        ];
+
+        // 1. With FX rates (BTC=$100k, BCH=$400, XSL unquoted):
+        //    - BCH converts to 40,000 sats and matches [20_000, 60_000] alongside $50 Fiat (50,000 sats).
+        //    - Unquoted XSL is NOT silently dropped under `All`.
+        let fx = ShopPriceFxSnapshot {
+            btc_usd: Some(100_000.0),
+            bch_usd: Some(400.0),
+            xsl_usd: None,
+        };
+        let ranged = filter_products_with_wot_and_fx(
+            &catalog,
+            &ShopFilterState {
+                min_price_sats: Some(20_000),
+                max_price_sats: Some(60_000),
+                ..Default::default()
+            },
+            Option::<fn(&str) -> bool>::None,
+            &fx,
+        );
+        let ranged_ids: Vec<&str> = ranged.iter().map(|p| p.d_tag.as_str()).collect();
+        assert_eq!(ranged_ids, vec!["fiat-mid", "bch-mid", "xsl-item"]);
+
+        // 2. PriceLow interleaves BCH (40k) and Fiat (50k) accurately between BTC (10k) and BTC (100k),
+        //    with unquoted XSL placed deterministically after comparable items.
+        let mut sorted_low = catalog.clone();
+        sort_products_with_fx(&mut sorted_low, ProductSortBy::PriceLow, &fx);
+        let low_ids: Vec<&str> = sorted_low.iter().map(|p| p.d_tag.as_str()).collect();
+        assert_eq!(
+            low_ids,
+            vec!["btc-low", "bch-mid", "fiat-mid", "btc-high", "xsl-item"]
+        );
+
+        // 3. PriceHigh orders comparable items High->Low and keeps unquoted XSL deterministic.
+        let mut sorted_high = catalog.clone();
+        sort_products_with_fx(&mut sorted_high, ProductSortBy::PriceHigh, &fx);
+        let high_ids: Vec<&str> = sorted_high.iter().map(|p| p.d_tag.as_str()).collect();
+        assert_eq!(
+            high_ids,
+            vec!["btc-high", "fiat-mid", "bch-mid", "btc-low", "xsl-item"]
+        );
+
+        // 4. Explicit asset facet filters cleanly across BTC, BCH, XSL, Fiat.
+        for (asset, expected) in [
+            (ShopAssetFilter::Btc, vec!["btc-low", "btc-high"]),
+            (ShopAssetFilter::Bch, vec!["bch-mid"]),
+            (ShopAssetFilter::Xsl, vec!["xsl-item"]),
+            (ShopAssetFilter::Fiat, vec!["fiat-mid"]),
+        ] {
+            let out = filter_products_with_wot_and_fx(
+                &catalog,
+                &ShopFilterState {
+                    asset: Some(asset),
+                    ..Default::default()
+                },
+                Option::<fn(&str) -> bool>::None,
+                &fx,
+            );
+            let ids: Vec<&str> = out.iter().map(|p| p.d_tag.as_str()).collect();
+            assert_eq!(ids, expected, "asset facet {asset:?}");
+        }
+
+        // 5. Offline (no FX rates): unquoted BCH/XSL are preserved when filtering by sat range under All,
+        //    and when filtered to XSL explicitly, min/max applies in native grains.
+        let offline_fx = ShopPriceFxSnapshot::default();
+        let xsl_native = filter_products_with_wot_and_fx(
+            &catalog,
+            &ShopFilterState {
+                asset: Some(ShopAssetFilter::Xsl),
+                min_price_sats: Some(100_000_000),
+                max_price_sats: Some(300_000_000),
+                ..Default::default()
+            },
+            Option::<fn(&str) -> bool>::None,
+            &offline_fx,
+        );
+        assert_eq!(xsl_native.len(), 1);
+        assert_eq!(xsl_native[0].d_tag, "xsl-item");
     }
 }

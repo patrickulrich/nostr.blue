@@ -1334,23 +1334,26 @@ fn bolt12_zap_verifies_dedups_payment_hash_and_binds_recipients() {
         target_eid: EventId,
         amount_msats: u64,
         preimage: [u8; 32],
-    ) -> Event {
+    ) -> (Event, String) {
         let secp = Secp256k1::new();
         let payer_kp = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array(&[0x11; 32]).unwrap());
         let payee_kp = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array(&[0x22; 32]).unwrap());
         let payer_pk = SecpPublicKey::from_keypair(&payer_kp).serialize();
         let payee_pk = SecpPublicKey::from_keypair(&payee_kp).serialize();
 
+        let t_chains = make_tlv(2, &BITCOIN_MAINNET_CHAIN_HASH);
+        let t_desc = make_tlv(10, b"test offer");
+        let t_issuer = make_tlv(22, &payee_pk);
         let mut offer_payload = Vec::new();
-        offer_payload.extend_from_slice(&make_tlv(2, &BITCOIN_MAINNET_CHAIN_HASH).1);
-        offer_payload.extend_from_slice(&make_tlv(10, b"test offer").1);
-        offer_payload.extend_from_slice(&make_tlv(22, &payee_pk).1);
+        offer_payload.extend_from_slice(&t_chains.1);
+        offer_payload.extend_from_slice(&t_desc.1);
+        offer_payload.extend_from_slice(&t_issuer.1);
         let offer = encode_bech32_no_cs("lno", &offer_payload);
 
         let intent = build_bolt12_zap_intent_builder(&Bolt12ZapIntentParams {
             recipient_pubkey: recipient.public_key(),
             amount_msats,
-            offer,
+            offer: offer.clone(),
             zap_id: generate_zap_id().unwrap(),
             target_event_id: Some(target_eid),
             target_coordinate: None,
@@ -1367,6 +1370,9 @@ fn bolt12_zap_verifies_dedups_payment_hash_and_binds_recipients() {
 
         let t0 = make_tlv(TLV_INVREQ_METADATA, &[0xaa; 8]);
         let included = vec![
+            t_chains,
+            t_desc,
+            t_issuer,
             make_tlv(TLV_INVREQ_PAYER_ID, &payer_pk),
             make_tlv(TLV_INVREQ_PAYER_NOTE, payer_note.as_bytes()),
             make_tlv(TLV_INVOICE_CREATED_AT, &encode_tu64(1_700_000_000)),
@@ -1416,10 +1422,11 @@ fn bolt12_zap_verifies_dedups_payment_hash_and_binds_recipients() {
         let final_bytes: Vec<u8> = final_tlvs.into_iter().flat_map(|(_, b)| b).collect();
         let proof_lnp = encode_bech32_no_cs(HRP_PAYER_PROOF, &final_bytes);
 
-        build_bolt12_zap_event_builder(&intent, &proof_lnp, false)
+        let ev = build_bolt12_zap_event_builder(&intent, &proof_lnp, false)
             .unwrap()
             .finalize(payer)
-            .unwrap()
+            .unwrap();
+        (ev, offer)
     }
 
     let author = Keys::generate();
@@ -1432,10 +1439,23 @@ fn bolt12_zap_verifies_dedups_payment_hash_and_binds_recipients() {
     let allowed = vec![author.public_key()];
 
     // Two distinct kind:9736 events sharing the SAME preimage/payment_hash -> counted strictly ONCE.
-    let z1 = build_bolt12_zap(&payer, &author, note.id, 42_000, [0x51; 32]);
-    let z1_replay = build_bolt12_zap(&payer, &author, note.id, 42_000, [0x51; 32]);
+    let (z1, offer) = build_bolt12_zap(&payer, &author, note.id, 42_000, [0x51; 32]);
+    let (z1_replay, _) = build_bolt12_zap(&payer, &author, note.id, 42_000, [0x51; 32]);
     // Wrong recipient (attacker pays self while tagging victim note) -> rejected.
-    let z_wrong_recipient = build_bolt12_zap(&attacker, &attacker, note.id, 100_000, [0x52; 32]);
+    let (z_wrong_recipient, _) = build_bolt12_zap(&attacker, &attacker, note.id, 100_000, [0x52; 32]);
+
+    // Fail-closed before recipient's kind:10058 offer list is bound.
+    let mut unbound_seen = HashSet::new();
+    assert_eq!(
+        verify_live_bolt12_zap(&z1, &note_hex, &allowed, &mut unbound_seen),
+        None
+    );
+
+    // Prime recipient's published kind:10058 offer list so valid receipts bind.
+    crate::stores::bolt12_store::store_cached_bolt12_offers(
+        &author.public_key().to_hex(),
+        vec![offer],
+    );
     // Forged unsigned/broken kind:9736 -> rejected.
     let z_forged = EventBuilder::new(Kind::Custom(KIND_BOLT12_ZAP), "fake")
         .tag(nostr::event::Tag::parse(["e", &note_hex]).unwrap())

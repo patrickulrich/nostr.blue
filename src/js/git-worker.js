@@ -28,6 +28,169 @@ const fs = new LightningFS('nostr-blue-git-cache');
 // CORS proxy for GitHub/GitLab/etc
 const CORS_PROXY = 'https://cors.isomorphic-git.org';
 
+// Safety ceilings mirrored with native `git_native.rs` to prevent OOM on
+// giant blobs or shared-subtree Git tree bombs.
+const MAX_BLOB_BYTES = 10 * 1024 * 1024;
+const MAX_TREE_ENTRIES = 50_000;
+const MAX_TREE_DEPTH = 64;
+
+/**
+ * Resolve a commit OID to its root tree OID.
+ */
+async function resolveCommitTreeOid(dir, commitOid) {
+  const { commit } = await git.readCommit({ fs, dir, oid: commitOid });
+  return commit.tree;
+}
+
+/**
+ * Read the immediate entries of a subtree at `cleanPath` (or root when empty),
+ * enforcing depth and entry count caps.
+ */
+async function readSubtreeAtPath(dir, rootTreeOid, cleanPath) {
+  let currentOid = rootTreeOid;
+  if (cleanPath) {
+    const segments = cleanPath.split('/').filter(Boolean);
+    if (segments.length > MAX_TREE_DEPTH) {
+      throw new Error(`Directory path exceeds maximum depth (${MAX_TREE_DEPTH})`);
+    }
+    for (const seg of segments) {
+      const { tree } = await git.readTree({ fs, dir, oid: currentOid });
+      if (tree.length > MAX_TREE_ENTRIES) {
+        throw new Error(`Directory exceeds maximum entry limit (${MAX_TREE_ENTRIES})`);
+      }
+      const next = tree.find((entry) => entry.path === seg);
+      if (!next) {
+        throw new Error(`Path not found: '${cleanPath}'`);
+      }
+      if (next.type !== 'tree') {
+        throw new Error(`Path '${cleanPath}' is not a directory`);
+      }
+      currentOid = next.oid;
+    }
+  }
+  const { tree } = await git.readTree({ fs, dir, oid: currentOid });
+  if (tree.length > MAX_TREE_ENTRIES) {
+    throw new Error(`Directory exceeds maximum entry limit (${MAX_TREE_ENTRIES})`);
+  }
+  return tree;
+}
+
+/**
+ * Recursively collect all blob entries `{ path, oid }` under `rootTreeOid`
+ * with strict entry count and depth ceilings (defeats shared-subtree tree bombs).
+ */
+async function walkTreeBlobsBounded(
+  dir,
+  rootTreeOid,
+  { maxEntries = MAX_TREE_ENTRIES, maxDepth = MAX_TREE_DEPTH } = {}
+) {
+  const blobs = [];
+  let visited = 0;
+
+  async function visit(treeOid, prefix, depth) {
+    if (depth > maxDepth) {
+      throw new Error(`Repository tree exceeds maximum directory depth (${maxDepth})`);
+    }
+    const { tree } = await git.readTree({ fs, dir, oid: treeOid });
+    for (const entry of tree) {
+      visited++;
+      if (visited > maxEntries) {
+        throw new Error(`Repository tree exceeds maximum entry limit (${maxEntries})`);
+      }
+      const fullPath = prefix ? `${prefix}/${entry.path}` : entry.path;
+      if (entry.type === 'tree') {
+        if (depth >= maxDepth) {
+          throw new Error(`Repository tree exceeds maximum directory depth (${maxDepth})`);
+        }
+        await visit(entry.oid, fullPath, depth + 1);
+      } else if (entry.type === 'blob') {
+        blobs.push({ path: fullPath, oid: entry.oid });
+      }
+    }
+  }
+
+  await visit(rootTreeOid, '', 0);
+  return blobs;
+}
+
+/**
+ * Recursively diff two tree OIDs, short-circuiting unchanged subtrees and
+ * unchanged blobs by OID equality BEFORE reading any blob content.
+ * Returns `Array<{ path, baseOid, headOid }>`.
+ */
+async function diffTreesBounded(
+  dir,
+  baseTreeOid,
+  headTreeOid,
+  { maxEntries = MAX_TREE_ENTRIES, maxDepth = MAX_TREE_DEPTH } = {}
+) {
+  const changed = [];
+  let visited = 0;
+
+  async function compare(baseOid, headOid, prefix, depth) {
+    if (baseOid && headOid && baseOid === headOid) {
+      return;
+    }
+    if (depth > maxDepth) {
+      throw new Error(`Repository tree exceeds maximum directory depth (${maxDepth})`);
+    }
+    const baseEntries = baseOid
+      ? (await git.readTree({ fs, dir, oid: baseOid })).tree
+      : [];
+    const headEntries = headOid
+      ? (await git.readTree({ fs, dir, oid: headOid })).tree
+      : [];
+
+    const baseMap = new Map();
+    for (const e of baseEntries) baseMap.set(e.path, e);
+    const headMap = new Map();
+    for (const e of headEntries) headMap.set(e.path, e);
+
+    const names = new Set([...baseMap.keys(), ...headMap.keys()]);
+    for (const name of names) {
+      visited++;
+      if (visited > maxEntries) {
+        throw new Error(`Repository diff exceeds maximum tree entry limit (${maxEntries})`);
+      }
+      const b = baseMap.get(name) || null;
+      const h = headMap.get(name) || null;
+      const fullPath = prefix ? `${prefix}/${name}` : name;
+
+      if (b && h && b.type === h.type && b.oid === h.oid) {
+        continue;
+      }
+
+      if (b?.type === 'tree' && h?.type === 'tree') {
+        if (depth >= maxDepth) {
+          throw new Error(`Repository tree exceeds maximum directory depth (${maxDepth})`);
+        }
+        await compare(b.oid, h.oid, fullPath, depth + 1);
+      } else {
+        if (b?.type === 'tree') {
+          if (depth >= maxDepth) {
+            throw new Error(`Repository tree exceeds maximum directory depth (${maxDepth})`);
+          }
+          await compare(b.oid, null, fullPath, depth + 1);
+        }
+        if (h?.type === 'tree') {
+          if (depth >= maxDepth) {
+            throw new Error(`Repository tree exceeds maximum directory depth (${maxDepth})`);
+          }
+          await compare(null, h.oid, fullPath, depth + 1);
+        }
+        const bBlobOid = b?.type === 'blob' ? b.oid : null;
+        const hBlobOid = h?.type === 'blob' ? h.oid : null;
+        if (bBlobOid || hBlobOid) {
+          changed.push({ path: fullPath, baseOid: bBlobOid, headOid: hBlobOid });
+        }
+      }
+    }
+  }
+
+  await compare(baseTreeOid, headTreeOid, '', 0);
+  return changed;
+}
+
 /**
  * Resolve a git ref with fallback to default branches
  * First tries the requested ref, then falls back to main/master local branches,
@@ -761,38 +924,19 @@ const methods = {
     // Validate and normalize directory path to prevent path traversal attacks
     dir = validateRepoDir(dir);
 
-    // Resolve ref to commit OID (strict - checks local, refs/heads, refs/remotes/origin, refs/tags, OIDs)
+    const cleanPath = path ? sanitizeFilepath(path).replace(/^\/+|\/+$/g, '') : '';
     const commitOid = await resolveStrictRef(dir, ref);
+    const rootTreeOid = await resolveCommitTreeOid(dir, commitOid);
+    const tree = await readSubtreeAtPath(dir, rootTreeOid, cleanPath);
 
-    // Get all files at the resolved commit
-    const files = await git.listFiles({ fs, dir, ref: commitOid });
-
-    // Filter to path prefix and get immediate children
-    const prefix = path ? `${path}/` : '';
-    const entries = new Map();
-
-    for (const file of files) {
-      // Skip files not under our path
-      if (path && !file.startsWith(prefix)) continue;
-
-      // Get relative path from our directory
-      const relative = path ? file.slice(prefix.length) : file;
-      const parts = relative.split('/');
-      const name = parts[0];
-      const isDir = parts.length > 1;
-
-      // Only add each name once (directories may appear multiple times)
-      if (!entries.has(name)) {
-        entries.set(name, {
-          name,
-          type: isDir ? 'tree' : 'blob',
-          path: path ? `${path}/${name}` : name,
-        });
-      }
-    }
+    const entries = tree.map((entry) => ({
+      name: entry.path,
+      type: entry.type === 'tree' ? 'tree' : 'blob',
+      path: cleanPath ? `${cleanPath}/${entry.path}` : entry.path,
+    }));
 
     // Sort: directories first, then alphabetically
-    return Array.from(entries.values()).sort((a, b) => {
+    return entries.sort((a, b) => {
       if (a.type !== b.type) return a.type === 'tree' ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
@@ -809,6 +953,7 @@ const methods = {
       throw new Error(`Filepath contains control characters: ${sanitizeFilepath(filepath)}`);
     }
 
+    const cleanPath = sanitizeFilepath(filepath);
     const commitOid = await resolveStrictRef(dir, ref);
 
     try {
@@ -816,15 +961,20 @@ const methods = {
         fs,
         dir,
         oid: commitOid,
-        filepath: sanitizeFilepath(filepath),
+        filepath: cleanPath,
       });
+      if (blob.byteLength > MAX_BLOB_BYTES) {
+        throw new Error(
+          `File '${cleanPath}' exceeds maximum readable size (${blob.byteLength} > ${MAX_BLOB_BYTES} bytes)`
+        );
+      }
       // Return an owned Uint8Array so postMessage transfers its underlying
       // ArrayBuffer without 8x JS Number-array allocation overhead.
       const bytes = new Uint8Array(blob.byteLength);
       bytes.set(blob);
       return bytes;
     } catch (e) {
-      throw new Error(`Could not read file bytes '${sanitizeFilepath(filepath)}': ${e.message}`);
+      throw new Error(`Could not read file bytes '${cleanPath}': ${e.message}`);
     }
   },
 
@@ -838,6 +988,7 @@ const methods = {
       throw new Error(`Filepath contains control characters: ${sanitizeFilepath(filepath)}`);
     }
 
+    const cleanPath = sanitizeFilepath(filepath);
     const commitOid = await resolveStrictRef(dir, ref);
 
     try {
@@ -845,11 +996,16 @@ const methods = {
         fs,
         dir,
         oid: commitOid,
-        filepath: sanitizeFilepath(filepath),
+        filepath: cleanPath,
       });
+      if (blob.byteLength > MAX_BLOB_BYTES) {
+        throw new Error(
+          `File '${cleanPath}' exceeds maximum readable size (${blob.byteLength} > ${MAX_BLOB_BYTES} bytes)`
+        );
+      }
       return new TextDecoder().decode(blob);
     } catch (e) {
-      throw new Error(`Could not read file '${sanitizeFilepath(filepath)}': ${e.message}`);
+      throw new Error(`Could not read file '${cleanPath}': ${e.message}`);
     }
   },
 
@@ -940,18 +1096,22 @@ const methods = {
     } else {
       // Root commit: emit added files (bounded to prevent OOM on large initial imports)
       const MAX_ROOT_DIFF_BYTES = 4 * 1024 * 1024;
-      const files = await git.listFiles({ fs, dir, ref: oid });
+      const MAX_ROOT_BLOB_BYTES = Math.min(256 * 1024, MAX_BLOB_BYTES);
+      const blobs = await walkTreeBlobsBounded(dir, commit.tree, {
+        maxEntries: MAX_TREE_ENTRIES,
+        maxDepth: MAX_TREE_DEPTH,
+      });
       const parts = [];
       let totalRootBytes = 0;
-      for (const filepath of files.slice(0, 60)) {
+      for (const entry of blobs.slice(0, 60)) {
         if (totalRootBytes >= MAX_ROOT_DIFF_BYTES) {
           parts.push('... root commit diff truncated (size limit reached) ...');
           break;
         }
-        const safePath = sanitizeFilepath(filepath);
+        const safePath = sanitizeFilepath(entry.path);
         try {
-          const { blob } = await git.readBlob({ fs, dir, oid, filepath });
-          if (blob.byteLength <= 256 * 1024 && !isBinary(blob)) {
+          const { blob } = await git.readBlob({ fs, dir, oid: entry.oid });
+          if (blob.byteLength <= MAX_ROOT_BLOB_BYTES && !isBinary(blob)) {
             const lines = normalizeAndSplit(new TextDecoder().decode(blob));
             parts.push(`diff --git a/${safePath} b/${safePath}`);
             parts.push('new file mode 100644');
@@ -986,14 +1146,17 @@ const methods = {
     dir = validateRepoDir(dir);
 
     const commitOid = await resolveStrictRef(dir, gitRef);
-
-    const files = await git.listFiles({ fs, dir, ref: commitOid });
-    return files;
+    const rootTreeOid = await resolveCommitTreeOid(dir, commitOid);
+    const blobs = await walkTreeBlobsBounded(dir, rootTreeOid, {
+      maxEntries: MAX_TREE_ENTRIES,
+      maxDepth: MAX_TREE_DEPTH,
+    });
+    return blobs.map((entry) => entry.path);
   },
 
   /**
    * Compare two refs and generate a unified diff
-   * Walks both trees and compares file contents
+   * Walks both trees by OID (skipping unchanged subtrees and blobs) and diffs changed files.
    */
   async diff({ dir, base, head }) {
     dir = validateRepoDir(dir);
@@ -1005,9 +1168,9 @@ const methods = {
       throw new Error('Invalid head ref: must be a non-empty string');
     }
 
-    // Maximum single-blob size (2 MB), aggregate output size (8 MB), and file count
-    // to prevent worker OOM when diffing huge repositories.
-    const MAX_DIFF_BYTES = 2 * 1024 * 1024;
+    // Maximum single-blob size (2 MB, capped by MAX_BLOB_BYTES), aggregate output
+    // size (8 MB), and file count to prevent worker OOM when diffing huge repositories.
+    const MAX_DIFF_BYTES = Math.min(2 * 1024 * 1024, MAX_BLOB_BYTES);
     const MAX_TOTAL_DIFF_BYTES = 8 * 1024 * 1024;
     const MAX_DIFF_FILES = 250;
 
@@ -1023,13 +1186,13 @@ const methods = {
       throw new Error(`Could not resolve head ref '${head}': ${e.message}`);
     }
 
-    // Get file listings for both refs (use Sets for O(1) lookup)
-    const baseFilesList = await git.listFiles({ fs, dir, ref: baseOid });
-    const headFilesList = await git.listFiles({ fs, dir, ref: headOid });
-    const baseFiles = new Set(baseFilesList);
-    const headFiles = new Set(headFilesList);
+    const baseTreeOid = await resolveCommitTreeOid(dir, baseOid);
+    const headTreeOid = await resolveCommitTreeOid(dir, headOid);
+    const changedBlobs = await diffTreesBounded(dir, baseTreeOid, headTreeOid, {
+      maxEntries: MAX_TREE_ENTRIES,
+      maxDepth: MAX_TREE_DEPTH,
+    });
 
-    const allFiles = new Set([...baseFiles, ...headFiles]);
     const diffParts = [];
     let totalDiffBytes = 0;
     let diffedFiles = 0;
@@ -1038,7 +1201,8 @@ const methods = {
       totalDiffBytes += line.length + 1;
     };
 
-    for (const filepath of allFiles) {
+    for (const change of changedBlobs) {
+      const filepath = change.path;
       if (diffedFiles >= MAX_DIFF_FILES || totalDiffBytes >= MAX_TOTAL_DIFF_BYTES) {
         diffParts.push(
           `... diff truncated after ${diffedFiles} changed file(s) (limit: ${MAX_DIFF_FILES} files / ${MAX_TOTAL_DIFF_BYTES / (1024 * 1024)} MiB) ...`
@@ -1050,12 +1214,12 @@ const methods = {
       let headContent = null;
       let baseSkipReason = null;
       let headSkipReason = null;
-      const inBase = baseFiles.has(filepath);
-      const inHead = headFiles.has(filepath);
+      const inBase = Boolean(change.baseOid);
+      const inHead = Boolean(change.headOid);
 
       if (inBase) {
         try {
-          const { blob } = await git.readBlob({ fs, dir, oid: baseOid, filepath });
+          const { blob } = await git.readBlob({ fs, dir, oid: change.baseOid });
           if (blob.byteLength > MAX_DIFF_BYTES) {
             baseSkipReason = 'File too large to diff';
           } else if (isBinary(blob)) {
@@ -1071,7 +1235,7 @@ const methods = {
 
       if (inHead) {
         try {
-          const { blob } = await git.readBlob({ fs, dir, oid: headOid, filepath });
+          const { blob } = await git.readBlob({ fs, dir, oid: change.headOid });
           if (blob.byteLength > MAX_DIFF_BYTES) {
             headSkipReason = 'File too large to diff';
           } else if (isBinary(blob)) {

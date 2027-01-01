@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr::nips::nip19::{FromBech32, Nip19};
 
 use crate::components::icons::{AlertTriangleIcon, SpinnerIcon};
@@ -409,7 +410,7 @@ pub fn AsciiDocContent(
                     role: "status",
                     aria_live: "polite",
                     SpinnerIcon { class: "w-3.5 h-3.5 animate-spin text-primary".to_string() }
-                    span { "Loading citations…" }
+                    span { {tr("common.loading")} }
                 }
             }
             if *citations_error.read() {

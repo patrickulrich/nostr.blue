@@ -102,8 +102,13 @@ pub fn NestMiniBar() -> Element {
         spawn(async move {
             if let Some(ms) = space_snap {
                 let tags = rebuild_meeting_space_tags(&ms, RoomStatus::Closed);
+                let ts = nostrblue_protocol::event::next_monotonic_created_at(
+                    ms.created_at,
+                    crate::platform::timestamp::now_secs(),
+                );
                 let builder = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(30312), "")
-                    .tags(tags);
+                    .tags(tags)
+                    .custom_created_at(ts);
                 let _ = crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
                     builder,
                     crate::stores::publish_queue::types::QueueEventType::Other("nest".to_string()),

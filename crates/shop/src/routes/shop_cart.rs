@@ -12,6 +12,7 @@ use crate::stores::shop_store::{
 use crate::utils::format::{format_sats_with_separator, truncate_id};
 use crate::utils::nip99::CartItem;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr_plural;
 use std::collections::HashMap;
 
 /// Shopping cart page
@@ -202,7 +203,7 @@ fn MerchantCartGroup(
                             p { class: "text-xs text-muted-foreground",
                                 {
                                     let count = items.len();
-                                    if count > 1 { format!("{} items", count) } else { format!("{} item", count) }
+                                    tr_plural("marketplace.items", count as u64, &[("count", &count.to_string())])
                                 }
                             }
                         }

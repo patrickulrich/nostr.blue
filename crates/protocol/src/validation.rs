@@ -26,10 +26,26 @@ use url::Url;
 pub fn is_valid_http_url(url_str: &str) -> bool {
     parse_http_url(url_str).is_some()
 }
+/// Returns `true` iff `s` contains no ASCII control characters (C0 `0x00..=0x1F`
+/// including `\t`/`\r`/`\n`, and DEL `0x7F`) and begins with an explicit
+/// case-insensitive `http://` or `https://` scheme separator (`://`).
+///
+/// Enforcing this BEFORE `url::Url::parse` blocks WHATWG quirks that silently
+/// strip embedded `\t`/`\r`/`\n` bytes or parse single-slash `https:/foo`
+/// (which browsers resolve as same-origin relative URLs).
+fn has_explicit_http_scheme_without_controls(s: &str) -> bool {
+    if s.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
 /// Parse a string as an HTTP/HTTPS URL.
 ///
-/// Returns `Some(Url)` if the string is a valid URL with http/https scheme,
-/// `None` otherwise. Use this when you need both validation and the parsed URL.
+/// Returns `Some(Url)` if the string has an explicit `http://` or `https://`
+/// scheme prefix, contains no ASCII control characters, and parses as a valid
+/// HTTP(S) URL; `None` otherwise.
 ///
 /// # Arguments
 /// * `url_str` - The URL string to parse
@@ -38,18 +54,20 @@ pub fn is_valid_http_url(url_str: &str) -> bool {
 /// * `Some(Url)` - Valid parsed URL with http/https scheme
 /// * `None` - Invalid URL or non-http/https scheme
 pub fn parse_http_url(url_str: &str) -> Option<Url> {
+    if !has_explicit_http_scheme_without_controls(url_str) {
+        return None;
+    }
     Url::parse(url_str)
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https"))
 }
 /// A remote-supplied URL may only become a link when it is an absolute
-/// http(s) URL. Returns the href to render, or `None` when the value must
-/// not become a link (`javascript:`, `data:`, `vbscript:`, relative paths,
-/// malformed values). Every anchor built from the result must carry
-/// `target: "_blank"` and `rel: "noopener noreferrer"`.
-///
-/// The trimmed original string is returned (not the normalized [`Url`]
-/// display) so the rendered text and href stay as authored.
+/// `http://` or `https://` URL with no embedded control characters. Returns
+/// the canonicalized `parsed.as_str()` href to render, or `None` when the
+/// value must not become a link (`javascript:`, `data:`, `vbscript:`, relative
+/// paths, single-slash `https:/...`, embedded `\t`/`\r`/`\n`, malformed values).
+/// Every anchor built from the result must carry `target: "_blank"` and
+/// `rel: "noopener noreferrer"`.
 ///
 /// # Examples
 /// ```
@@ -58,15 +76,19 @@ pub fn parse_http_url(url_str: &str) -> Option<Url> {
 /// assert_eq!(href.as_deref(), Some("https://example.com/a?b=1"));
 /// assert_eq!(safe_external_href("javascript:alert(1)"), None);
 /// assert_eq!(safe_external_href("/relative"), None);
+/// assert_eq!(safe_external_href("https:/settings"), None);
 /// ```
 pub fn safe_external_href(url: &str) -> Option<String> {
+    if url.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
     let parsed = parse_http_url(trimmed)?;
     match parsed.host_str() {
-        Some(host) if !host.is_empty() => Some(trimmed.to_string()),
+        Some(host) if !host.is_empty() => Some(parsed.as_str().to_string()),
         _ => None,
     }
 }
@@ -156,6 +178,9 @@ pub fn validate_blossom_server_url(input: &str) -> Result<String, String> {
 /// credentials, and a public host. The reader rule for story media, so a
 /// story can never point the client at the user's own network.
 pub fn is_public_media_url(input: &str) -> bool {
+    if !has_explicit_http_scheme_without_controls(input) {
+        return false;
+    }
     let Ok(url) = url::Url::parse(input) else {
         return false;
     };
@@ -251,7 +276,14 @@ pub fn is_loopback_host(url: &url::Url) -> bool {
 ///   (i.e. when a native Tor/SOCKS5 proxy is configured).
 /// - Host MUST satisfy [`is_public_host`].
 pub fn validate_public_outbound_url(raw: &str, allow_onion_http: bool) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("URL must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if !has_explicit_http_scheme_without_controls(trimmed) {
+        return Err("URL must start with http:// or https://".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Embedded credentials in URL are not allowed".to_string());
     }
@@ -344,7 +376,14 @@ pub fn validate_user_configured_http_url(
     raw: &str,
     allow_onion_http: bool,
 ) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("URL must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if !has_explicit_http_scheme_without_controls(trimmed) {
+        return Err("URL must start with http:// or https://".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Embedded credentials in URL are not allowed".to_string());
     }
@@ -378,7 +417,14 @@ pub fn validate_public_media_download_url(
     raw: &str,
     allow_onion_http: bool,
 ) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("URL must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if !has_explicit_http_scheme_without_controls(trimmed) {
+        return Err("URL must start with http:// or https://".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Embedded credentials in URL are not allowed".to_string());
     }
@@ -546,7 +592,11 @@ static CSS_DIMENSION_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 /// assert!(css_safe_url("'); background: url(javascript:").is_none());
 /// ```
 pub fn css_safe_url(url: &str) -> Option<&str> {
-    if !is_valid_http_url(url) {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = parse_http_url(url)?;
+    if parsed.host_str().is_none_or(str::is_empty) {
         return None;
     }
     if url.contains(['\'', '"', ')', '(', '\\']) {
@@ -796,21 +846,42 @@ mod tests {
     }
 
     #[test]
-    fn safe_external_href_returns_absolute_http_urls_as_authored() {
+    fn safe_external_href_returns_canonicalized_absolute_http_urls() {
         assert_eq!(
             safe_external_href("https://example.com/a?b=1"),
             Some("https://example.com/a?b=1".to_string())
         );
         assert_eq!(
             safe_external_href("http://example.com"),
-            Some("http://example.com".to_string())
+            Some("http://example.com/".to_string())
         );
-        // Trimmed, but otherwise verbatim: the `Url` display form would add a
-        // trailing slash, which must not leak into the rendered link.
         assert_eq!(
             safe_external_href("  https://example.com  "),
-            Some("https://example.com".to_string())
+            Some("https://example.com/".to_string())
         );
+        // W2-P1-22: Single-slash relative URLs and embedded C0/CR/LF/TAB controls must be rejected.
+        for bad in [
+            "https:/settings",
+            "https:/example.com/path",
+            "http:/example.com",
+            "https:\\example.com",
+            "https:example.com",
+            "ht\ttps://example.com",
+            "https://example.com\r\n/a",
+            "https://example\n.com/a",
+            "https://example.com/a\x00b",
+            "\thttps://example.com/a",
+            "https://example.com/a\n",
+        ] {
+            assert_eq!(safe_external_href(bad), None, "{bad:?} must be rejected");
+            assert_eq!(css_safe_url(bad), None, "css_safe_url({bad:?}) must be rejected");
+        }
+        assert_eq!(
+            css_safe_url("https://example.com/image.jpg"),
+            Some("https://example.com/image.jpg")
+        );
+        assert_eq!(css_safe_url(" https://example.com/image.jpg "), None);
+        assert_eq!(css_safe_url("https://example.com/a b.jpg"), None);
     }
 
     #[test]

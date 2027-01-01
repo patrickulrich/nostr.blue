@@ -190,7 +190,7 @@ pub fn is_shipped_physical_item(item: &CartItem) -> bool {
 }
 
 fn norm_coord(raw: &str) -> String {
-    normalize_coordinate(raw).unwrap_or_else(|| raw.trim().to_ascii_lowercase())
+    normalize_coordinate(raw).unwrap_or_else(|| raw.trim().to_string())
 }
 
 /// Return all canonical `30406:<lower_pk>:<exact_d>` coordinates explicitly authorized by

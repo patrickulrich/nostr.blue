@@ -22,6 +22,7 @@ use crate::stores::{auth_store, nostr_client, podcast_subscription, relay};
 use crate::utils::podcast;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr::prelude::SingleLetterTag;
 use nostr_sdk::prelude::{Filter, Kind};
 use std::collections::HashMap;
@@ -179,22 +180,22 @@ pub fn PodcastHome() -> Element {
                 }
                 div { class: "max-w-6xl mx-auto px-4 flex border-t border-border/50",
                     TabButton {
-                        label: "Discover",
+                        label: "Discover".to_string(),
                         active: *active_tab.read() == PodcastTab::Discover,
                         onclick: move |_| active_tab.set(PodcastTab::Discover),
                     }
                     TabButton {
-                        label: "Inbox",
+                        label: tr("audio.inbox"),
                         active: *active_tab.read() == PodcastTab::Recent,
                         onclick: move |_| active_tab.set(PodcastTab::Recent),
                     }
                     TabButton {
-                        label: "Library",
+                        label: tr("audio.library"),
                         active: *active_tab.read() == PodcastTab::Library,
                         onclick: move |_| active_tab.set(PodcastTab::Library),
                     }
                     TabButton {
-                        label: "Offline",
+                        label: "Offline".to_string(),
                         active: *active_tab.read() == PodcastTab::Offline,
                         onclick: move |_| active_tab.set(PodcastTab::Offline),
                     }
@@ -263,7 +264,7 @@ enum PodcastTab {
 }
 #[derive(Props, Clone, PartialEq)]
 struct TabButtonProps {
-    label: &'static str,
+    label: String,
     active: bool,
     onclick: EventHandler<MouseEvent>,
 }
@@ -874,14 +875,17 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                 },
             )
             .await;
+            let mut seen_episode_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             if let Ok(live_episodes) = live_res {
                 for ep in live_episodes {
                     if let Some(feed_id) = ep.feed_id
                         && let Some(feed) = feeds_by_id.get(&feed_id)
                     {
-                        all_episodes.push(DisplayEpisode::from_podcast_index_live_episode(
-                            &ep, feed,
-                        ));
+                        let display = DisplayEpisode::from_podcast_index_live_episode(&ep, feed);
+                        if seen_episode_ids.insert(display.id.clone()) {
+                            all_episodes.push(display);
+                        }
                     }
                 }
             }
@@ -891,7 +895,10 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                         if let Some(feed_id) = ep.feed_id
                             && let Some(feed) = feeds_by_id.get(&feed_id)
                         {
-                            all_episodes.push(DisplayEpisode::from_podcast_index_episode(ep, feed));
+                            let display = DisplayEpisode::from_podcast_index_episode(ep, feed);
+                            if seen_episode_ids.insert(display.id.clone()) {
+                                all_episodes.push(display);
+                            }
                         }
                     }
                 }
@@ -1010,8 +1017,7 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
         });
         all
     };
-    let has_any_data = (show_rss && rss_episodes.read().is_some())
-        || (show_nostr && nostr_episodes.read().is_some());
+    let has_any_data = !merged_episodes.is_empty();
     let relays_applied = *relay::USER_RELAYS_APPLIED.read();
     let subs_state = podcast_subscription::PODCAST_SUBS.read();
     let subs_loading = subs_state.loading;
@@ -1035,18 +1041,27 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                             let _ = podcast_subscription::fetch_subscriptions().await;
                         });
                     },
-                    "Retry"
+                    {tr("common.retry")}
                 }
             }
         };
     }
+    let has_rss_subs = {
+        let (numeric_ids, guid_only) = rss_lookup_keys();
+        !numeric_ids.is_empty() || !guid_only.is_empty()
+    };
+    let has_nostr_subs = !nostr_coords_memo().is_empty();
+    let rss_still_loading =
+        show_rss && has_rss_subs && (*rss_loading.read() || rss_episodes.read().is_none());
+    let nostr_still_loading = show_nostr
+        && has_nostr_subs
+        && (!client_ready || *nostr_loading.read() || nostr_episodes.read().is_none());
     let is_initial_loading = !client_ready
         || !relays_applied
         || !subs_loaded
         || (subs_loading && subs_empty)
-        || (show_rss && *rss_loading.read() && rss_episodes.read().is_none())
-        || (show_nostr && *nostr_loading.read() && nostr_episodes.read().is_none() && !show_rss);
-    let nostr_still_loading = show_nostr && (!client_ready || *nostr_loading.read());
+        || rss_still_loading
+        || nostr_still_loading;
     if is_initial_loading && !has_any_data {
         return rsx! {
             div { class: "space-y-1",
@@ -1069,10 +1084,13 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                         r#type: "button",
                         class: "px-4 py-2 rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
                         onclick: move |_| {
+                            rss_episodes.set(None);
+                            rss_error.set(None);
+                            rss_loading.set(true);
                             let next = rss_retry.peek().wrapping_add(1);
                             rss_retry.set(next);
                         },
-                        "Retry"
+                        {tr("common.retry")}
                     }
                 }
             };
@@ -1113,12 +1131,17 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                             }
                         }
                     }
-                    div { class: "rounded-xl border border-border/70 bg-card/80 hover:border-border transition overflow-hidden",
+                    div { class: "rounded-xl border border-border/70 bg-card/80 hover:border-border transition",
                         PodcastEpisodeCard {
                             episode: ep.clone(),
                             show_podcast_title: true,
                         }
                     }
+                }
+            }
+            if rss_still_loading {
+                div { class: "text-xs text-muted-foreground text-center py-2",
+                    "Loading RSS episodes..."
                 }
             }
             if nostr_still_loading {
@@ -1314,7 +1337,7 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
                                     let _ = podcast_subscription::fetch_subscriptions().await;
                                 });
                             },
-                            "Retry"
+                            {tr("common.retry")}
                         }
                     }
                 }
@@ -1362,9 +1385,23 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
         div { class: "space-y-4",
             div { class: "flex items-center justify-between gap-2",
                 div { class: "text-sm text-muted-foreground", "{subscriptions.len()} subscribed podcast(s)" }
-                crate::components::downloads::DownloadedFilterChip {
-                    active: downloads_active,
-                    ontoggle: move |_| show_downloads.toggle(),
+                div { class: "flex items-center gap-2",
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1 rounded-full text-xs font-medium border border-border bg-card hover:bg-accent transition cursor-pointer",
+                        onclick: move |_| {
+                            let next = library_retry.peek().wrapping_add(1);
+                            library_retry.set(next);
+                            spawn(async move {
+                                let _ = podcast_subscription::fetch_subscriptions().await;
+                            });
+                        },
+                        {tr("common.refresh")}
+                    }
+                    crate::components::downloads::DownloadedFilterChip {
+                        active: downloads_active,
+                        ontoggle: move |_| show_downloads.toggle(),
+                    }
                 }
             }
             if !downloads_active && let Some(err) = rss_batch_error {
@@ -1382,7 +1419,7 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
                             let next = library_retry.peek().wrapping_add(1);
                             library_retry.set(next);
                         },
-                        "Retry"
+                        {tr("common.retry")}
                     }
                 }
             }
@@ -1456,40 +1493,20 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
             if !client_initialized {
                 return None;
             }
-            let parts: Vec<&str> = coord.split(':').collect();
-            if parts.len() >= 3 {
-                let kind_num: u16 = match parts[0].parse() {
-                    Ok(k) => k,
-                    Err(_) => {
-                        log::warn!(
-                            "Invalid kind in coordinate '{}': could not parse '{}'",
-                            coord,
-                            parts[0]
-                        );
-                        return None;
-                    }
-                };
-                let pubkey_hex = parts[1];
-                let d_tag = parts[2..].join(":");
-                if let Ok(pubkey) = nostr::key::PublicKey::from_hex(pubkey_hex) {
-                    use nostr::filter::SingleLetterTag;
-                    let filter = Filter::new()
-                        .author(pubkey)
-                        .kind(Kind::from(kind_num))
-                        .custom_tag(SingleLetterTag::from_char('d').unwrap(), d_tag)
-                        .limit(1);
-                    if let Ok(events) =
-                        nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
-                        && let Some(event) = events.into_iter().next()
-                        && let Ok(metadata) = podcast::parse_any_podcast_metadata(&event)
-                    {
-                        return Some(SubscriptionMetadata::Nostr {
-                            title: metadata.title,
-                            image: metadata.image,
-                            author: metadata.author,
-                        });
-                    }
-                }
+            let Some(filter) = parse_podcast_coordinate_filter(&coord) else {
+                log::warn!("Invalid Nostr podcast coordinate '{}'", coord);
+                return None;
+            };
+            if let Ok(events) =
+                nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
+                && let Some(event) = events.into_iter().next()
+                && let Ok(metadata) = podcast::parse_any_podcast_metadata(&event)
+            {
+                return Some(SubscriptionMetadata::Nostr {
+                    title: metadata.title,
+                    image: metadata.image,
+                    author: metadata.author,
+                });
             }
             None
         }
@@ -2119,4 +2136,65 @@ async fn search_nostr_podcasts(query: &str) -> std::result::Result<Vec<PodcastSh
             .collect();
     }
     Ok(shows)
+}
+
+/// Build a relay `Filter` for a Nostr podcast subscription coordinate.
+///
+/// Accepts `Coordinate::parse` formats (3-segment `kind:pubkey:d`, `naddr1...`)
+/// as well as 2-segment replaceable coordinates (`10154:<pubkey>`), and omits
+/// `#d` for replaceable kinds (`10000..20000`, including NIP-F4 `kind:10154`)
+/// because relays do not index d-tag-less replaceable events under `#d=[""]`.
+fn parse_podcast_coordinate_filter(coord: &str) -> Option<Filter> {
+    let trimmed = coord.trim();
+    let parsed = nostr::nips::nip01::Coordinate::parse(trimmed).ok().or_else(|| {
+        let mut parts = trimmed.splitn(3, ':');
+        let kind_str = parts.next()?;
+        let pubkey_str = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let kind = Kind::from(kind_str.parse::<u16>().ok()?);
+        let pubkey = nostr::key::PublicKey::from_hex(pubkey_str).ok()?;
+        Some(nostr::nips::nip01::Coordinate::new(kind, pubkey))
+    })?;
+    let filter = if parsed.kind.is_replaceable()
+        || parsed.kind == Kind::from(podcast::KIND_F4_PODCAST_META)
+    {
+        Filter::new().kind(parsed.kind).author(parsed.public_key)
+    } else {
+        Filter::from(&parsed)
+    };
+    Some(filter.limit(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_PK: &str = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
+
+    #[test]
+    fn f4_replaceable_coordinate_omits_d_tag_for_both_2_and_3_segments() {
+        let d_tag = nostr::filter::SingleLetterTag::LOWERCASE_D;
+        for coord in [format!("10154:{SAMPLE_PK}:"), format!("10154:{SAMPLE_PK}")] {
+            let filter = parse_podcast_coordinate_filter(&coord).expect("valid F4 coord");
+            assert_eq!(filter.kinds.as_ref().map(|k| k.len()), Some(1));
+            assert!(
+                !filter.generic_tags.contains_key(&d_tag),
+                "replaceable F4 filter must omit #d tag for {coord}"
+            );
+        }
+    }
+
+    #[test]
+    fn addressable_podcast_coordinate_keeps_d_tag() {
+        let d_tag = nostr::filter::SingleLetterTag::LOWERCASE_D;
+        let coord = format!("30054:{SAMPLE_PK}:my-show");
+        let filter = parse_podcast_coordinate_filter(&coord).expect("valid addressable coord");
+        let values = filter
+            .generic_tags
+            .get(&d_tag)
+            .expect("addressable filter keeps #d");
+        assert!(values.contains("my-show"));
+    }
 }

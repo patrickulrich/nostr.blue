@@ -75,8 +75,8 @@ mod route_def {
     MusicRssAlbum { feed_id: u64 },
     #[route("/music/rss/artist?:artist")]
     MusicRssArtist { artist: String },
-    #[route("/music/track/:track_id")]
-    MusicTrackDetail { track_id: String },
+    #[route("/music/track/:track_id?:t")]
+    MusicTrackDetail { track_id: String, t: Option<u64> },
     #[cfg(feature = "podcasts")]
     #[route("/podcast")]
     PodcastHome {},
@@ -93,11 +93,15 @@ mod route_def {
     #[route("/podcast/rss/:podcast_id")]
     PodcastRssFeedDetail { podcast_id: String },
     #[cfg(feature = "podcasts")]
-    #[route("/podcast/nostr/episode/:naddr")]
-    PodcastNostrEpisodeDetail { naddr: String },
+    #[route("/podcast/nostr/episode/:naddr?:t")]
+    PodcastNostrEpisodeDetail { naddr: String, t: Option<u64> },
     #[cfg(feature = "podcasts")]
-    #[route("/podcast/rss/episode/:podcast_id/:episode_id")]
-    PodcastRssEpisodeDetail { podcast_id: String, episode_id: String },
+    #[route("/podcast/rss/episode/:podcast_id/:episode_id?:t")]
+    PodcastRssEpisodeDetail {
+        podcast_id: String,
+        episode_id: String,
+        t: Option<u64>,
+    },
     #[route("/radio")]
     RadioHome {},
     #[route("/radio/new?:edit_naddr")]
@@ -532,6 +536,7 @@ mod route_def {
         feature = "cashu",
         feature = "scruple",
         feature = "bch",
+        feature = "btc",
         feature = "spark"
     ))]
     #[route("/wallet?:asset&:wallet&:tab&:uri")]
@@ -924,6 +929,7 @@ pub enum Section {
             feature = "cashu",
             feature = "scruple",
             feature = "bch",
+            feature = "btc",
             feature = "spark"
         )),
         allow(dead_code)
@@ -1126,6 +1132,7 @@ impl Route {
             feature = "cashu",
             feature = "scruple",
             feature = "bch",
+            feature = "btc",
             feature = "spark"
         ))]
         Route::WalletHub { .. } => Section::WalletHub,
@@ -1526,6 +1533,7 @@ impl Route {
             feature = "cashu",
             feature = "scruple",
             feature = "bch",
+            feature = "btc",
             feature = "spark"
         ))]
         if matches!(self, Route::WalletHub { .. }) {
@@ -2224,6 +2232,86 @@ mod tests {
                 Route::QuranSurah {
                     surah: 2,
                     ayah: Some(255),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn audio_routes_parse_optional_timestamp_query() {
+        use nostrblue_core::route_paths as rp;
+        use std::str::FromStr;
+
+        // Clean query-less paths emit no trailing `?` and parse with `t: None`.
+        let track_clean = rp::music_track_detail_at("track1", None);
+        assert_eq!(track_clean.as_str(), "/music/track/track1");
+        assert_eq!(
+            Route::from_str(track_clean.as_str()).unwrap(),
+            Route::MusicTrackDetail {
+                track_id: "track1".to_string(),
+                t: None,
+            }
+        );
+
+        let track_ts = rp::music_track_detail_at("track1", Some(90));
+        assert_eq!(track_ts.as_str(), "/music/track/track1?t=90");
+        assert_eq!(
+            Route::from_str(track_ts.as_str()).unwrap(),
+            Route::MusicTrackDetail {
+                track_id: "track1".to_string(),
+                t: Some(90),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/music/track/track1?t=invalid").unwrap(),
+            Route::MusicTrackDetail {
+                track_id: "track1".to_string(),
+                t: None,
+            }
+        );
+
+        #[cfg(feature = "podcasts")]
+        {
+            let nostr_clean = rp::podcast_nostr_episode_detail_at("naddr1example", None);
+            assert_eq!(nostr_clean.as_str(), "/podcast/nostr/episode/naddr1example");
+            assert_eq!(
+                Route::from_str(nostr_clean.as_str()).unwrap(),
+                Route::PodcastNostrEpisodeDetail {
+                    naddr: "naddr1example".to_string(),
+                    t: None,
+                }
+            );
+            let nostr_ts = rp::podcast_nostr_episode_detail_at("naddr1example", Some(42));
+            assert_eq!(
+                nostr_ts.as_str(),
+                "/podcast/nostr/episode/naddr1example?t=42"
+            );
+            assert_eq!(
+                Route::from_str(nostr_ts.as_str()).unwrap(),
+                Route::PodcastNostrEpisodeDetail {
+                    naddr: "naddr1example".to_string(),
+                    t: Some(42),
+                }
+            );
+
+            let rss_clean = rp::podcast_rss_episode_detail_at("123", "456", None);
+            assert_eq!(rss_clean.as_str(), "/podcast/rss/episode/123/456");
+            assert_eq!(
+                Route::from_str(rss_clean.as_str()).unwrap(),
+                Route::PodcastRssEpisodeDetail {
+                    podcast_id: "123".to_string(),
+                    episode_id: "456".to_string(),
+                    t: None,
+                }
+            );
+            let rss_ts = rp::podcast_rss_episode_detail_at("123", "456", Some(125));
+            assert_eq!(rss_ts.as_str(), "/podcast/rss/episode/123/456?t=125");
+            assert_eq!(
+                Route::from_str(rss_ts.as_str()).unwrap(),
+                Route::PodcastRssEpisodeDetail {
+                    podcast_id: "123".to_string(),
+                    episode_id: "456".to_string(),
+                    t: Some(125),
                 }
             );
         }

@@ -304,7 +304,7 @@ pub async fn fetch_community_posts_page(
             mod_filters.push(df.clone());
         }
 
-        let (app_db, rem_db, del_db, extra_mod) = futures::join!(
+        let (app_db, rem_db, del_db, extra_mod, _, _) = futures::join!(
             crate::stores::nostr_client::fetch_events_db_merge(
                 approvals_filter,
                 Duration::from_secs(10)
@@ -330,7 +330,9 @@ pub async fn fetch_community_posts_page(
                         .await
                         .unwrap_or_default()
                 }
-            }
+            },
+            fetch_approved_members(community),
+            fetch_banned_members(community),
         );
 
         let mut approvals = app_db.unwrap_or_default();
@@ -374,18 +376,24 @@ pub async fn fetch_community_posts_page(
     // Parse approvals, cache validated approvals, and collect verified embedded posts from 4550.content
     let mut embedded_posts: Vec<NostrEvent> = Vec::new();
     if !approval_events.is_empty() {
+        let del_cache = DELETED_APPROVALS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut approvals_cache = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &approval_events {
-            if let Some(parsed) = nip72::parse_approval(event) {
-                let approval = Approval {
-                    event_id: parsed.event_id,
-                    moderator_pubkey: parsed.moderator_pubkey,
-                    approved_at: parsed.approved_at,
-                    community_a_tag: parsed.community_a_tag,
-                };
-                let valid = approval_applies_to_community(&approval, community);
-                cache_validated_approval(&mut approvals_cache, community, parsed.post_id, approval);
-                if valid && let Some(emb) = parsed.embedded_event {
+            if let Some((target_keys, approval, embedded)) =
+                parse_approval_for_community(event, community)
+            {
+                let is_deleted = del_cache
+                    .peek(&(
+                        approval.event_id.to_ascii_lowercase(),
+                        approval.moderator_pubkey.to_ascii_lowercase(),
+                    ))
+                    .is_some();
+                for key in target_keys {
+                    cache_validated_approval(&mut approvals_cache, community, key, approval.clone());
+                }
+                if !is_deleted && let Some(emb) = embedded {
                     embedded_posts.push(emb);
                 }
             }
@@ -395,8 +403,10 @@ pub async fn fetch_community_posts_page(
     if !removal_events.is_empty() {
         let mut removals_cache = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &removal_events {
-            if let Some((post_id, removal)) = parse_removal_event(event) {
-                cache_validated_removal(&mut removals_cache, community, post_id, removal);
+            if let Some((target_keys, removal)) = parse_removal_for_community(event, community) {
+                for key in target_keys {
+                    cache_validated_removal(&mut removals_cache, community, key, removal.clone());
+                }
             }
         }
     }
@@ -427,14 +437,13 @@ pub async fn fetch_community_posts_page(
         })
         .collect();
 
-    if !include_pending {
-        posts.retain(|p| {
-            !matches!(
-                p.approval_status,
-                ApprovalStatus::Pending | ApprovalStatus::Removed(_)
-            )
-        });
-    }
+    // Always exclude removed/banned posts from feed pages; only moderators see them
+    // in the explicit Mod Center removed-posts view.
+    posts.retain(|p| match p.approval_status {
+        ApprovalStatus::Removed(_) => false,
+        ApprovalStatus::Pending => include_pending,
+        ApprovalStatus::Approved(_) | ApprovalStatus::AutoApproved(_) => true,
+    });
 
     posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_posts(&posts);
@@ -544,22 +553,22 @@ pub async fn ensure_community_moderation_loaded(community: &Community, force: bo
     if !approval_events.is_empty() {
         let mut approvals_cache = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &approval_events {
-            if let Some(parsed) = nip72::parse_approval(event) {
-                let approval = Approval {
-                    event_id: parsed.event_id,
-                    moderator_pubkey: parsed.moderator_pubkey,
-                    approved_at: parsed.approved_at,
-                    community_a_tag: parsed.community_a_tag,
-                };
-                cache_validated_approval(&mut approvals_cache, community, parsed.post_id, approval);
+            if let Some((target_keys, approval, _)) =
+                parse_approval_for_community(event, community)
+            {
+                for key in target_keys {
+                    cache_validated_approval(&mut approvals_cache, community, key, approval.clone());
+                }
             }
         }
     }
     if !removal_events.is_empty() {
         let mut removals_cache = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         for event in &removal_events {
-            if let Some((post_id, removal)) = parse_removal_event(event) {
-                cache_validated_removal(&mut removals_cache, community, post_id, removal);
+            if let Some((target_keys, removal)) = parse_removal_for_community(event, community) {
+                for key in target_keys {
+                    cache_validated_removal(&mut removals_cache, community, key, removal.clone());
+                }
             }
         }
     }
@@ -694,6 +703,33 @@ pub async fn fetch_pending_posts(
         .into_iter()
         .filter(|p| matches!(p.approval_status, ApprovalStatus::Pending))
         .collect())
+}
+
+/// Fetch explicitly removed/banned posts for the moderator-only Mod Center view.
+pub async fn fetch_removed_posts(
+    community: &Community,
+) -> std::result::Result<Vec<CommunityPost>, String> {
+    ensure_community_moderation_loaded(community, false).await;
+    let posts_filter = posts_filter_by_community(&community.a_tag, 200, None);
+    let legacy_filter = legacy_posts_filter_by_community(&community.a_tag, 200, None);
+    let request_relays = community.relays_for(Some(CommunityRelayMarker::Requests));
+    let events = fetch_with_community_relays(
+        vec![posts_filter, legacy_filter],
+        &request_relays,
+        FetchProfile::Ui,
+    )
+    .await?;
+    let mut removed: Vec<CommunityPost> = events
+        .iter()
+        .filter_map(|e| parse_community_post(e, &community.a_tag))
+        .map(|mut post| {
+            post.approval_status = compute_approval_status(&post, community);
+            post
+        })
+        .filter(|p| matches!(p.approval_status, ApprovalStatus::Removed(_)))
+        .collect();
+    removed.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
+    Ok(removed)
 }
 
 /// Whether a members-list event (kinds 34551/34552/34553) may be trusted for

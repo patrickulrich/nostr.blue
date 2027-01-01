@@ -9,7 +9,6 @@ use crate::routes::Route;
 use crate::stores::nostr_client;
 use crate::utils::nips::nip66;
 use dioxus::prelude::*;
-use std::time::Duration;
 
 const NETWORK_TYPES: &[(&str, &str)] = &[
     ("all", "All"),
@@ -39,8 +38,10 @@ pub fn RelayExplorer() -> Element {
 
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
         let _ = refetch_trigger.read();
-        if !client_initialized {
+        if !client_initialized || (has_signer && !user_relays_applied) {
             return;
         }
         let generation = fetch_gen.bump();
@@ -49,11 +50,7 @@ pub fn RelayExplorer() -> Element {
 
         spawn(async move {
             let filter = nip66::discovery_filter(1000);
-            let result = nostr_client::fetch_events_from_connected_relays(
-                filter,
-                Duration::from_secs(15),
-            )
-            .await;
+            let result = nostr_client::fetch(filter, nostr_client::FetchProfile::Discovery).await;
 
             if fetch_gen.current() != generation {
                 return;
@@ -69,7 +66,7 @@ pub fn RelayExplorer() -> Element {
                     discoveries.set(aggregated);
                 }
                 Err(e) => {
-                    error.set(Some(e));
+                    error.set(Some(e.to_string()));
                 }
             }
             is_loading.set(false);

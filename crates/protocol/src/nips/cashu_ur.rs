@@ -11,6 +11,10 @@ use super::cashu_req::{cbor_decode, cbor_encode, CborValue};
 pub const DEFAULT_MAX_FRAGMENT_LENGTH: usize = 100;
 /// Expected UR type for NUT-16 animated Cashu tokens.
 pub const TOKEN_UR_TYPE: &str = "bytes";
+/// Expected UR type for BC-UR animated Bitcoin PSBTs (`ur:crypto-psbt/...`).
+pub const PSBT_UR_TYPE: &str = "crypto-psbt";
+/// Default maximum payload bytes per animated `ur:crypto-psbt` QR frame.
+pub const DEFAULT_PSBT_MAX_FRAGMENT_LENGTH: usize = 120;
 /// Maximum length of a single scanned UR string (aligned with CDK NUT-16).
 pub const MAX_UR_PART_LENGTH: usize = 4_296;
 /// Maximum number of source fragments accepted by the decoder.
@@ -228,6 +232,158 @@ impl CashuTokenUrDecoder {
     }
 }
 
+/// Encode raw BIP-174 PSBT bytes as a CBOR byte string (`major type 2`) per BC-UR `crypto-psbt`.
+fn psbt_bytes_to_cbor(psbt_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(psbt_bytes.len() + 9);
+    cbor_encode(&CborValue::Bytes(psbt_bytes.to_vec()), &mut out);
+    out
+}
+
+/// Decode a BC-UR `crypto-psbt` CBOR byte string back into raw PSBT bytes.
+fn cbor_to_psbt_bytes(cbor: &[u8]) -> Result<Vec<u8>, String> {
+    match cbor_decode(cbor)? {
+        CborValue::Bytes(bytes) => {
+            if bytes.is_empty() {
+                return Err("UR crypto-psbt payload is empty".into());
+            }
+            Ok(bytes)
+        }
+        _ => Err("UR crypto-psbt payload is not a CBOR byte string".into()),
+    }
+}
+
+/// Encode raw BIP-174 PSBT bytes into one or more BC-UR `ur:crypto-psbt/...` QR frames.
+///
+/// Wraps `psbt_bytes` in a CBOR byte string (`major type 2`) inside `UR("crypto-psbt", ...)`.
+/// Single-fragment payloads return 1 static `ur:crypto-psbt/<payload>` frame; multi-fragment
+/// payloads return `fragment_count` sequential parts plus fountain-code recovery frames so
+/// looped animated QR playback recovers quickly even if camera frames are dropped.
+pub fn encode_psbt_ur_frames(
+    psbt_bytes: &[u8],
+    max_fragment_len: usize,
+) -> Result<Vec<String>, String> {
+    if psbt_bytes.is_empty() {
+        return Err("PSBT payload is empty".into());
+    }
+    if psbt_bytes.len() > MAX_UR_MESSAGE_LENGTH {
+        return Err(format!(
+            "PSBT payload too large: {} bytes (max {MAX_UR_MESSAGE_LENGTH})",
+            psbt_bytes.len()
+        ));
+    }
+    if max_fragment_len == 0 {
+        return Err("max_fragment_len must be greater than zero".into());
+    }
+    let cbor = psbt_bytes_to_cbor(psbt_bytes);
+    let mut encoder = ur::Encoder::new(&cbor, max_fragment_len, PSBT_UR_TYPE)
+        .map_err(|e| format!("UR crypto-psbt encoder init failed: {e}"))?;
+    let frag_count = encoder.fragment_count();
+    if frag_count == 1 {
+        return Ok(vec![ur::encode(&cbor, &ur::Type::Custom(PSBT_UR_TYPE))]);
+    }
+    let extra_fountain = (frag_count / 2).clamp(2, 16);
+    let total_frames = frag_count.saturating_add(extra_fountain);
+    let mut frames = Vec::with_capacity(total_frames);
+    for _ in 0..total_frames {
+        let part = encoder
+            .next_part()
+            .map_err(|e| format!("UR crypto-psbt encode failed: {e}"))?;
+        frames.push(part);
+    }
+    Ok(frames)
+}
+
+/// Pure-Rust BC-UR `ur:crypto-psbt` fountain decoder for signed/unsigned BIP-174 PSBTs.
+#[derive(Default)]
+pub struct PsbtUrDecoder {
+    decoder: ur::Decoder,
+    single_part: Option<Vec<u8>>,
+}
+
+impl PsbtUrDecoder {
+    /// Feed a single `ur:crypto-psbt/...` QR frame (case-insensitive) into the decoder.
+    pub fn receive(&mut self, part: &str) -> Result<(), String> {
+        let trimmed = part.trim();
+        if trimmed.len() > MAX_UR_PART_LENGTH {
+            return Err(format!(
+                "UR part too large: {} bytes (max {MAX_UR_PART_LENGTH})",
+                trimmed.len()
+            ));
+        }
+        let ur_type = parse_ur_type(trimmed)?;
+        if !ur_type.eq_ignore_ascii_case(PSBT_UR_TYPE) {
+            return Err(format!(
+                "Unexpected UR type: expected '{PSBT_UR_TYPE}', got '{ur_type}'"
+            ));
+        }
+        let (kind, payload) =
+            ur::decode(trimmed).map_err(|e| format!("Invalid UR crypto-psbt fragment: {e}"))?;
+        match kind {
+            ur::ur::Kind::MultiPart => {
+                validate_multi_part_metadata(&payload)?;
+                self.decoder
+                    .receive(trimmed)
+                    .map_err(|e| format!("UR crypto-psbt fountain decode error: {e}"))?;
+            }
+            ur::ur::Kind::SinglePart => {
+                if payload.len() > MAX_UR_MESSAGE_LENGTH {
+                    return Err(format!(
+                        "UR crypto-psbt message too large: {} bytes (max {MAX_UR_MESSAGE_LENGTH})",
+                        payload.len()
+                    ));
+                }
+                self.single_part = Some(payload);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn complete(&self) -> bool {
+        self.single_part.is_some() || self.decoder.complete()
+    }
+
+    pub fn fragment_count(&self) -> usize {
+        if self.single_part.is_some() {
+            1
+        } else {
+            self.decoder.fragment_count()
+        }
+    }
+
+    pub fn resolved_fragment_count(&self) -> Option<usize> {
+        match &self.single_part {
+            Some(_) => Some(1),
+            None => self.decoder.resolved_fragment_count(),
+        }
+    }
+
+    /// Return the reassembled raw BIP-174 PSBT bytes once [`complete`](Self::complete) is true.
+    pub fn psbt_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        let payload = if let Some(ref single) = self.single_part {
+            single.clone()
+        } else if self.decoder.complete() {
+            match self
+                .decoder
+                .message()
+                .map_err(|e| format!("UR crypto-psbt message extraction error: {e}"))?
+            {
+                Some(msg) => msg,
+                None => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        if payload.len() > MAX_UR_MESSAGE_LENGTH {
+            return Err(format!(
+                "Reassembled UR crypto-psbt message too large: {} bytes (max {MAX_UR_MESSAGE_LENGTH})",
+                payload.len()
+            ));
+        }
+        let bytes = cbor_to_psbt_bytes(&payload)?;
+        Ok(Some(bytes))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +451,65 @@ mod tests {
             &mut payload2,
         );
         assert!(validate_multi_part_metadata(&payload2).is_err());
+    }
+
+    #[test]
+    fn psbt_ur_single_fragment_roundtrip_and_uppercase() {
+        let mut psbt = vec![0x70, 0x73, 0x62, 0x74, 0xff]; // BIP-174 magic
+        psbt.extend_from_slice(&[0x01, 0x00, 0x02, 0xaa, 0xbb, 0xcc, 0x00]);
+        let frames = encode_psbt_ur_frames(&psbt, 200).expect("single-frame encode");
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].starts_with("ur:crypto-psbt/"));
+
+        let mut dec = PsbtUrDecoder::default();
+        dec.receive(&frames[0].to_ascii_uppercase())
+            .expect("uppercase single-part receive");
+        assert!(dec.complete());
+        assert_eq!(dec.fragment_count(), 1);
+        assert_eq!(dec.resolved_fragment_count(), Some(1));
+        assert_eq!(dec.psbt_bytes().unwrap(), Some(psbt));
+    }
+
+    #[test]
+    fn psbt_ur_multi_fragment_fountain_roundtrip_with_drops() {
+        let mut psbt = vec![0x70, 0x73, 0x62, 0x74, 0xff];
+        for i in 0u16..320 {
+            psbt.push((i.wrapping_mul(37) & 0xff) as u8);
+        }
+        let frames = encode_psbt_ur_frames(&psbt, 40).expect("multi-frame encode");
+        assert!(frames.len() > 8);
+        assert!(frames.iter().all(|f| f.starts_with("ur:crypto-psbt/")));
+
+        // Drop the first source fragment to exercise fountain-code recovery.
+        let mut dec = PsbtUrDecoder::default();
+        for (idx, frame) in frames.iter().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            dec.receive(frame).expect("multi-part receive");
+            if dec.complete() {
+                break;
+            }
+        }
+        assert!(dec.complete(), "fountain recovery should complete despite dropped first frame");
+        assert_eq!(dec.psbt_bytes().unwrap(), Some(psbt));
+    }
+
+    #[test]
+    fn psbt_ur_rejects_wrong_type_and_non_bytes_cbor() {
+        let wrong_type = ur::encode(b"hello", &ur::Type::Bytes);
+        let mut dec = PsbtUrDecoder::default();
+        assert!(dec.receive(&wrong_type).is_err());
+
+        // Encode a CBOR integer (not a CBOR byte string) under ur:crypto-psbt.
+        let mut non_bytes_cbor = Vec::new();
+        cbor_encode(&CborValue::Unsigned(42), &mut non_bytes_cbor);
+        let bad_ur = ur::encode(&non_bytes_cbor, &ur::Type::Custom(PSBT_UR_TYPE));
+        let mut dec2 = PsbtUrDecoder::default();
+        dec2.receive(&bad_ur).expect("transport valid");
+        assert!(dec2.psbt_bytes().is_err());
+
+        assert!(encode_psbt_ur_frames(&[], 100).is_err());
+        assert!(encode_psbt_ur_frames(&[1, 2, 3], 0).is_err());
     }
 }

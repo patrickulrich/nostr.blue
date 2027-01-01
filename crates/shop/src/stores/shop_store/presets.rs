@@ -15,7 +15,6 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use super::SHOP_DB;
 use crate::stores::shop_database::ShopDatabase;
 
 /// Saved checkout shipping destination preset.
@@ -140,15 +139,9 @@ pub static SHOPPER_PRESETS: GlobalSignal<ShopperPresetsData> =
     GlobalSignal::new(ShopperPresetsData::default);
 
 async fn ensure_shop_db() -> Result<Arc<ShopDatabase>, String> {
-    if let Some(db) = SHOP_DB.peek().clone() {
-        return Ok(db);
-    }
-    let db = ShopDatabase::new()
+    super::orders::ensure_shop_db_for_current_account()
         .await
-        .map_err(|e| format!("Encrypted local shop database is unavailable: {e}"))?;
-    let db_arc = Arc::new(db);
-    *SHOP_DB.write() = Some(db_arc.clone());
-    Ok(db_arc)
+        .map_err(|e| format!("Encrypted local shop database is unavailable: {e}"))
 }
 
 /// Pure reconciliation rule for authoritative (non-cache) NIP-78 shopper presets.
@@ -215,20 +208,15 @@ pub fn apply_synced_shopper_presets_clear() {
     }
 }
 
-/// Load encrypted device-local shopper presets from `ShopDatabase` on store initialization.
-/// Opens `SHOP_DB` lazily if it has not yet been initialized.
-pub async fn load_device_local_shopper_presets() {
-    let db = match ensure_shop_db().await {
-        Ok(db) => db,
-        Err(e) => {
-            log::warn!("Skipping device-local shopper presets load: {e}");
-            return;
-        }
-    };
+/// Load encrypted device-local shopper presets from an already-opened `ShopDatabase`
+/// without re-acquiring the single-flight DB open lock.
+pub(super) async fn load_device_local_shopper_presets_from_db(db: &ShopDatabase) {
     match db.load_device_local_presets_json().await {
         Ok(Some(json)) => match serde_json::from_str::<ShopperPresetsData>(&json) {
             Ok(parsed) => {
-                *SHOPPER_PRESETS.write() = parsed;
+                if dioxus::core::Runtime::try_current().is_some() {
+                    *SHOPPER_PRESETS.write() = parsed;
+                }
             }
             Err(e) => {
                 log::warn!("Failed to parse device-local shopper presets JSON: {e}");
@@ -239,6 +227,19 @@ pub async fn load_device_local_shopper_presets() {
             log::warn!("Failed to read encrypted device-local shopper presets: {e}");
         }
     }
+}
+
+/// Load encrypted device-local shopper presets from `ShopDatabase` on store initialization.
+/// Opens or re-opens `SHOP_DB` for the active account scope if needed (`P0-19`).
+pub async fn load_device_local_shopper_presets() {
+    let db = match ensure_shop_db().await {
+        Ok(db) => db,
+        Err(e) => {
+            log::warn!("Skipping device-local shopper presets load: {e}");
+            return;
+        }
+    };
+    load_device_local_shopper_presets_from_db(&db).await;
 }
 
 /// Persist updated shopper presets either strictly locally (`device_local_only`,

@@ -440,6 +440,7 @@ impl MdkAccountSession {
     {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "AddMember")?;
         let group_cs = u16::from(
             self.engine()?
                 .group_ciphersuite(&gid)
@@ -657,6 +658,7 @@ impl MdkAccountSession {
     ) -> Result<MarmotStagedCommitResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "SelfUpdate")?;
         let send_res = self
             .engine_mut()?
             .send(SendIntent::SelfUpdate {
@@ -674,6 +676,7 @@ impl MdkAccountSession {
     ) -> Result<MarmotStagedCommitResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "RemoveMember")?;
         let member = parse_member_id(target_pubkey_hex)?;
         let send_res = self
             .engine_mut()?
@@ -703,6 +706,7 @@ impl MdkAccountSession {
     ) -> Result<MarmotStagedCommitResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "UpdateGroupMetadata")?;
 
         if disband {
             let send_res = self
@@ -962,6 +966,7 @@ impl MdkAccountSession {
         self.engine_mut()?
             .forget_group_local(&gid)
             .map_err(|e| format!("forget_group_local failed: {e}"))?;
+        self.mark_key_packages_due_for_immediate_rotation(now_secs);
         let effects = self.drain_effects(now_secs)?;
         let groups = Some(self.list_groups());
         let partition_ops = self
@@ -1189,6 +1194,7 @@ impl MdkAccountSession {
         mls_group_id_hex: &str,
     ) -> Result<MarmotStagedCommitResult, String> {
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "UpgradeGroupCapabilities")?;
         let send_res = self
             .engine_mut()?
             .upgrade_group_capabilities(&gid)

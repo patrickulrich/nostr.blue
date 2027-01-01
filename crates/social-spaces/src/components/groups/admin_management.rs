@@ -14,6 +14,7 @@ use crate::stores::social::group_store::{
 };
 use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use std::time::Duration;
@@ -26,12 +27,19 @@ pub fn GroupAdminManagement(
 ) -> Element {
     let mut show_add_admin = use_signal(|| false);
     let mut editing_admin = use_signal(|| None::<GroupAdmin>);
-    let can_manage = admin_can(
+    let can_add_perm = admin_can(
         &relay_url,
         &group_id,
         &current_user,
         GroupAdminPermission::AddPermission,
     );
+    let can_remove_perm = admin_can(
+        &relay_url,
+        &group_id,
+        &current_user,
+        GroupAdminPermission::RemovePermission,
+    );
+    let can_manage = can_add_perm || can_remove_perm;
     let admins = get_cached_admins(&relay_url, &group_id);
 
     rsx! {
@@ -40,7 +48,7 @@ pub fn GroupAdminManagement(
                 h3 { class: "text-sm font-semibold text-foreground",
                     "Administrators ({admins.len()})"
                 }
-                if can_manage {
+                if can_add_perm {
                     button {
                         r#type: "button",
                         class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-medium transition cursor-pointer",
@@ -65,6 +73,7 @@ pub fn GroupAdminManagement(
                                     relay_url: relay_url.clone(),
                                     group_id: group_id.clone(),
                                     can_manage,
+                                    can_demote: can_remove_perm,
                                     current_user: current_user.clone(),
                                     on_edit: move |_| editing_admin.set(Some(adm_clone.clone())),
                                 }
@@ -74,7 +83,7 @@ pub fn GroupAdminManagement(
                 }
             }
 
-            if *show_add_admin.read() && can_manage {
+            if *show_add_admin.read() && can_add_perm {
                 AssignRoleModal {
                     relay_url: relay_url.clone(),
                     group_id: group_id.clone(),
@@ -104,6 +113,7 @@ fn AdminRow(
     relay_url: String,
     group_id: String,
     can_manage: bool,
+    can_demote: bool,
     current_user: String,
     on_edit: EventHandler<()>,
 ) -> Element {
@@ -138,7 +148,15 @@ fn AdminRow(
                     if is_self {
                         span { class: "text-[11px] text-muted-foreground", "(you)" }
                     }
-                    if !admin.role.is_empty() {
+                    if !admin.roles.is_empty() {
+                        for role in admin.roles.iter() {
+                            span {
+                                key: "badge-{role}",
+                                class: "text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400",
+                                "{role}"
+                            }
+                        }
+                    } else if !admin.role.is_empty() {
                         span { class: "text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400",
                             "{admin.role}"
                         }
@@ -153,34 +171,36 @@ fn AdminRow(
                         onclick: move |_| on_edit.call(()),
                         "Roles"
                     }
-                    button {
-                        r#type: "button",
-                        disabled: *demoting.read(),
-                        title: "Remove admin roles (keep as member)",
-                        aria_label: "Demote admin to regular member",
-                        class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer disabled:opacity-50",
-                        onclick: move |_| {
-                            let r = relay_url.clone();
-                            let g = group_id.clone();
-                            let pk = pk_demote.clone();
-                            let toast_c = toast;
-                            demoting.set(true);
-                            spawn(async move {
-                                // Empty roles vec in kind:9000 resets user to regular member
-                                match add_user_to_group(&r, &g, &pk, Vec::new()).await {
-                                    Ok(_) => toast_c.success(
-                                        "Admin roles cleared".to_string(),
-                                        ToastOptions::new().duration(Duration::from_secs(2)),
-                                    ),
-                                    Err(err) => toast_c.error(
-                                        err,
-                                        ToastOptions::new().duration(Duration::from_secs(3)),
-                                    ),
-                                }
-                                demoting.set(false);
-                            });
-                        },
-                        TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                    if can_demote {
+                        button {
+                            r#type: "button",
+                            disabled: *demoting.read(),
+                            title: "Remove admin roles (keep as member)",
+                            aria_label: "Demote admin to regular member",
+                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                let r = relay_url.clone();
+                                let g = group_id.clone();
+                                let pk = pk_demote.clone();
+                                let toast_c = toast;
+                                demoting.set(true);
+                                spawn(async move {
+                                    // Empty roles vec in kind:9000 resets user to regular member
+                                    match add_user_to_group(&r, &g, &pk, Vec::new()).await {
+                                        Ok(_) => toast_c.success(
+                                            "Admin roles cleared".to_string(),
+                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                        ),
+                                        Err(err) => toast_c.error(
+                                            err,
+                                            ToastOptions::new().duration(Duration::from_secs(3)),
+                                        ),
+                                    }
+                                    demoting.set(false);
+                                });
+                            },
+                            TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
                     }
                 }
             }
@@ -209,15 +229,22 @@ fn AssignRoleModal(
     let mut selected_roles = use_signal(|| {
         initial_admin
             .as_ref()
-            .filter(|a| !a.role.is_empty())
-            .map(|a| vec![a.role.clone()])
+            .map(|a| {
+                if !a.roles.is_empty() {
+                    a.roles.clone()
+                } else if !a.role.is_empty() {
+                    vec![a.role.clone()]
+                } else {
+                    Vec::new()
+                }
+            })
             .unwrap_or_else(|| vec!["admin".to_string()])
     });
     let mut custom_role = use_signal(String::new);
     let mut saving = use_signal(|| false);
 
     let relay_roles = get_cached_roles(&relay_url, &group_id);
-    let available_roles: Vec<(String, Option<String>)> = if relay_roles.is_empty() {
+    let mut available_roles: Vec<(String, Option<String>)> = if relay_roles.is_empty() {
         vec![
             ("admin".to_string(), Some("Full group administration".to_string())),
             ("moderator".to_string(), Some("Moderate messages & members".to_string())),
@@ -228,6 +255,16 @@ fn AssignRoleModal(
             .map(|r| (r.name, r.description))
             .collect()
     };
+    // Keep any already-assigned custom roles visible so editing a multi-role admin
+    // never hides or silently strips them.
+    for existing in selected_roles.read().iter() {
+        if !available_roles
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(existing))
+        {
+            available_roles.push((existing.clone(), None));
+        }
+    }
 
     // Profile autocomplete (name, npub, or hex)
     let matches: Vec<(String, String)> = {
@@ -367,7 +404,7 @@ fn AssignRoleModal(
                         r#type: "button",
                         class: "px-3.5 py-2 rounded-xl border border-border text-xs font-medium hover:bg-accent transition cursor-pointer",
                         onclick: move |_| on_close.call(()),
-                        "Cancel"
+                        {tr("common.cancel")}
                     }
                     button {
                         r#type: "button",

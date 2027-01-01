@@ -24,7 +24,8 @@
     "btc-wasm:build": "./scripts/build-btc-wasm.sh",
     "cashu-worker:build": "esbuild src/js/cashu-worker.js --bundle --external:/cashu-sdk/* --outfile=public/cashu-worker.js --format=esm --platform=browser --target=es2020 --minify",
     "cashu-wasm:build": "./scripts/build-cashu-wasm.sh",
-    "moq:build": "esbuild node_modules/@moq/net/index.js --bundle --outfile=public/vendor/moq-net.esm.js --format=esm --platform=browser --target=es2020 --minify",
+    "moq:build": "esbuild node_modules/@moq/net/index.js --bundle --outfile=public/vendor/moq-net.esm.js --format=esm --platform=browser --target=es2020 --minify && npm run moq-watch:build",
+    "moq-watch:build": "esbuild node_modules/@moq/watch/element.js --bundle --external:@moq/libav --external:@kixelated/libavjs-webcodecs-polyfill --outfile=public/vendor/moq-watch.esm.js --format=esm --platform=browser --target=es2022 --minify",
     "build:all": "npm run build:assets",
     "e2e:relay": "cargo build --example e2e_relay --no-default-features --features desktop",
     "e2e:build": "npm run build:assets && dx build --platform web --features e2e && node scripts/gen-sw-manifest.mjs target/dx/nostrblue/debug/web",
@@ -35,6 +36,7 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
     "@moq/net": "0.1.2",
+    "@moq/watch": "0.22.1",
     "@playwright/test": "^1.66.1",
     "@tailwindcss/cli": "^4.3.5",
     "@tailwindcss/typography": "^0.5.19",

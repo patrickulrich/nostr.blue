@@ -86,7 +86,49 @@ pub async fn fetch_topic_pins(topic: &str, creator_pubkey: &str) -> Vec<String> 
     }
 }
 
-/// Search topic posts (NIP-50 relay search + client-side fallback)
+fn extract_any_topic_name(event: &NostrEvent) -> Option<String> {
+    extract_topic_name(event).or_else(|| {
+        if event.kind.as_u16() == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
+            nostrblue_protocol::topics::extract_nip7d_topic(event)
+        } else {
+            None
+        }
+    })
+}
+
+fn merge_dedup_events(
+    res_a: std::result::Result<Vec<NostrEvent>, String>,
+    res_b: std::result::Result<Vec<NostrEvent>, String>,
+) -> std::result::Result<Vec<NostrEvent>, String> {
+    let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    let mut any_ok = false;
+    let mut first_err: Option<String> = None;
+    for res in [res_a, res_b] {
+        match res {
+            Ok(evs) => {
+                any_ok = true;
+                for ev in evs {
+                    if seen.insert(ev.id) {
+                        events.push(ev);
+                    }
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if any_ok {
+        Ok(events)
+    } else {
+        Err(first_err.unwrap_or_else(|| "Topic fetch failed".to_string()))
+    }
+}
+
+/// Search topic posts (NIP-50 relay search + client-side fallback across kind 1111 & NIP-7D kind 11)
 pub async fn search_topic_posts(
     query: &str,
     topic: Option<&str>,
@@ -96,33 +138,51 @@ pub async fn search_topic_posts(
         return Ok((Vec::new(), SearchMode::Local));
     }
 
-    let mut filter = Filter::new()
+    let mut filter_1111 = Filter::new()
         .kind(Kind::Comment)
         .search(query)
         .custom_tag(SingleLetterTag::from_char('K').unwrap(), "#".to_string())
         .limit(limit);
+    let mut filter_11 = Filter::new()
+        .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
+        .search(query)
+        .limit(limit);
 
     if let Some(t) = topic {
-        let hashtag = format!("#{}", t);
-        filter = filter.custom_tags(SingleLetterTag::from_char('I').unwrap(), [hashtag]);
+        let clean = t.trim().trim_start_matches('#').to_ascii_lowercase();
+        let hashtag = format!("#{}", clean);
+        filter_1111 = filter_1111.custom_tags(SingleLetterTag::from_char('I').unwrap(), [hashtag]);
+        filter_11 = filter_11.hashtag(clean);
     }
 
-    let result =
-        crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(8)).await;
+    let (res_1111, res_11) = futures::future::join(
+        crate::stores::nostr_client::fetch_topic_events(filter_1111, Duration::from_secs(8)),
+        crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(8)),
+    )
+    .await;
 
     let mut mode = SearchMode::Relay;
-    let mut events = match result {
+    let mut events = match merge_dedup_events(res_1111, res_11) {
         Ok(e) => e,
         Err(_) => {
             mode = SearchMode::Local;
-            let fallback_filter = if let Some(t) = topic {
-                topic_posts_filter(t, 500, None)
+            let (fb_1111, fb_11) = if let Some(t) = topic {
+                (
+                    topic_posts_filter(t, 500, None),
+                    nip7d_topic_posts_filter(t, 500, None),
+                )
             } else {
-                recent_topic_posts_filter(500, None, None)
+                (
+                    recent_topic_posts_filter(500, None, None),
+                    recent_nip7d_posts_filter(200, None, None),
+                )
             };
-            crate::stores::nostr_client::fetch_topic_events(fallback_filter, Duration::from_secs(10))
-                .await
-                .unwrap_or_default()
+            let (r1, r2) = futures::future::join(
+                crate::stores::nostr_client::fetch_topic_events(fb_1111, Duration::from_secs(10)),
+                crate::stores::nostr_client::fetch_topic_events(fb_11, Duration::from_secs(8)),
+            )
+            .await;
+            merge_dedup_events(r1, r2).unwrap_or_default()
         }
     };
 
@@ -131,12 +191,17 @@ pub async fn search_topic_posts(
         let terms: Vec<&str> = query_lower.split_whitespace().collect();
         events.retain(|e| {
             if let Some(t) = topic
-                && !extract_topic_name(e).is_some_and(|name| name.eq_ignore_ascii_case(t))
+                && !extract_any_topic_name(e).is_some_and(|name| name.eq_ignore_ascii_case(t))
             {
                 return false;
             }
             let content_lower = e.content.to_lowercase();
-            terms.iter().all(|t| content_lower.contains(t))
+            let title_lower = nostrblue_protocol::topics::extract_nip7d_subject(e)
+                .unwrap_or_default()
+                .to_lowercase();
+            terms
+                .iter()
+                .all(|t| content_lower.contains(t) || title_lower.contains(t))
         });
         events.truncate(limit);
     }
@@ -155,39 +220,14 @@ pub async fn fetch_topic_posts(
     until: Option<u64>,
 ) -> std::result::Result<Vec<TopicPost>, String> {
     let filter_1111 = topic_posts_filter(topic, limit, until);
-    let mut filter_11 = Filter::new()
-        .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
-        .hashtag(topic.to_ascii_lowercase())
-        .limit(limit);
-    if let Some(ts) = until {
-        filter_11 = filter_11.until(Timestamp::from(ts));
-    }
+    let filter_11 = nip7d_topic_posts_filter(topic, limit, until);
     let (res_1111, res_11) = futures::future::join(
         crate::stores::nostr_client::fetch_topic_events(filter_1111, Duration::from_secs(12)),
         crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(8)),
     )
     .await;
 
-    let mut events = Vec::new();
-    let mut seen = HashSet::new();
-    if let Ok(evs) = res_1111 {
-        for e in evs {
-            if seen.insert(e.id) {
-                events.push(e);
-            }
-        }
-    } else if let Err(err) = res_1111
-        && res_11.is_err()
-    {
-        return Err(err);
-    }
-    if let Ok(evs) = res_11 {
-        for e in evs {
-            if seen.insert(e.id) {
-                events.push(e);
-            }
-        }
-    }
+    let events = merge_dedup_events(res_1111, res_11)?;
 
     let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
     posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -196,17 +236,21 @@ pub async fn fetch_topic_posts(
     Ok(posts)
 }
 
-/// Fetch recent posts across all topics (global feed)
+/// Fetch recent posts across all topics (global feed merging NIP-22 kind 1111 & NIP-7D kind 11)
 pub async fn fetch_recent_posts(
     limit: usize,
     until: Option<u64>,
 ) -> std::result::Result<Vec<TopicPost>, String> {
-    let filter = recent_topic_posts_filter(limit, until, None);
+    let filter_1111 = recent_topic_posts_filter(limit, until, None);
+    let filter_11 = recent_nip7d_posts_filter(limit, until, None);
 
-    let result =
-        crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15)).await;
+    let (res_1111, res_11) = futures::future::join(
+        crate::stores::nostr_client::fetch_topic_events(filter_1111, Duration::from_secs(15)),
+        crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(10)),
+    )
+    .await;
 
-    match result {
+    match merge_dedup_events(res_1111, res_11) {
         Ok(events) => {
             let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
             posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -220,7 +264,7 @@ pub async fn fetch_recent_posts(
         }
     }
 }
-/// Fetch posts from subscribed topics (user's personalized feed)
+/// Fetch posts from subscribed topics (user's personalized feed merging kind 1111 & NIP-7D kind 11)
 pub async fn fetch_subscribed_feed(
     topics: &[String],
     limit: usize,
@@ -231,19 +275,32 @@ pub async fn fetch_subscribed_feed(
     }
 
     let topic_hashtags: Vec<String> = topics.iter().map(|t| format!("#{}", t)).collect();
-    let mut filter = Filter::new()
+    let topic_tags_lower: Vec<String> = topics
+        .iter()
+        .map(|t| t.trim().trim_start_matches('#').to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut filter_1111 = Filter::new()
         .kind(Kind::Comment)
         .custom_tags(SingleLetterTag::from_char('I').unwrap(), topic_hashtags)
         .custom_tag(SingleLetterTag::from_char('K').unwrap(), "#".to_string())
         .limit(limit);
+    let mut filter_11 = Filter::new()
+        .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
+        .hashtags(topic_tags_lower)
+        .limit(limit);
     if let Some(ts) = until {
-        filter = filter.until(Timestamp::from(ts));
+        filter_1111 = filter_1111.until(Timestamp::from(ts));
+        filter_11 = filter_11.until(Timestamp::from(ts));
     }
 
-    let result =
-        crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15)).await;
+    let (res_1111, res_11) = futures::future::join(
+        crate::stores::nostr_client::fetch_topic_events(filter_1111, Duration::from_secs(15)),
+        crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(10)),
+    )
+    .await;
 
-    match result {
+    match merge_dedup_events(res_1111, res_11) {
         Ok(events) => {
             let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
             posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -333,11 +390,15 @@ pub async fn fetch_votes_batch(
     if event_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let session_gen = crate::stores::auth_store::session_generation();
 
     let filter = votes_filter(event_ids.clone());
     let events =
         crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(10))
             .await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
 
     // Aggregate votes, deduplicating by latest per pubkey per post
     let mut vote_map: HashMap<String, HashMap<String, (VoteDirection, u64)>> = HashMap::new();
@@ -374,7 +435,9 @@ pub async fn fetch_votes_batch(
             }
         }
 
-        cache_votes(&id_hex, counts.clone());
+        if crate::stores::auth_store::session_current(session_gen) {
+            cache_votes(&id_hex, counts.clone());
+        }
         result.insert(id_hex, counts);
     }
 
@@ -450,16 +513,20 @@ pub async fn fetch_post_replies(
     Ok(posts)
 }
 
-/// Discover popular topics by fetching recent kind 1111 events and counting unique topics
+/// Discover popular topics by fetching recent kind 1111 + NIP-7D kind 11 events and counting unique topics
 pub async fn discover_topics(limit: usize) -> std::result::Result<Vec<TopicInfo>, String> {
-    let filter = recent_topic_posts_filter(500, None, None);
-    let events =
-        crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15))
-            .await?;
+    let filter_1111 = recent_topic_posts_filter(500, None, None);
+    let filter_11 = recent_nip7d_posts_filter(200, None, None);
+    let (res_1111, res_11) = futures::future::join(
+        crate::stores::nostr_client::fetch_topic_events(filter_1111, Duration::from_secs(15)),
+        crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(10)),
+    )
+    .await;
+    let events = merge_dedup_events(res_1111, res_11)?;
 
     let mut topic_counts: HashMap<String, (usize, u64)> = HashMap::new();
     for event in &events {
-        if let Some(topic_name) = extract_topic_name(event) {
+        if let Some(topic_name) = extract_any_topic_name(event) {
             let entry = topic_counts.entry(topic_name).or_insert((0, 0));
             entry.0 += 1;
             let ts = event.created_at.as_secs();
@@ -571,39 +638,47 @@ pub async fn query_discover_topics_from_db(limit: usize) -> Vec<TopicInfo> {
     let Some(client) = crate::stores::nostr_client::fetching::get_client() else {
         return Vec::new();
     };
-    let filter = recent_topic_posts_filter(500, None, None);
-    match client.database().query(filter).await {
-        Ok(events) => {
-            let event_vec: Vec<NostrEvent> = events.into_iter().collect();
-            let mut topic_counts: HashMap<String, (usize, u64)> = HashMap::new();
-            for event in &event_vec {
-                if let Some(topic_name) = extract_topic_name(event) {
-                    let entry = topic_counts.entry(topic_name).or_insert((0, 0));
-                    entry.0 += 1;
-                    let ts = event.created_at.as_secs();
-                    if ts > entry.1 {
-                        entry.1 = ts;
-                    }
-                }
-            }
-            let mut topics: Vec<TopicInfo> = topic_counts
-                .into_iter()
-                .map(|(name, (count, latest))| TopicInfo {
-                    name,
-                    post_count: count,
-                    latest_post_at: Some(latest),
-                })
-                .collect();
-            topics.sort_compact_by_key(|b| std::cmp::Reverse(b.post_count));
-            topics.truncate(limit);
-            log::info!("Topic DB-only: discovered {} topics instantly", topics.len());
-            topics
-        }
-        Err(e) => {
-            log::warn!("Topic discover DB query failed: {}", e);
-            Vec::new()
+    let filter_1111 = recent_topic_posts_filter(500, None, None);
+    let filter_11 = recent_nip7d_posts_filter(200, None, None);
+    let (res_1111, res_11) = futures::future::join(
+        client.database().query(filter_1111),
+        client.database().query(filter_11),
+    )
+    .await;
+    let mut seen = HashSet::new();
+    let mut event_vec: Vec<NostrEvent> = Vec::new();
+    for ev in res_1111
+        .into_iter()
+        .flatten()
+        .chain(res_11.into_iter().flatten())
+    {
+        if seen.insert(ev.id) {
+            event_vec.push(ev);
         }
     }
+    let mut topic_counts: HashMap<String, (usize, u64)> = HashMap::new();
+    for event in &event_vec {
+        if let Some(topic_name) = extract_any_topic_name(event) {
+            let entry = topic_counts.entry(topic_name).or_insert((0, 0));
+            entry.0 += 1;
+            let ts = event.created_at.as_secs();
+            if ts > entry.1 {
+                entry.1 = ts;
+            }
+        }
+    }
+    let mut topics: Vec<TopicInfo> = topic_counts
+        .into_iter()
+        .map(|(name, (count, latest))| TopicInfo {
+            name,
+            post_count: count,
+            latest_post_at: Some(latest),
+        })
+        .collect();
+    topics.sort_compact_by_key(|b| std::cmp::Reverse(b.post_count));
+    topics.truncate(limit);
+    log::info!("Topic DB-only: discovered {} topics instantly", topics.len());
+    topics
 }
 
 pub async fn discover_unsubscribed_topics(
@@ -613,22 +688,24 @@ pub async fn discover_unsubscribed_topics(
         get_subscribed_topic_names().into_iter().collect();
 
     let since = crate::platform::timestamp::now_secs().saturating_sub(7 * 86400);
-    let filter = recent_topic_posts_filter(500, None, Some(since));
-    let events =
-        crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15))
-            .await?;
+    let filter_1111 = recent_topic_posts_filter(500, None, Some(since));
+    let filter_11 = recent_nip7d_posts_filter(200, None, Some(since));
+    let (res_1111, res_11) = futures::future::join(
+        crate::stores::nostr_client::fetch_topic_events(filter_1111, Duration::from_secs(15)),
+        crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(10)),
+    )
+    .await;
+    let events = merge_dedup_events(res_1111, res_11)?;
 
     let mut topic_data: HashMap<String, (usize, u64, Option<String>, Option<String>)> =
         HashMap::new();
     for event in &events {
-        if let Some(topic_name) = extract_topic_name(event) {
+        if let Some(topic_name) = extract_any_topic_name(event) {
             if subscribed.contains(&topic_name) {
                 continue;
             }
-            let is_root = !event
-                .tags
-                .iter()
-                .any(|t| t.kind() == "e");
+            let is_root = event.kind.as_u16() == nostrblue_protocol::topics::KIND_NIP7D_THREAD
+                || !event.tags.iter().any(|t| t.kind() == "e");
             if !is_root {
                 continue;
             }

@@ -1,4 +1,7 @@
 use crate::components::cashu::unit_input::CashuUnitPills;
+use crate::components::wallet_shared::{
+    is_lnurl_or_lightning_address, resolve_lnurl_or_lud16_invoice,
+};
 use crate::hooks::use_selected_mint;
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu::{
@@ -46,6 +49,8 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
     let mut quote_is_bolt12 = use_signal(|| false);
     let mut payment_result = use_signal(|| Option::<(bool, Option<String>, u64, String)>::None);
     let mut melt_status = use_signal(|| Option::<String>::None);
+    let mut ambiguous_locked = use_signal(|| false);
+    let mut ambiguous_reason = use_signal(|| Option::<String>::None);
     let is_mounted = use_hook(|| Rc::new(Cell::new(true)));
     let is_mounted_cleanup = is_mounted.clone();
     use_drop(move || {
@@ -57,8 +62,9 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
     let mut mint_balances = use_signal(Vec::<(String, u64)>::new);
     let mut mpp_mint_balances = use_signal(Vec::<(String, u64)>::new);
     let mut fee_preview = use_signal(|| Option::<MeltFeePreview>::None);
-    // Amount (sats) for amountless BOLT12 offers (NUT-25).
+    // Amount (sats) for amountless BOLT12 offers (NUT-25) or Lightning Address / LNURL targets.
     let mut bolt12_amount_sats = use_signal(String::new);
+    let is_lnurl_target = use_memo(move || is_lnurl_or_lightning_address(&invoice.read()));
     // Amount classification of the pasted `lno1…` offer (NUT-25). cdk
     // prefers an explicit amountless override over the offer's own amount,
     // so fixed-amount offers must never send one — the input below only
@@ -190,30 +196,50 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
         }
     });
     let on_create_quote = move |_| {
-        let invoice_str = invoice.read().clone().trim().to_string();
-        let mint = selected_mint.read().clone();
-        let unit = selected_unit.read().clone();
-        let mode = payment_mode.read().clone();
-        if invoice_str.is_empty() {
-            error_message.set(Some("Please enter a lightning invoice or offer".to_string()));
+        if *ambiguous_locked.peek() {
             return;
         }
-        // Accepts BOLT11 invoices, BOLT12 offers (lno1…, NUT-25), and
-        // BIP-321 bitcoin: URIs carrying a lightning= parameter.
-        let payment_request = match parse_payment_request(&invoice_str) {
-            Some(r) => r,
-            None => {
-                error_message.set(Some(
-                    "Invalid payment request — expected lnbc…, lno1… or bitcoin:…?lightning=…"
-                        .to_string(),
-                ));
-                return;
+        let invoice_str = invoice.peek().trim().to_string();
+        let mint = selected_mint.peek().clone();
+        let unit = selected_unit.peek().clone();
+        let mode = payment_mode.peek().clone();
+        if invoice_str.is_empty() {
+            error_message.set(Some(
+                "Please enter a lightning invoice, offer, Lightning Address, or LNURL".to_string(),
+            ));
+            return;
+        }
+        // Accepts BOLT11 invoices, BOLT12 offers (lno1…, NUT-25), BIP-321
+        // bitcoin: URIs carrying a lightning= parameter, and Lightning Address / LNURL.
+        let lnurl_amount_opt: Option<u64> = if parse_payment_request(&invoice_str).is_none()
+            && is_lnurl_or_lightning_address(&invoice_str)
+        {
+            match bolt12_amount_sats.peek().trim().parse::<u64>() {
+                Ok(sats) if sats > 0 => Some(sats),
+                _ => {
+                    error_message.set(Some(
+                        "Enter a positive amount in sats for this Lightning Address or LNURL."
+                            .to_string(),
+                    ));
+                    return;
+                }
             }
+        } else {
+            None
         };
+        let payment_request_opt = parse_payment_request(&invoice_str);
+        if payment_request_opt.is_none() && lnurl_amount_opt.is_none() {
+            error_message.set(Some(
+                "Invalid payment request — expected lnbc…, lno1…, user@domain, lnurl1…, or bitcoin:…?lightning=…"
+                    .to_string(),
+            ));
+            return;
+        }
         // Snapshot the offer's amount shape before spawning: fixed-amount
         // BOLT12 offers must never receive an amountless_msat override —
         // cdk prefers the override over the offer's own amount.
-        let offer_is_fixed_amount = matches!(*bolt12_amount.read(), Some((_, true)));
+        let offer_is_fixed_amount = matches!(*bolt12_amount.peek(), Some((_, true)));
+        let amountless_input_str = bolt12_amount_sats.peek().trim().to_string();
         is_creating_quote.set(true);
         error_message.set(None);
         payment_result.set(None);
@@ -225,6 +251,22 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     return;
                 }
                 spawn(async move {
+                    let payment_request = match payment_request_opt {
+                        Some(r) => r,
+                        None => {
+                            let sats = lnurl_amount_opt.unwrap_or(0);
+                            match resolve_lnurl_or_lud16_invoice(&invoice_str, sats).await {
+                                Ok(bolt11) => {
+                                    crate::utils::validation::PaymentRequestInput::Bolt11(bolt11)
+                                }
+                                Err(e) => {
+                                    error_message.set(Some(e));
+                                    is_creating_quote.set(false);
+                                    return;
+                                }
+                            }
+                        }
+                    };
                     let is_bolt12_quote = matches!(
                         payment_request,
                         crate::utils::validation::PaymentRequestInput::Bolt12Offer(_)
@@ -240,7 +282,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             let amountless = if offer_is_fixed_amount {
                                 None
                             } else {
-                                match bolt12_amount_sats.read().trim().parse::<u64>() {
+                                match amountless_input_str.parse::<u64>() {
                                     Ok(sats) if sats > 0 => {
                                         Some(sats.saturating_mul(1000))
                                     }
@@ -285,30 +327,52 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
             PaymentMode::Mpp => {
                 // NUT-15 MPP splits a BOLT11 invoice across mints; BOLT12
                 // offers route through the single-mint flow.
-                let mpp_invoice = match payment_request {
-                    crate::utils::validation::PaymentRequestInput::Bolt11(inv) => inv,
-                    _ => {
-                        error_message.set(Some(
-                            "Multi-path payments need a BOLT11 invoice (lno1 offers are single-mint)"
-                                .to_string(),
-                        ));
-                        is_creating_quote.set(false);
-                        return;
-                    }
-                };
+                if matches!(
+                    payment_request_opt,
+                    Some(crate::utils::validation::PaymentRequestInput::Bolt12Offer(_))
+                ) {
+                    error_message.set(Some(
+                        "Multi-path payments need a BOLT11 invoice (lno1 offers are single-mint)"
+                            .to_string(),
+                    ));
+                    is_creating_quote.set(false);
+                    return;
+                }
                 let existing_allocations: Vec<(String, u64)> = mpp_allocations
-                    .read()
+                    .peek()
                     .iter()
                     .filter(|(_, amt)| *amt > 0)
                     .cloned()
                     .collect();
                 let mpp_mints: Vec<String> = mpp_mint_balances
-                    .read()
+                    .peek()
                     .iter()
                     .map(|(url, _)| url.clone())
                     .collect();
-                let invoice_sats = *bolt11_amount_sats.read();
+                let invoice_sats = (*bolt11_amount_sats.peek()).or(lnurl_amount_opt);
                 spawn(async move {
+                    let mpp_invoice = match payment_request_opt {
+                        Some(crate::utils::validation::PaymentRequestInput::Bolt11(inv)) => inv,
+                        None => {
+                            let sats = lnurl_amount_opt.unwrap_or(0);
+                            match resolve_lnurl_or_lud16_invoice(&invoice_str, sats).await {
+                                Ok(inv) => inv,
+                                Err(e) => {
+                                    error_message.set(Some(e));
+                                    is_creating_quote.set(false);
+                                    return;
+                                }
+                            }
+                        }
+                        _ => {
+                            error_message.set(Some(
+                                "Multi-path payments need a BOLT11 invoice (lno1 offers are single-mint)"
+                                    .to_string(),
+                            ));
+                            is_creating_quote.set(false);
+                            return;
+                        }
+                    };
                     let allocations = if !existing_allocations.is_empty() {
                         existing_allocations
                     } else if let Some(target_sats) = invoice_sats {
@@ -354,7 +418,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
     let on_pay = {
         let is_mounted = is_mounted.clone();
         move |_| {
-        if *is_paying.read() {
+        if pay_action_disabled(*is_paying.peek(), *ambiguous_locked.peek()) {
             return;
         }
         let mode = payment_mode.read().clone();
@@ -479,10 +543,16 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                     "Payment status uncertain (do not retry until recovery finishes): {}",
                                     reason
                                 );
-                                let was_mounted = error_message
+                                let was_mounted = ambiguous_locked
                                     .try_write()
-                                    .map(|mut w| *w = Some(msg.clone()))
+                                    .map(|mut w| *w = true)
                                     .is_ok();
+                                if let Ok(mut w) = ambiguous_reason.try_write() {
+                                    *w = Some(msg.clone());
+                                }
+                                if let Ok(mut w) = error_message.try_write() {
+                                    *w = None;
+                                }
                                 if let Ok(mut w) = is_paying.try_write() {
                                     *w = false;
                                 }
@@ -700,6 +770,20 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         }
                     }
                 }
+                if *ambiguous_locked.read() {
+                    div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs text-amber-700 dark:text-amber-300 space-y-2",
+                        div { class: "flex items-center gap-2 font-semibold text-sm",
+                            crate::components::icons::AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            "Payment Status Unconfirmed — Retry Locked"
+                        }
+                        if let Some(ref msg) = *ambiguous_reason.read() {
+                            p { "{msg}" }
+                        }
+                        p { class: "text-amber-700/90 dark:text-amber-300/90",
+                            "Close this modal and inspect your Cashu wallet pending quotes / recovery status before attempting another payment."
+                        }
+                    }
+                }
                 if let Some(msg) = error_message.read().as_ref() {
                     div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
@@ -894,12 +978,27 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     && payment_result.read().is_none()
                 {
                     div {
-                        label { class: "block text-sm font-semibold mb-2", "Lightning Invoice or Offer" }
+                        label { class: "block text-sm font-semibold mb-2", "Lightning Invoice, Offer, or Address" }
                         textarea {
                             class: "w-full px-4 py-3 bg-background border border-border rounded-lg font-mono text-sm min-h-[100px]",
-                            placeholder: "lnbc… / lno1… / bitcoin:…?lightning=…",
+                            placeholder: "lnbc… / lno1… / user@domain / lnurl1… / bitcoin:…?lightning=…",
                             value: invoice.read().clone(),
                             oninput: move |evt| invoice.set(evt.value()),
+                        }
+                        if *is_lnurl_target.read() {
+                            div { class: "mt-2",
+                                label { class: "block text-xs font-semibold mb-1 text-muted-foreground",
+                                    "Amount (sats) — required for Lightning Address / LNURL"
+                                }
+                                input {
+                                    class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
+                                    r#type: "number",
+                                    min: "1",
+                                    placeholder: "e.g. 1000",
+                                    value: bolt12_amount_sats.read().clone(),
+                                    oninput: move |evt| bolt12_amount_sats.set(evt.value()),
+                                }
+                            }
                         }
                         // BOLT12 offers (NUT-25): fixed-amount offers show
                         // their amount (no input — cdk pays the offer's
@@ -1125,9 +1224,11 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         mpp_quote.set(None);
                         payment_result.set(None);
                         error_message.set(None);
+                        ambiguous_locked.set(false);
+                        ambiguous_reason.set(None);
                         on_close.call(());
                     },
-                    if payment_result.read().is_some() {
+                    if payment_result.read().is_some() || *ambiguous_locked.read() {
                         "Close"
                     } else {
                         "Cancel"
@@ -1135,16 +1236,25 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                 }
                 if payment_result.read().is_none() {
                     if quote_info.read().is_some() || mpp_quote.read().is_some() {
-                        button {
-                            class: if *is_paying.read() { "flex-1 px-4 py-3 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
-                            disabled: *is_paying.read(),
-                            onclick: on_pay,
-                            if *is_paying.read() {
-                                "Paying..."
-                            } else if *payment_mode.read() == PaymentMode::Mpp {
-                                "Pay with MPP"
-                            } else {
-                                "Pay Invoice"
+                        {
+                            let is_locked = *ambiguous_locked.read();
+                            let paying_now = *is_paying.read();
+                            let disabled = pay_action_disabled(paying_now, is_locked);
+                            rsx! {
+                                button {
+                                    class: if disabled { "flex-1 px-4 py-3 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
+                                    disabled: disabled,
+                                    onclick: on_pay,
+                                    if is_locked {
+                                        "Retry Locked — Inspect Status"
+                                    } else if paying_now {
+                                        "Paying..."
+                                    } else if *payment_mode.read() == PaymentMode::Mpp {
+                                        "Pay with MPP"
+                                    } else {
+                                        "Pay Invoice"
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -1164,6 +1274,23 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
         }
     }
 }
+/// Determine whether the primary Pay/Retry button must be disabled (`W1-P1-02`).
+fn pay_action_disabled(is_paying: bool, ambiguous_locked: bool) -> bool {
+    is_paying || ambiguous_locked
+}
+
+/// Returns `true` when a melt execution outcome MUST latch `ambiguous_locked` so
+/// the user cannot accidentally trigger a duplicate payment before reconciling.
+#[cfg_attr(not(test), allow(dead_code))]
+fn melt_outcome_latches_ambiguous_lock(
+    outcome: &crate::stores::cashu::MeltExecutionOutcome,
+) -> bool {
+    matches!(
+        outcome,
+        crate::stores::cashu::MeltExecutionOutcome::Ambiguous { .. }
+    )
+}
+
 /// Select the NUT-17 WebSocket subscription kind for a melt quote (`P3-11`).
 fn subscription_kind_for_melt_quote(
     quote: &MeltQuoteInfo,
@@ -1258,5 +1385,38 @@ mod tests {
             subscription_kind_for_melt_quote(&bolt11_q, true),
             cashu_ws::SubscriptionKind::Bolt12MeltQuote
         );
+    }
+
+    #[test]
+    fn ambiguous_melt_outcome_latches_retry_lock_and_disables_pay_action() {
+        use crate::stores::cashu::MeltExecutionOutcome;
+
+        assert!(!pay_action_disabled(false, false));
+        assert!(pay_action_disabled(true, false));
+        assert!(pay_action_disabled(false, true));
+        assert!(pay_action_disabled(true, true));
+
+        let ambiguous = MeltExecutionOutcome::Ambiguous {
+            quote_id: "q-amb".to_string(),
+            reason: "network timeout during melt".to_string(),
+        };
+        assert!(melt_outcome_latches_ambiguous_lock(&ambiguous));
+
+        let failed = MeltExecutionOutcome::Failed {
+            reason: "insufficient balance".to_string(),
+        };
+        assert!(!melt_outcome_latches_ambiguous_lock(&failed));
+
+        let pending = MeltExecutionOutcome::Pending {
+            quote_id: "q-pend".to_string(),
+            fee_reserve: 5,
+        };
+        assert!(!melt_outcome_latches_ambiguous_lock(&pending));
+
+        let paid = MeltExecutionOutcome::Paid {
+            preimage: Some("00".repeat(32)),
+            fee_paid: 2,
+        };
+        assert!(!melt_outcome_latches_ambiguous_lock(&paid));
     }
 }

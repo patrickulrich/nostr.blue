@@ -16,6 +16,7 @@ use crate::stores::scruple::{
     self, ElectrumTransportMode, ScrupleDisplayUnit, ScrupleWalletStatus,
     ScrupleWalletStoreStoreExt, SCRUPLE_WALLET,
 };
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, nostr_client, onboarding};
 
 /// Active tab inside [`ScrupleWalletWorkspace`].
@@ -61,6 +62,17 @@ impl ScrupleWalletTab {
             Self::Move => "Move",
             Self::Activity => "Activity",
             Self::Settings => "Settings",
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Home => tr("nav.home"),
+            Self::Spending => "Spending".to_string(),
+            Self::Saving => "Saving".to_string(),
+            Self::Move => "Move".to_string(),
+            Self::Activity => tr("wallets.activity"),
+            Self::Settings => tr("nav.settings"),
         }
     }
 }
@@ -400,7 +412,7 @@ pub fn ScrupleWalletWorkspace(
                                         "px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent -mb-px transition whitespace-nowrap cursor-pointer"
                                     },
                                     onclick: move |_| switch_tab(t),
-                                    "{t.label()}"
+                                    {t.display_label()}
                                 }
                             }
                         }

@@ -4,7 +4,7 @@
 //! and `>>short_id` quoting.
 use crate::components::icons::{LockIcon, ShieldIcon, SparklesIcon, XIcon};
 use crate::components::{MediaUploader, MentionAutocomplete};
-use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
+use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::platform::editor_dom;
 use crate::stores::auth_store;
 use crate::stores::content::topic_draft_store;
@@ -25,7 +25,7 @@ pub fn TopicPostComposer(
     #[props(default)] on_success: Option<EventHandler<String>>,
 ) -> Element {
     let has_signer = *HAS_SIGNER.read();
-    let mut draft_restored = use_signal(|| false);
+    let active_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
     let mut content = use_signal(String::new);
     let mut subject = use_signal(String::new);
     let mut topic_input = use_signal(|| topic.clone().unwrap_or_default());
@@ -48,8 +48,8 @@ pub fn TopicPostComposer(
     let mut error = use_signal(|| None::<String>);
     let mut show_media_uploader = use_signal(|| false);
     let mut media_urls: Signal<Vec<String>> = use_signal(Vec::new);
-    let mut last_draft_save = use_signal(|| 0u64);
     let mut draft_restored_flag = use_signal(|| false);
+    let autosave_guard = use_stale_guard();
     let textarea_id = use_signal(|| std::rc::Rc::new(format!("topic-textarea-{}", uuid::Uuid::new_v4())));
 
     // Append `>>short_id` when user clicks Quote on a post in the thread
@@ -90,41 +90,71 @@ pub fn TopicPostComposer(
         thread_participants.push(pk);
     }
 
-    if !*draft_restored.read() && !is_reply {
-        if let Some(pk) = auth_store::get_pubkey()
-            && let Some(draft) = topic_draft_store::read_topic_draft(&pk)
-            && !draft.content.is_empty()
-            && !topic_locked
-        {
-            topic_input.set(draft.topic);
-            content.set(draft.content);
-            draft_restored_flag.set(true);
-        }
-        draft_restored.set(true);
-    }
-
-    let content_for_save = content.read().clone();
-    let topic_for_save = topic_input.read().clone();
-    let now = crate::platform::timestamp::now_secs();
-    if !is_reply
-        && *anon_mode.read() == AnonMode::Off
-        && !content_for_save.trim().is_empty()
-        && now.saturating_sub(*last_draft_save.peek()) >= 2
-        && let Some(pk) = auth_store::get_pubkey()
-    {
-        last_draft_save.set(now);
-        topic_draft_store::save_topic_draft(
-            &pk,
-            &topic_draft_store::TopicPostDraft {
-                topic: topic_for_save,
-                content: content_for_save,
-                saved_at: now,
-            },
-        );
-    }
+    // Restore (and reset across account switches) drafts inside a reactive effect
+    // keyed on active pubkey so Account A's draft can never leak into Account B.
+    let initial_topic_for_reset = topic.clone().unwrap_or_default();
+    use_effect(use_reactive(
+        (&active_pubkey, &is_reply, &topic_locked, &initial_topic_for_reset),
+        move |(pk_opt, reply_mode, locked, default_topic)| {
+            autosave_guard.bump();
+            content.set(String::new());
+            subject.set(String::new());
+            media_urls.write().clear();
+            draft_restored_flag.set(false);
+            if locked {
+                topic_input.set(default_topic);
+            } else {
+                topic_input.set(String::new());
+            }
+            if !reply_mode
+                && !locked
+                && let Some(pk) = pk_opt
+                && let Some(draft) = topic_draft_store::read_topic_draft(&pk)
+                && !draft.content.is_empty()
+            {
+                topic_input.set(draft.topic);
+                content.set(draft.content);
+                draft_restored_flag.set(true);
+            }
+        },
+    ));
 
     let cur_anon = *anon_mode.read();
     let cur_pow = *pow_bits.read();
+
+    // Debounced draft autosave in an effect (never mutate storage/signals during render)
+    let content_for_save = content.read().clone();
+    let topic_for_save = topic_input.read().clone();
+    use_effect(use_reactive(
+        (&active_pubkey, &is_reply, &cur_anon, &content_for_save, &topic_for_save),
+        move |(pk_opt, reply_mode, anon, c_val, t_val)| {
+            let stamp = autosave_guard.bump();
+            if reply_mode || anon != AnonMode::Off || c_val.trim().is_empty() {
+                return;
+            }
+            let Some(pk) = pk_opt else {
+                return;
+            };
+            spawn(async move {
+                crate::platform::timer::sleep_ms(1500).await;
+                if autosave_guard.is_stale(stamp) {
+                    return;
+                }
+                if auth_store::get_pubkey().as_deref() != Some(pk.as_str()) {
+                    return;
+                }
+                let now = crate::platform::timestamp::now_secs();
+                topic_draft_store::save_topic_draft(
+                    &pk,
+                    &topic_draft_store::TopicPostDraft {
+                        topic: t_val,
+                        content: c_val,
+                        saved_at: now,
+                    },
+                );
+            });
+        },
+    ));
 
     rsx! {
         div { class: "bg-card border border-border/80 rounded-2xl p-4 space-y-3",
@@ -320,7 +350,9 @@ pub fn TopicPostComposer(
                                     move |_| {
                                         let mut urls = urls_signal.write();
                                         let mut new_urls: Vec<String> = urls.drain(..).collect();
-                                        new_urls.remove(idx);
+                                        if idx < new_urls.len() {
+                                            new_urls.remove(idx);
+                                        }
                                         urls.extend(new_urls);
                                     }
                                 },
@@ -371,13 +403,13 @@ pub fn TopicPostComposer(
                         })
                         || *submitting.read(),
                     onclick: move |_| {
-                        let text = content.read().trim().to_string();
+                        let text = content.peek().trim().to_string();
                         let topic_name = if is_reply {
                             String::new()
                         } else if topic_locked {
                             topic.clone().unwrap_or_default()
                         } else {
-                            let raw = topic_input.read().trim().to_string();
+                            let raw = topic_input.peek().trim().to_string();
                             let stripped = raw.strip_prefix('#').unwrap_or(&raw);
                             let sanitized: String = stripped
                                 .to_lowercase()
@@ -395,10 +427,10 @@ pub fn TopicPostComposer(
                         }
                         let reply = reply_to.clone();
                         let on_success = on_success;
-                        let urls = media_urls.read().clone();
-                        let clear_id = (*textarea_id.read()).clone();
+                        let urls = media_urls.peek().clone();
+                        let clear_id = (*textarea_id.peek()).clone();
                         let subj = {
-                            let s = subject.read().trim().to_string();
+                            let s = subject.peek().trim().to_string();
                             (!s.is_empty()).then_some(s)
                         };
                         let opts = TopicPublishOptions {

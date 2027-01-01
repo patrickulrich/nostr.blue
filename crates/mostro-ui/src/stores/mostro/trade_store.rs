@@ -1010,11 +1010,6 @@ pub fn is_status_transition_allowed_for_trade_with_flags(
     {
         return true;
     }
-    if matches!(current, TradeStatus::CooperativelyCanceled)
-        && matches!(new_status, TradeStatus::Dispute)
-    {
-        return true;
-    }
     if current.is_terminal() {
         return false;
     }
@@ -1104,13 +1099,8 @@ pub fn is_status_transition_allowed_for_role(
 /// change the trade's status; `false` if it would return the trade
 /// unchanged (terminal block or backwards-rank regression).
 ///
-/// Phase 2.4c (U4): also allows the trade to leave `CooperativelyCanceled`
-/// for `Dispute` (when fiat has been sent — the user pressed cancel
-/// prematurely but the counterparty hasn't accepted, and the user now
-/// wants to dispute instead). `CooperativelyCanceled` itself stays in
-/// `is_terminal()` so cleanup, active-trades filtering, and the
-/// background monitor's lifecycle continue to treat it as terminal for
-/// their respective purposes.
+/// `CooperativelyCanceled` is strictly terminal (matching the daemon's
+/// `dispute_action`, which forbids disputing a cooperatively canceled order).
 pub fn is_status_transition_allowed(
     current: &TradeStatus,
     new_status: &TradeStatus,
@@ -2323,5 +2313,16 @@ pub mod tests {
         let ln_trade = default_test_trade(TradeStatus::Settled);
         let unchanged_ln = apply_status(&ln_trade, TradeStatus::Dispute);
         assert_eq!(unchanged_ln.status, TradeStatus::Settled);
+
+        // CooperativelyCanceled is strictly terminal and MUST NOT transition to Dispute.
+        assert!(!is_status_transition_allowed(
+            &TradeStatus::CooperativelyCanceled,
+            &TradeStatus::Dispute,
+        ));
+        let coop_canceled = default_test_trade(TradeStatus::CooperativelyCanceled);
+        assert_eq!(
+            apply_status(&coop_canceled, TradeStatus::Dispute).status,
+            TradeStatus::CooperativelyCanceled
+        );
     }
 }

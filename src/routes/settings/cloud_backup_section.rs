@@ -1,5 +1,5 @@
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, CloudIcon};
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, CloudIcon, LockIcon};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 use crate::components::{ConfirmModal, SettingsSectionCard, SettingsTone};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
@@ -80,9 +80,19 @@ enum CloudBackupSettingsState {
 fn CloudBackupSection() -> Element {
     let mut state = use_signal(|| CloudBackupSettingsState::Idle);
     let mut show_delete_confirm = use_signal(|| false);
+    let mut unlock_gate_open = use_signal(|| false);
+    let key_backup_locked = crate::stores::privacy_lock::is_scope_locked_tracked(
+        crate::stores::privacy_lock::LockScope::KeyBackup,
+    );
     let npub = auth_store::export_npub().unwrap_or_default();
 
     let check_status = move |_| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            unlock_gate_open.set(true);
+            return;
+        }
         let npub = npub.clone();
         spawn(async move {
             state.set(CloudBackupSettingsState::SigningIn);
@@ -137,7 +147,25 @@ fn CloudBackupSection() -> Element {
         }
     });
 
+    use_effect(use_reactive(&key_backup_locked, move |locked| {
+        if locked {
+            show_delete_confirm.set(false);
+            reset_passphrase_fields();
+            if !matches!(*state.peek(), CloudBackupSettingsState::Idle) {
+                state.set(CloudBackupSettingsState::Idle);
+            }
+        } else if *unlock_gate_open.peek() {
+            unlock_gate_open.set(false);
+        }
+    }));
+
     let prompt_backup = move |_| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            unlock_gate_open.set(true);
+            return;
+        }
         let current = state.read().clone();
         let auth = match &current {
             CloudBackupSettingsState::HasBackup { auth, .. }
@@ -149,6 +177,12 @@ fn CloudBackupSection() -> Element {
     };
 
     let prompt_unlock = move |_| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            unlock_gate_open.set(true);
+            return;
+        }
         let current = state.read().clone();
         let (file_id, auth) = match &current {
             CloudBackupSettingsState::HasBackup { file_id, auth } => {
@@ -173,6 +207,15 @@ fn CloudBackupSection() -> Element {
     };
 
     let submit_backup = move |_| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            unlock_gate_open.set(true);
+            state.set(CloudBackupSettingsState::Error(
+                "Key Backup is locked. Unlock Privacy Lock before exporting a backup.".to_string(),
+            ));
+            return;
+        }
         let current = state.read().clone();
         let auth = match &current {
             CloudBackupSettingsState::BackupPrompt { auth } => auth.clone(),
@@ -218,6 +261,15 @@ fn CloudBackupSection() -> Element {
     };
 
     let submit_unlock = move |_| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            unlock_gate_open.set(true);
+            state.set(CloudBackupSettingsState::Error(
+                "Key Backup is locked. Unlock Privacy Lock before restoring a backup.".to_string(),
+            ));
+            return;
+        }
         let current = state.read().clone();
         let (file_id, auth) = match &current {
             CloudBackupSettingsState::UnlockPrompt { file_id, auth } => {
@@ -253,6 +305,16 @@ fn CloudBackupSection() -> Element {
     };
 
     let reencrypt_backup = move |_| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            unlock_gate_open.set(true);
+            state.set(CloudBackupSettingsState::Error(
+                "Key Backup is locked. Unlock Privacy Lock before re-encrypting a backup."
+                    .to_string(),
+            ));
+            return;
+        }
         let current = state.read().clone();
         let (auth, bundle) = match &current {
             CloudBackupSettingsState::LegacyUnlocked { auth, bundle, .. } => {
@@ -288,10 +350,26 @@ fn CloudBackupSection() -> Element {
     };
 
     let delete_backup = move |_| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            unlock_gate_open.set(true);
+            return;
+        }
         show_delete_confirm.set(true);
     };
 
     let confirm_delete_backup = move |_: ()| {
+        if crate::stores::privacy_lock::is_scope_locked_sync(
+            crate::stores::privacy_lock::LockScope::KeyBackup,
+        ) {
+            show_delete_confirm.set(false);
+            unlock_gate_open.set(true);
+            state.set(CloudBackupSettingsState::Error(
+                "Key Backup is locked. Unlock Privacy Lock before deleting a backup.".to_string(),
+            ));
+            return;
+        }
         let current = state.read().clone();
         let (file_id, auth) = match &current {
             CloudBackupSettingsState::HasBackup { file_id, auth } => {
@@ -332,11 +410,26 @@ fn CloudBackupSection() -> Element {
             protocol_tag: Some("Google Drive".to_string()),
             icon: Some(rsx! { CloudIcon { class: "w-5 h-5".to_string() } }),
             tone: SettingsTone::Cyan,
+            if key_backup_locked {
+                div { class: "space-y-3",
+                    div { class: "p-3 bg-amber-500/10 border border-amber-500/25 rounded-xl flex items-center gap-2 text-xs text-amber-800 dark:text-amber-200",
+                        LockIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "Protected by Key Backup lock. Authenticate to inspect, export, restore, or delete cloud backups." }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl text-xs font-semibold transition cursor-pointer",
+                        onclick: move |_| unlock_gate_open.set(true),
+                        LockIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { "Unlock Key Backup" }
+                    }
+                }
+            } else {
             match &current_state {
                 CloudBackupSettingsState::Idle => rsx! {
                     button {
                         r#type: "button",
-                        class: "px-3.5 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-xs font-semibold transition cursor-pointer",
+                        class: "px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition cursor-pointer",
                         onclick: check_status,
                         "Check Backup Status"
                     }
@@ -362,7 +455,7 @@ fn CloudBackupSection() -> Element {
                         div { class: "flex flex-wrap gap-2",
                             button {
                                 r#type: "button",
-                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
+                                class: "px-3.5 py-2 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: prompt_backup,
                                 "Re-backup with passphrase"
                             }
@@ -388,7 +481,7 @@ fn CloudBackupSection() -> Element {
                         }
                         button {
                             r#type: "button",
-                            class: "px-3.5 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-xs font-semibold transition cursor-pointer",
+                            class: "px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition cursor-pointer",
                             onclick: prompt_backup,
                             "Create Backup"
                         }
@@ -403,7 +496,7 @@ fn CloudBackupSection() -> Element {
                         div { class: "flex gap-2",
                             button {
                                 r#type: "button",
-                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
+                                class: "px-3.5 py-2 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: submit_backup,
                                 "Back up with passphrase"
                             }
@@ -425,7 +518,7 @@ fn CloudBackupSection() -> Element {
                         div { class: "flex gap-2",
                             button {
                                 r#type: "button",
-                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
+                                class: "px-3.5 py-2 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: submit_unlock,
                                 "Unlock Backup"
                             }
@@ -450,7 +543,7 @@ fn CloudBackupSection() -> Element {
                         div { class: "flex gap-2",
                             button {
                                 r#type: "button",
-                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
+                                class: "px-3.5 py-2 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: reencrypt_backup,
                                 "Re-encrypt as V2"
                             }
@@ -490,7 +583,18 @@ fn CloudBackupSection() -> Element {
                     }
                 },
             }
-            if *show_delete_confirm.read() {
+            }
+            if *unlock_gate_open.read() && key_backup_locked {
+                crate::components::PrivacyLockGate {
+                    scope: crate::stores::privacy_lock::LockScope::KeyBackup,
+                    label: Some("Cloud Backup".to_string()),
+                    on_cancel: move |_| {
+                        unlock_gate_open.set(false);
+                    },
+                    {rsx! {}}
+                }
+            }
+            if *show_delete_confirm.read() && !key_backup_locked {
                 ConfirmModal {
                     title: "Delete Cloud Backup".to_string(),
                     message: "Are you sure you want to delete your cloud backup? If you don't have your recovery key (ncryptsec / nsec) stored elsewhere, you will permanently lose access to your account.".to_string(),
@@ -526,6 +630,14 @@ struct AccountBackupSecrets {
 /// the same material the login-time flow backs up.
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 async fn current_account_backup_secrets() -> Result<AccountBackupSecrets, String> {
+    if crate::stores::privacy_lock::is_scope_locked_sync(
+        crate::stores::privacy_lock::LockScope::KeyBackup,
+    ) {
+        return Err(
+            "Key Backup is locked. Unlock Privacy Lock before exporting account secrets."
+                .to_string(),
+        );
+    }
     let keys = auth_store::get_keys().ok_or("Not logged in with a private key")?;
     let nsec_hex = ZeroizeString(keys.secret_key().to_secret_hex());
     let nwc_uri = nwc_store::current_nwc_uri().map(ZeroizeString::from);

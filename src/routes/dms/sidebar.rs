@@ -18,7 +18,7 @@ use nostrblue_core::lifecycle::{
     UNIFIED_CHAT_ROWS, UnifiedChatRow, row_counts_for_badge,
 };
 use nostrblue_protocol::messaging_types::{
-    ChatFeedType, ChatNotificationMode, UnifiedChatAvatar, UnifiedChatId,
+    ChatFeedType, ChatNotificationMode, UnifiedChatAvatar, UnifiedChatBucket, UnifiedChatId,
 };
 
 #[component]
@@ -325,12 +325,23 @@ pub(super) fn UnifiedChatListItem(
 }
 
 fn render_row_avatar(row: &UnifiedChatRow) -> Element {
-    // Zero-fetch privacy wall: pending invitations NEVER trigger remote avatar
-    // or image requests from the sidebar before explicit acceptance.
+    // Zero-fetch privacy wall (`W2-P1-13`): pending invitations AND unaccepted
+    // NIP-17 Message Requests NEVER trigger remote avatar or image fetches from
+    // the sidebar before explicit acceptance.
     if row.is_pending_invite {
         return rsx! {
             div { class: "w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 font-bold text-sm",
                 LockIcon { class: "w-5 h-5".to_string() }
+            }
+        };
+    }
+    if row.bucket == UnifiedChatBucket::Requests {
+        return rsx! {
+            UserAvatar {
+                picture: None,
+                name: row.title.clone(),
+                class: "w-11 h-11 rounded-full shrink-0".to_string(),
+                author_pubkey: None,
             }
         };
     }

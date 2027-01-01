@@ -170,12 +170,41 @@ pub fn set_slot_override_url(remote_url: String, local_url: String) {
 
 /// Remove a declarative override URL once its slot is evicted/revoked.
 pub fn remove_slot_override_url(remote_url: &str) {
-    if remote_url.is_empty() {
+    if remote_url.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     VERTS_SLOT_OVERRIDE_URLS
         .resolve()
         .remove_entry(remote_url);
+}
+
+/// Remove a declarative override URL only if it still points to `expected_local_url`,
+/// preventing a delayed LRU eviction notice from wiping a freshly re-materialized `blob:` URL.
+pub fn remove_slot_override_if_matches(remote_url: &str, expected_local_url: &str) {
+    if remote_url.is_empty()
+        || expected_local_url.is_empty()
+        || dioxus::core::Runtime::try_current().is_none()
+    {
+        return;
+    }
+    let store = VERTS_SLOT_OVERRIDE_URLS.resolve();
+    if store
+        .peek_entry(remote_url)
+        .is_some_and(|cur| cur == expected_local_url)
+    {
+        store.remove_entry(remote_url);
+    }
+}
+
+/// Clear ephemeral Web `blob:` entries from `VERTS_SLOT_OVERRIDE_URLS` when a
+/// Verts stage unmounts and revokes its object URLs (preserving native loopback entries).
+pub fn clear_ephemeral_blob_overrides() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    VERTS_SLOT_OVERRIDE_URLS
+        .resolve()
+        .retain_entries(|_, v| !v.starts_with("blob:"));
 }
 
 /// One sequential lookahead prefetch request (`progressive MP4/WebM` only).
@@ -1050,5 +1079,62 @@ mod tests {
         }
         assert_eq!(current_bandwidth_tier(), BandwidthTier::Low);
         reset_bandwidth_samples();
+    }
+
+    #[test]
+    fn slot_override_helpers_clear_ephemeral_blobs_and_match_removals() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        VERTS_SLOT_OVERRIDE_URLS.resolve().clear_entries();
+        set_slot_override_url(
+            "https://cdn.example.com/a.mp4".to_string(),
+            "blob:https://nostr.blue/blob-a".to_string(),
+        );
+        set_slot_override_url(
+            "https://cdn.example.com/b.mp4".to_string(),
+            "http://127.0.0.1:45678/tok/clip.mp4".to_string(),
+        );
+
+        // Mismatched expected blob URL must not remove a freshly replaced entry.
+        remove_slot_override_if_matches(
+            "https://cdn.example.com/a.mp4",
+            "blob:https://nostr.blue/stale-blob",
+        );
+        assert_eq!(
+            VERTS_SLOT_OVERRIDE_URLS
+                .resolve()
+                .peek_entry("https://cdn.example.com/a.mp4")
+                .as_deref(),
+            Some("blob:https://nostr.blue/blob-a")
+        );
+
+        // Clearing ephemeral blob overrides drops `blob:` while preserving native loopback entries.
+        clear_ephemeral_blob_overrides();
+        assert!(
+            VERTS_SLOT_OVERRIDE_URLS
+                .resolve()
+                .peek_entry("https://cdn.example.com/a.mp4")
+                .is_none()
+        );
+        assert_eq!(
+            VERTS_SLOT_OVERRIDE_URLS
+                .resolve()
+                .peek_entry("https://cdn.example.com/b.mp4")
+                .as_deref(),
+            Some("http://127.0.0.1:45678/tok/clip.mp4")
+        );
+
+        // Matching removal drops the entry cleanly.
+        remove_slot_override_if_matches(
+            "https://cdn.example.com/b.mp4",
+            "http://127.0.0.1:45678/tok/clip.mp4",
+        );
+        assert!(
+            VERTS_SLOT_OVERRIDE_URLS
+                .resolve()
+                .peek_entry("https://cdn.example.com/b.mp4")
+                .is_none()
+        );
     }
 }

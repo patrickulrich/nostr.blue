@@ -209,7 +209,9 @@ pub async fn send_presigned_event_to_relays(
 
 /// Canonicalize, deduplicate, and filter target relay URLs for outbound sends
 /// and live subscriptions, honoring `active_e2e_relay()`, `ws://` → `wss://`
-/// upgrades, `.onion` proxy gating, and user-blocked relays.
+/// upgrades, public-host / credential / `.onion` proxy gating via
+/// [`crate::stores::relay::coverage::is_connectable_public_relay_url`], and
+/// user-blocked relays.
 pub fn resolve_effective_relay_urls(raw_urls: &[String]) -> Vec<nostr::types::url::RelayUrl> {
     if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
         return nostr::types::url::RelayUrl::parse(&e2e_url)
@@ -220,15 +222,14 @@ pub fn resolve_effective_relay_urls(raw_urls: &[String]) -> Vec<nostr::types::ur
     let mut out = Vec::new();
     for raw in raw_urls {
         let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(raw);
+        if !crate::stores::relay::coverage::is_connectable_public_relay_url(&upgraded) {
+            log::warn!("Unconnectable or non-public relay URL skipped: {}", raw);
+            continue;
+        }
         let Ok(url) = nostr::types::url::RelayUrl::parse(&upgraded) else {
             log::warn!("Invalid relay URL skipped: {}", raw);
             continue;
         };
-        if url.as_str().contains(".onion")
-            && !crate::stores::nostr_client::is_native_proxy_configured()
-        {
-            continue;
-        }
         if relay::is_relay_blocked(url.as_str()) {
             continue;
         }
@@ -805,5 +806,25 @@ mod protected_rebroadcast_tests {
         assert!(!with_exposed.any_accepted());
         assert!(with_exposed.any_possibly_exposed());
         assert!(!with_exposed.all_unexposed_failed_or_rejected());
+    }
+
+    #[test]
+    fn resolve_effective_relay_urls_rejects_private_hosts_credentials_and_unproxied_onion() {
+        let urls = resolve_effective_relay_urls(&[
+            "wss://relay.example.com".to_string(),
+            "wss://127.0.0.1:7777".to_string(),
+            "wss://192.168.1.10/ws".to_string(),
+            "wss://user:secret@relay.example.com".to_string(),
+            "ws://example1234567890.onion".to_string(),
+            "wss://relay.example.org/notes/.onion/feed".to_string(),
+        ]);
+        let strs: Vec<String> = urls.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            strs,
+            vec![
+                "wss://relay.example.com".to_string(),
+                "wss://relay.example.org/notes/.onion/feed".to_string(),
+            ]
+        );
     }
 }

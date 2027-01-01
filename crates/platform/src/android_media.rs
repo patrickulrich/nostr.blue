@@ -7,10 +7,13 @@
 //! `"error:<message>"`.
 
 use crate::android_jni::{
-    call_static_string_method, jni_err, main_activity_class, read_java_string, with_attached_env,
+    call_static_string_method, find_app_class, jni_err, main_activity_class, read_java_string,
+    with_attached_env,
 };
 use jni::objects::{JClass, JObject, JValue};
 use serde::{Deserialize, Serialize};
+
+const NATIVE_AUDIO_BRIDGE_CLASS: &str = "dev.dioxus.main.NativeAudioBridge";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AndroidPlaybackSnapshot {
@@ -150,6 +153,54 @@ pub fn stop() -> Result<(), String> {
 
 pub fn clear_queue() -> Result<(), String> {
     expect_ok(call_context_only("clearNativeAudioQueue")?)
+}
+
+fn with_audio_bridge_class<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut jni::JNIEnv<'_>, &JObject<'_>, JClass<'_>) -> Result<R, String>,
+{
+    with_attached_env(|env, context| {
+        let class = find_app_class(env, context, NATIVE_AUDIO_BRIDGE_CLASS)
+            .ok_or_else(|| format!("Failed to find {NATIVE_AUDIO_BRIDGE_CLASS}"))?;
+        f(env, context, class)
+    })
+}
+
+pub fn set_repeat_mode(mode: i32) -> Result<(), String> {
+    let result = with_audio_bridge_class(|env, context, class| {
+        let result = env
+            .call_static_method(
+                class,
+                "setRepeatMode",
+                "(Landroid/content/Context;I)Ljava/lang/String;",
+                &[JValue::Object(context), JValue::Int(mode)],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
+        read_java_string(env, "setRepeatMode", &result)
+    })?;
+    expect_ok(result)
+}
+
+pub fn set_shuffle_enabled(enabled: bool) -> Result<(), String> {
+    let result = with_audio_bridge_class(|env, context, class| {
+        let result = env
+            .call_static_method(
+                class,
+                "setShuffleEnabled",
+                "(Landroid/content/Context;Z)Ljava/lang/String;",
+                &[
+                    JValue::Object(context),
+                    JValue::Bool(if enabled { 1 } else { 0 }),
+                ],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
+        read_java_string(env, "setShuffleEnabled", &result)
+    })?;
+    expect_ok(result)
 }
 
 pub fn set_volume(volume: f64) -> Result<(), String> {

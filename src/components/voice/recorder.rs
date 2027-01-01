@@ -107,8 +107,48 @@ struct JsBase64Export {
     error: Option<String>,
 }
 
-/// Ensure `/voice-recorder.js` is loaded in the active browser/WebView across
-/// Web, Desktop, and Android without bundling JS into the WASM binary.
+#[cfg(not(feature = "web"))]
+const VOICE_RECORDER_INJECT_SCRIPT: &str = concat!(
+    "try {\n",
+    "  if (window.voiceRecorderManager) {\n",
+    "    return { ok: true };\n",
+    "  }\n",
+    "  if (!window.__nbVoiceRecorderInit) {\n",
+    "    const p = (async () => {\n",
+    include_str!("../../../public/voice-recorder.js"),
+    "\n      if (typeof VoiceRecorderManager !== 'undefined') {\n",
+    "        window.VoiceRecorderManager = VoiceRecorderManager;\n",
+    "      }\n",
+    "      if (!window.voiceRecorderManager && typeof VoiceRecorderManager !== 'undefined') {\n",
+    "        window.voiceRecorderManager = new VoiceRecorderManager();\n",
+    "      }\n",
+    "      return true;\n",
+    "    })();\n",
+    "    window.__nbVoiceRecorderInit = p;\n",
+    "    try {\n",
+    "      await p;\n",
+    "    } finally {\n",
+    "      if (window.__nbVoiceRecorderInit === p) {\n",
+    "        window.__nbVoiceRecorderInit = null;\n",
+    "      }\n",
+    "    }\n",
+    "  } else {\n",
+    "    await window.__nbVoiceRecorderInit;\n",
+    "  }\n",
+    "  if (typeof window.voiceRecorderManager === 'undefined') {\n",
+    "    return { ok: false, error: 'voice-recorder.js evaluated but window.voiceRecorderManager is unavailable' };\n",
+    "  }\n",
+    "  return { ok: true };\n",
+    "} catch (e) {\n",
+    "  return { ok: false, error: String((e && e.message) || e) };\n",
+    "}\n",
+);
+
+/// Ensure `window.voiceRecorderManager` is loaded in the active browser/WebView.
+///
+/// - On `web`: dynamically loads `/voice-recorder.js` (zero JS bytes in WASM).
+/// - On native (Desktop / Android WebView): injects `public/voice-recorder.js`
+///   idempotently via a single-flight IIFE so Desktop does not 404 on `public/`.
 async fn ensure_voice_recorder_js() -> Result<(), String> {
     #[cfg(feature = "web")]
     {
@@ -116,36 +156,7 @@ async fn ensure_voice_recorder_js() -> Result<(), String> {
     }
     #[cfg(not(feature = "web"))]
     {
-        let script = r#"
-            try {
-                if (typeof window.voiceRecorderManager !== 'undefined') return { ok: true };
-                window.__nbScripts = window.__nbScripts || new Map();
-                let p = window.__nbScripts.get('/voice-recorder.js');
-                if (!p) {
-                    p = new Promise((resolve, reject) => {
-                        const s = document.createElement('script');
-                        s.src = '/voice-recorder.js';
-                        s.async = true;
-                        s.onload = () => resolve(true);
-                        s.onerror = () => {
-                            window.__nbScripts.delete('/voice-recorder.js');
-                            s.remove();
-                            reject(new Error('Failed to load /voice-recorder.js from WebView assets'));
-                        };
-                        (document.head || document.documentElement).appendChild(s);
-                    });
-                    window.__nbScripts.set('/voice-recorder.js', p);
-                }
-                await p;
-                if (typeof window.voiceRecorderManager === 'undefined') {
-                    return { ok: false, error: 'voice-recorder.js loaded but window.voiceRecorderManager is unavailable' };
-                }
-                return { ok: true };
-            } catch (e) {
-                return { ok: false, error: String((e && e.message) || e) };
-            }
-        "#;
-        let ready = document::eval(script)
+        let ready = document::eval(VOICE_RECORDER_INJECT_SCRIPT)
             .await
             .map_err(|e| format!("Failed to load voice recorder runtime: {e:?}"))?;
         if ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -291,11 +302,13 @@ pub fn VoiceRecorder(
                 }
                 return;
             }
+            let _audio_intent = crate::platform::webrtc::AudioCaptureIntentGuard::acquire();
             let id_lit = js_str(&rec_id);
             let start_js = format!(
                 "return await window.voiceRecorderManager.startRecording({id_lit});"
             );
             let res = document::eval(&start_js).await;
+            drop(_audio_intent);
             if session_guard.is_stale(stamp) {
                 js_cleanup(&rec_id).await;
                 return;

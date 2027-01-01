@@ -7,7 +7,9 @@
 //! Feed Creator live preview.
 
 use nostrblue_protocol::CompactSortExt;
-use crate::feeds::classify::{classify_events_dynamic, DynamicFeedRules};
+use crate::feeds::classify::{
+    classify_events_dynamic, classify_events_dynamic_preserving_order, DynamicFeedRules,
+};
 use crate::feeds::definition::{FeedDefinition, FeedSortOrder, FeedSource};
 use crate::feeds::types::FeedItem;
 use crate::stores::{auth_store, nostr_client};
@@ -16,7 +18,7 @@ use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::PublicKey;
 use nostr::types::url::RelayUrl;
 use nostr::types::Timestamp;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,9 +97,24 @@ fn is_high_volume_social_leg(kinds: &[Kind]) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct CustomFeedPage {
     pub items: Vec<FeedItem>,
+    /// Pre-filter raw event count from relays/DB (used for pagination density).
+    pub raw_count: usize,
     pub raw_floor: Option<u64>,
     pub added_relays: Vec<String>,
 }
+
+/// Output of [`build_custom_feed_live_targets`], carrying resolved live
+/// `InterestSet` hashtags alongside the per-relay subscription targets.
+#[derive(Clone, Debug, Default)]
+pub struct CustomFeedLiveTargets {
+    pub targets: Vec<(RelayUrl, Vec<Filter>)>,
+    pub added_relays: Vec<String>,
+    pub resolved_hashtags: Vec<String>,
+}
+
+/// Maximum candidate items hydrated from relays before slicing an initial
+/// Engagement-sorted custom feed page.
+const ENGAGEMENT_CANDIDATE_HYDRATION_CAP: usize = 50;
 
 /// Deduplicate replaceable (`10000..20000`) and addressable (`30000..40000`)
 /// NIP-51 list events by canonical coordinate, retaining ONLY the newest
@@ -572,9 +589,16 @@ pub async fn fetch_custom_feed_page(
         }
     }
 
+    let mut dvm_rank: HashMap<EventId, usize> = HashMap::new();
     match dvm_res {
         Ok(events) => {
-            for ev in events {
+            for (rank, ev) in events.into_iter().enumerate() {
+                dvm_rank.entry(ev.id).or_insert(rank);
+                if crate::utils::repost::is_repost(&ev)
+                    && let Ok(orig) = crate::utils::repost::extract_reposted_event(&ev)
+                {
+                    dvm_rank.entry(orig.id).or_insert(rank);
+                }
                 if seen.insert(ev.id) {
                     merged_events.push(ev);
                 }
@@ -595,6 +619,7 @@ pub async fn fetch_custom_feed_page(
         return Err(e);
     }
 
+    let raw_count = merged_events.len();
     let raw_floor = merged_events.iter().map(|e| e.created_at.as_secs()).min();
 
     // Broadcast spam gate for open custom feeds (Global, Relay, tag-only).
@@ -616,7 +641,12 @@ pub async fn fetch_custom_feed_page(
     } else {
         Vec::new()
     };
-    let initial_items = classify_events_dynamic(merged_events, &rules);
+    let preserve_dvm_rank = !dvm_rank.is_empty() && def.sort_order != FeedSortOrder::Engagement;
+    let initial_items = if preserve_dvm_rank {
+        classify_events_dynamic_preserving_order(merged_events, &rules)
+    } else {
+        classify_events_dynamic(merged_events, &rules)
+    };
     let mut feed_list = crate::feeds::FeedList::from_items(initial_items);
     if !candidates.is_empty() {
         let mut hydrated = crate::feeds::repost_hydration::hydrate_repost_batch_filtered(
@@ -638,23 +668,54 @@ pub async fn fetch_custom_feed_page(
 
     let mut items = feed_list.into_items();
 
-    // Seed local DB interaction counts before Engagement sorting so initial
-    // Engagement order reflects cached likes/reposts/replies/zaps immediately.
+    // Seed local DB + bounded network interaction counts across a wider candidate
+    // pool before Engagement sorting so initial Page-1 and Custom Feed Creator
+    // previews rank by real engagement instead of falling back to chronological.
     if def.sort_order == FeedSortOrder::Engagement && !items.is_empty() {
-        let event_ids: Vec<EventId> = items.iter().map(|i| i.event().id).collect();
+        let event_ids: Vec<EventId> = items
+            .iter()
+            .take(ENGAGEMENT_CANDIDATE_HYDRATION_CAP)
+            .map(|i| i.event().id)
+            .collect();
         let local_counts = crate::services::aggregation::fetch_local_db_counts(&event_ids).await;
         if !local_counts.is_empty() {
             crate::hooks::merge_global_interactions_batch(&local_counts);
         }
+        if let Ok(net_counts) =
+            crate::services::aggregation::flush_paginated_interaction_counts(
+                event_ids,
+                Duration::from_secs(4),
+            )
+            .await
+            && !net_counts.is_empty()
+        {
+            crate::hooks::merge_global_interactions_batch(&net_counts);
+        }
     }
 
-    sort_custom_feed_items(&mut items, def.sort_order);
+    if preserve_dvm_rank {
+        apply_dvm_rank_order(&mut items, &dvm_rank);
+    } else {
+        sort_custom_feed_items(&mut items, def.sort_order);
+    }
 
     Ok(CustomFeedPage {
         items,
+        raw_count,
         raw_floor,
         added_relays,
     })
+}
+
+/// Preserve NIP-90 DVM-supplied rank order for ranked items while keeping any
+/// non-DVM items ordered chronologically after them.
+pub fn apply_dvm_rank_order(items: &mut [FeedItem], dvm_rank: &HashMap<EventId, usize>) {
+    items.sort_compact_by(|a, b| {
+        let ra = dvm_rank.get(&a.event().id).copied().unwrap_or(usize::MAX);
+        let rb = dvm_rank.get(&b.event().id).copied().unwrap_or(usize::MAX);
+        ra.cmp(&rb)
+            .then_with(|| crate::feeds::ordering::cmp_feed_items(a, b))
+    });
 }
 
 /// Sort classified items according to the custom feed's configured sort order.
@@ -697,11 +758,15 @@ pub async fn build_custom_feed_live_targets(
     def: &FeedDefinition,
     holder_id: &str,
     fallback_since: Timestamp,
-) -> (Vec<(RelayUrl, Vec<Filter>)>, Vec<String>) {
+) -> CustomFeedLiveTargets {
     let resolved = resolve_feed_sources(def).await;
     let pools = plan_source_pools(&resolved);
     if pools.is_empty() {
-        return (Vec::new(), Vec::new());
+        return CustomFeedLiveTargets {
+            targets: Vec::new(),
+            added_relays: Vec::new(),
+            resolved_hashtags: resolved.hashtags,
+        };
     }
 
     let leg_bases: Vec<Filter> = def
@@ -787,7 +852,11 @@ pub async fn build_custom_feed_live_targets(
         per_relay_base,
         Some(fallback_since),
     );
-    (targets, added_relays)
+    CustomFeedLiveTargets {
+        targets,
+        added_relays,
+        resolved_hashtags: resolved.hashtags,
+    }
 }
 
 #[cfg(test)]
@@ -1076,5 +1145,45 @@ mod tests {
         let kept = classify_events_dynamic(vec![live_ev.clone()], &rules);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].event().id, live_ev.id);
+    }
+
+    #[test]
+    fn apply_dvm_rank_order_preserves_non_chronological_dvm_ranking() {
+        use nostr::event::FinalizeEvent;
+        let keys = Keys::generate();
+        let oldest_top = EventBuilder::new(Kind::TextNote, "rank 0 (oldest)")
+            .custom_created_at(Timestamp::from(100))
+            .finalize(&keys)
+            .unwrap();
+        let newest_second = EventBuilder::new(Kind::TextNote, "rank 1 (newest)")
+            .custom_created_at(Timestamp::from(500))
+            .finalize(&keys)
+            .unwrap();
+        let mid_third = EventBuilder::new(Kind::TextNote, "rank 2 (mid)")
+            .custom_created_at(Timestamp::from(300))
+            .finalize(&keys)
+            .unwrap();
+        let unranked = EventBuilder::new(Kind::TextNote, "unranked (very new)")
+            .custom_created_at(Timestamp::from(900))
+            .finalize(&keys)
+            .unwrap();
+
+        let mut dvm_rank = HashMap::new();
+        dvm_rank.insert(oldest_top.id, 0);
+        dvm_rank.insert(newest_second.id, 1);
+        dvm_rank.insert(mid_third.id, 2);
+
+        let mut items = vec![
+            FeedItem::original(unranked.clone()),
+            FeedItem::original(newest_second.clone()),
+            FeedItem::original(mid_third.clone()),
+            FeedItem::original(oldest_top.clone()),
+        ];
+        apply_dvm_rank_order(&mut items, &dvm_rank);
+        let ids: Vec<EventId> = items.iter().map(|i| i.event().id).collect();
+        assert_eq!(
+            ids,
+            vec![oldest_top.id, newest_second.id, mid_third.id, unranked.id]
+        );
     }
 }

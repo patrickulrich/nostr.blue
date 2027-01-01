@@ -7,10 +7,13 @@
 //! authored by other clients are never stripped.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use futures::FutureExt;
+use lru::LruCache;
 use nostr::event::{Event, EventId, Kind, Tag};
 use nostr::filter::Filter;
 use nostr::key::PublicKey;
@@ -24,8 +27,24 @@ use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutat
 
 /// Freshness window for cached recipient `kind:10058` BOLT12 offer lists (5 minutes).
 const BOLT12_OFFERS_TTL_SECS: u64 = 300;
+/// Retry cooldown after a transient relay failure fetching `kind:10058` (60 seconds).
+const BOLT12_OFFERS_RETRY_SECS: u64 = 60;
+/// Maximum time [`prime_recipient_bolt12_offers`] waits for concurrent `kind:10058` fetches.
+const BOLT12_OFFERS_PRIME_BUDGET: Duration = Duration::from_secs(3);
 /// Maximum number of recipient pubkeys retained in the LRU cache.
 const BOLT12_OFFERS_CACHE_CAP: usize = 512;
+
+/// Outcome of binding a verified BOLT12 zap's offer against a recipient's
+/// published `kind:10058` offer list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bolt12OfferBinding {
+    /// Recipient's cached `kind:10058` offer list explicitly includes this offer.
+    Bound,
+    /// Recipient's cached `kind:10058` offer list does NOT include this offer.
+    Unbound,
+    /// Recipient's `kind:10058` offer list is not yet cached (fail closed until resolved).
+    Pending,
+}
 
 /// Cached `kind:10058` BOLT12 offers for a single recipient pubkey.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,6 +59,24 @@ pub struct CachedBolt12Offers {
 /// keyed by lowercase 64-char hex pubkey.
 pub static BOLT12_OFFERS_CACHE: GlobalEntityStore<String, CachedBolt12Offers> =
     Global::new(|| EntityMap::new(BOLT12_OFFERS_CACHE_CAP));
+
+/// Thread-safe mirror of [`BOLT12_OFFERS_CACHE`] so off-runtime tasks (e.g.,
+/// background notification observers or aggregation streams) can still verify
+/// `kind:10058` bindings without requiring an active Dioxus runtime.
+static BOLT12_OFFERS_MIRROR: LazyLock<Mutex<LruCache<String, CachedBolt12Offers>>> =
+    LazyLock::new(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(BOLT12_OFFERS_CACHE_CAP).expect("non-zero cache capacity"),
+        ))
+    });
+
+/// Bounded retry-throttle timestamps (UNIX seconds) for transient `kind:10058`
+/// fetch failures so background resolution never stampedes relays.
+static FAILED_OFFER_FETCHES: LazyLock<Mutex<LruCache<String, u64>>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(BOLT12_OFFERS_CACHE_CAP).expect("non-zero cache capacity"),
+    ))
+});
 
 /// Per-pubkey in-flight fetch dedup so concurrent mounts do not stampede relays.
 static IN_FLIGHT_OFFER_FETCHES: LazyLock<Mutex<HashSet<String>>> =
@@ -111,42 +148,69 @@ fn build_offer_list_mutation(canonical_offers: &[String]) -> ListMutation {
     mutation
 }
 
+fn peek_mirror_entry(pk_lower: &str) -> Option<CachedBolt12Offers> {
+    BOLT12_OFFERS_MIRROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(pk_lower)
+        .cloned()
+}
+
+fn newer_entry(
+    primary: Option<CachedBolt12Offers>,
+    mirror: Option<CachedBolt12Offers>,
+) -> Option<CachedBolt12Offers> {
+    match (primary, mirror) {
+        (Some(a), Some(b)) => Some(if b.fetched_at > a.fetched_at { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Reactive O(1) lookup of cached `kind:10058` BOLT12 offers for `pubkey_hex`.
 pub fn get_cached_bolt12_offers_tracked(pubkey_hex: &str) -> Option<Vec<String>> {
-    dioxus::core::Runtime::try_current()?;
     let pk_lower = normalize_pubkey_hex(pubkey_hex)?;
-    BOLT12_OFFERS_CACHE
-        .resolve()
-        .get_tracked(pk_lower.as_str())
-        .map(|entry| entry.offers)
+    let tracked = if dioxus::core::Runtime::try_current().is_some() {
+        BOLT12_OFFERS_CACHE
+            .resolve()
+            .get_tracked(pk_lower.as_str())
+    } else {
+        None
+    };
+    newer_entry(tracked, peek_mirror_entry(&pk_lower)).map(|entry| entry.offers)
 }
 
 /// Non-reactive lookup of cached `kind:10058` BOLT12 offers (regardless of TTL).
 pub fn peek_cached_bolt12_offers(pubkey_hex: &str) -> Option<Vec<String>> {
-    dioxus::core::Runtime::try_current()?;
     let pk_lower = normalize_pubkey_hex(pubkey_hex)?;
-    BOLT12_OFFERS_CACHE
-        .resolve()
-        .peek_entry(pk_lower.as_str())
-        .map(|entry| entry.offers)
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
+        BOLT12_OFFERS_CACHE
+            .resolve()
+            .peek_entry(pk_lower.as_str())
+    } else {
+        None
+    };
+    newer_entry(cached, peek_mirror_entry(&pk_lower)).map(|entry| entry.offers)
 }
 
 /// Non-reactive lookup returning cached offers only when within the 5-minute TTL.
 pub fn fresh_cached_bolt12_offers(pubkey_hex: &str) -> Option<Vec<String>> {
-    dioxus::core::Runtime::try_current()?;
     let pk_lower = normalize_pubkey_hex(pubkey_hex)?;
-    let entry = BOLT12_OFFERS_CACHE
-        .resolve()
-        .peek_entry(pk_lower.as_str())?;
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
+        BOLT12_OFFERS_CACHE
+            .resolve()
+            .peek_entry(pk_lower.as_str())
+    } else {
+        None
+    };
+    let entry = newer_entry(cached, peek_mirror_entry(&pk_lower))?;
     let age = crate::platform::timestamp::now_secs().saturating_sub(entry.fetched_at);
     (age < BOLT12_OFFERS_TTL_SECS).then_some(entry.offers)
 }
 
 /// Store (or optimistically update) cached `kind:10058` BOLT12 offers for `pubkey_hex`.
 pub fn store_cached_bolt12_offers(pubkey_hex: &str, offers: Vec<String>) {
-    if dioxus::core::Runtime::try_current().is_none() {
-        return;
-    }
     let Some(pk_lower) = normalize_pubkey_hex(pubkey_hex) else {
         return;
     };
@@ -154,7 +218,144 @@ pub fn store_cached_bolt12_offers(pubkey_hex: &str, offers: Vec<String>) {
         offers,
         fetched_at: crate::platform::timestamp::now_secs(),
     };
-    BOLT12_OFFERS_CACHE.resolve().insert_entry(pk_lower, entry);
+    BOLT12_OFFERS_MIRROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(pk_lower.clone(), entry.clone());
+    FAILED_OFFER_FETCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(&pk_lower);
+    if dioxus::core::Runtime::try_current().is_some() {
+        BOLT12_OFFERS_CACHE.resolve().insert_entry(pk_lower, entry);
+    }
+}
+
+/// Non-reactive check whether `canonical_offer` is published in `recipient_pubkey_hex`'s
+/// cached `kind:10058` offer list.
+pub fn check_recipient_offer_binding(
+    recipient_pubkey_hex: &str,
+    canonical_offer: &str,
+) -> Bolt12OfferBinding {
+    let Some(offers) = peek_cached_bolt12_offers(recipient_pubkey_hex) else {
+        return Bolt12OfferBinding::Pending;
+    };
+    if offers
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(canonical_offer))
+    {
+        Bolt12OfferBinding::Bound
+    } else {
+        Bolt12OfferBinding::Unbound
+    }
+}
+
+/// Reactive O(1) check whether `canonical_offer` is published in `recipient_pubkey_hex`'s
+/// cached `kind:10058` offer list (subscribes the caller to per-key cache updates).
+pub fn check_recipient_offer_binding_tracked(
+    recipient_pubkey_hex: &str,
+    canonical_offer: &str,
+) -> Bolt12OfferBinding {
+    let Some(offers) = get_cached_bolt12_offers_tracked(recipient_pubkey_hex) else {
+        return Bolt12OfferBinding::Pending;
+    };
+    if offers
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(canonical_offer))
+    {
+        Bolt12OfferBinding::Bound
+    } else {
+        Bolt12OfferBinding::Unbound
+    }
+}
+
+/// Schedule a deduplicated, retry-throttled background `kind:10058` fetch for
+/// `pubkey_hex` so fail-closed BOLT12 verification promotes valid zaps as soon
+/// as the recipient's published offers arrive.
+pub fn request_bolt12_offers_resolution(pubkey_hex: &str) {
+    let Some(pk_lower) = normalize_pubkey_hex(pubkey_hex) else {
+        return;
+    };
+    if fresh_cached_bolt12_offers(&pk_lower).is_some() {
+        return;
+    }
+    if IN_FLIGHT_OFFER_FETCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&pk_lower)
+    {
+        return;
+    }
+    let now = crate::platform::timestamp::now_secs();
+    {
+        let mut failed = FAILED_OFFER_FETCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&failed_at) = failed.peek(&pk_lower) {
+            if now.saturating_sub(failed_at) < BOLT12_OFFERS_RETRY_SECS {
+                return;
+            }
+            failed.pop(&pk_lower);
+        }
+    }
+    if nostr_client::get_client().is_none() {
+        return;
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "bolt12_offer_resolution",
+            async move {
+                let _ = fetch_recipient_bolt12_offers(&pk_lower).await;
+            },
+        );
+    } else {
+        #[cfg(feature = "native")]
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::platform::spawn::spawn_detached(async move {
+                let _ = fetch_recipient_bolt12_offers(&pk_lower).await;
+            });
+        }
+        #[cfg(all(feature = "web", target_arch = "wasm32"))]
+        {
+            crate::platform::spawn::spawn_local_catch_unwind(
+                "bolt12_offer_resolution",
+                async move {
+                    let _ = fetch_recipient_bolt12_offers(&pk_lower).await;
+                },
+            );
+        }
+    }
+}
+
+/// Concurrently prime missing/stale `kind:10058` offer lists for `pubkeys` within
+/// [`BOLT12_OFFERS_PRIME_BUDGET`] (3 seconds).
+pub async fn prime_recipient_bolt12_offers(pubkeys: &[String]) {
+    let mut pending: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in pubkeys {
+        let Some(pk_lower) = normalize_pubkey_hex(raw) else {
+            continue;
+        };
+        if seen.insert(pk_lower.clone()) && fresh_cached_bolt12_offers(&pk_lower).is_none() {
+            pending.push(pk_lower);
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let work = async {
+        let _ = futures::future::join_all(
+            pending
+                .iter()
+                .map(|pk| fetch_recipient_bolt12_offers(pk)),
+        )
+        .await;
+    }
+    .fuse();
+    tokio::pin!(work);
+    let budget = crate::platform::timer::sleep(BOLT12_OFFERS_PRIME_BUDGET).fuse();
+    tokio::pin!(budget);
+    futures::future::select(work, budget).await;
 }
 
 /// Fetch a recipient's `kind:10058` BOLT12 offer list (serving fresh cache hits
@@ -233,6 +434,11 @@ async fn fetch_recipient_bolt12_offers_inner(pubkey_hex: &str, force_refresh: bo
 
     if any_remote_ok || newest_verified.is_some() {
         store_cached_bolt12_offers(&pk_lower, offers.clone());
+    } else {
+        FAILED_OFFER_FETCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(pk_lower, crate::platform::timestamp::now_secs());
     }
 
     offers
@@ -278,6 +484,14 @@ pub fn reset_bolt12_store() {
     if dioxus::core::Runtime::try_current().is_some() {
         BOLT12_OFFERS_CACHE.resolve().clear_entries();
     }
+    BOLT12_OFFERS_MIRROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    FAILED_OFFER_FETCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     IN_FLIGHT_OFFER_FETCHES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -338,8 +552,13 @@ mod tests {
         assert!(!next_tags.iter().any(|t| t.as_slice() == ["offer", VALID_FIXED_OFFER]));
     }
 
+    static BOLT12_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cache_store_peek_fresh_and_reset_work_safely() {
+        let _lock = BOLT12_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let pk = Keys::generate().public_key().to_hex();
         // Safe off-runtime no-ops.
         assert_eq!(peek_cached_bolt12_offers(&pk), None);
@@ -370,5 +589,44 @@ mod tests {
         assert!(InFlightGuard::acquire(&key).is_none(), "concurrent acquire dedups");
         drop(guard);
         assert!(InFlightGuard::acquire(&key).is_some(), "drop releases key");
+    }
+
+    #[test]
+    fn recipient_offer_binding_distinguishes_pending_bound_and_unbound() {
+        let _lock = BOLT12_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pk = Keys::generate().public_key().to_hex();
+        assert_eq!(
+            check_recipient_offer_binding(&pk, VALID_MAINNET_OFFER),
+            Bolt12OfferBinding::Pending
+        );
+
+        store_cached_bolt12_offers(&pk, vec![VALID_MAINNET_OFFER.to_string()]);
+        assert_eq!(
+            check_recipient_offer_binding(&pk, VALID_MAINNET_OFFER),
+            Bolt12OfferBinding::Bound
+        );
+        assert_eq!(
+            check_recipient_offer_binding(&pk, &VALID_MAINNET_OFFER.to_ascii_uppercase()),
+            Bolt12OfferBinding::Bound
+        );
+        assert_eq!(
+            check_recipient_offer_binding(&pk, VALID_FIXED_OFFER),
+            Bolt12OfferBinding::Unbound
+        );
+
+        // Empty offer list (recipient published no offers) is definitively Unbound.
+        store_cached_bolt12_offers(&pk, vec![]);
+        assert_eq!(
+            check_recipient_offer_binding(&pk, VALID_MAINNET_OFFER),
+            Bolt12OfferBinding::Unbound
+        );
+
+        reset_bolt12_store();
+        assert_eq!(
+            check_recipient_offer_binding(&pk, VALID_MAINNET_OFFER),
+            Bolt12OfferBinding::Pending
+        );
     }
 }

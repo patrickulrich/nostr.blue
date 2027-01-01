@@ -8,7 +8,7 @@ pub(super) fn NavLink(
     icon: Element,
     label: String,
     #[props(default = None)] badge: Option<usize>,
-    #[props(default = "bg-blue-500 text-white")] badge_class: &'static str,
+    #[props(default = "bg-blue-600 text-white")] badge_class: &'static str,
 ) -> Element {
     let current_route = use_route::<Route>();
     // A link is active on its own page. A link to the root of a section is active
@@ -23,12 +23,12 @@ pub(super) fn NavLink(
             && !matches!(section, Section::Home | Section::Standalone));
 
     let row_class = if is_active {
-        "bg-blue-500/12 text-blue-500 font-semibold"
+        "bg-blue-600/12 text-blue-700 dark:text-blue-400 font-semibold"
     } else {
         "text-foreground/85 hover:bg-accent font-medium"
     };
     let icon_class = if is_active {
-        "text-blue-500 shrink-0"
+        "text-blue-700 dark:text-blue-400 shrink-0"
     } else {
         "text-muted-foreground shrink-0"
     };

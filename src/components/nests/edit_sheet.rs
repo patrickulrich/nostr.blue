@@ -16,7 +16,6 @@ use crate::utils::format::format_npub_short;
 use crate::utils::nips::nip53::{rebuild_meeting_space_tags, MeetingSpace, RoomStatus};
 use dioxus::prelude::*;
 use nostr::event::{EventBuilder, Kind, Tag};
-use nostr::types::time::Timestamp;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct EditNestSheetProps {
@@ -72,8 +71,10 @@ pub fn EditNestSheet(props: EditNestSheetProps) -> Element {
             updated.hashtags = tags_list;
 
             let tags: Vec<Tag> = rebuild_meeting_space_tags(&updated, updated.status);
-            let now_secs = crate::platform::timestamp::now_secs();
-            let ts = Timestamp::from_secs(std::cmp::max(ms.created_at + 1, now_secs));
+            let ts = nostrblue_protocol::event::next_monotonic_created_at(
+                ms.created_at,
+                crate::platform::timestamp::now_secs(),
+            );
             let builder = EventBuilder::new(Kind::Custom(30312), "")
                 .tags(tags)
                 .custom_created_at(ts);
@@ -111,8 +112,10 @@ pub fn EditNestSheet(props: EditNestSheetProps) -> Element {
         let relays = NEST_ROOM.resolve().room_relays().peek().clone();
         spawn(async move {
             let tags = rebuild_meeting_space_tags(&ms, RoomStatus::Closed);
-            let now_secs = crate::platform::timestamp::now_secs();
-            let ts = Timestamp::from_secs(std::cmp::max(ms.created_at + 1, now_secs));
+            let ts = nostrblue_protocol::event::next_monotonic_created_at(
+                ms.created_at,
+                crate::platform::timestamp::now_secs(),
+            );
             let builder = EventBuilder::new(Kind::Custom(30312), "")
                 .tags(tags)
                 .custom_created_at(ts);
@@ -289,8 +292,10 @@ pub fn EditNestSheet(props: EditNestSheetProps) -> Element {
                                                                     && let Ok(tags) = crate::utils::nips::nip53::rebuild_meeting_space_tags_with_role(&ms_cur, &target, "participant")
                                                                 {
                                                                     let relays = NEST_ROOM.resolve().room_relays().peek().clone();
-                                                                    let now_secs = crate::platform::timestamp::now_secs();
-                                                                    let ts = Timestamp::from_secs(std::cmp::max(ms_cur.created_at + 1, now_secs));
+                                                                    let ts = nostrblue_protocol::event::next_monotonic_created_at(
+                                                                        ms_cur.created_at,
+                                                                        crate::platform::timestamp::now_secs(),
+                                                                    );
                                                                     let builder = EventBuilder::new(Kind::Custom(30312), "")
                                                                         .tags(tags)
                                                                         .custom_created_at(ts);

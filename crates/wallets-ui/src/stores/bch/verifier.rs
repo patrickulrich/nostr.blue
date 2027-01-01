@@ -897,11 +897,9 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
 async fn run_verifier_queue(session_gen: u64) {
     loop {
         if !auth_store::session_current(session_gen) {
-            let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.worker_scheduled = false;
-            st.pending_queue.clear();
-            st.in_flight.clear();
-            break;
+            // Logout's own `clear_verifier_caches()` clears the outgoing session's
+            // queue; never clobber a newer session's queued verifications or worker flag.
+            return;
         }
         let next_item = {
             let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());

@@ -17,6 +17,7 @@ use crate::stores::citation_store::{
 use crate::utils::is_valid_http_url;
 use crate::utils::nkbip03::Citation;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum CitationEditorTab {
@@ -492,7 +493,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     r#type: "button",
                     class: "px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition cursor-pointer",
                     onclick: close_modal,
-                    "Cancel"
+                    {tr("common.cancel")}
                 }
                 button {
                     r#type: "button",

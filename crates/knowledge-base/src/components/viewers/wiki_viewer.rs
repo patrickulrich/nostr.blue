@@ -14,9 +14,9 @@
 use nostrblue_protocol::CompactSortExt;
 use crate::components::content_menu::{ContentMenu, ContentMenuType};
 use crate::components::icons::{
-    ArrowLeftIcon, BookOpenIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, GitMergeIcon, InfoIcon,
-    Link2Icon, MessageCircleIcon, PenSquareIcon, Repeat2Icon, ShareIcon, UserIcon, UsersIcon,
-    XIcon, ZapIcon,
+    AlertTriangleIcon, ArrowLeftIcon, BookOpenIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon,
+    GitMergeIcon, InfoIcon, Link2Icon, MessageCircleIcon, PenSquareIcon, Repeat2Icon, ShareIcon,
+    UserIcon, UsersIcon, XIcon, ZapIcon,
 };
 #[cfg(feature = "ai_chat")]
 use crate::components::icons::SparklesIcon;
@@ -55,6 +55,7 @@ use crate::utils::nips_registry::registry;
 use crate::utils::parsing::asciidoc::detect_content_format_for_event;
 use crate::utils::time::format_relative_time_ex;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use nostr::nips::nip19::ToBech32;
@@ -81,22 +82,32 @@ fn WikiVoteBar(
     let mut downvotes = use_signal(|| 0usize);
     let mut my_vote = use_signal(|| None::<char>);
     let mut voting = use_signal(|| false);
+    let mut last_ev_id = use_signal(|| None::<nostr::event::EventId>);
     let guard = use_stale_guard();
+    let vote_guard = use_stale_guard();
     let has_signer = *nostr_client::HAS_SIGNER.read();
-    let my_pubkey = auth_store::get_pubkey();
+    let my_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
 
     let ev_id = event.id;
     let ev_pubkey = event.pubkey.to_hex();
     let ev_id_hex = ev_id.to_hex();
-    use_effect(use_reactive(&ev_id, move |id| {
+    use_effect(use_reactive((&ev_id, &my_pubkey), move |(id, me)| {
         let token = guard.bump();
-        let me = my_pubkey.clone();
+        vote_guard.bump();
+        let session_gen = auth_store::session_generation();
+        if *last_ev_id.peek() != Some(id) {
+            last_ev_id.set(Some(id));
+            upvotes.set(0);
+            downvotes.set(0);
+        }
+        my_vote.set(None);
+        voting.set(false);
         spawn(async move {
             let filter = Filter::new().kind(Kind::Reaction).event(id).limit(500);
             if let Ok(mut reactions) =
                 nostr_client::fetch_events_db_merge(filter, Duration::from_secs(8)).await
             {
-                if guard.is_stale(token) {
+                if guard.is_stale(token) || !auth_store::session_current(session_gen) {
                     return;
                 }
                 reactions.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -135,16 +146,25 @@ fn WikiVoteBar(
         let eid = ev_id_hex.clone();
         let author = ev_pubkey.clone();
         move |_| {
-            if !has_signer || *voting.peek() || *my_vote.peek() == Some(mark) {
+            if !*nostr_client::HAS_SIGNER.peek()
+                || *voting.peek()
+                || *my_vote.peek() == Some(mark)
+            {
                 return;
             }
             let prev = *my_vote.peek();
+            let vote_token = vote_guard.bump();
+            let session_gen = auth_store::session_generation();
             voting.set(true);
             let eid_c = eid.clone();
             let author_c = author.clone();
             spawn(async move {
-                match nostr_client::publish_reaction(eid_c, author_c, mark.to_string(), None).await
-                {
+                let res =
+                    nostr_client::publish_reaction(eid_c, author_c, mark.to_string(), None).await;
+                if vote_guard.is_stale(vote_token) || !auth_store::session_current(session_gen) {
+                    return;
+                }
+                match res {
                     Ok(_) => {
                         if prev == Some('+') {
                             let cur = *upvotes.peek();
@@ -288,6 +308,8 @@ pub fn WikiViewer(
     let mut show_merge_modal = use_signal(|| false);
     let mut merge_reason = use_signal(String::new);
     let mut submitting_merge = use_signal(|| false);
+    let mut show_defer_modal = use_signal(|| false);
+    let mut defer_reason = use_signal(String::new);
     let mut submitting_defer = use_signal(|| false);
     let trust_ore_stats = use_signal(|| None);
 
@@ -297,7 +319,7 @@ pub fn WikiViewer(
 
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let has_signer = *nostr_client::HAS_SIGNER.read();
-    let current_user_pk = auth_store::get_pubkey();
+    let current_user_pk = auth_store::AUTH_STATE.read().pubkey.clone();
     let reader_prefs = SETTINGS.resolve().articles().cloned();
 
     // Load page (honoring prefetched instant paint + naddr hints + author-scoped redirect check).
@@ -778,7 +800,6 @@ pub fn WikiViewer(
                                 .map(|m| m.standard.as_str()),
                             Some(wiki_page.event.created_at.as_secs()),
                         );
-                        let wiki_page_for_defer = wiki_page.clone();
 
                         rsx! {
                             div { class: "flex flex-col lg:flex-row gap-8 items-start",
@@ -868,30 +889,7 @@ pub fn WikiViewer(
                                         },
                                         on_zap: move |_| show_zap_modal.set(true),
                                         on_propose_merge: move |_| show_merge_modal.set(true),
-                                        on_defer: move |_| {
-                                            if *submitting_defer.peek() {
-                                                return;
-                                            }
-                                            let target_p = wiki_page_for_defer.clone();
-                                            submitting_defer.set(true);
-                                            spawn(async move {
-                                                match wiki_store::publish_wiki_deferral(&target_p, None).await {
-                                                    Ok(_) => toast.success(
-                                                        "Deferred to this version".to_string(),
-                                                        ToastOptions::new()
-                                                            .description("Published NIP-54 defer tag endorsing this author's article.")
-                                                            .duration(Duration::from_secs(4)),
-                                                    ),
-                                                    Err(e) => toast.error(
-                                                        "Defer failed".to_string(),
-                                                        ToastOptions::new()
-                                                            .description(e)
-                                                            .duration(Duration::from_secs(5)),
-                                                    ),
-                                                }
-                                                submitting_defer.set(false);
-                                            });
-                                        },
+                                        on_defer: move |_| show_defer_modal.set(true),
                                         on_share: move |_| show_share_modal.set(true),
                                     }
 
@@ -1135,6 +1133,98 @@ pub fn WikiViewer(
                                 }
                             }
 
+                            // Confirm Defer modal (destructive: replaces user's own page at d = <slug>)
+                            if *show_defer_modal.read() {
+                                {
+                                    let target_p = wiki_page.clone();
+                                    let slug = wiki_page.article.identifier.clone();
+                                    let target_author = author_name.clone();
+                                    rsx! {
+                                        Modal {
+                                            open: show_defer_modal,
+                                            on_close: move |_| {
+                                                if !*submitting_defer.peek() {
+                                                    show_defer_modal.set(false);
+                                                }
+                                            },
+                                            title: Some("Defer Wiki Topic (NIP-54)".to_string()),
+                                            size: Some(ModalSize::Md),
+                                            div { class: "p-4 space-y-4",
+                                                div { class: "rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 text-sm text-foreground space-y-1",
+                                                    p { class: "font-semibold", "This replaces your own article at this topic" }
+                                                    p { class: "text-xs text-muted-foreground",
+                                                        "Deferring publishes a new kind 30818 event under your account at "
+                                                        code { class: "font-mono text-foreground", "d = {slug}" }
+                                                        " pointing to {target_author}'s version. Any existing wiki page you authored at this slug will be overwritten."
+                                                    }
+                                                }
+                                                textarea {
+                                                    class: "w-full min-h-[84px] px-3 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                                    placeholder: "Optional note explaining why you defer to this version…",
+                                                    value: "{defer_reason}",
+                                                    oninput: move |e| defer_reason.set(e.value()),
+                                                }
+                                                div { class: "flex justify-end gap-2",
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *submitting_defer.read(),
+                                                        class: "px-3.5 py-1.5 rounded-full text-sm hover:bg-accent disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| show_defer_modal.set(false),
+                                                        {tr("common.cancel")}
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *submitting_defer.read(),
+                                                        class: "inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-sm font-medium bg-destructive text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            if *submitting_defer.peek() {
+                                                                return;
+                                                            }
+                                                            let p = target_p.clone();
+                                                            let reason = defer_reason.peek().trim().to_string();
+                                                            let session_gen = auth_store::session_generation();
+                                                            submitting_defer.set(true);
+                                                            spawn(async move {
+                                                                let res = wiki_store::publish_wiki_deferral(
+                                                                    &p,
+                                                                    if reason.is_empty() { None } else { Some(reason.as_str()) },
+                                                                )
+                                                                .await;
+                                                                if !auth_store::session_current(session_gen) {
+                                                                    submitting_defer.set(false);
+                                                                    return;
+                                                                }
+                                                                match res {
+                                                                    Ok(_) => {
+                                                                        show_defer_modal.set(false);
+                                                                        defer_reason.set(String::new());
+                                                                        toast.success(
+                                                                            "Deferred to this version".to_string(),
+                                                                            ToastOptions::new()
+                                                                                .description("Published NIP-54 defer tag endorsing this author's article.")
+                                                                                .duration(Duration::from_secs(4)),
+                                                                        );
+                                                                    }
+                                                                    Err(e) => toast.error(
+                                                                        "Defer failed".to_string(),
+                                                                        ToastOptions::new()
+                                                                            .description(e)
+                                                                            .duration(Duration::from_secs(5)),
+                                                                    ),
+                                                                }
+                                                                submitting_defer.set(false);
+                                                            });
+                                                        },
+                                                        Repeat2Icon { class: "w-4 h-4".to_string() }
+                                                        if *submitting_defer.read() { "Deferring…" } else { "Confirm Defer" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // Propose Merge modal (for own forks)
                             if *show_merge_modal.read()
                                 && let Some(ref target_coord) = wiki_page.article.fork_source
@@ -1143,6 +1233,18 @@ pub fn WikiViewer(
                                     let target_a = target_coord.clone();
                                     let target_pk = target_coord.split(':').nth(1).unwrap_or("").to_string();
                                     let source_eid = wiki_page.event.id.to_hex();
+                                    let base_eid = wiki_page
+                                        .article
+                                        .fork_ref
+                                        .as_ref()
+                                        .and_then(|f| f.event_id.clone())
+                                        .filter(|s| !s.trim().is_empty());
+                                    let base_hint = wiki_page
+                                        .article
+                                        .fork_ref
+                                        .as_ref()
+                                        .and_then(|f| f.relay_hint.clone())
+                                        .filter(|s| !s.trim().is_empty());
                                     rsx! {
                                         Modal {
                                             open: show_merge_modal,
@@ -1164,7 +1266,7 @@ pub fn WikiViewer(
                                                         r#type: "button",
                                                         class: "px-3.5 py-1.5 rounded-full text-sm hover:bg-accent transition cursor-pointer",
                                                         onclick: move |_| show_merge_modal.set(false),
-                                                        "Cancel"
+                                                        {tr("common.cancel")}
                                                     }
                                                     button {
                                                         r#type: "button",
@@ -1174,6 +1276,8 @@ pub fn WikiViewer(
                                                             let ta = target_a.clone();
                                                             let tpk = target_pk.clone();
                                                             let sid = source_eid.clone();
+                                                            let beid = base_eid.clone();
+                                                            let bhint = base_hint.clone();
                                                             let reason = merge_reason.peek().trim().to_string();
                                                             submitting_merge.set(true);
                                                             spawn(async move {
@@ -1181,6 +1285,8 @@ pub fn WikiViewer(
                                                                     &ta,
                                                                     &tpk,
                                                                     &sid,
+                                                                    beid.as_deref(),
+                                                                    bhint.as_deref(),
                                                                     if reason.is_empty() { None } else { Some(reason.as_str()) },
                                                                 ).await {
                                                                     Ok(_) => {
@@ -1480,7 +1586,7 @@ fn MergeRequestsPanel(
                 onclick: move |_| is_expanded.set(!expanded),
                 div { class: "flex items-center gap-2",
                     GitMergeIcon { class: "w-4.5 h-4.5 text-muted-foreground".to_string() }
-                    h4 { class: "text-sm font-semibold text-foreground", "Merge Requests" }
+                    h4 { class: "text-sm font-semibold text-foreground", {tr("kb.merge_requests")} }
                     if *has_fetched.read() && pending_count > 0 {
                         span { class: "px-2 py-0.5 text-xs font-medium rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300",
                             "{pending_count} pending"
@@ -1528,6 +1634,242 @@ fn MergeRequestsPanel(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffLine {
+    kind: DiffLineKind,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineDiffResult {
+    lines: Vec<DiffLine>,
+    added: usize,
+    removed: usize,
+}
+
+/// Bounded LCS line-by-line diff engine with common prefix/suffix trimming.
+fn compute_line_diff(old_text: &str, new_text: &str) -> LineDiffResult {
+    const MAX_DP_CELLS: usize = 250_000;
+    let old_lines: Vec<&str> = if old_text.is_empty() {
+        Vec::new()
+    } else {
+        old_text.lines().collect()
+    };
+    let new_lines: Vec<&str> = if new_text.is_empty() {
+        Vec::new()
+    } else {
+        new_text.lines().collect()
+    };
+
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut result = Vec::with_capacity(old_lines.len().max(new_lines.len()));
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    for (idx, line) in old_lines.iter().enumerate().take(prefix) {
+        result.push(DiffLine {
+            kind: DiffLineKind::Context,
+            old_line: Some(idx + 1),
+            new_line: Some(idx + 1),
+            text: (*line).to_string(),
+        });
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let m = old_mid.len();
+    let n = new_mid.len();
+
+    if m == 0 {
+        for (j, line) in new_mid.iter().enumerate() {
+            added += 1;
+            result.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(prefix + j + 1),
+                text: (*line).to_string(),
+            });
+        }
+    } else if n == 0 {
+        for (i, line) in old_mid.iter().enumerate() {
+            removed += 1;
+            result.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(prefix + i + 1),
+                new_line: None,
+                text: (*line).to_string(),
+            });
+        }
+    } else if m.saturating_mul(n) > MAX_DP_CELLS {
+        for (i, line) in old_mid.iter().enumerate() {
+            removed += 1;
+            result.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(prefix + i + 1),
+                new_line: None,
+                text: (*line).to_string(),
+            });
+        }
+        for (j, line) in new_mid.iter().enumerate() {
+            added += 1;
+            result.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(prefix + j + 1),
+                text: (*line).to_string(),
+            });
+        }
+    } else {
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                result.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(prefix + i + 1),
+                    new_line: Some(prefix + j + 1),
+                    text: old_mid[i].to_string(),
+                });
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                removed += 1;
+                result.push(DiffLine {
+                    kind: DiffLineKind::Removed,
+                    old_line: Some(prefix + i + 1),
+                    new_line: None,
+                    text: old_mid[i].to_string(),
+                });
+                i += 1;
+            } else {
+                added += 1;
+                result.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(prefix + j + 1),
+                    text: new_mid[j].to_string(),
+                });
+                j += 1;
+            }
+        }
+        while i < m {
+            removed += 1;
+            result.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(prefix + i + 1),
+                new_line: None,
+                text: old_mid[i].to_string(),
+            });
+            i += 1;
+        }
+        while j < n {
+            added += 1;
+            result.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(prefix + j + 1),
+                text: new_mid[j].to_string(),
+            });
+            j += 1;
+        }
+    }
+
+    let old_suffix_start = old_lines.len() - suffix;
+    let new_suffix_start = new_lines.len() - suffix;
+    for k in 0..suffix {
+        result.push(DiffLine {
+            kind: DiffLineKind::Context,
+            old_line: Some(old_suffix_start + k + 1),
+            new_line: Some(new_suffix_start + k + 1),
+            text: old_lines[old_suffix_start + k].to_string(),
+        });
+    }
+
+    LineDiffResult {
+        lines: result,
+        added,
+        removed,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MergeConflictWarning {
+    summary: String,
+    detail: String,
+}
+
+fn detect_merge_conflict(
+    current_event_id: &str,
+    current_created_at: u64,
+    base_version_id: Option<&str>,
+    fork_base_created_at: Option<u64>,
+    request_created_at: u64,
+) -> Option<MergeConflictWarning> {
+    let base_id = base_version_id.map(str::trim).filter(|s| !s.is_empty());
+    let base_differs =
+        base_id.is_some_and(|b| !b.eq_ignore_ascii_case(current_event_id.trim()));
+    let newer_than_fork_base =
+        fork_base_created_at.is_some_and(|base_ts| current_created_at > base_ts);
+    let newer_than_request =
+        base_id.is_none() && fork_base_created_at.is_none() && current_created_at > request_created_at;
+
+    if base_differs || newer_than_fork_base {
+        let detail = if base_differs && newer_than_fork_base {
+            "The current page was updated after this fork's base revision. Review the line diff and reconcile any concurrent edits in the editable merge buffer below before publishing.".to_string()
+        } else if base_differs {
+            "This merge request was forked from a different revision than your current page. Review the diff and adjust the merge buffer below so concurrent edits are preserved.".to_string()
+        } else {
+            "The current page has a newer timestamp than the fork base revision. Review and reconcile the merge buffer below before publishing.".to_string()
+        };
+        Some(MergeConflictWarning {
+            summary: "Concurrent edit detected — base revision diverged".to_string(),
+            detail,
+        })
+    } else if newer_than_request {
+        Some(MergeConflictWarning {
+            summary: "Current page was updated after this merge request".to_string(),
+            detail: "No fork base revision tag was provided, and your current page is newer than this merge request. Review the editable merge buffer below before publishing.".to_string(),
+        })
+    } else {
+        None
+    }
+}
+
 #[component]
 fn MergeRequestCard(
     request: WikiMergeRequest,
@@ -1551,24 +1893,41 @@ fn MergeRequestCard(
 
     let mut show_diff_modal = use_signal(|| false);
     let mut source_event = use_signal(|| None::<NostrEvent>);
+    let mut base_event_created_at = use_signal(|| None::<u64>);
+    let mut merge_buffer = use_signal(String::new);
+    let mut buffer_seeded = use_signal(|| false);
     let mut loading_source = use_signal(|| false);
     let mut source_error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
 
     let req_for_diff = request.clone();
-    let handle_view_changes = move |_| {
+    let open_review_modal = move || {
         show_diff_modal.set(true);
         if source_event.peek().is_some() || *loading_source.peek() {
             return;
         }
         let source_id = req_for_diff.source_event_id.clone();
+        let base_id = req_for_diff.base_version.clone();
         loading_source.set(true);
         source_error.set(None);
         spawn(async move {
             match wiki_store::fetch_wiki_source_event(&source_id).await {
-                Ok(Some(ev)) => source_event.set(Some(ev)),
-                Ok(None) => source_error.set(Some("Source fork event could not be found on relays.".to_string())),
+                Ok(Some(ev)) => {
+                    if !*buffer_seeded.peek() {
+                        merge_buffer.set(ev.content.clone());
+                        buffer_seeded.set(true);
+                    }
+                    source_event.set(Some(ev));
+                }
+                Ok(None) => source_error
+                    .set(Some("Source fork event could not be found on relays.".to_string())),
                 Err(e) => source_error.set(Some(e)),
+            }
+            if let Some(ref base_hex) = base_id
+                && !base_hex.trim().is_empty()
+                && let Ok(Some(base_ev)) = wiki_store::fetch_wiki_source_event(base_hex).await
+            {
+                base_event_created_at.set(Some(base_ev.created_at.as_secs()));
             }
             loading_source.set(false);
         });
@@ -1576,13 +1935,21 @@ fn MergeRequestCard(
 
     let req_for_accept = request.clone();
     let page_for_accept = current_page.clone();
-    let trigger_accept = move || {
+    let mut trigger_accept_modal = move || {
         if *busy.peek() {
             return;
         }
         let req = req_for_accept.clone();
         let page = page_for_accept.clone();
         let cached_source = source_event.peek().clone();
+        let reviewed_content = merge_buffer.peek().clone();
+        if reviewed_content.trim().is_empty() {
+            toast.error(
+                "Merge buffer is empty".to_string(),
+                ToastOptions::new().duration(Duration::from_secs(4)),
+            );
+            return;
+        }
         busy.set(true);
         spawn(async move {
             let resolved_source = match cached_source {
@@ -1597,7 +1964,14 @@ fn MergeRequestCard(
                 },
             };
             match resolved_source {
-                Ok(ev) => match wiki_store::accept_wiki_merge_request(&page, &req, &ev).await {
+                Ok(ev) => match wiki_store::accept_wiki_merge_request_with_content(
+                    &page,
+                    &req,
+                    &ev,
+                    Some(&reviewed_content),
+                )
+                .await
+                {
                     Ok(updated) => {
                         show_diff_modal.set(false);
                         on_merged.call(updated);
@@ -1605,7 +1979,7 @@ fn MergeRequestCard(
                         toast.success(
                             "Merge request accepted".to_string(),
                             ToastOptions::new()
-                                .description("Published merged article and + reaction.")
+                                .description("Published reviewed merge buffer and + reaction.")
                                 .duration(Duration::from_secs(4)),
                         );
                     }
@@ -1626,8 +2000,6 @@ fn MergeRequestCard(
             busy.set(false);
         });
     };
-    let mut trigger_accept_btn = trigger_accept.clone();
-    let mut trigger_accept_modal = trigger_accept;
 
     let req_for_reject = request.clone();
     let handle_reject = move |_| {
@@ -1657,6 +2029,17 @@ fn MergeRequestCard(
     };
 
     let is_busy = *busy.read();
+    let current_event_id_hex = current_page.event.id.to_hex();
+    let conflict_warning = detect_merge_conflict(
+        &current_event_id_hex,
+        current_page.article.created_at,
+        request.base_version.as_deref(),
+        *base_event_created_at.read(),
+        request.created_at,
+    );
+    let mut open_review_btn = open_review_modal.clone();
+    let mut open_diff_btn = open_review_modal;
+
     rsx! {
         div { class: "p-4 bg-card rounded-2xl border border-border/60 shadow-xs space-y-3",
             div { class: "flex items-start gap-3",
@@ -1679,6 +2062,11 @@ fn MergeRequestCard(
                             span { class: "px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/12 text-rose-700 dark:text-rose-300",
                                 "Rejected"
                             }
+                        } else if conflict_warning.is_some() {
+                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300",
+                                AlertTriangleIcon { class: "w-3 h-3".to_string() }
+                                "Base diverged"
+                            }
                         }
                     }
                     if !request.content.trim().is_empty() {
@@ -1692,16 +2080,17 @@ fn MergeRequestCard(
                         r#type: "button",
                         class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-primary text-primary-foreground rounded-full hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                         disabled: is_busy,
-                        onclick: move |_| trigger_accept_btn(),
-                        CheckIcon { class: "w-3.5 h-3.5".to_string() }
-                        if is_busy { "Merging…" } else { "Accept" }
+                        onclick: move |_| open_review_btn(),
+                        GitMergeIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Review & Merge"
                     }
-                }
-                button {
-                    r#type: "button",
-                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-muted/70 text-foreground rounded-full hover:bg-accent transition cursor-pointer",
-                    onclick: handle_view_changes,
-                    "View Diff"
+                } else {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-muted/70 text-foreground rounded-full hover:bg-accent transition cursor-pointer",
+                        onclick: move |_| open_diff_btn(),
+                        {tr("kb.view_diff")}
+                    }
                 }
                 if decision.is_none() {
                     button {
@@ -1718,25 +2107,117 @@ fn MergeRequestCard(
                 Modal {
                     open: show_diff_modal,
                     on_close: move |_| show_diff_modal.set(false),
-                    title: Some(format!("Proposed changes from {requester_name}")),
+                    title: Some(format!("Review & Merge Changes from {requester_name}")),
                     size: Some(ModalSize::Xl),
-                    div { class: "p-4 space-y-4",
+                    div { class: "p-4 space-y-4 max-h-[82vh] overflow-y-auto scrollbar-styled",
+                        if let Some(ref warn) = conflict_warning {
+                            div { class: "p-3.5 rounded-xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5 text-sm",
+                                AlertTriangleIcon { class: "w-4.5 h-4.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5".to_string() }
+                                div { class: "space-y-0.5 min-w-0",
+                                    p { class: "font-semibold text-amber-800 dark:text-amber-200", "{warn.summary}" }
+                                    p { class: "text-xs text-amber-800/90 dark:text-amber-200/90 leading-relaxed", "{warn.detail}" }
+                                }
+                            }
+                        }
                         if *loading_source.read() {
-                            div { class: "h-32 bg-muted rounded-xl animate-pulse" }
+                            div { class: "h-40 bg-muted rounded-xl animate-pulse" }
                         } else if let Some(ref err) = *source_error.read() {
                             div { class: "p-4 rounded-xl bg-destructive/10 text-destructive text-sm", "{err}" }
                         } else if let Some(ref proposed) = *source_event.read() {
-                            div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
-                                div { class: "space-y-1.5",
-                                    h5 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground", "Current Version" }
-                                    pre { class: "p-3 rounded-xl bg-muted/30 border border-border text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto scrollbar-styled font-mono",
-                                        "{current_page.article.content}"
+                            {
+                                let diff = compute_line_diff(&current_page.article.content, &proposed.content);
+                                let buffer_val = merge_buffer.read().clone();
+                                let buffer_diff = compute_line_diff(&current_page.article.content, &buffer_val);
+                                let proposed_content_reset = proposed.content.clone();
+                                let current_content_reset = current_page.article.content.clone();
+                                rsx! {
+                                    div { class: "space-y-2",
+                                        div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                            h5 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                                                "Line Diff (Current → Proposed)"
+                                            }
+                                            div { class: "flex items-center gap-1.5 text-xs font-mono",
+                                                span { class: "px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-semibold",
+                                                    "+{diff.added}"
+                                                }
+                                                span { class: "px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-700 dark:text-rose-300 font-semibold",
+                                                    "-{diff.removed}"
+                                                }
+                                                span { class: "text-muted-foreground", "lines" }
+                                            }
+                                        }
+                                        div { class: "rounded-xl border border-border overflow-hidden bg-background",
+                                            div { class: "max-h-72 overflow-y-auto scrollbar-styled font-mono text-xs divide-y divide-border/30",
+                                                if diff.lines.is_empty() {
+                                                    div { class: "p-4 text-center text-muted-foreground", "Both versions are empty." }
+                                                } else {
+                                                    for (idx, line) in diff.lines.iter().enumerate() {
+                                                        {
+                                                            let (row_cls, prefix_ch) = match line.kind {
+                                                                DiffLineKind::Added => (
+                                                                    "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200",
+                                                                    "+",
+                                                                ),
+                                                                DiffLineKind::Removed => (
+                                                                    "bg-rose-500/12 text-rose-900 dark:text-rose-200",
+                                                                    "-",
+                                                                ),
+                                                                DiffLineKind::Context => (
+                                                                    "text-muted-foreground",
+                                                                    " ",
+                                                                ),
+                                                            };
+                                                            let old_no = line.old_line.map(|n| n.to_string()).unwrap_or_default();
+                                                            let new_no = line.new_line.map(|n| n.to_string()).unwrap_or_default();
+                                                            rsx! {
+                                                                div {
+                                                                    key: "diff-line-{idx}",
+                                                                    class: "flex items-start gap-2 px-2.5 py-0.5 leading-5 {row_cls}",
+                                                                    span { class: "w-8 shrink-0 text-right opacity-55 select-none tabular-nums", "{old_no}" }
+                                                                    span { class: "w-8 shrink-0 text-right opacity-55 select-none tabular-nums", "{new_no}" }
+                                                                    span { class: "w-3 shrink-0 font-bold select-none", "{prefix_ch}" }
+                                                                    span { class: "whitespace-pre-wrap break-words flex-1 min-w-0", "{line.text}" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                                div { class: "space-y-1.5",
-                                    h5 { class: "text-xs font-semibold uppercase tracking-wide text-primary", "Proposed Version" }
-                                    pre { class: "p-3 rounded-xl bg-primary/5 border border-primary/20 text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto scrollbar-styled font-mono",
-                                        "{proposed.content}"
+
+                                    if decision.is_none() {
+                                        div { class: "space-y-2 pt-2 border-t border-border/60",
+                                            div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                                div { class: "space-y-0.5",
+                                                    h5 { class: "text-xs font-semibold uppercase tracking-wide text-foreground",
+                                                        "Editable Merge Buffer"
+                                                    }
+                                                    p { class: "text-[11px] text-muted-foreground",
+                                                        "Adjust the final merged text before publishing (+{buffer_diff.added} / -{buffer_diff.removed} vs current)."
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-1.5",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded-lg text-xs font-medium bg-muted/70 text-foreground hover:bg-accent transition cursor-pointer",
+                                                        onclick: move |_| merge_buffer.set(proposed_content_reset.clone()),
+                                                        "Reset to Proposed"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded-lg text-xs font-medium border border-border text-foreground hover:bg-accent transition cursor-pointer",
+                                                        onclick: move |_| merge_buffer.set(current_content_reset.clone()),
+                                                        "Load Current"
+                                                    }
+                                                }
+                                            }
+                                            textarea {
+                                                class: "w-full min-h-[200px] p-3 rounded-xl bg-background border border-border text-xs font-mono leading-relaxed focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
+                                                value: "{merge_buffer}",
+                                                oninput: move |e| merge_buffer.set(e.value()),
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1752,7 +2233,9 @@ fn MergeRequestCard(
                                 button {
                                     r#type: "button",
                                     class: "inline-flex items-center gap-1.5 px-4 py-1.5 text-sm bg-primary text-primary-foreground rounded-full hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
-                                    disabled: is_busy || source_event.read().is_none(),
+                                    disabled: is_busy
+                                        || source_event.read().is_none()
+                                        || merge_buffer.read().trim().is_empty(),
                                     onclick: move |_| trigger_accept_modal(),
                                     CheckIcon { class: "w-4 h-4".to_string() }
                                     if is_busy { "Merging…" } else { "Accept & Publish" }
@@ -1763,5 +2246,72 @@ fn MergeRequestCard(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_diff_handles_empty_and_identical_inputs() {
+        let both_empty = compute_line_diff("", "");
+        assert!(both_empty.lines.is_empty());
+        assert_eq!(both_empty.added, 0);
+        assert_eq!(both_empty.removed, 0);
+
+        let added_only = compute_line_diff("", "alpha\nbeta");
+        assert_eq!(added_only.added, 2);
+        assert_eq!(added_only.removed, 0);
+        assert!(added_only.lines.iter().all(|l| l.kind == DiffLineKind::Added));
+
+        let removed_only = compute_line_diff("alpha\nbeta", "");
+        assert_eq!(removed_only.added, 0);
+        assert_eq!(removed_only.removed, 2);
+        assert!(removed_only.lines.iter().all(|l| l.kind == DiffLineKind::Removed));
+
+        let identical = compute_line_diff("one\ntwo\nthree", "one\ntwo\nthree");
+        assert_eq!(identical.added, 0);
+        assert_eq!(identical.removed, 0);
+        assert_eq!(identical.lines.len(), 3);
+        assert!(identical.lines.iter().all(|l| l.kind == DiffLineKind::Context));
+    }
+
+    #[test]
+    fn line_diff_detects_insertions_deletions_and_context() {
+        let old = "# Title\n\nFirst paragraph.\nOld sentence.\nFooter.";
+        let new = "# Title\n\nFirst paragraph.\nUpdated sentence.\nExtra line.\nFooter.";
+        let diff = compute_line_diff(old, new);
+        assert_eq!(diff.removed, 1);
+        assert_eq!(diff.added, 2);
+        assert!(diff.lines.iter().any(|l| {
+            l.kind == DiffLineKind::Removed && l.text == "Old sentence." && l.old_line == Some(4)
+        }));
+        assert!(diff.lines.iter().any(|l| {
+            l.kind == DiffLineKind::Added && l.text == "Updated sentence." && l.new_line == Some(4)
+        }));
+        assert!(diff.lines.iter().any(|l| {
+            l.kind == DiffLineKind::Added && l.text == "Extra line." && l.new_line == Some(5)
+        }));
+        assert_eq!(diff.lines.first().unwrap().kind, DiffLineKind::Context);
+        assert_eq!(diff.lines.last().unwrap().kind, DiffLineKind::Context);
+    }
+
+    #[test]
+    fn merge_conflict_detects_diverged_base_and_newer_current_page() {
+        // Matching base event ID and equal timestamp -> clean merge.
+        assert!(detect_merge_conflict("aaaa", 1_000, Some("aaaa"), Some(1_000), 1_050).is_none());
+
+        // Diverged base event ID -> conflict warning.
+        let id_mismatch = detect_merge_conflict("bbbb", 1_000, Some("aaaa"), Some(1_000), 1_050);
+        assert!(id_mismatch.is_some());
+
+        // Current page newer than fork base timestamp -> conflict warning.
+        let newer_base = detect_merge_conflict("aaaa", 1_200, Some("aaaa"), Some(1_000), 1_050);
+        assert!(newer_base.is_some());
+
+        // Missing base version + current page edited after MR created -> conflict warning.
+        let newer_no_base = detect_merge_conflict("aaaa", 1_200, None, None, 1_050);
+        assert!(newer_no_base.is_some());
     }
 }

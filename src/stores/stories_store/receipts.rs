@@ -475,7 +475,7 @@ pub fn flush(author: Option<&str>) {
     spawn_forever_catch_unwind("story_view_receipts", async move {
         let _guard = FLUSHING.lock().await;
         let session_gen = super::session_generation();
-        let Some(me_hex) = OWNER.read().clone() else {
+        let Some(me_hex) = OWNER.peek().clone() else {
             return;
         };
         // Batches recorded for another account are dropped, not signed.

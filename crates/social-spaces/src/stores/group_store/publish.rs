@@ -150,6 +150,37 @@ pub async fn request_nip43_relay_access(
     Ok(())
 }
 
+/// Whether caching `GroupMembershipStatus::Pending` is safe without
+/// downgrading an existing `Member` or `Admin` status.
+pub(crate) fn should_cache_pending_membership(
+    current: Option<&GroupMembershipStatus>,
+) -> bool {
+    matches!(
+        current,
+        None | Some(GroupMembershipStatus::NotInGroup)
+            | Some(GroupMembershipStatus::NotInGroupButKnown)
+            | Some(GroupMembershipStatus::Pending)
+    )
+}
+
+/// Refuse to approve a plain join request (`roles = []`) if `target_pubkey` is
+/// already an admin, preventing accidental stripping of existing admin roles.
+pub fn ensure_plain_join_preserves_admin_roles(
+    admins: &[GroupAdmin],
+    target_pubkey: &str,
+) -> std::result::Result<(), String> {
+    if admins
+        .iter()
+        .any(|a| a.pubkey.eq_ignore_ascii_case(target_pubkey))
+    {
+        return Err(
+            "User is already a group admin; manage their roles in Admin Settings instead of plain join approval"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Send a NIP-29 `kind:9021` join request and await the relay's real `OK` response.
 /// Treats `duplicate:` as `JoinOutcome::AlreadyMember`.
 pub async fn join_group(
@@ -170,13 +201,31 @@ pub async fn join_group(
     let builder = EventBuilder::new(Kind::Custom(KIND_JOIN_REQUEST), content).tags(tags);
     match sign_and_send_strict(relay_url, builder).await {
         Ok(ev) => {
-            cache_membership(relay_url, group_id, GroupMembershipStatus::Pending);
+            let key = group_id_from_parts(relay_url, group_id);
+            let can_mark_pending = {
+                let cache = GROUP_MEMBERSHIP_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                should_cache_pending_membership(cache.get(&key))
+            };
+            if can_mark_pending {
+                cache_membership(relay_url, group_id, GroupMembershipStatus::Pending);
+            }
             Ok(JoinOutcome::Accepted {
                 event_id: ev.id.to_hex(),
             })
         }
         Err(err) if is_duplicate_member_error(&err) => {
-            cache_membership(relay_url, group_id, GroupMembershipStatus::Member);
+            let key = group_id_from_parts(relay_url, group_id);
+            let is_already_admin = {
+                let cache = GROUP_MEMBERSHIP_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                matches!(cache.get(&key), Some(GroupMembershipStatus::Admin { .. }))
+            };
+            if !is_already_admin {
+                cache_membership(relay_url, group_id, GroupMembershipStatus::Member);
+            }
             Ok(JoinOutcome::AlreadyMember)
         }
         Err(err) => Err(err),
@@ -235,7 +284,95 @@ pub fn validate_custom_group_id(raw: &str) -> std::result::Result<String, String
     Ok(trimmed.to_string())
 }
 
-/// Add a user or update their NIP-29 roles via modern `kind:9000` (`put-user`).
+/// Determine the NIP-29 admin permissions required to execute canonical
+/// `kind:9000` (`put-user`) for `target_pubkey_hex` with replacement role list
+/// `cleaned_roles`.
+///
+/// Role assignment, role updates, and demotion/role-stripping all use
+/// `kind:9000` (`put-user`) with the full replacement (or empty) role list.
+pub(crate) fn required_put_user_permissions(
+    admins: &[GroupAdmin],
+    target_pubkey_hex: &str,
+    cleaned_roles: &[String],
+) -> Vec<GroupAdminPermission> {
+    let mut required = Vec::new();
+    let existing_admin = admins
+        .iter()
+        .find(|a| a.pubkey.eq_ignore_ascii_case(target_pubkey_hex));
+
+    if let Some(target_admin) = existing_admin {
+        let existing_roles: Vec<&str> = if !target_admin.roles.is_empty() {
+            target_admin
+                .roles
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .collect()
+        } else if !target_admin.role.trim().is_empty() {
+            vec![target_admin.role.trim()]
+        } else {
+            Vec::new()
+        };
+
+        // Demoting an admin (`cleaned_roles.is_empty()`), stripping any existing
+        // role, or replacing a role-less/permission-only admin entry revokes
+        // admin privileges and requires `RemovePermission`.
+        let loses_existing_role = cleaned_roles.is_empty()
+            || existing_roles.is_empty()
+            || existing_roles
+                .iter()
+                .any(|old| !cleaned_roles.iter().any(|new| new.eq_ignore_ascii_case(old)));
+
+        let adds_new_role = cleaned_roles
+            .iter()
+            .any(|new| !existing_roles.iter().any(|old| old.eq_ignore_ascii_case(new)));
+
+        if loses_existing_role {
+            required.push(GroupAdminPermission::RemovePermission);
+        }
+        if adds_new_role || (!loses_existing_role && !cleaned_roles.is_empty()) {
+            required.push(GroupAdminPermission::AddPermission);
+        }
+    } else if cleaned_roles.is_empty() {
+        required.push(GroupAdminPermission::AddUser);
+    } else {
+        required.push(GroupAdminPermission::AddPermission);
+    }
+
+    required
+}
+
+pub(crate) fn authorize_put_user(
+    admins: &[GroupAdmin],
+    actor_pubkey: &str,
+    target_pubkey_hex: &str,
+    cleaned_roles: &[String],
+) -> std::result::Result<(), String> {
+    for perm in required_put_user_permissions(admins, target_pubkey_hex, cleaned_roles) {
+        if !admin_entry_can(admins, actor_pubkey, perm) {
+            return Err(
+                "You do not have permission to manage members or roles in this group".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_put_user_builder(
+    group_id: &str,
+    pk_hex: &str,
+    cleaned_roles: &[String],
+) -> EventBuilder {
+    let mut tag_content = vec![pk_hex.to_string()];
+    tag_content.extend(cleaned_roles.iter().cloned());
+    let tags: Vec<Tag> = vec![
+        Tag::custom("h", vec![group_id.to_string()]),
+        Tag::custom("p", tag_content),
+    ];
+    EventBuilder::new(Kind::Custom(KIND_PUT_USER), "").tags(tags)
+}
+
+/// Add a user or update/demote their NIP-29 roles via canonical `kind:9000` (`put-user`).
 pub async fn add_user_to_group(
     relay_url: &str,
     group_id: &str,
@@ -243,29 +380,17 @@ pub async fn add_user_to_group(
     roles: Vec<String>,
 ) -> std::result::Result<String, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
+    let pk_hex = PublicKey::parse(pubkey.trim())
+        .map_err(|e| format!("Invalid user public key: {e}"))?
+        .to_hex();
     let cleaned_roles: Vec<String> = roles
         .into_iter()
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
         .collect();
-    let required_perm = if cleaned_roles.is_empty() {
-        GroupAdminPermission::AddUser
-    } else {
-        GroupAdminPermission::AddPermission
-    };
-    if !admin_can(relay_url, group_id, &current_pubkey, required_perm) {
-        return Err("You do not have permission to manage members or roles in this group".to_string());
-    }
-    let pk_hex = PublicKey::parse(pubkey.trim())
-        .map_err(|e| format!("Invalid user public key: {e}"))?
-        .to_hex();
-    let mut tag_content = vec![pk_hex.clone()];
-    tag_content.extend(cleaned_roles);
-    let tags: Vec<Tag> = vec![
-        Tag::custom("h", vec![group_id.to_string()]),
-        Tag::custom("p", tag_content),
-    ];
-    let builder = EventBuilder::new(Kind::Custom(KIND_PUT_USER), "").tags(tags);
+    let admins = get_cached_admins(relay_url, group_id);
+    authorize_put_user(&admins, &current_pubkey, &pk_hex, &cleaned_roles)?;
+    let builder = build_put_user_builder(group_id, &pk_hex, &cleaned_roles);
     let ev = sign_and_send_strict(relay_url, builder).await?;
     log::info!(
         "Put user {} in group {}",
@@ -827,13 +952,16 @@ pub async fn add_group_relay_server(relay_url: &str) -> std::result::Result<Stri
     Ok(id)
 }
 
-/// Edit a group message cleanly: admins with `DeleteEvent` delete via `kind:9005`,
-/// regular members delete their own message via NIP-09 `kind:5`, then re-send the updated text.
+/// Delete & repost a group message: aborts immediately if the relay rejects the
+/// deletion (`kind:9005` for admins with `DeleteEvent`, or NIP-09 `kind:5` for
+/// regular members), and preserves the original `reply_to` (`q` tag) when
+/// reposting the updated message.
 pub async fn edit_group_message(
     relay_url: &str,
     group_id: &str,
     original_event_id: &str,
     new_content: &str,
+    reply_to: Option<&str>,
 ) -> std::result::Result<NostrEvent, String> {
     let current_pk = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
     if admin_can(
@@ -842,11 +970,15 @@ pub async fn edit_group_message(
         &current_pk,
         GroupAdminPermission::DeleteEvent,
     ) {
-        let _ = delete_group_event(relay_url, original_event_id, group_id).await;
+        delete_group_event(relay_url, original_event_id, group_id)
+            .await
+            .map_err(|e| format!("Could not delete original message before reposting: {e}"))?;
     } else {
-        let _ = delete_own_group_message(relay_url, original_event_id, group_id).await;
+        delete_own_group_message(relay_url, original_event_id, group_id)
+            .await
+            .map_err(|e| format!("Could not delete original message before reposting: {e}"))?;
     }
-    send_group_message(relay_url, group_id, new_content, None).await
+    send_group_message(relay_url, group_id, new_content, reply_to).await
 }
 
 #[cfg(test)]
@@ -986,5 +1118,189 @@ mod user_groups_list_tests {
         assert_eq!(status_children, vec!["nip29", "nip51"]);
         assert!(status_tags.contains(&vec!["private".to_string()]));
         assert!(status_tags.contains(&vec!["closed".to_string()]));
+    }
+
+    #[test]
+    fn put_user_permission_gating_blocks_moderator_demotion_and_requires_remove_or_add_perm() {
+        let pk_full_admin = "11".repeat(32);
+        let pk_moderator = "22".repeat(32);
+        let pk_add_perm_only = "33".repeat(32);
+        let pk_rem_perm_only = "44".repeat(32);
+        let pk_multi_role_target = "55".repeat(32);
+        let pk_roleless_admin = "66".repeat(32);
+        let pk_regular_member = "77".repeat(32);
+
+        let admins = vec![
+            GroupAdmin {
+                pubkey: pk_full_admin.clone(),
+                role: "admin".to_string(),
+                roles: vec!["admin".to_string()],
+                permissions: Vec::new(),
+            },
+            GroupAdmin {
+                pubkey: pk_moderator.clone(),
+                role: "moderator".to_string(),
+                roles: vec!["moderator".to_string()],
+                permissions: Vec::new(),
+            },
+            GroupAdmin {
+                pubkey: pk_add_perm_only.clone(),
+                role: String::new(),
+                roles: Vec::new(),
+                permissions: vec![GroupAdminPermission::AddPermission],
+            },
+            GroupAdmin {
+                pubkey: pk_rem_perm_only.clone(),
+                role: String::new(),
+                roles: Vec::new(),
+                permissions: vec![GroupAdminPermission::RemovePermission],
+            },
+            GroupAdmin {
+                pubkey: pk_multi_role_target.clone(),
+                role: "moderator".to_string(),
+                roles: vec!["moderator".to_string(), "editor".to_string()],
+                permissions: Vec::new(),
+            },
+            GroupAdmin {
+                pubkey: pk_roleless_admin.clone(),
+                role: String::new(),
+                roles: Vec::new(),
+                permissions: vec![GroupAdminPermission::DeleteEvent],
+            },
+        ];
+
+        // Moderator (has AddUser) CAN add a regular non-admin user with empty roles.
+        assert!(authorize_put_user(&admins, &pk_moderator, &pk_regular_member, &[]).is_ok());
+
+        // Moderator MUST NOT promote a member or demote/strip roles from any admin.
+        assert!(authorize_put_user(
+            &admins,
+            &pk_moderator,
+            &pk_regular_member,
+            &["moderator".to_string()]
+        )
+        .is_err());
+        assert!(authorize_put_user(&admins, &pk_moderator, &pk_full_admin, &[]).is_err());
+        assert!(authorize_put_user(&admins, &pk_moderator, &pk_roleless_admin, &[]).is_err());
+        assert!(authorize_put_user(
+            &admins,
+            &pk_moderator,
+            &pk_multi_role_target,
+            &["moderator".to_string()]
+        )
+        .is_err());
+
+        // AddPermission-only actor CAN promote non-admin and add a role while preserving existing roles...
+        assert!(authorize_put_user(
+            &admins,
+            &pk_add_perm_only,
+            &pk_regular_member,
+            &["editor".to_string()]
+        )
+        .is_ok());
+        assert!(authorize_put_user(
+            &admins,
+            &pk_add_perm_only,
+            &pk_multi_role_target,
+            &[
+                "moderator".to_string(),
+                "editor".to_string(),
+                "inviter".to_string()
+            ]
+        )
+        .is_ok());
+        // ...but CANNOT demote, strip an existing role, or swap roles (loses "editor").
+        assert!(authorize_put_user(&admins, &pk_add_perm_only, &pk_full_admin, &[]).is_err());
+        assert!(authorize_put_user(
+            &admins,
+            &pk_add_perm_only,
+            &pk_multi_role_target,
+            &["moderator".to_string()]
+        )
+        .is_err());
+        assert!(authorize_put_user(
+            &admins,
+            &pk_add_perm_only,
+            &pk_multi_role_target,
+            &["moderator".to_string(), "inviter".to_string()]
+        )
+        .is_err());
+
+        // RemovePermission-only actor CAN demote an admin or strip roles, but CANNOT add roles.
+        assert!(authorize_put_user(&admins, &pk_rem_perm_only, &pk_full_admin, &[]).is_ok());
+        assert!(authorize_put_user(
+            &admins,
+            &pk_rem_perm_only,
+            &pk_multi_role_target,
+            &["moderator".to_string()]
+        )
+        .is_ok());
+        assert!(authorize_put_user(
+            &admins,
+            &pk_rem_perm_only,
+            &pk_multi_role_target,
+            &["moderator".to_string(), "inviter".to_string()]
+        )
+        .is_err());
+
+        // Full admin can perform role assignment, stripping, replacement, and demotion via canonical kind:9000.
+        assert!(authorize_put_user(&admins, &pk_full_admin, &pk_multi_role_target, &[]).is_ok());
+        assert!(authorize_put_user(
+            &admins,
+            &pk_full_admin,
+            &pk_multi_role_target,
+            &["inviter".to_string()]
+        )
+        .is_ok());
+
+        let keys = Keys::generate();
+        let demote_ev = build_put_user_builder("rust", &pk_multi_role_target, &[])
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(demote_ev.kind.as_u16(), KIND_PUT_USER);
+        let demote_tags: Vec<Vec<String>> = demote_ev
+            .tags
+            .iter()
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        assert!(demote_tags.contains(&vec!["h".to_string(), "rust".to_string()]));
+        assert!(demote_tags.contains(&vec!["p".to_string(), pk_multi_role_target]));
+    }
+
+    #[test]
+    fn join_group_pending_cache_never_downgrades_member_or_admin() {
+        assert!(should_cache_pending_membership(None));
+        assert!(should_cache_pending_membership(Some(
+            &GroupMembershipStatus::NotInGroup
+        )));
+        assert!(should_cache_pending_membership(Some(
+            &GroupMembershipStatus::NotInGroupButKnown
+        )));
+        assert!(should_cache_pending_membership(Some(
+            &GroupMembershipStatus::Pending
+        )));
+        assert!(!should_cache_pending_membership(Some(
+            &GroupMembershipStatus::Member
+        )));
+        assert!(!should_cache_pending_membership(Some(
+            &GroupMembershipStatus::Admin {
+                role: "admin".to_string()
+            }
+        )));
+    }
+
+    #[test]
+    fn plain_join_approval_refuses_to_strip_existing_admin_roles() {
+        let admin_pk = "aa".repeat(32);
+        let new_user_pk = "bb".repeat(32);
+        let admins = vec![GroupAdmin {
+            pubkey: admin_pk.clone(),
+            role: "moderator".to_string(),
+            roles: vec!["moderator".to_string(), "editor".to_string()],
+            permissions: Vec::new(),
+        }];
+        assert!(ensure_plain_join_preserves_admin_roles(&admins, &admin_pk).is_err());
+        assert!(ensure_plain_join_preserves_admin_roles(&admins, &admin_pk.to_uppercase()).is_err());
+        assert!(ensure_plain_join_preserves_admin_roles(&admins, &new_user_pk).is_ok());
     }
 }

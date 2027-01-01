@@ -1,20 +1,181 @@
+use base64::engine::{general_purpose::GeneralPurpose, GeneralPurposeConfig, DecodePaddingMode};
+use base64::{alphabet, Engine as _};
 use crate::components::icons::{CameraIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::Modal;
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::stores::cashu::{ReceiveTokensOptions, TokenPreview};
 use crate::stores::ui::online_status::ONLINE_STATUS;
-use dioxus::prelude::*;
 use dioxus::core::Task;
-use nostrblue_protocol::cashu_types::format_cashu_amount;
+use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{format_cashu_amount, strip_cashu_uri_prefix};
+use nostrblue_protocol::nips::cashu_req::{cbor_decode, CborValue};
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
+
 fn is_ur_fragment(raw: &str) -> bool {
     raw.trim()
         .get(..3)
         .is_some_and(|p| p.eq_ignore_ascii_case("ur:"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DleqPreviewStatus {
+    AllAttached,
+    Partial { attached: usize, total: usize },
+    NoneAttached,
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TokenSecurityInspection {
+    dleq_status: DleqPreviewStatus,
+    has_htlc: bool,
+}
+
+fn is_valid_32_byte_hex(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn secret_is_htlc(secret: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(secret)
+        .ok()
+        .and_then(|v| v.as_array().and_then(|a| a.first()).and_then(|k| k.as_str()).map(|s| s == "HTLC"))
+        .unwrap_or(false)
+}
+
+fn cbor_dleq_field_valid(v: &CborValue) -> bool {
+    match v {
+        CborValue::Bytes(b) => b.len() == 32,
+        CborValue::Text(s) => is_valid_32_byte_hex(s),
+        _ => false,
+    }
+}
+
+/// Locally inspect a `cashuA…` / `cashuB…` token string for NUT-12 DLEQ attachment
+/// validity and NUT-14 HTLC secrets so the receive modal can show honest status and
+/// auto-expand the HTLC preimage input when needed.
+fn inspect_token_dleq_and_htlc(raw: &str) -> Option<TokenSecurityInspection> {
+    let cleaned_all: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned = strip_cashu_uri_prefix(&cleaned_all);
+    let cfg = GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+
+    let mut total = 0usize;
+    let mut attached = 0usize;
+    let mut invalid_dleq = false;
+    let mut has_htlc = false;
+
+    if let Some(b64) = cleaned.strip_prefix("cashuA") {
+        let bytes = GeneralPurpose::new(&alphabet::URL_SAFE, cfg)
+            .decode(b64)
+            .or_else(|_| GeneralPurpose::new(&alphabet::STANDARD, cfg).decode(b64))
+            .ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let token_arr = json.get("token")?.as_array()?;
+        for entry in token_arr {
+            let Some(proofs) = entry.get("proofs").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for p in proofs {
+                total += 1;
+                if let Some(sec) = p.get("secret").and_then(|v| v.as_str())
+                    && secret_is_htlc(sec)
+                {
+                    has_htlc = true;
+                }
+                if let Some(dleq) = p.get("dleq") {
+                    if dleq.is_null() {
+                        continue;
+                    }
+                    let ok = dleq.get("e").and_then(|v| v.as_str()).is_some_and(is_valid_32_byte_hex)
+                        && dleq.get("s").and_then(|v| v.as_str()).is_some_and(is_valid_32_byte_hex)
+                        && dleq.get("r").and_then(|v| v.as_str()).is_some_and(is_valid_32_byte_hex);
+                    if ok {
+                        attached += 1;
+                    } else {
+                        invalid_dleq = true;
+                    }
+                }
+            }
+        }
+    } else {
+        let b64 = cleaned.strip_prefix("cashuB")?;
+        let bytes = GeneralPurpose::new(&alphabet::URL_SAFE, cfg)
+            .decode(b64)
+            .or_else(|_| GeneralPurpose::new(&alphabet::STANDARD, cfg).decode(b64))
+            .ok()?;
+        let val = cbor_decode(&bytes).ok()?;
+        let token_entries = val.map_get_str("t")?.as_array()?;
+        for entry in token_entries {
+            let Some(proofs) = entry.map_get_str("p").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for p in proofs {
+                total += 1;
+                if let Some(sec) = p.map_get_str("s").and_then(|v| v.as_str())
+                    && secret_is_htlc(sec)
+                {
+                    has_htlc = true;
+                }
+                if let Some(dleq) = p.map_get_str("d") {
+                    if matches!(dleq, CborValue::Null) {
+                        continue;
+                    }
+                    let ok = dleq.map_get_str("e").is_some_and(cbor_dleq_field_valid)
+                        && dleq.map_get_str("s").is_some_and(cbor_dleq_field_valid)
+                        && dleq.map_get_str("r").is_some_and(cbor_dleq_field_valid);
+                    if ok {
+                        attached += 1;
+                    } else {
+                        invalid_dleq = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if total == 0 {
+        return None;
+    }
+
+    let dleq_status = if invalid_dleq {
+        DleqPreviewStatus::Invalid
+    } else if attached == total {
+        DleqPreviewStatus::AllAttached
+    } else if attached == 0 {
+        DleqPreviewStatus::NoneAttached
+    } else {
+        DleqPreviewStatus::Partial { attached, total }
+    };
+    Some(TokenSecurityInspection {
+        dleq_status,
+        has_htlc,
+    })
+}
+
+/// Parse, lowercase-normalize, deduplicate, and strictly validate optional NUT-14 HTLC
+/// preimages (each must be exactly 64 hex chars / 32 bytes).
+fn parse_and_validate_htlc_preimages(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_valid_32_byte_hex(trimmed) {
+            return Err(
+                "Invalid NUT-14 HTLC preimage: each preimage must be exactly 64 hex characters (32 bytes)."
+                    .to_string(),
+            );
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !out.contains(&lower) {
+            out.push(lower);
+        }
+    }
+    Ok(out)
 }
 
 #[component]
@@ -47,6 +208,9 @@ pub fn CashuReceiveModal(
     let mut preview_task = use_signal(|| None::<Task>);
     let mut show_trust_prompt = use_signal(|| false);
     let mut show_scanner = use_signal(|| initial_is_ur);
+    let mut require_dleq = use_signal(|| false);
+    let mut show_htlc_input = use_signal(|| false);
+    let mut htlc_preimages_input = use_signal(String::new);
     let toast = consume_toast();
 
     // Auto-preview a prefilled token (from QR / `/wallet` ClaimToken) on mount so
@@ -99,14 +263,14 @@ pub fn CashuReceiveModal(
                 crate::platform::timer::sleep_ms(300).await;
                 match cashu::preview_token(preview_input).await {
                     Ok(p) => {
-                        if token_string.read().trim() == token_snapshot {
+                        if token_string.peek().trim() == token_snapshot {
                             preview.set(Some(p));
                             error_message.set(None);
                             is_previewing.set(false);
                         }
                     }
                     Err(e) => {
-                        if token_string.read().trim() == token_snapshot {
+                        if token_string.peek().trim() == token_snapshot {
                             preview.set(None);
                             error_message.set(Some(e));
                             is_previewing.set(false);
@@ -120,24 +284,52 @@ pub fn CashuReceiveModal(
         }
     };
     let mut do_receive = move || {
-        let token = token_string.read().trim().to_string();
+        let token = token_string.peek().trim().to_string();
         if token.is_empty() {
             error_message.set(Some("Please paste a token string".to_string()));
             return;
+        }
+        let preimages = match parse_and_validate_htlc_preimages(&htlc_preimages_input.peek()) {
+            Ok(list) => list,
+            Err(e) => {
+                error_message.set(Some(e));
+                return;
+            }
+        };
+        let is_online = *ONLINE_STATUS.peek();
+        let strict_dleq = if is_online { *require_dleq.peek() } else { true };
+        let inspection = inspect_token_dleq_and_htlc(&token);
+        if !is_online {
+            match inspection.map(|i| i.dleq_status) {
+                Some(DleqPreviewStatus::AllAttached) => {}
+                Some(DleqPreviewStatus::Invalid) => {
+                    error_message.set(Some(
+                        "Cannot store offline token: attached NUT-12 DLEQ proof is malformed."
+                            .to_string(),
+                    ));
+                    return;
+                }
+                _ => {
+                    error_message.set(Some(
+                        "Offline-pending tokens require valid NUT-12 DLEQ proofs on all proofs before saving offline."
+                            .to_string(),
+                    ));
+                    return;
+                }
+            }
         }
         is_receiving.set(true);
         error_message.set(None);
         success_message.set(None);
         show_trust_prompt.set(false);
-        let is_online = *ONLINE_STATUS.read();
-        let preview_snapshot = preview.read().clone();
+        let preview_snapshot = preview.peek().clone();
         let session_gen = crate::stores::auth_store::session_generation();
         let toast_api = toast;
         spawn_forever_catch_unwind("cashu_receive_tokens", async move {
             if is_online {
                 let options = ReceiveTokensOptions {
-                    preimages: vec![],
-                    require_dleq: false,
+                    preimages,
+                    require_dleq: strict_dleq,
                 };
                 let outcome = cashu::receive_tokens_with_details(token, options).await;
                 if !crate::stores::auth_store::session_current(session_gen) {
@@ -157,6 +349,9 @@ pub fn CashuReceiveModal(
                             *w = false;
                         }
                         if let Ok(mut w) = token_string.try_write() {
+                            *w = String::new();
+                        }
+                        if let Ok(mut w) = htlc_preimages_input.try_write() {
                             *w = String::new();
                         }
                         if let Ok(mut w) = preview.try_write() {
@@ -204,11 +399,13 @@ pub fn CashuReceiveModal(
                         }
                     },
                 };
-                let outcome = cashu::offline_receive::store_offline_token_unit(
+                let outcome = cashu::offline_receive::store_offline_token_with_options(
                     token,
                     mint_url,
                     value,
                     unit.clone(),
+                    preimages,
+                    strict_dleq,
                 )
                 .await;
                 if !crate::stores::auth_store::session_current(session_gen) {
@@ -217,7 +414,7 @@ pub fn CashuReceiveModal(
                 match outcome {
                     Ok(()) => {
                         let msg = format!(
-                            "Token saved for offline receive. Will be redeemed when back online. ({})",
+                            "Token saved for offline receive (NUT-12 DLEQ required on redeem). ({})",
                             format_cashu_amount(value, &unit)
                         );
                         let mounted = success_message
@@ -228,6 +425,9 @@ pub fn CashuReceiveModal(
                             *w = false;
                         }
                         if let Ok(mut w) = token_string.try_write() {
+                            *w = String::new();
+                        }
+                        if let Ok(mut w) = htlc_preimages_input.try_write() {
                             *w = String::new();
                         }
                         if let Ok(mut w) = preview.try_write() {
@@ -261,7 +461,7 @@ pub fn CashuReceiveModal(
         });
     };
     let on_receive = move |_| {
-        let token = token_string.read().trim().to_string();
+        let token = token_string.peek().trim().to_string();
         if token.is_empty() {
             error_message.set(Some("Please paste a token string".to_string()));
             return;
@@ -269,7 +469,7 @@ pub fn CashuReceiveModal(
         // Synchronously check unknown-mint status before submitting so pasting
         // and clicking immediately within the 300ms preview debounce cannot bypass
         // the unknown-mint trust prompt.
-        let untrusted_mint = if let Some(p) = preview.read().as_ref() {
+        let untrusted_mint = if let Some(p) = preview.peek().as_ref() {
             p.is_new_mint.then(|| p.mint_url.clone())
         } else {
             match cashu::parse_token_summary_offline(&token) {
@@ -280,7 +480,7 @@ pub fn CashuReceiveModal(
                 }
             }
         };
-        let prompt_open = *show_trust_prompt.read();
+        let prompt_open = *show_trust_prompt.peek();
         if let Some(mint_url) = untrusted_mint
             && !prompt_open
         {
@@ -298,6 +498,9 @@ pub fn CashuReceiveModal(
         show_trust_prompt.set(false);
     };
     let online = ONLINE_STATUS();
+    let token_inspection = inspect_token_dleq_and_htlc(&token_string.read());
+    let htlc_detected = token_inspection.is_some_and(|i| i.has_htlc);
+    let htlc_expanded = htlc_detected || *show_htlc_input.read();
     rsx! {
         Modal {
             open: open,
@@ -394,6 +597,33 @@ pub fn CashuReceiveModal(
                                     }
                                 }
                             }
+                            if let Some(insp) = token_inspection {
+                                div { class: "flex items-center justify-between pt-1",
+                                    span { class: "text-muted-foreground", "NUT-12 DLEQ" }
+                                    match insp.dleq_status {
+                                        DleqPreviewStatus::AllAttached => rsx! {
+                                            span { class: "px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-medium",
+                                                "DLEQ attached (verified on redeem)"
+                                            }
+                                        },
+                                        DleqPreviewStatus::Partial { attached, total } => rsx! {
+                                            span { class: "px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-medium",
+                                                "Partial DLEQ ({attached}/{total} proofs)"
+                                            }
+                                        },
+                                        DleqPreviewStatus::NoneAttached => rsx! {
+                                            span { class: "px-2 py-0.5 rounded bg-muted text-muted-foreground text-xs font-medium",
+                                                "No DLEQ attached"
+                                            }
+                                        },
+                                        DleqPreviewStatus::Invalid => rsx! {
+                                            span { class: "px-2 py-0.5 rounded bg-destructive/15 text-destructive text-xs font-medium",
+                                                "Invalid DLEQ"
+                                            }
+                                        },
+                                    }
+                                }
+                            }
                             if let Some(lock_info) = &p.p2pk_locked {
                                 div { class: "flex items-center gap-2 pt-1",
                                     span { class: "text-base", "\u{1f512}" }
@@ -470,13 +700,72 @@ pub fn CashuReceiveModal(
                         }
                     }
                 }
+                // Advanced receive options: NUT-12 DLEQ policy & collapsible NUT-14 HTLC preimage(s)
+                div { class: "rounded-xl border border-border bg-card p-3.5 space-y-3",
+                    label { class: "flex items-start gap-2.5 text-xs cursor-pointer select-none",
+                        input {
+                            r#type: "checkbox",
+                            class: "mt-0.5 w-4 h-4 rounded border-border",
+                            checked: !online || *require_dleq.read(),
+                            disabled: !online || *is_receiving.read(),
+                            onchange: move |evt| require_dleq.set(evt.checked()),
+                        }
+                        div { class: "space-y-0.5",
+                            div { class: "font-semibold text-foreground",
+                                if online {
+                                    "Require NUT-12 DLEQ proof"
+                                } else {
+                                    "Require NUT-12 DLEQ proof (mandatory offline)"
+                                }
+                            }
+                            p { class: "text-[11px] text-muted-foreground",
+                                "Any attached DLEQ proof is always verified on mint swap. Enable to reject tokens missing DLEQ proofs."
+                            }
+                        }
+                    }
+
+                    div { class: "pt-2 border-t border-border/60 space-y-2",
+                        button {
+                            r#type: "button",
+                            class: "w-full flex items-center justify-between text-xs font-semibold text-foreground cursor-pointer",
+                            onclick: move |_| {
+                                let cur = *show_htlc_input.peek();
+                                show_htlc_input.set(!cur);
+                            },
+                            span {
+                                if htlc_detected {
+                                    "NUT-14 HTLC Preimage(s) — HTLC lock detected"
+                                } else {
+                                    "NUT-14 HTLC Preimage(s) (optional)"
+                                }
+                            }
+                            span { class: "text-[11px] font-medium text-primary",
+                                if htlc_expanded { "Hide" } else { "Add" }
+                            }
+                        }
+                        if htlc_expanded {
+                            textarea {
+                                rows: "2",
+                                aria_label: "NUT-14 HTLC preimage hex",
+                                placeholder: "64-character hex preimage (32 bytes); separate multiple with spaces or commas",
+                                value: "{htlc_preimages_input}",
+                                disabled: *is_receiving.read(),
+                                class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary/40",
+                                oninput: move |evt| {
+                                    htlc_preimages_input.set(evt.value());
+                                    error_message.set(None);
+                                },
+                            }
+                        }
+                    }
+                }
                 div { class: "bg-accent/50 rounded-lg p-4",
                     h4 { class: "text-sm font-semibold mb-2", "How it works:" }
                     ul { class: "text-sm text-muted-foreground space-y-1",
-                        li { "1. Paste the token string from sender" }
+                        li { "1. Paste or scan the token string from sender" }
                         li { "2. Token is validated and decoded" }
-                        li { "3. DLEQ signatures are verified (NUT-12)" }
-                        li { "4. Proofs are redeemed at the mint" }
+                        li { "3. Attached NUT-12 DLEQ proofs are verified (enable strict mode above to require DLEQ on every proof)" }
+                        li { "4. Proofs are swapped for fresh proofs at the mint" }
                         li { "5. New token event is created (kind 7375)" }
                         li { "6. Balance is updated" }
                     }
@@ -530,14 +819,14 @@ pub fn CashuReceiveModal(
                     let new_task = spawn(async move {
                         match cashu::preview_token(stripped.clone()).await {
                             Ok(p) => {
-                                if token_string.read().trim() == stripped {
+                                if token_string.peek().trim() == stripped {
                                     preview.set(Some(p));
                                     error_message.set(None);
                                     is_previewing.set(false);
                                 }
                             }
                             Err(e) => {
-                                if token_string.read().trim() == stripped {
+                                if token_string.peek().trim() == stripped {
                                     preview.set(None);
                                     error_message.set(Some(e));
                                     is_previewing.set(false);
@@ -554,7 +843,7 @@ pub fn CashuReceiveModal(
 
 #[cfg(test)]
 mod tests {
-    use super::is_ur_fragment;
+    use super::*;
 
     #[test]
     fn ur_fragment_detection_triggers_live_scanner_path() {
@@ -563,5 +852,48 @@ mod tests {
         assert!(!is_ur_fragment("cashuBo2Ft..."));
         assert!(!is_ur_fragment("cashuAeyJ0b2tlbiI6W119"));
         assert!(!is_ur_fragment(""));
+    }
+
+    #[test]
+    fn htlc_preimages_normalize_lowercase_and_reject_invalid() {
+        let p1 = "AB".repeat(32);
+        let p2 = "cd".repeat(32);
+        let parsed = parse_and_validate_htlc_preimages(&format!("  {p1}, {p2}\n{p1}  "))
+            .expect("valid preimages");
+        assert_eq!(parsed, vec!["ab".repeat(32), "cd".repeat(32)]);
+        assert_eq!(parse_and_validate_htlc_preimages("   ").unwrap(), Vec::<String>::new());
+        assert!(parse_and_validate_htlc_preimages("abcd").is_err());
+        assert!(parse_and_validate_htlc_preimages(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn inspect_token_dleq_and_htlc_distinguishes_attached_missing_invalid_and_htlc() {
+        let make_v3 = |proof_json: &str| {
+            let json = format!(r#"{{"token":[{{"mint":"https://m.example","proofs":[{proof_json}]}}]}}"#);
+            format!(
+                "cashuA{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes())
+            )
+        };
+        let hex32 = "11".repeat(32);
+        let with_dleq = make_v3(&format!(
+            r#"{{"amount":1,"id":"009a1f293253e41e","secret":"[\"HTLC\",{{\"data\":\"{hex32}\"}}]","C":"02{hex32}","dleq":{{"e":"{hex32}","s":"{hex32}","r":"{hex32}"}}}}"#
+        ));
+        let insp = inspect_token_dleq_and_htlc(&with_dleq).expect("valid v3");
+        assert_eq!(insp.dleq_status, DleqPreviewStatus::AllAttached);
+        assert!(insp.has_htlc);
+
+        let no_dleq = make_v3(&format!(
+            r#"{{"amount":1,"id":"009a1f293253e41e","secret":"plain","C":"02{hex32}"}}"#
+        ));
+        let insp2 = inspect_token_dleq_and_htlc(&no_dleq).expect("valid v3");
+        assert_eq!(insp2.dleq_status, DleqPreviewStatus::NoneAttached);
+        assert!(!insp2.has_htlc);
+
+        let bad_dleq = make_v3(&format!(
+            r#"{{"amount":1,"id":"009a1f293253e41e","secret":"plain","C":"02{hex32}","dleq":{{"e":"short","s":"{hex32}","r":"{hex32}"}}}}"#
+        ));
+        let insp3 = inspect_token_dleq_and_htlc(&bad_dleq).expect("valid v3");
+        assert_eq!(insp3.dleq_status, DleqPreviewStatus::Invalid);
     }
 }

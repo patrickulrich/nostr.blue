@@ -33,7 +33,10 @@ enum TrackDetailState {
 
 /// Detail page for a music track (supports Wavlake, Nostr, and RSS sources)
 #[component]
-pub fn MusicTrackViewer(track_id: ReadSignal<String>) -> Element {
+pub fn MusicTrackViewer(
+    track_id: ReadSignal<String>,
+    #[props(default)] t: Option<u64>,
+) -> Element {
     let track_data = use_resource(move || {
         let id = track_id();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -62,7 +65,7 @@ pub fn MusicTrackViewer(track_id: ReadSignal<String>) -> Element {
             TrackDetailHeader {}
             match state {
                 TrackDetailState::Loaded(track) => rsx! {
-                    TrackDetailContent { track: *track }
+                    TrackDetailContent { track: *track, start_at_secs: t }
                 },
                 TrackDetailState::AuthRequired => rsx! {
                     {podcast_index_auth_required("track", crate::route_paths::music_home().into(), "Back to Music")}
@@ -98,6 +101,8 @@ fn TrackDetailHeader() -> Element {
 #[derive(Props, Clone, PartialEq)]
 struct TrackDetailContentProps {
     track: music_player::MusicTrack,
+    #[props(default)]
+    start_at_secs: Option<u64>,
 }
 
 /// Main track detail content
@@ -120,6 +125,36 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
     let mut show_share_modal = use_signal(|| false);
     let mut show_playlist_sheet = use_signal(|| false);
     let mut voted = use_signal(|| false);
+    let mut applied_deep_link = use_signal(|| None::<(String, u64)>);
+
+    {
+        let deep_link_track = track.clone();
+        let deep_link_id = track.id.clone();
+        let start_at = props.start_at_secs;
+        use_effect(use_reactive((&deep_link_id, &start_at), move |(id, start_opt)| {
+            if let Some(secs) = start_opt {
+                let already_applied = *applied_deep_link.peek() == Some((id.clone(), secs));
+                if !already_applied {
+                    applied_deep_link.set(Some((id.clone(), secs)));
+                    let already_current = music_player::MUSIC_PLAYER
+                        .peek()
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|cur| cur.id == id);
+                    if already_current {
+                        music_player::seek_to(secs as f64);
+                    } else {
+                        music_player::play_track_at(
+                            deep_link_track.clone(),
+                            None,
+                            None,
+                            secs as f64,
+                        );
+                    }
+                }
+            }
+        }));
+    }
 
     let library_key = crate::stores::music_library::track_key(&track);
     let is_saved = crate::stores::music_library::is_saved(&library_key);
@@ -234,9 +269,17 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                     class: "flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-full font-semibold hover:bg-primary/90 transition",
                                     onclick: {
                                         let track = track.clone();
+                                        let start_at = props.start_at_secs;
                                         move |_| {
                                             if is_current_track {
                                                 music_player::toggle_play();
+                                            } else if let Some(secs) = start_at {
+                                                music_player::play_track_at(
+                                                    track.clone(),
+                                                    None,
+                                                    None,
+                                                    secs as f64,
+                                                );
                                             } else {
                                                 music_player::play_track(track.clone(), None, None);
                                             }

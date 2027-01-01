@@ -13,9 +13,9 @@ use std::collections::HashMap;
 
 use super::catalog::SettingsCategory;
 use super::shell::SettingsShell;
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
 use crate::components::icons::ExternalLinkIcon;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
 use crate::components::icons::KeyIcon;
 #[cfg(feature = "bch")]
 use crate::components::icons::BchIcon;
@@ -29,16 +29,17 @@ use crate::components::icons::{
 };
 #[cfg(feature = "mostro")]
 use crate::components::SettingsNavRow;
-use crate::components::{NwcSetupModal, SettingsStatusPill, SettingsTone};
+use crate::components::{CopyButton, NwcSetupModal, QrCodeSvg, SettingsStatusPill, SettingsTone};
 use crate::hooks::use_stale_guard;
 #[cfg(feature = "web")]
 use crate::platform::lightning;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
 use crate::routes::Route;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
 use crate::stores::onboarding;
-use crate::services::payments::quick_zap;
+use crate::services::payments::{btc_price, quick_zap};
 use crate::stores::{auth_store, bolt12_store, nostr_client, nwc_store, relay, settings_store};
+use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
 use crate::utils::nips::dip03::ZapVisibility;
 use dioxus::prelude::*;
 #[cfg(feature = "bch")]
@@ -48,21 +49,145 @@ use nostrblue_protocol::nips::bolt12;
 #[cfg(feature = "scruple")]
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_protocol::validation::validate_user_configured_http_url;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
 use nostrblue_protocol::wallet_keys::derivation_paths;
 use nostrblue_protocol::wallet_keys::{find_rail_spec, rail_ids, PaymentAssetKind};
 
-const CURRENCY_OPTIONS: &[(&str, &str)] = &[
-    ("USD", "USD ($)"),
-    ("EUR", "EUR (€)"),
-    ("GBP", "GBP (£)"),
-    ("CAD", "CAD (CA$)"),
-    ("AUD", "AUD (A$)"),
-    ("CHF", "CHF"),
-    ("JPY", "JPY (¥)"),
-    ("BRL", "BRL (R$)"),
-    ("MXN", "MXN (MX$)"),
-];
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ValidatedSettingsNwcBolt11 {
+    invoice: String,
+    sats: u64,
+    amount_msats_override: Option<u64>,
+}
+
+fn settings_nwc_invoice_is_amountless(raw: &str) -> bool {
+    let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw).trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    validate_invoice(cleaned, InvoiceExpectation::default())
+        .ok()
+        .is_some_and(|inv| inv.amount_milli_satoshis().is_none())
+}
+
+fn validate_settings_nwc_bolt11(
+    raw: &str,
+    explicit_sats_str: &str,
+) -> Result<ValidatedSettingsNwcBolt11, String> {
+    let cleaned = nostrblue_protocol::nips::spark_uri::strip_lightning_uri_prefix(raw)
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return Err("Paste a BOLT11 Lightning invoice (lnbc1…).".to_string());
+    }
+    let parsed = validate_invoice(&cleaned, InvoiceExpectation::default())?;
+    if let Some(msats) = parsed.amount_milli_satoshis() {
+        if msats == 0 || !msats.is_multiple_of(1000) {
+            return Err(
+                "Invoice must specify a positive whole-satoshi amount (0-msat and sub-satoshi invoices are not supported here)."
+                    .to_string(),
+            );
+        }
+        return Ok(ValidatedSettingsNwcBolt11 {
+            invoice: cleaned,
+            sats: msats / 1000,
+            amount_msats_override: None,
+        });
+    }
+    let sats = explicit_sats_str
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&s| s > 0)
+        .ok_or_else(|| {
+            "Amountless invoices require entering an explicit positive satoshi amount for safety."
+                .to_string()
+        })?;
+    let msats = sats
+        .checked_mul(1000)
+        .ok_or_else(|| "Amount is too large.".to_string())?;
+    Ok(ValidatedSettingsNwcBolt11 {
+        invoice: cleaned,
+        sats,
+        amount_msats_override: Some(msats),
+    })
+}
+
+async fn pay_settings_nwc_bolt11(validated: ValidatedSettingsNwcBolt11) -> nwc_store::NwcPayOutcome {
+    let Some(msats) = validated.amount_msats_override else {
+        return nwc_store::pay_invoice_verified(validated.invoice).await;
+    };
+    let Some(client) = nwc_store::NWC_CLIENT.peek().clone() else {
+        return nwc_store::NwcPayOutcome::Failed("NWC not connected".to_string());
+    };
+    let decoded_payment_hash = validated
+        .invoice
+        .trim()
+        .parse::<lightning_invoice::Bolt11Invoice>()
+        .ok()
+        .map(|inv| inv.payment_hash().to_string());
+    use nostr::nips::nip47::{LookupInvoiceRequest, PayInvoiceRequest, TransactionState};
+    let req = PayInvoiceRequest {
+        id: None,
+        invoice: validated.invoice.clone(),
+        amount: Some(msats),
+    };
+    match client.pay_invoice(req).await {
+        Ok(resp) => {
+            let _ = nwc_store::refresh_balance().await;
+            let preimage = (!resp.preimage.trim().is_empty()).then_some(resp.preimage);
+            nwc_store::NwcPayOutcome::Paid {
+                preimage,
+                fees_paid: resp.fees_paid,
+            }
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            let lookup_res = client
+                .lookup_invoice(LookupInvoiceRequest {
+                    invoice: Some(validated.invoice),
+                    payment_hash: decoded_payment_hash,
+                })
+                .timeout(std::time::Duration::from_secs(10))
+                .await;
+            match lookup_res {
+                Ok(tx) => {
+                    let settled = matches!(
+                        tx.state,
+                        Some(TransactionState::Settled | TransactionState::Accepted)
+                    ) || tx.settled_at.is_some_and(|t| t.as_secs() > 0)
+                        || tx.preimage.as_deref().is_some_and(|p| !p.trim().is_empty());
+                    if settled {
+                        let _ = nwc_store::refresh_balance().await;
+                        nwc_store::NwcPayOutcome::Paid {
+                            preimage: tx.preimage.filter(|p| !p.trim().is_empty()),
+                            fees_paid: Some(tx.fees_paid),
+                        }
+                    } else if matches!(
+                        tx.state,
+                        Some(TransactionState::Failed | TransactionState::Expired)
+                    ) {
+                        nwc_store::NwcPayOutcome::Failed(err_msg)
+                    } else {
+                        nwc_store::NwcPayOutcome::Ambiguous(format!(
+                            "NWC payment outcome could not be confirmed ({err_msg}). Check your wallet before retrying."
+                        ))
+                    }
+                }
+                Err(lookup_err) => {
+                    let lookup_msg = lookup_err.to_string().to_ascii_lowercase();
+                    if lookup_msg.contains("not_found") || lookup_msg.contains("not found") {
+                        nwc_store::NwcPayOutcome::Failed(err_msg)
+                    } else {
+                        nwc_store::NwcPayOutcome::Ambiguous(format!(
+                            "NWC payment outcome could not be confirmed ({err_msg}). Check your wallet before retrying."
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn format_nwc_badge(balance_msats: Option<u64>, hide_balances: bool) -> String {
     match balance_msats {
@@ -190,7 +315,32 @@ fn shorten_bolt12_offer(offer: &str) -> String {
 
 #[component]
 pub fn SettingsPayments() -> Element {
+    rsx! {
+        crate::components::PrivacyLockGate {
+            scope: crate::stores::privacy_lock::LockScope::Wallet,
+            label: Some("Payment Settings".to_string()),
+            SettingsPaymentsInner {}
+        }
+    }
+}
+
+#[component]
+fn SettingsPaymentsInner() -> Element {
     let mut show_nwc_modal = use_signal(|| false);
+    let mut show_nwc_pay = use_signal(|| false);
+    let mut nwc_pay_invoice_input = use_signal(String::new);
+    let mut nwc_pay_amount_input = use_signal(String::new);
+    let mut nwc_paying = use_signal(|| false);
+    let mut nwc_pay_error = use_signal(|| None::<String>);
+    let mut nwc_pay_success = use_signal(|| None::<String>);
+    let mut nwc_pay_ambiguous = use_signal(|| None::<String>);
+    let mut show_nwc_receive = use_signal(|| false);
+    let mut nwc_recv_amount_input = use_signal(String::new);
+    let mut nwc_recv_memo_input = use_signal(String::new);
+    let mut nwc_creating_invoice = use_signal(|| false);
+    let mut nwc_generated_invoice = use_signal(|| None::<String>);
+    let mut nwc_recv_error = use_signal(|| None::<String>);
+    let nwc_action_guard = use_stale_guard();
     let mut show_txs = use_signal(|| false);
     let mut loading_txs = use_signal(|| false);
     let mut txs_error = use_signal(|| None::<String>);
@@ -306,7 +456,7 @@ pub fn SettingsPayments() -> Element {
     #[cfg(feature = "web")]
     let has_webln = lightning::webln_available();
 
-    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
+    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
     let (has_funds_key, is_pq_funds_key) = {
         let _fk_modal_tick = *onboarding::FUNDS_KEY_MODAL_OPEN.read();
         let funds_word_count = onboarding::funds_mnemonic_word_count();
@@ -438,8 +588,8 @@ pub fn SettingsPayments() -> Element {
         "Bitcoin & Bitcoin Cash providers, priority order, display currency, and funding key"
     } else if cfg!(feature = "scruple") {
         "Bitcoin & Scruple providers, priority order, display currency, and funding key"
-    } else if cfg!(any(feature = "cashu", feature = "spark")) {
-        "Bitcoin providers (Spark Lightning, Cashu, NWC, QR), priority order, currency, and funding key"
+    } else if cfg!(any(feature = "cashu", feature = "spark", feature = "btc")) {
+        "Bitcoin providers (On-Chain, Spark Lightning, Cashu, NWC, QR), priority order, currency, and funding key"
     } else {
         "Bitcoin providers (NWC, QR invoices), priority order, and display currency"
     };
@@ -513,12 +663,12 @@ pub fn SettingsPayments() -> Element {
                                     settings_store::set_payments_display_currency(curr).await;
                                 });
                             },
-                            for (code, label) in CURRENCY_OPTIONS {
+                            for opt in btc_price::SUPPORTED_FIAT_CURRENCIES {
                                 option {
-                                    key: "{code}",
-                                    value: "{code}",
-                                    selected: payments.display_currency.eq_ignore_ascii_case(code),
-                                    "{label}"
+                                    key: "{opt.code}",
+                                    value: "{opt.code}",
+                                    selected: payments.display_currency.eq_ignore_ascii_case(opt.code),
+                                    "{opt.label}"
                                 }
                             }
                         }
@@ -882,6 +1032,38 @@ pub fn SettingsPayments() -> Element {
                                             if is_connected {
                                                 button {
                                                     r#type: "button",
+                                                    class: if *show_nwc_pay.read() {
+                                                        "px-3 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground transition cursor-pointer"
+                                                    } else {
+                                                        "px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent transition cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        let next = !*show_nwc_pay.peek();
+                                                        show_nwc_pay.set(next);
+                                                        if next {
+                                                            show_nwc_receive.set(false);
+                                                        }
+                                                    },
+                                                    "Pay BOLT11"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: if *show_nwc_receive.read() {
+                                                        "px-3 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground transition cursor-pointer"
+                                                    } else {
+                                                        "px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent transition cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        let next = !*show_nwc_receive.peek();
+                                                        show_nwc_receive.set(next);
+                                                        if next {
+                                                            show_nwc_pay.set(false);
+                                                        }
+                                                    },
+                                                    "Receive"
+                                                }
+                                                button {
+                                                    r#type: "button",
                                                     class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent transition cursor-pointer",
                                                     onclick: move |_| {
                                                         spawn(async move {
@@ -914,6 +1096,17 @@ pub fn SettingsPayments() -> Element {
                                                     r#type: "button",
                                                     class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-destructive/10 text-destructive hover:bg-destructive/20 transition cursor-pointer",
                                                     onclick: move |_| {
+                                                        nwc_action_guard.bump();
+                                                        show_nwc_pay.set(false);
+                                                        show_nwc_receive.set(false);
+                                                        show_txs.set(false);
+                                                        nwc_pay_invoice_input.set(String::new());
+                                                        nwc_pay_amount_input.set(String::new());
+                                                        nwc_pay_error.set(None);
+                                                        nwc_pay_success.set(None);
+                                                        nwc_pay_ambiguous.set(None);
+                                                        nwc_generated_invoice.set(None);
+                                                        nwc_recv_error.set(None);
                                                         nwc_store::disconnect_nwc(false);
                                                     },
                                                     "Disconnect"
@@ -924,6 +1117,215 @@ pub fn SettingsPayments() -> Element {
                                                     class: "px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
                                                     onclick: move |_| show_nwc_modal.set(true),
                                                     "Connect NWC Wallet"
+                                                }
+                                            }
+                                        }
+
+                                        if *show_nwc_pay.read() && is_connected {
+                                            div { class: "mt-2 rounded-lg border border-border bg-background p-3 space-y-2.5",
+                                                div { class: "text-xs font-semibold text-foreground",
+                                                    "Pay BOLT11 Invoice via NWC"
+                                                }
+                                                textarea {
+                                                    rows: "2",
+                                                    aria_label: "BOLT11 Lightning invoice",
+                                                    placeholder: "Paste lnbc1… invoice",
+                                                    value: "{nwc_pay_invoice_input}",
+                                                    disabled: *nwc_paying.read(),
+                                                    class: "w-full rounded-lg border border-border bg-card px-3 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground/60 focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                                    oninput: move |evt| {
+                                                        nwc_pay_invoice_input.set(evt.value());
+                                                        nwc_pay_error.set(None);
+                                                        nwc_pay_success.set(None);
+                                                    },
+                                                }
+                                                if settings_nwc_invoice_is_amountless(&nwc_pay_invoice_input.read()) {
+                                                    div { class: "space-y-1",
+                                                        label { class: "text-[11px] font-medium text-muted-foreground",
+                                                            "Amount (sats) — required for amountless BOLT11"
+                                                        }
+                                                        input {
+                                                            r#type: "number",
+                                                            min: "1",
+                                                            placeholder: "e.g. 1000",
+                                                            value: "{nwc_pay_amount_input}",
+                                                            disabled: *nwc_paying.read(),
+                                                            class: "w-full rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                                            oninput: move |evt| {
+                                                                nwc_pay_amount_input.set(evt.value());
+                                                                nwc_pay_error.set(None);
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(ref warn) = *nwc_pay_ambiguous.read() {
+                                                    div { class: "rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300 space-y-1.5",
+                                                        p { "{warn}" }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-2.5 py-1 rounded border border-amber-500/40 hover:bg-amber-500/20 font-medium cursor-pointer",
+                                                            onclick: move |_| nwc_pay_ambiguous.set(None),
+                                                            "I Checked My Wallet — Unlock"
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(ref err) = *nwc_pay_error.read() {
+                                                    p { class: "text-xs text-destructive", "{err}" }
+                                                }
+                                                if let Some(ref ok) = *nwc_pay_success.read() {
+                                                    p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *nwc_paying.read()
+                                                        || nwc_pay_ambiguous.read().is_some()
+                                                        || nwc_pay_invoice_input.read().trim().is_empty(),
+                                                    class: "px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        if *nwc_paying.peek() || nwc_pay_ambiguous.peek().is_some() {
+                                                            return;
+                                                        }
+                                                        let raw = nwc_pay_invoice_input.peek().clone();
+                                                        let amt = nwc_pay_amount_input.peek().clone();
+                                                        let validated = match validate_settings_nwc_bolt11(&raw, &amt) {
+                                                            Ok(v) => v,
+                                                            Err(e) => {
+                                                                nwc_pay_error.set(Some(e));
+                                                                return;
+                                                            }
+                                                        };
+                                                        let paid_sats = validated.sats;
+                                                        let stamp = nwc_action_guard.bump();
+                                                        nwc_paying.set(true);
+                                                        nwc_pay_error.set(None);
+                                                        nwc_pay_success.set(None);
+                                                        spawn(async move {
+                                                            let outcome = pay_settings_nwc_bolt11(validated).await;
+                                                            if nwc_action_guard.is_stale(stamp) {
+                                                                return;
+                                                            }
+                                                            match outcome {
+                                                                nwc_store::NwcPayOutcome::Paid { .. } => {
+                                                                    nwc_pay_success.set(Some(format!(
+                                                                        "Paid {} via NWC!",
+                                                                        format_sats_exact(paid_sats)
+                                                                    )));
+                                                                    nwc_pay_invoice_input.set(String::new());
+                                                                    nwc_pay_amount_input.set(String::new());
+                                                                }
+                                                                nwc_store::NwcPayOutcome::Ambiguous(reason) => {
+                                                                    nwc_pay_ambiguous.set(Some(reason));
+                                                                }
+                                                                nwc_store::NwcPayOutcome::Failed(reason) => {
+                                                                    nwc_pay_error.set(Some(reason));
+                                                                }
+                                                            }
+                                                            nwc_paying.set(false);
+                                                        });
+                                                    },
+                                                    if *nwc_paying.read() { "Paying…" } else { "Pay Invoice" }
+                                                }
+                                            }
+                                        }
+
+                                        if *show_nwc_receive.read() && is_connected {
+                                            div { class: "mt-2 rounded-lg border border-border bg-background p-3 space-y-2.5",
+                                                div { class: "text-xs font-semibold text-foreground",
+                                                    "Receive via NWC (Create BOLT11 Invoice)"
+                                                }
+                                                div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                                                    input {
+                                                        r#type: "number",
+                                                        min: "1",
+                                                        aria_label: "Receive amount in satoshis",
+                                                        placeholder: "Amount (sats)",
+                                                        value: "{nwc_recv_amount_input}",
+                                                        disabled: *nwc_creating_invoice.read(),
+                                                        class: "rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                                        oninput: move |evt| {
+                                                            nwc_recv_amount_input.set(evt.value());
+                                                            nwc_recv_error.set(None);
+                                                        },
+                                                    }
+                                                    input {
+                                                        r#type: "text",
+                                                        aria_label: "Invoice memo (optional)",
+                                                        placeholder: "Memo (optional)",
+                                                        value: "{nwc_recv_memo_input}",
+                                                        disabled: *nwc_creating_invoice.read(),
+                                                        class: "rounded-lg border border-border bg-card px-3 py-1.5 text-xs text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                                        oninput: move |evt| nwc_recv_memo_input.set(evt.value()),
+                                                    }
+                                                }
+                                                if let Some(ref err) = *nwc_recv_error.read() {
+                                                    p { class: "text-xs text-destructive", "{err}" }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *nwc_creating_invoice.read()
+                                                        || nwc_recv_amount_input.read().trim().is_empty(),
+                                                    class: "px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        if *nwc_creating_invoice.peek() {
+                                                            return;
+                                                        }
+                                                        let Some(sats) = nwc_recv_amount_input
+                                                            .peek()
+                                                            .trim()
+                                                            .parse::<u64>()
+                                                            .ok()
+                                                            .filter(|&s| s > 0)
+                                                        else {
+                                                            nwc_recv_error.set(Some("Enter a positive satoshi amount.".to_string()));
+                                                            return;
+                                                        };
+                                                        let Some(msats) = sats.checked_mul(1000) else {
+                                                            nwc_recv_error.set(Some("Amount is too large.".to_string()));
+                                                            return;
+                                                        };
+                                                        let memo = nwc_recv_memo_input.peek().trim().to_string();
+                                                        let memo_opt = (!memo.is_empty()).then_some(memo);
+                                                        let stamp = nwc_action_guard.bump();
+                                                        nwc_creating_invoice.set(true);
+                                                        nwc_recv_error.set(None);
+                                                        nwc_generated_invoice.set(None);
+                                                        spawn(async move {
+                                                            match nwc_store::make_invoice(msats, memo_opt, Some(3600)).await {
+                                                                Ok(resp) => {
+                                                                    if !nwc_action_guard.is_stale(stamp) {
+                                                                        nwc_generated_invoice.set(Some(resp.invoice));
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    if !nwc_action_guard.is_stale(stamp) {
+                                                                        nwc_recv_error.set(Some(e));
+                                                                    }
+                                                                }
+                                                            }
+                                                            if !nwc_action_guard.is_stale(stamp) {
+                                                                nwc_creating_invoice.set(false);
+                                                            }
+                                                        });
+                                                    },
+                                                    if *nwc_creating_invoice.read() { "Creating Invoice…" } else { "Create Invoice" }
+                                                }
+                                                if let Some(ref inv) = *nwc_generated_invoice.read() {
+                                                    div { class: "pt-2 border-t border-border/60 flex flex-col items-center gap-2",
+                                                        div { class: "bg-white p-2.5 rounded-xl",
+                                                            QrCodeSvg {
+                                                                value: inv.clone(),
+                                                                label: "NWC Receive BOLT11 Invoice QR".to_string(),
+                                                                class: "w-44 h-44".to_string(),
+                                                            }
+                                                        }
+                                                        p { class: "w-full text-[11px] font-mono text-muted-foreground break-all bg-card border border-border rounded-lg p-2",
+                                                            "{inv}"
+                                                        }
+                                                        CopyButton {
+                                                            value: inv.clone(),
+                                                            label: Some("Copy Invoice".to_string()),
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -982,6 +1384,7 @@ pub fn SettingsPayments() -> Element {
                                     feature = "cashu",
                                     feature = "scruple",
                                     feature = "bch",
+                                    feature = "btc",
                                     feature = "spark"
                                 ))]
                                 {
@@ -1046,6 +1449,7 @@ pub fn SettingsPayments() -> Element {
                                     feature = "cashu",
                                     feature = "scruple",
                                     feature = "bch",
+                                    feature = "btc",
                                     feature = "spark"
                                 )))]
                                 {
@@ -1787,7 +2191,15 @@ pub fn SettingsPayments() -> Element {
 
                     RailToggleTile {
                         title: "Multi-Asset Payment Targets (NIP-A3 PayTo)",
-                        subtitle: "Display merchants' published Lightning, Bitcoin, Bitcoin Cash, Scruple, BIP-353 & multi-currency payto targets.",
+                        subtitle: if cfg!(all(feature = "bch", feature = "scruple")) {
+                            "Display merchants' published Lightning, Bitcoin, Bitcoin Cash, Scruple, BIP-353 & multi-currency payto targets."
+                        } else if cfg!(feature = "bch") {
+                            "Display merchants' published Lightning, Bitcoin, Bitcoin Cash, BIP-353 & multi-currency payto targets."
+                        } else if cfg!(feature = "scruple") {
+                            "Display merchants' published Lightning, Bitcoin, Scruple, BIP-353 & multi-currency payto targets."
+                        } else {
+                            "Display merchants' published Lightning, BIP-353 & multi-currency payto targets."
+                        },
                         enabled: is_effective_rail(rail_ids::NIP_A3_PAYTO),
                         disabled: !payments.enabled,
                         on_toggle: move |on| {
@@ -1826,7 +2238,7 @@ pub fn SettingsPayments() -> Element {
 
                 // ── 4. Unified 24-Word BIP-39 Funding Key (omitted on playstore) ──
                 {
-                    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
+                    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "btc", feature = "spark"))]
                     {
                         rsx! {
                             section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
@@ -1983,7 +2395,7 @@ pub fn SettingsPayments() -> Element {
                             }
                         }
                     }
-                    #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark")))]
+                    #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "btc", feature = "spark")))]
                     {
                         rsx! {}
                     }
@@ -2677,5 +3089,45 @@ mod tests {
         assert_eq!(format_bolt12_offer_badge(&canon), "Amountless");
         assert!(shorten_bolt12_offer(&canon).contains('…'));
         assert!(add_validated_bolt12_offer(&mut offers, AMOUNTLESS_OFFER).is_err());
+    }
+
+    #[test]
+    fn settings_nwc_bolt11_validator_supports_fixed_and_explicit_amountless() {
+        use bitcoin::hashes::{sha256, Hash as _};
+        use bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+        let build_inv = |msats: Option<u64>| {
+            let secp = Secp256k1::new();
+            let sk = SecretKey::from_slice(&[0x42; 32]).unwrap();
+            let hash = sha256::Hash::hash(b"settings-nwc-test");
+            let now = crate::platform::timestamp::now_secs();
+            let mut b = InvoiceBuilder::new(Currency::Bitcoin)
+                .description("Settings NWC".to_string())
+                .payment_hash(hash)
+                .payment_secret(PaymentSecret([0x55; 32]))
+                .duration_since_epoch(std::time::Duration::from_secs(now))
+                .expiry_time(std::time::Duration::from_secs(3600));
+            if let Some(m) = msats {
+                b = b.amount_milli_satoshis(m);
+            }
+            b.min_final_cltv_expiry_delta(40)
+                .build_signed(|h| secp.sign_ecdsa_recoverable(h, &sk))
+                .unwrap()
+                .to_string()
+        };
+
+        let fixed = build_inv(Some(50_000));
+        let ok_fixed = validate_settings_nwc_bolt11(&fixed, "").expect("fixed valid");
+        assert_eq!(ok_fixed.sats, 50);
+        assert_eq!(ok_fixed.amount_msats_override, None);
+
+        let amountless = build_inv(None);
+        assert!(settings_nwc_invoice_is_amountless(&amountless));
+        assert!(validate_settings_nwc_bolt11(&amountless, "").is_err());
+        assert!(validate_settings_nwc_bolt11(&amountless, "0").is_err());
+        let ok_amt = validate_settings_nwc_bolt11(&amountless, "123").expect("explicit amount");
+        assert_eq!(ok_amt.sats, 123);
+        assert_eq!(ok_amt.amount_msats_override, Some(123_000));
     }
 }

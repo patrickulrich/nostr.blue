@@ -13,6 +13,7 @@ mkdir -p "$OUT_DIR"
 
 echo "==> Building nostrblue-qr-wasm (wasm32-unknown-unknown, release)..."
 cargo build \
+  --locked \
   --manifest-path "$QR_WASM_DIR/Cargo.toml" \
   --target wasm32-unknown-unknown \
   --release

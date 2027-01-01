@@ -12,8 +12,8 @@ use crate::stores::shop_store;
 use crate::utils::nip99::ShippingPolicyTable;
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::{
-    currency_fraction_digits, quote_shipping_policy, QuoteItemFulfillment,
-    ShippingDestination, ShippingDestinationRule, ShippingQuoteItem,
+    currency_fraction_digits, is_valid_iso_country_code, quote_shipping_policy, ISO_COUNTRIES,
+    QuoteItemFulfillment, ShippingDestination, ShippingDestinationRule, ShippingQuoteItem,
     ShippingWeightBand, ShippingZoneTable,
 };
 
@@ -314,13 +314,29 @@ pub fn ShopShippingPolicy() -> Element {
                         ComposerField {
                             label: "Origin Country (ISO-2)".to_string(),
                             required: true,
-                            helper: Some("Two-letter country code you ship from (e.g., US, DE, GB).".to_string()),
-                            input {
-                                r#type: "text",
-                                maxlength: 2,
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm font-mono uppercase focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                                value: "{origin_country}",
-                                oninput: move |e| origin_country.set(e.value().to_ascii_uppercase()),
+                            helper: Some("Country you ship from (used to separate domestic vs international zones).".to_string()),
+                            {
+                                let cur_origin = origin_country.read().trim().to_ascii_uppercase();
+                                let has_custom = !cur_origin.is_empty()
+                                    && !is_valid_iso_country_code(&cur_origin);
+                                rsx! {
+                                    select {
+                                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40 cursor-pointer",
+                                        value: "{cur_origin}",
+                                        onchange: move |e| origin_country.set(e.value().to_ascii_uppercase()),
+                                        if has_custom {
+                                            option { value: "{cur_origin}", selected: true, "{cur_origin}" }
+                                        }
+                                        for (code, name) in ISO_COUNTRIES {
+                                            option {
+                                                key: "orig-{code}",
+                                                value: "{code}",
+                                                selected: cur_origin == *code,
+                                                "{name} ({code})"
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         ComposerField { label: "Policy Currency".to_string(),
@@ -383,12 +399,28 @@ pub fn ShopShippingPolicy() -> Element {
 
                     div { class: "grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs",
                         ComposerField { label: "Country".to_string(),
-                            input {
-                                r#type: "text",
-                                maxlength: 2,
-                                class: "w-full px-2.5 py-2 rounded-xl border border-border bg-background font-mono uppercase",
-                                value: "{test_country}",
-                                oninput: move |e| test_country.set(e.value().to_ascii_uppercase()),
+                            {
+                                let cur_test = test_country.read().trim().to_ascii_uppercase();
+                                let has_custom = !cur_test.is_empty()
+                                    && !is_valid_iso_country_code(&cur_test);
+                                rsx! {
+                                    select {
+                                        class: "w-full px-2.5 py-2 rounded-xl border border-border bg-background text-foreground cursor-pointer",
+                                        value: "{cur_test}",
+                                        onchange: move |e| test_country.set(e.value().to_ascii_uppercase()),
+                                        if has_custom {
+                                            option { value: "{cur_test}", selected: true, "{cur_test}" }
+                                        }
+                                        for (code, name) in ISO_COUNTRIES {
+                                            option {
+                                                key: "test-ctry-{code}",
+                                                value: "{code}",
+                                                selected: cur_test == *code,
+                                                "{name} ({code})"
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         ComposerField { label: "State / Region".to_string(),
@@ -529,16 +561,32 @@ fn ZoneRulesEditor(
                             div { class: "grid grid-cols-12 gap-2 items-end",
                                 div { class: "col-span-3 space-y-1",
                                     label { class: "text-[11px] font-semibold text-muted-foreground", "Country (ISO-2)" }
-                                    input {
-                                        r#type: "text",
-                                        maxlength: 2,
-                                        class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono uppercase",
-                                        value: "{rule.country}",
-                                        oninput: move |e| {
-                                            if let Some(slot) = rules.write().get_mut(r_idx) {
-                                                slot.country = e.value().to_ascii_uppercase();
+                                    {
+                                        let cur_rule_country = rule.country.trim().to_ascii_uppercase();
+                                        let has_custom = !cur_rule_country.is_empty()
+                                            && !is_valid_iso_country_code(&cur_rule_country);
+                                        rsx! {
+                                            select {
+                                                class: "w-full px-2 py-1.5 rounded-lg border border-border bg-background text-foreground cursor-pointer",
+                                                value: "{cur_rule_country}",
+                                                onchange: move |e| {
+                                                    if let Some(slot) = rules.write().get_mut(r_idx) {
+                                                        slot.country = e.value().to_ascii_uppercase();
+                                                    }
+                                                },
+                                                if has_custom {
+                                                    option { value: "{cur_rule_country}", selected: true, "{cur_rule_country}" }
+                                                }
+                                                for (code, name) in ISO_COUNTRIES {
+                                                    option {
+                                                        key: "rule-ctry-{zone_title}-{r_idx}-{code}",
+                                                        value: "{code}",
+                                                        selected: cur_rule_country == *code,
+                                                        "{code} — {name}"
+                                                    }
+                                                }
                                             }
-                                        },
+                                        }
                                     }
                                 }
                                 div { class: "col-span-4 space-y-1",

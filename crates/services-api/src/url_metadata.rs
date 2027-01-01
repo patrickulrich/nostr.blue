@@ -92,23 +92,57 @@ impl ByteBudget {
     }
 }
 
+/// Maximum redirect hops followed on native metadata fetches.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_METADATA_REDIRECTS: usize = 5;
+
+/// Validate an already-parsed or raw metadata target URL: `https`, no embedded
+/// credentials, public host, and `.onion` permitted ONLY when `allow_onion` is
+/// `true` (active native Tor/SOCKS5 proxy).
+fn is_allowed_metadata_url(url: &str, allow_onion: bool) -> bool {
+    if url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed
+        .host_str()
+        .is_some_and(nostrblue_platform::http::is_onion_host)
+        && !allow_onion
+    {
+        return false;
+    }
+    nostrblue_protocol::validation::is_public_media_url(url)
+}
+
 /// Resolve the fetch target for a metadata request and apply the public
-/// media rule (`https`, no embedded credentials, public host). The URL
-/// comes from remote content — a note body — so this is what keeps a
-/// crafted link from turning the fetch into a probe of the user's own
-/// network or a plaintext request. Pure.
-fn metadata_target_url(url: &str) -> Result<String, String> {
-    let full_url = if url.starts_with("https://") {
-        url.to_string()
-    } else if let Some(stripped) = url.strip_prefix("http://") {
+/// media rule (`https`, no embedded credentials, public host, no clearnet
+/// `.onion` DNS leaks). Pure when given explicit `allow_onion`.
+fn metadata_target_url_with_proxy(url: &str, allow_onion: bool) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("Refusing to fetch metadata from a non-public or non-HTTPS URL".to_string());
+    }
+    let full_url = if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if let Some(stripped) = trimmed.strip_prefix("http://") {
         format!("https://{}", stripped)
     } else {
-        format!("https://{}", url)
+        format!("https://{}", trimmed)
     };
-    if !nostrblue_protocol::validation::is_public_media_url(&full_url) {
+    if !is_allowed_metadata_url(&full_url, allow_onion) {
         return Err("Refusing to fetch metadata from a non-public or non-HTTPS URL".to_string());
     }
     Ok(full_url)
+}
+
+fn metadata_target_url(url: &str) -> Result<String, String> {
+    metadata_target_url_with_proxy(url, nostrblue_platform::http::is_proxy_active())
 }
 
 /// Fetch metadata from a URL by parsing HTML meta tags
@@ -144,14 +178,84 @@ pub async fn fetch_url_metadata(url: String) -> Result<UrlMetadata, String> {
     Ok(metadata)
 }
 
-/// Fetch HTML content with a platform-safe request timeout (enforced on both
-/// native and WASM).
+/// Fetch HTML content with a platform-safe request timeout and native
+/// per-hop DNS-rebinding IP pinning (`resolve_and_validate_public_host` +
+/// `pinned_http_client`).
 async fn fetch_html(url: &str) -> Result<String, String> {
-    let client = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
-    let response =
-        nostrblue_platform::http::send_with_timeout(client.get(url), "fetch URL metadata").await?;
-    read_html_bounded(response).await
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let allow_onion = nostrblue_platform::http::is_proxy_active();
+        let mut current = url::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
+        for hop in 0..=MAX_METADATA_REDIRECTS {
+            if !is_allowed_metadata_url(current.as_str(), allow_onion) {
+                return Err("Redirected to a non-public or non-HTTPS URL".to_string());
+            }
+            let host = current
+                .host_str()
+                .ok_or_else(|| "Metadata URL missing host".to_string())?;
+            let client = if nostrblue_platform::http::is_onion_host(host) {
+                nostrblue_platform::http::pinned_http_client(
+                    host,
+                    &[],
+                    false,
+                    nostrblue_platform::http::REQUEST_TIMEOUT,
+                )?
+            } else {
+                let port = current
+                    .port_or_known_default()
+                    .ok_or_else(|| "Metadata URL missing port".to_string())?;
+                let addrs = nostrblue_platform::http::resolve_and_validate_public_host(
+                    host,
+                    port,
+                    nostrblue_protocol::validation::is_non_public_ip,
+                )
+                .await?;
+                nostrblue_platform::http::pinned_http_client(
+                    host,
+                    &addrs,
+                    false,
+                    nostrblue_platform::http::REQUEST_TIMEOUT,
+                )?
+            };
+            let response = nostrblue_platform::http::send_with_timeout(
+                client.get(current.as_str()),
+                "fetch URL metadata",
+            )
+            .await?;
+            if response.status().is_redirection() {
+                if hop == MAX_METADATA_REDIRECTS {
+                    return Err("Too many redirects while fetching URL metadata".to_string());
+                }
+                let loc = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "Redirect response missing Location header".to_string())?;
+                if loc.bytes().any(|b| b.is_ascii_control()) {
+                    return Err("Redirect Location header contains control characters".to_string());
+                }
+                let next = current
+                    .join(loc.trim())
+                    .map_err(|e| format!("Invalid redirect target URL: {e}"))?;
+                if next.scheme() != "https" {
+                    return Err("Blocked insecure HTTPS-to-HTTP redirect downgrade".to_string());
+                }
+                current = next;
+                continue;
+            }
+            return read_html_bounded(response).await;
+        }
+        Err("Too many redirects while fetching URL metadata".to_string())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let client = nostrblue_platform::http::http_client()
+            .map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response =
+            nostrblue_platform::http::send_with_timeout(client.get(url), "fetch URL metadata")
+                .await?;
+        read_html_bounded(response).await
+    }
 }
 
 /// Status, redirect-target, content-type and size checks, then a bounded
@@ -169,7 +273,10 @@ async fn read_html_bounded(response: reqwest::Response) -> Result<String, String
     }
     // The browser follows redirects on our behalf; the document actually
     // landed on must pass the same rule as the request URL.
-    if !nostrblue_protocol::validation::is_public_media_url(response.url().as_str()) {
+    if !is_allowed_metadata_url(
+        response.url().as_str(),
+        nostrblue_platform::http::is_proxy_active(),
+    ) {
         return Err("Redirected to a non-public or non-HTTPS URL".to_string());
     }
     let content_type = response
@@ -278,7 +385,7 @@ fn parse_html_metadata(html: &str, url: String) -> UrlMetadata {
             .and_then(|base| base.join(trimmed).ok())
             .map(|u| u.to_string())
             .unwrap_or_else(|| trimmed.to_string());
-        if nostrblue_protocol::validation::is_public_media_url(&resolved) {
+        if is_allowed_metadata_url(&resolved, nostrblue_platform::http::is_proxy_active()) {
             metadata.image = Some(resolved);
         } else {
             log::debug!("Dropped unsafe/non-public og:image URL");
@@ -614,10 +721,16 @@ mod tests {
             let err = metadata_target_url(url).expect_err(url);
             assert!(err.contains("non-public"), "{url}: {err}");
         }
-        // Embedded credentials and non-http schemes never pass either.
+        // Embedded credentials, non-http schemes, and unproxied .onion hosts never pass.
         assert!(metadata_target_url("https://user:pw@example.com/").is_err());
         assert!(metadata_target_url("javascript:alert(1)").is_err());
         assert!(metadata_target_url("").is_err());
+        assert!(metadata_target_url_with_proxy("https://example123456.onion/page", false).is_err());
+        assert!(metadata_target_url_with_proxy("http://example123456.onion/page", false).is_err());
+        assert_eq!(
+            metadata_target_url_with_proxy("https://example123456.onion/page", true),
+            Ok("https://example123456.onion/page".to_string())
+        );
     }
 
     #[test]

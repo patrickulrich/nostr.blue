@@ -269,6 +269,27 @@ pub fn run_memory_trim_hooks(level: TrimLevel) {
 static PROXY_CHANGE_HOOKS: LazyLock<Mutex<Vec<AsyncUnitHook>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
+/// Monotonic generation bumped whenever the Unified Funding Key is created,
+/// upgraded (12w -> 24w), or replaced so active wallet engines cleanly re-key.
+pub static FUNDS_KEY_GENERATION: GlobalSignal<u64> = Signal::global(|| 0);
+
+static FUNDS_KEY_CHANGED_HOOKS: LazyLock<Mutex<Vec<AsyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_vertical_funds_key_changed_hook(hook: AsyncUnitHook) {
+    push_unique(&FUNDS_KEY_CHANGED_HOOKS, hook);
+}
+
+pub async fn run_vertical_funds_key_changed_hooks() {
+    if dioxus::core::Runtime::try_current().is_some() {
+        let next = FUNDS_KEY_GENERATION.peek().wrapping_add(1);
+        *FUNDS_KEY_GENERATION.write() = next;
+    }
+    for hook in snapshot(&FUNDS_KEY_CHANGED_HOOKS) {
+        hook().await;
+    }
+}
+
 static PREFS_CACHE_SNAPSHOT_HOOKS: LazyLock<Mutex<Vec<SyncUnitHook>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
@@ -972,6 +993,14 @@ pub fn btc_onchain_port() -> Option<Arc<dyn BtcOnChainPort>> {
         .clone()
 }
 
+/// Receipt returned by [`CashuBolt12PayPort::pay_bolt12_non_zap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CashuBolt12PayReceipt {
+    pub preimage: Option<String>,
+    pub amount_sats: u64,
+    pub fee_paid_sats: u64,
+}
+
 /// Minimal Cashu NUT-25 plain BOLT12 `NonZap` payment port implemented by
 /// `crates/wallets-ui` so `ZapModal` can pay `lno1…` offers via Cashu without
 /// statically importing `crates/wallets-ui` into `main.wasm`.
@@ -981,7 +1010,7 @@ pub trait CashuBolt12PayPort: Send + Sync {
         &self,
         offer: String,
         amount_msat: Option<u64>,
-    ) -> LocalBoxFuture<'static, Result<(Option<String>, u64), String>>;
+    ) -> LocalBoxFuture<'static, Result<CashuBolt12PayReceipt, String>>;
 }
 
 static CASHU_BOLT12_PAY_PORT: LazyLock<Mutex<Option<Arc<dyn CashuBolt12PayPort>>>> =
@@ -1393,6 +1422,17 @@ pub struct MostroCashuSignedBundle {
     pub signatures: Vec<(String, String)>,
 }
 
+/// Expected 2-of-3 NUT-11 P2PK escrow parameters enforced at the signing boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MostroCashuEscrowSpec {
+    pub buyer_pk: String,
+    pub seller_pk: String,
+    pub node_pk: String,
+    pub canonical_mint_url: Option<String>,
+    pub expected_sats: Option<u64>,
+    pub min_locktime_secs: Option<u64>,
+}
+
 /// Host-implemented bridge keeping `nostrblue-mostro-ui` decoupled from
 /// wallet crates (`cashu`, `spark`, `scruple`), onboarding modals, and
 /// `user_prefs` sidecars.
@@ -1448,6 +1488,7 @@ pub trait MostroHostPort: Send + Sync {
         _token_str: &str,
         _trade_secret_hex: &str,
         _mint_url_hint: Option<String>,
+        _expected_escrow: Option<&MostroCashuEscrowSpec>,
     ) -> Result<MostroCashuSignedBundle, String> {
         Err("Built-in Cashu signing is disabled in this build.".to_string())
     }
@@ -2418,6 +2459,32 @@ pub static UNIFIED_CHAT_INDEX: GlobalSignal<Vec<UnifiedChatIndexEntry>> = Signal
 pub static UNIFIED_CHAT_ROWS: GlobalEntityStore<UnifiedChatId, UnifiedChatRow> =
     Global::new(|| EntityMap::new(1024));
 
+/// Outcome of accepting a pending Marmot Welcome (`W2-P1-12`).
+/// Consenting to fetch an external `0xF2E1` Blossom host authorizes ONLY the
+/// HTTP fetch — if the verified Welcome targets an already-active local group,
+/// the host returns `RejoinOfferCreated` requiring separate user confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarmotAcceptWelcomeOutcome {
+    Joined(Box<ProtocolMarmotGroupSummary>),
+    RejoinOfferCreated {
+        group_id_hex: String,
+        welcome_id_hex: String,
+    },
+}
+
+/// Outcome of declining a pending unsolicited Marmot group invitation (`W2-P1-11`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarmotDeclineInviteOutcome {
+    /// Leave was published and confirmed on relays, and the group was marked declined.
+    Declined,
+    /// Our key holds an active admin seat alongside other live admins; require
+    /// explicit confirmation before broadcasting `StepDownAndLeave`.
+    AdminStepDownRequired { active_admin_count: usize },
+    /// Our key is the sole live admin in `0x8003`; MLS cannot step down cleanly
+    /// so the user should choose zero-contact local "Ignore & Forget".
+    AdminDepletion,
+}
+
 /// Incoming Marmot Welcome awaiting user confirmation or external ratchet-tree retry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingMarmotWelcome {
@@ -2429,6 +2496,10 @@ pub struct PendingMarmotWelcome {
     pub is_post_quantum: bool,
     pub is_rejoin: bool,
     pub requires_ratchet_tree_fetch: bool,
+    /// Predecessor-authenticated `encrypted-media.v2` Blossom endpoints strictly
+    /// for `ReInit` Welcomes whose local predecessor group is already accepted
+    /// (`!pending_confirmation`). Always empty for initial/Rejoin Welcomes (`W2-P1-12`).
+    pub reinit_predecessor_blossom_endpoints: Vec<String>,
     pub info: MarmotPendingWelcomeInfo,
 }
 
@@ -2443,6 +2514,7 @@ impl From<MarmotPendingWelcomeInfo> for PendingMarmotWelcome {
             is_post_quantum: info.is_post_quantum,
             is_rejoin: info.is_rejoin,
             requires_ratchet_tree_fetch: info.requires_ratchet_tree_fetch,
+            reinit_predecessor_blossom_endpoints: Vec::new(),
             info,
         }
     }
@@ -2585,13 +2657,19 @@ pub trait MarmotUiPort: Send + Sync {
     fn accept_welcome(
         &self,
         wrap_event_id: String,
-    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+        allow_untrusted_hosts: bool,
+    ) -> LocalBoxFuture<'static, Result<MarmotAcceptWelcomeOutcome, String>>;
     fn dismiss_welcome(&self, wrap_event_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
     fn accept_pending_group_invitation(
         &self,
         group_id: String,
     ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
     fn decline_pending_group_invitation(
+        &self,
+        group_id: String,
+        confirm_admin_step_down: bool,
+    ) -> LocalBoxFuture<'static, Result<MarmotDeclineInviteOutcome, String>>;
+    fn decline_pending_group_invitation_local(
         &self,
         group_id: String,
     ) -> LocalBoxFuture<'static, Result<(), String>>;
@@ -2677,6 +2755,13 @@ pub trait MarmotUiPort: Send + Sync {
         group_id: String,
         target_id: String,
         emoji: String,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn send_group_custom_reaction(
+        &self,
+        group_id: String,
+        target_id: String,
+        shortcode: String,
+        emoji_url: String,
     ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
     fn send_group_message_edit(
         &self,

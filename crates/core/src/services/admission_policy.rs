@@ -396,8 +396,9 @@ fn is_blocked(relay_url: &RelayUrl) -> bool {
 ///
 /// Reads Dioxus signals, so it must run on the Dioxus runtime. Called after
 /// the user's relays are applied, after a pool reset, and at logout — the
-/// approved set falls back to app defaults only when signed out or when the
-/// user has not published their own NIP-65 / indexer relay list.
+/// approved set stays empty while signed out, and falls back to app defaults
+/// only after `USER_RELAYS_APPLIED` confirms the signed-in user has not
+/// published their own NIP-65 / DM relay list.
 pub fn refresh_relay_mirrors() {
     use dioxus::prelude::ReadableExt;
 
@@ -406,6 +407,7 @@ pub fn refresh_relay_mirrors() {
     // Subscribing reads: inside [`spawn_relay_mirror_sync`] they register the
     // reactive context for every signal consulted here.
     let signed_in = *crate::stores::nostr_client::HAS_SIGNER.read();
+    let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
     let user_metadata = crate::stores::relay::nip65::USER_RELAY_METADATA.read();
     let indexer_relays = crate::stores::relay::nip65::INDEXER_RELAYS.read();
     let outbox_relays = crate::stores::relay::nip65::OUTBOX_RELAYS.read();
@@ -443,7 +445,10 @@ pub fn refresh_relay_mirrors() {
                 }
             }
         }
-        if !has_user_nip65 {
+        // Only fall back to default NIP-65 / DM relays for Tier-1 NIP-42 AUTH
+        // auto-approval AFTER `USER_RELAYS_APPLIED` confirms the user's own
+        // NIP-65, DM, and blocked relay lists have been applied (`W3-P1-04`).
+        if !has_user_nip65 && user_relays_applied {
             for url in crate::stores::relay::pool::DEFAULT_RELAYS {
                 approved.insert(relay_key(url));
                 insert_purpose_by_priority(
@@ -453,7 +458,7 @@ pub fn refresh_relay_mirrors() {
                 );
             }
         }
-        if !has_user_dm_relays {
+        if !has_user_dm_relays && user_relays_applied {
             for url in crate::stores::relay::nip65::DEFAULT_DM_RELAYS {
                 approved.insert(relay_key(url));
                 insert_purpose_by_priority(
@@ -518,8 +523,9 @@ pub fn refresh_relay_mirrors() {
             insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
         }
     } else {
+        // Signed-out sessions have no signer and must leave `AUTH_APPROVED_RELAYS`
+        // empty (`W3-P1-04`), recording purpose labels only.
         for url in crate::stores::relay::pool::DEFAULT_RELAYS {
-            approved.insert(relay_key(url));
             insert_purpose_by_priority(&mut configured_purposes, url, AuthRelayPurpose::UserRelay);
         }
         for url in crate::stores::relay::nip65::DEFAULT_INDEXER_RELAYS {
@@ -549,18 +555,45 @@ pub fn refresh_relay_mirrors() {
 }
 
 /// Keep the relay mirrors in sync with the reactive relay configuration for
-/// the lifetime of the app: every change to the signed-in state, the user's
-/// NIP-65 list, the indexer list or the blocked list rebuilds them. Started
-/// once from the client initialization, on the Dioxus runtime.
+/// the lifetime of the current `VirtualDom`: every change to the signed-in
+/// state, `USER_RELAYS_APPLIED`, the user's NIP-65 list, the indexer list, or
+/// the blocked list rebuilds them.
+///
+/// Uses a generation-checked `AtomicU64` + RAII `Drop` guard so Android
+/// Activity / `VirtualDom` recreation cleanly restarts the sync loop after
+/// `VirtualDom::drop` cancels the previous `spawn_forever` task (`W3-P1-03`).
 pub fn spawn_relay_mirror_sync() {
     use dioxus::core::ReactiveContext;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
+    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    static RUNNING_GEN: AtomicU64 = AtomicU64::new(0);
+
+    struct RunningGenGuard(u64);
+    impl Drop for RunningGenGuard {
+        fn drop(&mut self) {
+            let _ = RUNNING_GEN.compare_exchange(
+                self.0,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let mut my_gen = NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    if my_gen == 0 {
+        my_gen = NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+    if RUNNING_GEN
+        .compare_exchange(0, my_gen, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
+    let guard = RunningGenGuard(my_gen);
     crate::platform::spawn::spawn_forever_catch_unwind("relay_mirrors", async move {
+        let _guard = guard;
         let (context, mut changes) = ReactiveContext::new();
         loop {
             // The refresh reads the relay signals, which subscribes this
@@ -999,7 +1032,92 @@ mod tests {
         );
 
         // Clean up process-wide statics for subsequent tests.
+        *crate::stores::nostr_client::HAS_SIGNER.write() = false;
+        *crate::stores::relay::USER_RELAYS_APPLIED.write() = false;
+        *crate::stores::relay::nip65::FAVORITE_RELAYS.write() = Vec::new();
         crate::stores::relay::nip65::set_favorite_relays_user_configured(false);
+        seed_relays_for_tests(&[], &[]);
+    }
+
+    #[test]
+    fn signed_out_and_pre_applied_login_do_not_auto_approve_default_relays() {
+        use dioxus::prelude::*;
+
+        let _lock = mirror_lock();
+        fn noop() -> Element {
+            rsx! {}
+        }
+        let mut vdom = VirtualDom::new(noop);
+        vdom.rebuild_in_place();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        *crate::stores::nostr_client::HAS_SIGNER.write() = false;
+        *crate::stores::relay::USER_RELAYS_APPLIED.write() = false;
+        *crate::stores::relay::nip65::USER_RELAY_METADATA.write() = None;
+        *crate::stores::relay::nip65::BLOCKED_RELAYS.write() = Vec::new();
+        clear_dynamic_auth_relays();
+
+        // 1. Signed-out refresh must leave AUTH_APPROVED_RELAYS completely empty.
+        refresh_relay_mirrors();
+        assert!(
+            read(&AUTH_APPROVED_RELAYS).is_empty(),
+            "signed-out refresh_relay_mirrors must leave AUTH_APPROVED_RELAYS empty"
+        );
+        for default_url in crate::stores::relay::pool::DEFAULT_RELAYS {
+            assert!(
+                !is_tier1_auto_approved(&url(default_url)),
+                "signed-out session must not auto-approve default relay {default_url}"
+            );
+        }
+
+        // 2. Signed-in BEFORE USER_RELAYS_APPLIED must NOT auto-approve DEFAULT_RELAYS or DEFAULT_DM_RELAYS.
+        *crate::stores::nostr_client::HAS_SIGNER.write() = true;
+        refresh_relay_mirrors();
+        for default_url in crate::stores::relay::pool::DEFAULT_RELAYS {
+            assert!(
+                !is_tier1_auto_approved(&url(default_url)),
+                "default relay {default_url} must not be NIP-42 auto-approved before USER_RELAYS_APPLIED"
+            );
+        }
+        for dm_url in crate::stores::relay::nip65::DEFAULT_DM_RELAYS {
+            assert!(
+                !is_tier1_auto_approved(&url(dm_url)),
+                "default DM relay {dm_url} must not be NIP-42 auto-approved before USER_RELAYS_APPLIED"
+            );
+        }
+
+        // 3. Once USER_RELAYS_APPLIED flips true and user has no custom NIP-65/DM lists,
+        //    defaults become Tier-1 approved (unless blocked).
+        *crate::stores::relay::USER_RELAYS_APPLIED.write() = true;
+        refresh_relay_mirrors();
+        for default_url in crate::stores::relay::pool::DEFAULT_RELAYS {
+            assert!(
+                is_tier1_auto_approved(&url(default_url)),
+                "default relay {default_url} should be Tier-1 approved once USER_RELAYS_APPLIED is true with no custom list"
+            );
+        }
+        for dm_url in crate::stores::relay::nip65::DEFAULT_DM_RELAYS {
+            assert!(
+                is_tier1_auto_approved(&url(dm_url)),
+                "default DM relay {dm_url} should be Tier-1 approved once USER_RELAYS_APPLIED is true with no custom DM list"
+            );
+        }
+
+        // 4. A blocked default relay is still refused even after USER_RELAYS_APPLIED.
+        if let Some(first_default) = crate::stores::relay::pool::DEFAULT_RELAYS.first() {
+            *crate::stores::relay::nip65::BLOCKED_RELAYS.write() = vec![(*first_default).to_string()];
+            refresh_relay_mirrors();
+            assert!(
+                !is_tier1_auto_approved(&url(first_default)),
+                "blocked default relay must never be Tier-1 approved"
+            );
+        }
+
+        // Clean up process-wide state.
+        *crate::stores::nostr_client::HAS_SIGNER.write() = false;
+        *crate::stores::relay::USER_RELAYS_APPLIED.write() = false;
+        *crate::stores::relay::nip65::USER_RELAY_METADATA.write() = None;
+        *crate::stores::relay::nip65::BLOCKED_RELAYS.write() = Vec::new();
         seed_relays_for_tests(&[], &[]);
     }
 

@@ -185,10 +185,11 @@ object CloudAuthBridge {
 
                 // Verify the Drive OAuth accessToken belongs to the exact same `sub`
                 // as the verified Google ID token (prevents multi-account mismatches — `D8`).
+                // Google's /tokeninfo endpoint ignores Authorization headers and requires
+                // `access_token` in an application/x-www-form-urlencoded POST body.
                 val accessVerifyReq = okhttp3.Request.Builder()
                     .url(tokenInfoUrl)
-                    .header("Authorization", "Bearer $accessToken")
-                    .get()
+                    .post(okhttp3.FormBody.Builder().add("access_token", accessToken).build())
                     .build()
                 httpClient.newCall(accessVerifyReq).execute().use { tokenResp ->
                     if (!tokenResp.isSuccessful) {

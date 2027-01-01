@@ -1,0 +1,44 @@
+# Vendored copy of pulldown-latex 0.8.0 (Carlosted/pulldown-latex).
+# MIT — license unchanged, see LICENSE (Copyright 2024 Charles Edward Gagnon).
+#
+# Why vendored: nostr.blue release builds compile with `panic = "abort"`, so
+# `std::panic::catch_unwind` cannot recover from panics in untrusted Nostr
+# LaTeX input. Upstream pulldown-latex 0.8.0 contains reachable UTF-8 slice
+# panics, u8/u16/usize arithmetic panics, and pre-check bumpalo OOM vectors.
+#
+# Local modifications (marked with `// nostr.blue:` comments in src/):
+# - src/parser/lex.rs: UTF-8-safe `one_optional_space`, `color`, `unsigned_integer`;
+#   saturating integer parsing (`decimal`/`octal`/`hexadecimal`/`integer`/`signs`);
+#   bounds-checked `content_with_suffix`/`group_content`; iterative `token`.
+# - src/parser/primitives.rs: fixed `new_command` arg_count/default check (prevents
+#   `0u8 - 1u8` underflow), saturating `alignat` column count, `MAX_CALL_DEPTH`
+#   guard against unbraced recursion stack overflow, removed unreachable `panic!`.
+# - src/parser/macros.rs: pre-allocation byte-budget check in `expand_replacement`
+#   and alias expansion, `MAX_MACRO_DEFINITIONS` cap, saturating command arg count,
+#   bounds-checked parameter lookup.
+# - src/parser.rs: pre-expansion depth/step/byte limit enforcement before calling
+#   `try_expand_in`, iterative macro expansion and `Parser::next` loop, capped
+#   `instruction_stack` and total event count, panic-free `SpanStack` pointer math.
+# - src/parser/error.rs: safe `floor_char_boundary` (no `unsafe`) and clamped
+#   error context slicing.
+# - src/mathml.rs: XML-escape `<`, `>`, `&` in operator/identifier/function output;
+#   bounds-checked array column indexing; panic-free `Font::map_char`.
+[package]
+name = "pulldown-latex"
+version = "0.8.0"
+edition = "2021"
+rust-version = "1.74.1"
+authors = ["Charles Edward Gagnon"]
+description = "Pull parser to convert LaTeX equations to MathML"
+readme = "README.md"
+keywords = ["latex", "mathml", "parser"]
+categories = ["parsing", "parser-implementations", "mathematics"]
+license = "MIT"
+repository = "https://github.com/Carlosted/pulldown-latex"
+
+[lib]
+name = "pulldown_latex"
+path = "src/lib.rs"
+
+[dependencies]
+bumpalo = { version = "3.16", features = ["collections"] }

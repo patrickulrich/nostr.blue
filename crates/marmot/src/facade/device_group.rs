@@ -413,6 +413,16 @@ impl MdkAccountSession {
                         .is_ok(),
                 }
             }
+            KIND_HISTORY_DELIVERY => self.handle_incoming_history_delivery(
+                device_group_id,
+                &roster,
+                dg_suite,
+                epoch,
+                sender_leaf_index,
+                app_ev,
+                now_secs,
+                effects,
+            ),
             _ => true,
         }
     }
@@ -1150,7 +1160,7 @@ impl MdkAccountSession {
             .filter(|welcomer| welcomer != &own_bytes);
         ForwardedInvitation {
             inviter,
-            confirmed: !conf.pending_confirmation,
+            confirmed: !conf.is_unaccepted(),
         }
     }
 
@@ -1338,7 +1348,22 @@ impl MdkAccountSession {
             bring_history,
             keep_while_inactive,
         };
-        if next.label == current.label && next.settings == current.settings {
+        if slot == self.primary_kp_slot
+            && next.history_key.is_none()
+            && let Ok(dg_suite) = self.engine().and_then(|e| {
+                e.group_ciphersuite(&gid).map_err(|err| err.to_string())
+            })
+            && let Ok(hk) = self.engine().and_then(|e| {
+                e.history_public_key_for_ciphersuite(dg_suite)
+                    .map_err(|err| err.to_string())
+            })
+        {
+            next.history_key = Some(hk);
+        }
+        if next.label == current.label
+            && next.settings == current.settings
+            && next.history_key == current.history_key
+        {
             return Err("No changes to device entry".to_string());
         }
         let mut fresh_rename_id = [0u8; 16];

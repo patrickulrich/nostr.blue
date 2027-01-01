@@ -18,7 +18,7 @@ use nostrblue_core::prefs_types::Nip78LoadState;
 /// preference blob, which snapshots the credentials from this cache.
 pub const STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
 const SHAKESPEARE_PROVIDER_ID: &str = "shakespeare";
-const PPQ_PROVIDER_ID: &str = "ppq";
+pub const PPQ_PROVIDER_ID: &str = "ppq";
 pub const ROUTSTR_PROVIDER_ID: &str = "routstr";
 const APP_DATA_KIND: u16 = 30078;
 const CREDENTIALS_D_TAG: &str = "nostr.blue/ai_credentials";
@@ -185,10 +185,27 @@ pub struct ProviderStateSaveEvent {
     pub result: Result<(), String>,
 }
 
+/// Default provider selection for a fresh installation.
+///
+/// When `direct_digital_payments` is enabled (Web, Desktop, FOSS Android), PPQ
+/// is selected by default. When `direct_digital_payments` is disabled (Play
+/// Store BYOK builds), default to empty so fresh installs land on the dedicated
+/// BYOK provider setup gate instead of prompting for a PPQ Credit ID.
+pub fn default_selected_provider_id() -> String {
+    #[cfg(feature = "direct_digital_payments")]
+    {
+        PPQ_PROVIDER_ID.to_string()
+    }
+    #[cfg(not(feature = "direct_digital_payments"))]
+    {
+        String::new()
+    }
+}
+
 impl Default for AiProviderState {
     fn default() -> Self {
         Self {
-            selected_provider_id: PPQ_PROVIDER_ID.to_string(),
+            selected_provider_id: default_selected_provider_id(),
             selected_model_by_provider: HashMap::new(),
             custom_providers: Vec::new(),
             ppq_account: None,
@@ -444,6 +461,66 @@ pub fn resolve_providers(state: &AiProviderState) -> Vec<AiProviderConfig> {
     providers
 }
 
+/// Ensure `state.selected_provider_id` points to a valid provider when one is
+/// selected, falling back to PPQ when `direct_digital_payments` is enabled or
+/// to the first configured BYOK custom provider (or empty sentinel for the BYOK
+/// setup gate) when `direct_digital_payments` is disabled.
+pub fn normalize_selected_provider_id(
+    state: &mut AiProviderState,
+    resolved: &[AiProviderConfig],
+) {
+    if !state.selected_provider_id.is_empty()
+        && resolved.iter().any(|p| p.id == state.selected_provider_id)
+    {
+        return;
+    }
+    #[cfg(feature = "direct_digital_payments")]
+    {
+        state.selected_provider_id = PPQ_PROVIDER_ID.to_string();
+    }
+    #[cfg(not(feature = "direct_digital_payments"))]
+    {
+        if let Some(custom) = resolved.iter().find(|p| !p.is_builtin) {
+            state.selected_provider_id = custom.id.clone();
+        } else if let Some(ready) = resolved.iter().find(|p| !p.requires_setup()) {
+            state.selected_provider_id = ready.id.clone();
+        } else {
+            state.selected_provider_id.clear();
+        }
+    }
+}
+
+/// Resolve the currently active provider for UI/chat execution.
+///
+/// Under `direct_digital_payments`, falls back to PPQ if nothing matches.
+/// Under `not(feature = "direct_digital_payments")` (Play Store BYOK), returns
+/// `None` when no provider is selected and no BYOK provider is configured so
+/// callers render the dedicated BYOK setup gate instead of `PpqSetupGate`.
+pub fn resolve_active_provider(
+    providers: &[AiProviderConfig],
+    state: &AiProviderState,
+) -> Option<AiProviderConfig> {
+    if !state.selected_provider_id.is_empty()
+        && let Some(found) = providers
+            .iter()
+            .find(|p| p.id == state.selected_provider_id)
+    {
+        return Some(found.clone());
+    }
+    #[cfg(feature = "direct_digital_payments")]
+    {
+        Some(ppq_provider(state.ppq_account.as_ref()))
+    }
+    #[cfg(not(feature = "direct_digital_payments"))]
+    {
+        providers
+            .iter()
+            .find(|p| !p.is_builtin)
+            .or_else(|| providers.iter().find(|p| !p.requires_setup()))
+            .cloned()
+    }
+}
+
 pub fn sanitize_provider_input(input: &str) -> String {
     input.trim().to_string()
 }
@@ -454,7 +531,7 @@ pub fn normalize_base_url(input: &str) -> String {
 
 fn migrate_legacy_state(mut state: AiProviderState) -> AiProviderState {
     if state.selected_provider_id == SHAKESPEARE_PROVIDER_ID {
-        state.selected_provider_id = PPQ_PROVIDER_ID.to_string();
+        state.selected_provider_id = default_selected_provider_id();
     }
     state
 }
@@ -541,7 +618,20 @@ fn take_pending_relay_state(session_gen: u64, storage_key: &str) -> Option<AiPro
     }
 }
 
+/// Remove any persisted pending PPQ top-up invoice for `pubkey` (or the
+/// anonymous session) so logout/account-switch never leaves plaintext invoices
+/// in local storage.
+#[cfg(feature = "direct_digital_payments")]
+pub fn clear_pending_ppq_invoice_for_pubkey(pubkey: Option<&str>) {
+    let account_key = crate::stores::ai_chat_store::account_key_for_pubkey(pubkey);
+    crate::components::ppq_settings_panel::clear_pending_ppq_invoice(&account_key);
+}
+
 pub fn clear_relay_state() {
+    #[cfg(feature = "direct_digital_payments")]
+    {
+        clear_pending_ppq_invoice_for_pubkey(active_pubkey_raw().as_deref());
+    }
     *pending_relay_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
@@ -560,6 +650,8 @@ pub fn clear_relay_state() {
 /// IndexedDB delete is logged, not propagated — logout must not be
 /// blocked by it.
 pub async fn clear_local_credentials_for_pubkey(pubkey: Option<&str>) {
+    #[cfg(feature = "direct_digital_payments")]
+    clear_pending_ppq_invoice_for_pubkey(pubkey);
     let scoped_key = storage_key_for_pubkey(pubkey);
     clear_local_credentials_for_key(&scoped_key).await;
 }
@@ -1221,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_shakespeare_selection_to_ppq() {
+    fn migrates_shakespeare_selection_to_feature_default() {
         let migrated = migrate_legacy_state(AiProviderState {
             selected_provider_id: "shakespeare".to_string(),
             selected_model_by_provider: HashMap::new(),
@@ -1230,7 +1322,7 @@ mod tests {
             routstr_api_key: None,
             ..Default::default()
         });
-        assert_eq!(migrated.selected_provider_id, PPQ_PROVIDER_ID);
+        assert_eq!(migrated.selected_provider_id, default_selected_provider_id());
     }
 
     #[test]
@@ -1242,8 +1334,47 @@ mod tests {
         assert!(state.custom_mcp_servers.is_empty());
         assert_eq!(
             migrate_legacy_state(state).selected_provider_id,
-            PPQ_PROVIDER_ID
+            default_selected_provider_id()
         );
+    }
+
+    #[test]
+    fn default_provider_selection_respects_direct_digital_payments_feature() {
+        let state = AiProviderState::default();
+        let resolved = resolve_providers(&state);
+        #[cfg(feature = "direct_digital_payments")]
+        {
+            assert_eq!(state.selected_provider_id, PPQ_PROVIDER_ID);
+            assert_eq!(
+                resolve_active_provider(&resolved, &state).map(|p| p.id),
+                Some(PPQ_PROVIDER_ID.to_string())
+            );
+        }
+        #[cfg(not(feature = "direct_digital_payments"))]
+        {
+            assert!(state.selected_provider_id.is_empty());
+            assert!(resolve_active_provider(&resolved, &state).is_none());
+
+            // Once a custom BYOK provider exists, normalization and active resolution select it.
+            let mut byok_state = AiProviderState {
+                custom_providers: vec![CustomAiProvider {
+                    id: "openai".to_string(),
+                    name: "OpenAI".to_string(),
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    api_key: "sk-test".to_string(),
+                    provider_kind: AiProviderKind::OpenAiCompatible,
+                    default_model: Some("gpt-4o".to_string()),
+                }],
+                ..Default::default()
+            };
+            let byok_resolved = resolve_providers(&byok_state);
+            normalize_selected_provider_id(&mut byok_state, &byok_resolved);
+            assert_eq!(byok_state.selected_provider_id, "openai");
+            assert_eq!(
+                resolve_active_provider(&byok_resolved, &byok_state).map(|p| p.id),
+                Some("openai".to_string())
+            );
+        }
     }
 
     #[test]

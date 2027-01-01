@@ -105,17 +105,17 @@ async fn call_nip86_rpc(
         },
         |prepared, auth_header| async move {
             let client = crate::platform::http::http_client()?;
-            let response = client
+            let req = client
                 .post(&prepared.url)
                 .header("Authorization", auth_header)
                 .header("Content-Type", prepared.content_type)
                 .header("Accept", prepared.accept)
-                .body(prepared.body)
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
+                .body(prepared.body);
+            let response = crate::platform::http::send_with_timeout(req, "NIP-86 RPC").await?;
             let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
+            let text =
+                crate::platform::http::read_response_text_bounded(response, 2 * 1024 * 1024)
+                    .await?;
             Ok((status, text))
         },
     )

@@ -7,7 +7,7 @@
 use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{MessageCircleIcon, PlusIcon, SendIcon, XIcon};
 use crate::components::{RichContent, UserAvatar, WotAuthorCue};
-use crate::hooks::use_author_metadata;
+use crate::hooks::{use_author_metadata, use_windowed_list_scoped, WindowConfig};
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::profiles;
 use crate::stores::social::group_store::{
@@ -17,6 +17,7 @@ use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::time;
 use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -28,6 +29,9 @@ pub fn GroupPostsView(
     group_id: String,
     can_write: bool,
     on_note_published: EventHandler<GroupNote>,
+    #[props(default = false)] has_more: bool,
+    #[props(default = false)] loading_more: bool,
+    #[props(default)] on_load_more: Option<EventHandler<()>>,
 ) -> Element {
     let toast = consume_toast();
     let mut show_composer = use_signal(|| false);
@@ -35,11 +39,20 @@ pub fn GroupPostsView(
     let mut body = use_signal(String::new);
     let mut publishing = use_signal(|| false);
     let has_signer = *HAS_SIGNER.read();
+    let list_container_id = use_hook(|| format!("group-threads-window-{}", uuid::Uuid::new_v4()));
 
     let top_level: Vec<&GroupNote> = notes
         .iter()
         .filter(|n| n.root_id.is_none() && n.reply_to.is_none())
         .collect();
+    let head_key = top_level.first().map(|n| n.id.clone());
+    let window_slice = use_windowed_list_scoped(
+        top_level.len(),
+        head_key,
+        Some(list_container_id.clone()),
+        WindowConfig::FEED,
+    );
+    let visible_top_level = &top_level[window_slice.range()];
 
     let mut replies_by_root: HashMap<String, Vec<GroupNote>> = HashMap::new();
     for note in &notes {
@@ -78,7 +91,7 @@ pub fn GroupPostsView(
                         onclick: move |_| show_composer.toggle(),
                         if *show_composer.read() {
                             XIcon { class: "w-3.5 h-3.5".to_string() }
-                            span { "Cancel" }
+                            span { {tr("common.cancel")} }
                         } else {
                             PlusIcon { class: "w-3.5 h-3.5".to_string() }
                             span { "New Thread" }
@@ -161,23 +174,55 @@ pub fn GroupPostsView(
                     p { class: "text-xs mt-1", "Start a long-form topic discussion that stays organized." }
                 }
             } else {
-                for note in top_level {
-                    {
-                        let thread_replies = replies_by_root
-                            .get(&note.id)
-                            .cloned()
-                            .unwrap_or_default();
-                        rsx! {
-                            GroupThreadCard {
-                                key: "{note.id}",
-                                note: note.clone(),
-                                replies: thread_replies,
-                                relay_url: relay_url.clone(),
-                                group_id: group_id.clone(),
-                                can_write,
-                                on_reply_published: on_note_published,
+                div { id: "{list_container_id}", class: "space-y-4",
+                    if window_slice.top_spacer_px > 0.0 {
+                        div {
+                            style: "height: {window_slice.top_spacer_px}px;",
+                            "aria-hidden": "true",
+                        }
+                    }
+                    for (offset, note) in visible_top_level.iter().enumerate() {
+                        {
+                            let thread_replies = replies_by_root
+                                .get(&note.id)
+                                .cloned()
+                                .unwrap_or_default();
+                            rsx! {
+                                div {
+                                    key: "{note.id}",
+                                    class: "nb-virtual-item",
+                                    "data-virtual-index": "{window_slice.start + offset}",
+                                    GroupThreadCard {
+                                        note: (**note).clone(),
+                                        replies: thread_replies,
+                                        relay_url: relay_url.clone(),
+                                        group_id: group_id.clone(),
+                                        can_write,
+                                        on_reply_published: on_note_published,
+                                    }
+                                }
                             }
                         }
+                    }
+                    if window_slice.bottom_spacer_px > 0.0 {
+                        div {
+                            style: "height: {window_slice.bottom_spacer_px}px;",
+                            "aria-hidden": "true",
+                        }
+                    }
+                }
+            }
+
+            if has_more
+                && let Some(load_more_cb) = on_load_more
+            {
+                div { class: "flex justify-center pt-2 pb-4",
+                    button {
+                        r#type: "button",
+                        disabled: loading_more,
+                        class: "px-4 py-2 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50",
+                        onclick: move |_| load_more_cb.call(()),
+                        if loading_more { "Loading older threads…" } else { "Load older threads" }
                     }
                 }
             }

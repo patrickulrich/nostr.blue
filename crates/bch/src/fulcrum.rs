@@ -195,6 +195,72 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
         Ok(hs)
     }
 
+    /// Ensure the session handshake is verified AND refresh the server's live `(tip_height,
+    /// tip_hash)` via `blockchain.headers.subscribe` without re-sending `server.version`.
+    ///
+    /// Used by `BchHeaderChain::sync_headers_step` so same-height competing tips and newly mined
+    /// blocks are always observed even on long-lived connections with a cached handshake.
+    pub async fn ensure_handshake_with_fresh_tip(
+        &self,
+        network: BchNetwork,
+    ) -> BchResult<FulcrumHandshake> {
+        if let Some(mut hs) = self.transport.handshake_info()
+            && (network != BchNetwork::Mainnet || hs.checkpoint_verified)
+        {
+            let (tip_height, tip_hash) = self.fetch_live_tip(network).await?;
+            hs.tip_height = tip_height;
+            hs.tip_hash = tip_hash;
+            self.transport.set_handshake_info(hs.clone());
+            return Ok(hs);
+        }
+        let hs = self.handshake(network).await?;
+        self.transport.set_handshake_info(hs.clone());
+        Ok(hs)
+    }
+
+    async fn fetch_live_tip(&self, network: BchNetwork) -> BchResult<(u64, Option<String>)> {
+        let tip_val = self
+            .transport
+            .call("blockchain.headers.subscribe", vec![])
+            .await?;
+        let tip_height = tip_val
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| BchError::Electrum {
+                method: "blockchain.headers.subscribe".into(),
+                code: None,
+                message: "missing tip height".into(),
+            })?;
+        let tip_hash = if network == BchNetwork::Mainnet {
+            if !(BCH_CHECKPOINT_HEIGHT..=LOCKTIME_HEIGHT_MAX).contains(&tip_height) {
+                return Err(BchError::Electrum {
+                    method: "blockchain.headers.subscribe".into(),
+                    code: None,
+                    message: format!(
+                        "implausible mainnet tip height {tip_height} outside {BCH_CHECKPOINT_HEIGHT}..={LOCKTIME_HEIGHT_MAX}"
+                    ),
+                });
+            }
+            let tip_hex = tip_val
+                .get("hex")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| BchError::Electrum {
+                    method: "blockchain.headers.subscribe".into(),
+                    code: None,
+                    message: "missing mainnet tip header hex".into(),
+                })?;
+            let tip_info = decode_block_header_for_network(network, tip_height, tip_hex)?;
+            Some(tip_info.block_hash)
+        } else {
+            tip_val
+                .get("hex")
+                .and_then(|v| v.as_str())
+                .and_then(|h| decode_block_header_for_network(network, tip_height, h).ok())
+                .map(|info| info.block_hash)
+        };
+        Ok((tip_height, tip_hash))
+    }
+
     /// Negotiate Electrum protocol version (`1.4`/`1.5.2`), verify the BCH mainnet post-fork
     /// block `792,772` SHA256d checkpoint, and read the current chain tip height.
     pub async fn handshake(&self, network: BchNetwork) -> BchResult<FulcrumHandshake> {
@@ -243,45 +309,7 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
             false
         };
 
-        let tip_val = self
-            .transport
-            .call("blockchain.headers.subscribe", vec![])
-            .await?;
-        let tip_height = tip_val
-            .get("height")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| BchError::Electrum {
-                method: "blockchain.headers.subscribe".into(),
-                code: None,
-                message: "missing tip height".into(),
-            })?;
-        let tip_hash = if network == BchNetwork::Mainnet {
-            if !(BCH_CHECKPOINT_HEIGHT..=LOCKTIME_HEIGHT_MAX).contains(&tip_height) {
-                return Err(BchError::Electrum {
-                    method: "blockchain.headers.subscribe".into(),
-                    code: None,
-                    message: format!(
-                        "implausible mainnet tip height {tip_height} outside {BCH_CHECKPOINT_HEIGHT}..={LOCKTIME_HEIGHT_MAX}"
-                    ),
-                });
-            }
-            let tip_hex = tip_val
-                .get("hex")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| BchError::Electrum {
-                    method: "blockchain.headers.subscribe".into(),
-                    code: None,
-                    message: "missing mainnet tip header hex".into(),
-                })?;
-            let tip_info = decode_block_header_for_network(network, tip_height, tip_hex)?;
-            Some(tip_info.block_hash)
-        } else {
-            tip_val
-                .get("hex")
-                .and_then(|v| v.as_str())
-                .and_then(|h| decode_block_header_for_network(network, tip_height, h).ok())
-                .map(|info| info.block_hash)
-        };
+        let (tip_height, tip_hash) = self.fetch_live_tip(network).await?;
 
         Ok(FulcrumHandshake {
             server_software,

@@ -4,6 +4,7 @@ use crate::components::icons::CheckIcon;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::shop_store::{publish_shipping_option, ShippingOptionFormData};
 use dioxus::prelude::*;
+use nostrblue_protocol::nip99_commerce::ISO_COUNTRIES;
 
 /// Shipping option creation form (Kind 30406).
 #[component]
@@ -208,13 +209,44 @@ pub fn ShopShippingNew() -> Element {
                     ComposerField {
                         label: "Countries".to_string(),
                         required: true,
-                        helper: Some("Comma-separated ISO country codes (e.g., US, CA).".to_string()),
-                        input {
-                            r#type: "text",
-                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                            placeholder: "US",
-                            value: "{countries}",
-                            oninput: move |e| countries.set(e.value()),
+                        helper: Some("Pick countries below or enter comma-separated ISO-2 codes (e.g., US, CA, or WORLDWIDE).".to_string()),
+                        div { class: "space-y-2",
+                            select {
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm text-foreground cursor-pointer",
+                                value: "",
+                                onchange: move |e| {
+                                    let chosen = e.value().trim().to_ascii_uppercase();
+                                    if chosen.is_empty() {
+                                        return;
+                                    }
+                                    let mut list: Vec<String> = countries
+                                        .peek()
+                                        .split(',')
+                                        .map(|s| s.trim().to_ascii_uppercase())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    if !list.iter().any(|c| c.eq_ignore_ascii_case(&chosen)) {
+                                        list.push(chosen);
+                                        countries.set(list.join(", "));
+                                    }
+                                },
+                                option { value: "", "Add country from ISO 3166-1 list..." }
+                                option { value: "WORLDWIDE", "WORLDWIDE — All destinations" }
+                                for (code, name) in ISO_COUNTRIES {
+                                    option {
+                                        key: "add-ctry-{code}",
+                                        value: "{code}",
+                                        "{name} ({code})"
+                                    }
+                                }
+                            }
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                placeholder: "US, CA",
+                                value: "{countries}",
+                                oninput: move |e| countries.set(e.value()),
+                            }
                         }
                     }
 

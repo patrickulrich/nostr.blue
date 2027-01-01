@@ -48,10 +48,19 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
         ViewerRole::BlackPlayer => Some(Color::Black),
         ViewerRole::Spectator => None,
     };
+    let (is_viewing_history, head_game_over, head_side) = {
+        let gs_r = gs.read();
+        (
+            gs_r.is_viewing_history(),
+            gs_r.head_is_game_over(),
+            gs_r.head_side_to_move(),
+        )
+    };
     let is_interactive = props.interactive
-        && !gs.read().is_game_over()
+        && !is_viewing_history
+        && !head_game_over
         && allowed_color.is_some()
-        && (props.on_move.is_none() || allowed_color == Some(gs.read().side_to_move()));
+        && (props.on_move.is_none() || allowed_color == Some(head_side));
 
     let show_promotion = promotion_pending.read().is_some();
     let on_move = props.on_move;
@@ -99,16 +108,19 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                                                 return;
                                             }
                                             let coord = SquareCoord::new(f, r);
-                                            let current_sel = *selected.read();
+                                            let current_sel = *selected.peek();
 
                                             match current_sel {
                                                 None => {
-                                                    let piece = gs.read().occupant(f, r);
+                                                    let piece = gs.peek().occupant(f, r);
                                                     if let Some(p) = piece {
-                                                        let gs_read = gs.read();
+                                                        let gs_read = gs.peek();
                                                         let color_allowed = on_move.is_none()
                                                             || allowed_color == Some(p.color());
-                                                        if color_allowed && p.color() == gs_read.side_to_move() {
+                                                        if !gs_read.is_viewing_history()
+                                                            && color_allowed
+                                                            && p.color() == gs_read.head_side_to_move()
+                                                        {
                                                             let moves = gs_read.legal_moves_from(f, r);
                                                             let targets: Vec<SquareCoord> = moves
                                                                 .iter()
@@ -131,14 +143,17 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                                                         return;
                                                     }
 
-                                                    let is_legal = legal_targets.read().contains(&coord);
+                                                    let is_legal = legal_targets.peek().contains(&coord);
                                                     if !is_legal {
-                                                        let piece = gs.read().occupant(f, r);
+                                                        let piece = gs.peek().occupant(f, r);
                                                         if let Some(p) = piece {
-                                                            let gs_read = gs.read();
+                                                            let gs_read = gs.peek();
                                                             let color_allowed = on_move.is_none()
                                                                 || allowed_color == Some(p.color());
-                                                            if color_allowed && p.color() == gs_read.side_to_move() {
+                                                            if !gs_read.is_viewing_history()
+                                                                && color_allowed
+                                                                && p.color() == gs_read.head_side_to_move()
+                                                            {
                                                                 let moves = gs_read.legal_moves_from(f, r);
                                                                 let targets: Vec<SquareCoord> = moves
                                                                     .iter()
@@ -159,7 +174,7 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                                                         return;
                                                     }
 
-                                                    let src_piece = gs.read().occupant(src.file, src.rank);
+                                                    let src_piece = gs.peek().occupant(src.file, src.rank);
                                                     let is_promotion = src_piece.map(|p| p.piece_type() == PieceType::P).unwrap_or(false)
                                                         && (r == '8' || r == '1');
 
@@ -202,7 +217,7 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                 // column / vertical edge for Black perspective.
                 if let Some((src, dst)) = *promotion_pending.read() {
                     {
-                        let side = gs.read().side_to_move();
+                        let side = gs.read().head_side_to_move();
                         let piece_color = side;
                         let base_pieces = [
                             (PromotionPiece::Queen, rschess::PieceType::Q),
@@ -272,12 +287,12 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
             div { class: "flex items-center justify-center gap-2 mt-2",
                 button {
                     class: "p-1.5 hover:bg-accent rounded transition text-sm",
-                    onclick: move |_| { gs.write().go_to_start(); selected.set(None); legal_targets.set(vec![]); },
+                    onclick: move |_| { gs.write().go_to_start(); selected.set(None); legal_targets.set(vec![]); promotion_pending.set(None); },
                     "⟨⟨"
                 }
                 button {
                     class: "p-1.5 hover:bg-accent rounded transition text-sm",
-                    onclick: move |_| { gs.write().step_back(); selected.set(None); legal_targets.set(vec![]); },
+                    onclick: move |_| { gs.write().step_back(); selected.set(None); legal_targets.set(vec![]); promotion_pending.set(None); },
                     "⟨"
                 }
                 span { class: "text-xs text-muted-foreground min-w-[60px] text-center",
@@ -285,12 +300,12 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                 }
                 button {
                     class: "p-1.5 hover:bg-accent rounded transition text-sm",
-                    onclick: move |_| { gs.write().step_forward(); selected.set(None); legal_targets.set(vec![]); },
+                    onclick: move |_| { gs.write().step_forward(); selected.set(None); legal_targets.set(vec![]); promotion_pending.set(None); },
                     "⟩"
                 }
                 button {
                     class: "p-1.5 hover:bg-accent rounded transition text-sm",
-                    onclick: move |_| { gs.write().go_to_end(); selected.set(None); legal_targets.set(vec![]); },
+                    onclick: move |_| { gs.write().go_to_end(); selected.set(None); legal_targets.set(vec![]); promotion_pending.set(None); },
                     "⟩⟩"
                 }
             }
@@ -300,17 +315,23 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                 span { class: "text-xs text-muted-foreground",
                     {
                         let gs_r = gs.read();
-                        if gs_r.is_game_over() {
-                            if gs_r.is_checkmate() {
-                                let winner = gs_r.game_result().map(|r| format!("{}", r)).unwrap_or_default();
+                        if gs_r.is_viewing_history() {
+                            format!(
+                                "Viewing move {}/{} (press ⟩⟩ to return to live position)",
+                                gs_r.pointer(),
+                                gs_r.total_moves()
+                            )
+                        } else if gs_r.head_is_game_over() {
+                            if gs_r.head_is_checkmate() {
+                                let winner = gs_r.head_game_result().map(|r| format!("{}", r)).unwrap_or_default();
                                 format!("Checkmate {}", winner)
-                            } else if gs_r.is_stalemate() {
+                            } else if gs_r.head_is_stalemate() {
                                 "Stalemate - Draw".to_string()
                             } else {
                                 "Game Over".to_string()
                             }
                         } else {
-                            let side = if gs_r.side_to_move() == Color::White { "White" } else { "Black" };
+                            let side = if gs_r.head_side_to_move() == Color::White { "White" } else { "Black" };
                             let check = if gs_r.is_check() { " (Check)" } else { "" };
                             format!("{} to move{}", side, check)
                         }
@@ -333,32 +354,34 @@ fn apply_move(
     on_move: Option<EventHandler<String>>,
 ) {
     let (san_result, is_at_end) = {
-        let board = gs.read();
-        let legal_move = match promo {
-            Some(p) => board.get_legal_promotion_move(
-                src.file,
-                src.rank,
-                dst.file,
-                dst.rank,
-                p.to_piece_char(),
-            ),
-            None => board.get_legal_move(src.file, src.rank, dst.file, dst.rank),
-        };
-        let at_end = board.pointer() == board.total_moves();
-        let san = legal_move.map(|m| board.current_board().move_to_san(m));
-        (san, at_end)
+        let board = gs.peek();
+        let at_end = !board.is_viewing_history();
+        if !at_end {
+            (None, false)
+        } else {
+            let legal_move = match promo {
+                Some(p) => board.get_legal_promotion_move(
+                    src.file,
+                    src.rank,
+                    dst.file,
+                    dst.rank,
+                    p.to_piece_char(),
+                ),
+                None => board.get_legal_move(src.file, src.rank, dst.file, dst.rank),
+            };
+            let san = legal_move.map(|m| board.head_board().move_to_san(m));
+            (san, true)
+        }
     };
 
-    if let Some(san_res) = san_result {
+    if is_at_end && let Some(san_res) = san_result {
         match san_res {
             Ok(san) => {
                 if let Some(handler) = on_move {
                     // Online/controlled mode: NEVER hold `gs.write()` across the callback
                     // (avoids `AlreadyBorrowed` panic), and let the parent capture a clean
                     // pre-move snapshot & apply `make_move_san` exactly once.
-                    if is_at_end {
-                        handler.call(san);
-                    }
+                    handler.call(san);
                 } else if let Err(e) = gs.write().make_move_san(&san) {
                     log::warn!("Failed to make move: {}", e);
                 }

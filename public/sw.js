@@ -656,6 +656,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Bypass CacheStorage for HTTP Range requests so partial-content media seeks
+  // go straight to the network (avoiding cached 200 responses and 206 cache.put TypeError).
+  if (event.request.headers.has('range')) return;
+
   // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, /*-sdk/,
   // or root JS workers and compiled stylesheets), use network-first with cache fallback so
   // deploys never pair fresh WASM with stale workers/bundles (and local dev is
@@ -692,8 +696,13 @@ self.addEventListener('fetch', (event) => {
       fetch(event.request)
         .then((response) => {
           if (response.ok) {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+            if (response.status === 200 && response.type !== 'opaque') {
+              const clone = response.clone();
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(event.request, clone))
+                .catch(() => {});
+            }
             return response;
           }
           // Non-OK response: try cache first
@@ -727,7 +736,7 @@ self.addEventListener('fetch', (event) => {
               pathname
             );
           if (
-            response.ok &&
+            response.status === 200 &&
             !response.redirected &&
             response.type !== 'opaque' &&
             response.type !== 'opaqueredirect' &&
@@ -735,9 +744,10 @@ self.addEventListener('fetch', (event) => {
             !isNonHtmlStaticPath
           ) {
             const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put('/index.html', clone);
-            });
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put('/index.html', clone))
+              .catch(() => {});
           }
           return response;
         })
@@ -762,11 +772,12 @@ self.addEventListener('fetch', (event) => {
         // Return cached version and update cache in background (stale-while-revalidate)
         fetch(event.request)
           .then((response) => {
-            if (response.ok) {
+            if (response.status === 200 && response.type !== 'opaque') {
               const clone = response.clone();
-              caches.open(CACHE_NAME).then((cache) => {
-                cache.put(event.request, clone);
-              });
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(event.request, clone))
+                .catch(() => {});
             }
           })
           .catch((err) => {
@@ -778,11 +789,12 @@ self.addEventListener('fetch', (event) => {
       // Not cached - fetch from network
       return fetch(event.request)
         .then((response) => {
-          if (response.ok) {
+          if (response.status === 200 && response.type !== 'opaque') {
             const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, clone);
-            });
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(event.request, clone))
+              .catch(() => {});
           }
           return response;
         })

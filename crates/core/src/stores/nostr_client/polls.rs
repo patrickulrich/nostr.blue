@@ -16,6 +16,52 @@ pub fn get_cached_pubkey() -> std::result::Result<PublicKey, String> {
     let pubkey_str = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
     PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid cached pubkey: {}", e))
 }
+/// Resolve the timestamp for a NIP-88 poll vote (`kind:1018`).
+///
+/// When changing an existing vote (`prev_vote_created_at = Some(prev)`),
+/// advances monotonically via `next_monotonic_created_at` so same-second
+/// vote changes satisfy NIP-88's strict `created_at > prev.created_at` rule,
+/// while refusing any vote at/past `ends_at`.
+fn resolve_poll_vote_timestamp(
+    prev_vote_created_at: Option<u64>,
+    now_secs: u64,
+    ends_at: Option<u64>,
+) -> std::result::Result<nostr::types::Timestamp, String> {
+    if let Some(end) = ends_at
+        && now_secs >= end
+        && prev_vote_created_at.is_some()
+    {
+        return Err("This poll has ended; votes can no longer be changed.".to_string());
+    }
+    let ts = match prev_vote_created_at {
+        Some(prev) => nostrblue_protocol::event::next_monotonic_created_at(prev, now_secs),
+        None => nostr::types::Timestamp::from(now_secs),
+    };
+    if let Some(end) = ends_at
+        && ts.as_secs() > end
+    {
+        return Err("This poll has ended; vote timestamp would exceed end time.".to_string());
+    }
+    Ok(ts)
+}
+
+/// Filter untrusted poll relay URLs from `kind:1068` events to connectable public
+/// relays only (blocking private/loopback/SSRF URLs).
+fn filter_connectable_poll_relays(poll_relays: &[nostr::types::url::RelayUrl]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in poll_relays {
+        let s = r.to_string();
+        if crate::stores::relay::coverage::is_connectable_public_relay_url(&s)
+            && !out
+                .iter()
+                .any(|u: &String| u.trim_end_matches('/') == s.trim_end_matches('/'))
+        {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Publish a poll vote (Kind 1018) with relay feedback
 /// NIP-88: https://github.com/nostr-protocol/nips/blob/master/88.md
 /// Votes are published to the relays specified in the poll event
@@ -23,8 +69,10 @@ pub async fn publish_poll_vote_tracked(
     poll_id: nostr::event::EventId,
     response: nostr::nips::nip88::PollResponse,
     poll_relays: Vec<nostr::types::url::RelayUrl>,
+    prev_vote_created_at: Option<u64>,
+    ends_at: Option<u64>,
 ) -> std::result::Result<PublishResult, String> {
-    if !*HAS_SIGNER.read() {
+    if !*HAS_SIGNER.peek() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
     let referenced_poll_id = match &response {
@@ -42,15 +90,21 @@ pub async fn publish_poll_vote_tracked(
             referenced_poll_id.to_hex(),
         ));
     }
+    let vote_ts = resolve_poll_vote_timestamp(
+        prev_vote_created_at,
+        crate::platform::timestamp::now_secs(),
+        ends_at,
+    )?;
     log::info!("Publishing poll vote for poll: {}", poll_id.to_hex());
-    let builder = response.into_event_builder();
+    let builder = response.into_event_builder().custom_created_at(vote_ts);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign poll vote: {}", e))?;
     let event_id = event.id.to_hex();
     let mut metadata = std::collections::HashMap::new();
-    let target_relays: Option<Vec<String>> = if !poll_relays.is_empty() {
-        let mut combined: Vec<String> = poll_relays.iter().map(|r| r.to_string()).collect();
+    let safe_poll_relays = filter_connectable_poll_relays(&poll_relays);
+    let target_relays: Option<Vec<String>> = if !safe_poll_relays.is_empty() {
+        let mut combined = safe_poll_relays;
         for w in crate::stores::relay::get_write_relays() {
             if !combined.iter().any(|u| u.trim_end_matches('/') == w.trim_end_matches('/')) {
                 combined.push(w);
@@ -79,8 +133,10 @@ pub async fn publish_poll_vote(
     poll_id: nostr::event::EventId,
     response: nostr::nips::nip88::PollResponse,
     poll_relays: Vec<nostr::types::url::RelayUrl>,
+    prev_vote_created_at: Option<u64>,
+    ends_at: Option<u64>,
 ) -> std::result::Result<String, String> {
-    publish_poll_vote_tracked(poll_id, response, poll_relays)
+    publish_poll_vote_tracked(poll_id, response, poll_relays, prev_vote_created_at, ends_at)
         .await
         .map(|result| result.event_id)
 }
@@ -94,7 +150,7 @@ pub async fn publish_poll_with_options(
     hashtags: Vec<String>,
     publish_opts: super::publish_options::PublishOptions,
 ) -> std::result::Result<PublishResult, String> {
-    if !*HAS_SIGNER.read() {
+    if !*HAS_SIGNER.peek() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
     if title.trim().is_empty() {
@@ -220,7 +276,7 @@ pub async fn publish_zap_poll_with_options(
     relays: Vec<String>,
     publish_opts: super::publish_options::PublishOptions,
 ) -> std::result::Result<PublishResult, String> {
-    if !*HAS_SIGNER.read() {
+    if !*HAS_SIGNER.peek() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
     let question_for_promote = params.question.clone();
@@ -299,4 +355,37 @@ pub async fn publish_zap_poll(
     publish_zap_poll_tracked(params, relays)
         .await
         .map(|result| result.event_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_poll_vote_timestamp_bumps_monotonically_and_caps_at_ends_at() {
+        let ts = resolve_poll_vote_timestamp(Some(1_700_000_000), 1_700_000_000, Some(1_700_000_100))
+            .expect("monotonic bump within ends_at");
+        assert_eq!(ts.as_secs(), 1_700_000_001);
+
+        assert!(resolve_poll_vote_timestamp(Some(1_700_000_000), 1_700_000_100, Some(1_700_000_100)).is_err());
+        assert!(resolve_poll_vote_timestamp(Some(1_700_000_100), 1_700_000_050, Some(1_700_000_100)).is_err());
+
+        let first = resolve_poll_vote_timestamp(None, 1_700_000_050, Some(1_700_000_100))
+            .expect("first vote");
+        assert_eq!(first.as_secs(), 1_700_000_050);
+
+        assert!(resolve_poll_vote_timestamp(None, 1_700_000_101, Some(1_700_000_100)).is_err());
+    }
+
+    #[test]
+    fn filter_connectable_poll_relays_drops_private_and_local_urls() {
+        let relays = vec![
+            nostr::types::url::RelayUrl::parse("wss://relay.damus.io").unwrap(),
+            nostr::types::url::RelayUrl::parse("ws://127.0.0.1:7777").unwrap(),
+            nostr::types::url::RelayUrl::parse("wss://192.168.1.10/relay").unwrap(),
+            nostr::types::url::RelayUrl::parse("wss://relay.damus.io/").unwrap(),
+        ];
+        let safe = filter_connectable_poll_relays(&relays);
+        assert_eq!(safe, vec!["wss://relay.damus.io".to_string()]);
+    }
 }

@@ -2,24 +2,30 @@
 //! standalone route (`/marmot/:group_id`), and embedded `/dms` wrapper
 //! (`MarmotChatEmbedded`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
+use base64::Engine as _;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use nostrblue_core::hooks::{
     FileSpec, PickedFile, use_file_picker, use_mute_block_cache, use_stale_guard,
 };
 use nostrblue_core::lifecycle::{
-    ACTIVE_MLS_GROUP, MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER, MARMOT_GROUPS, MARMOT_MESSAGES,
-    MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS, MarmotPendingSendState, marmot_ui_port,
+    ACTIVE_MLS_GROUP, CALL_OVERLAY_ACTIVE, MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER,
+    MARMOT_GROUPS, MARMOT_MESSAGES, MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS,
+    MarmotDeclineInviteOutcome, MarmotPendingSendState, marmot_ui_port,
 };
 use nostrblue_core::route_paths;
 use nostrblue_core::stores::entity_store::EntityStoreExt;
-use nostrblue_core::stores::{auth_store, nostr_client, profiles, relay, social::wot_store};
+use nostrblue_core::stores::ui::settings_store;
+use nostrblue_core::stores::{auth_store, call_store, nostr_client, profiles, relay, social::wot_store};
 use nostrblue_icons::{
-    AlertTriangleIcon, ArrowLeftIcon, CalendarIcon, CheckIcon, ClockIcon, CodeBracketIcon,
-    CommentIcon, EditIcon, FlagIcon, ImageAltIcon, InfoIcon, LockIcon, MoreHorizontalIcon,
-    PollIcon, SendIcon, ShieldIcon, SpinnerIcon, TrashIcon, XIcon,
+    AlertTriangleIcon, ArrowLeftIcon, CalendarIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon,
+    ClockIcon, CodeBracketIcon, CommentIcon, EditIcon, FlagIcon, ImageAltIcon, InfoIcon, LockIcon,
+    MicrophoneIcon, MoreHorizontalIcon, PhoneCallIcon, PollIcon, SearchIcon, SendIcon, ShieldIcon,
+    SpinnerIcon, TrashIcon, VideoIcon, XIcon,
 };
 use nostrblue_platform::spawn::spawn_forever_catch_unwind;
 use nostrblue_platform::timestamp::now_secs;
@@ -31,6 +37,7 @@ use nostrblue_protocol::marmot_types::{
     KIND_INNER_THREAD_REPLY,
 };
 use nostrblue_protocol::nip52::{KIND_DATE_CALENDAR_EVENT, KIND_TIME_CALENDAR_EVENT};
+use nostrblue_protocol::nips::nip_ac::CallType;
 use nostrblue_shared_ui::components::chat_timeline::{
     ChatDateDivider, ChatTimeline, format_chat_day_label,
 };
@@ -47,11 +54,12 @@ use crate::components::group_avatar::MarmotGroupAvatar;
 use crate::components::marmot_markdown_view::{MarmotMarkdownView, extract_mention_p_tags};
 use crate::components::media_attachment::MarmotMediaAttachmentView;
 use crate::components::message_index::{
-    ADMIN_REMOVE_CONTENT_V1, DeletionSource, GroupMessageIndex, ReactionEntry, ReportReason,
-    build_admin_remove_tags, build_dismissal_tags, build_report_tags, extract_imeta_attachments,
-    first_tag_value, format_message_datetime, format_message_time, format_retention_label,
-    format_system_row, is_known_inner_kind, quote_event_id, reply_to_event_id,
-    resolve_group_display_title, resolve_thread_root_id, withholds_remote_fetches,
+    ADMIN_REMOVE_CONTENT_V1, DeletionSource, GroupMessageIndex, GroupedReaction, ReactionEntry,
+    ReportReason, build_admin_remove_tags, build_dismissal_tags, build_report_tags,
+    extract_imeta_attachments, first_tag_value, format_message_datetime, format_message_time,
+    format_retention_label, format_system_row, group_reactions_with_privacy, is_known_inner_kind,
+    quote_event_id, reply_to_event_id, resolve_group_display_title, resolve_thread_root_id,
+    withholds_remote_fetches,
 };
 use crate::components::poll_card::{CreatePollModal, MarmotPollCard};
 use crate::components::thread_sheet::ThreadDrawerSheet;
@@ -72,6 +80,8 @@ struct MarmotChatActions {
     on_edit: Callback<(DecryptedMarmotMessage, String)>,
     /// `(target_message_id, emoji, optional_own_reaction_event_id_to_retract)`.
     on_react: Callback<(String, String, Option<String>)>,
+    /// `(target_message_id, shortcode, emoji_url)` for MIP-04 encrypted custom emoji reactions (`Phase 0.4`).
+    on_custom_react: Callback<(String, String, String)>,
     on_open_thread: Callback<String>,
     on_inspect: Callback<(DecryptedMarmotMessage, bool)>,
     on_edit_history: Callback<DecryptedMarmotMessage>,
@@ -172,6 +182,8 @@ pub fn MarmotChatWorkspace(
     drop(auth);
     let (_, blocked_users_sig, _) = use_mute_block_cache();
     let mut invite_decision_busy = use_signal(|| false);
+    let mut decline_admin_step_down_count: Signal<Option<usize>> = use_signal(|| None);
+    let mut decline_admin_depletion = use_signal(|| false);
 
     // Ensure engine initialization completes when landing directly on `/marmot/:group_id`.
     let has_signer = *nostr_client::HAS_SIGNER.read();
@@ -204,6 +216,12 @@ pub fn MarmotChatWorkspace(
     let mut visible_limit = use_signal(|| 100usize);
     let mut loading_older = use_signal(|| false);
 
+    // In-group message search state
+    let mut search_open = use_signal(|| false);
+    let mut search_query = use_signal(String::new);
+    let mut active_search_idx = use_signal(|| 0usize);
+    let mut pending_scroll_el_id: Signal<Option<String>> = use_signal(|| None);
+
     // Auxiliary overlays
     let mut show_poll_modal = use_signal(|| false);
     let mut show_mod_sheet = use_signal(|| false);
@@ -222,7 +240,13 @@ pub fn MarmotChatWorkspace(
         reply_target.set(None);
         edit_target.set(None);
         thread_root_id.set(None);
+        decline_admin_step_down_count.set(None);
+        decline_admin_depletion.set(false);
         visible_limit.set(100);
+        search_open.set(false);
+        search_query.set(String::new());
+        active_search_idx.set(0);
+        pending_scroll_el_id.set(None);
         if let Some(port) = marmot_ui_port() {
             port.mark_group_read(&gid);
         }
@@ -247,6 +271,7 @@ pub fn MarmotChatWorkspace(
             .get_tracked(&gid)
             .and_then(|msgs| {
                 msgs.iter()
+                    .filter(|m| !m.is_content_scrubbed())
                     .filter_map(|m| m.expires_at)
                     .filter(|&exp| exp > now)
                     .min()
@@ -260,6 +285,19 @@ pub fn MarmotChatWorkspace(
                 if !expiry_guard.is_stale(stamp) {
                     expiry_clock.set(now_secs());
                 }
+            });
+        }
+    });
+
+    // Scroll focused search match into view after timeline renders.
+    use_effect(move || {
+        let el_id_opt = pending_scroll_el_id.read().clone();
+        if let Some(el_id) = el_id_opt {
+            pending_scroll_el_id.set(None);
+            spawn(async move {
+                nostrblue_platform::timer::sleep_ms(60).await;
+                let script = nostrblue_platform::dom::scroll_into_view_script(&el_id);
+                let _ = document::eval(&script).await;
             });
         }
     });
@@ -306,6 +344,26 @@ pub fn MarmotChatWorkspace(
             });
         },
     );
+    let on_custom_react = use_callback(
+        move |(target_id, shortcode, emoji_url): (String, String, String)| {
+            let gid = group_id.peek().to_ascii_lowercase();
+            let toast = toast;
+            spawn(async move {
+                let Some(port) = marmot_ui_port() else {
+                    return;
+                };
+                if let Err(e) = port
+                    .send_group_custom_reaction(gid, target_id, shortcode, emoji_url)
+                    .await
+                {
+                    toast.error(
+                        format!("Custom emoji reaction failed: {e}"),
+                        ToastOptions::new(),
+                    );
+                }
+            });
+        },
+    );
     let on_open_thread = use_callback(move |root_id: String| {
         thread_root_id.set(Some(root_id));
     });
@@ -328,6 +386,7 @@ pub fn MarmotChatWorkspace(
         on_reply,
         on_edit,
         on_react,
+        on_custom_react,
         on_open_thread,
         on_inspect,
         on_edit_history,
@@ -415,6 +474,68 @@ pub fn MarmotChatWorkspace(
     );
     let link_previews_enabled = marmot_ui_port().is_some_and(|p| p.link_previews_enabled());
     let pending_reports_count = index.active_reports.len();
+
+    // NIP-AC call targets for 1:1 and small Marmot groups (<= 6 members total).
+    let mut call_peers: Vec<String> = group
+        .members
+        .iter()
+        .filter(|pk| !pk.eq_ignore_ascii_case(&our_pk))
+        .map(|pk| pk.to_ascii_lowercase())
+        .collect();
+    call_peers.sort();
+    call_peers.dedup();
+    let can_start_call =
+        !group.is_device_group && !composer_blocked && !call_peers.is_empty() && call_peers.len() <= 5;
+    let calls_enabled_setting = settings_store::SETTINGS.read().calls.calls_enabled;
+    let call_in_progress = *CALL_OVERLAY_ACTIVE.read();
+
+    // In-group decrypted message search across `index.visible` (case-insensitive).
+    let is_search_open = *search_open.read();
+    let query_trimmed = search_query.read().trim().to_ascii_lowercase();
+    let search_hit_ids: Vec<String> = if is_search_open && !query_trimmed.is_empty() {
+        index
+            .visible
+            .iter()
+            .filter(|m| m.kind != KIND_INNER_SYSTEM && !m.is_content_scrubbed())
+            .filter(|m| {
+                let text = index
+                    .effective_content(m)
+                    .unwrap_or(m.content.as_str())
+                    .to_ascii_lowercase();
+                if text.contains(&query_trimmed) {
+                    return true;
+                }
+                let sender_name = profiles::get_cached_profile_tracked(&m.sender_pubkey_hex)
+                    .map(|p| p.get_display_name().to_ascii_lowercase())
+                    .unwrap_or_default();
+                sender_name.contains(&query_trimmed)
+            })
+            .map(|m| m.event_id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let search_hit_set: HashSet<String> = search_hit_ids.iter().cloned().collect();
+    let clamped_hit_idx = if search_hit_ids.is_empty() {
+        0
+    } else {
+        (*active_search_idx.read()).min(search_hit_ids.len() - 1)
+    };
+    let focused_hit_id: Option<String> = if is_search_open && !search_hit_ids.is_empty() {
+        Some(search_hit_ids[clamped_hit_idx].clone())
+    } else {
+        None
+    };
+    let visible_ids_for_jump: Vec<String> = index.visible.iter().map(|m| m.event_id.clone()).collect();
+    let jump_to_marmot_hit = move |target_id: String, all_ids: &[String]| {
+        if let Some(pos) = all_ids.iter().position(|id| id == &target_id) {
+            let needed = all_ids.len().saturating_sub(pos).saturating_add(10);
+            if needed > *visible_limit.peek() {
+                visible_limit.set(needed);
+            }
+        }
+        pending_scroll_el_id.set(Some(format!("m-row-{target_id}")));
+    };
 
     rsx! {
         div {
@@ -525,6 +646,99 @@ pub fn MarmotChatWorkspace(
                     }
                 }
                 div { class: "flex items-center gap-1 shrink-0",
+                    if can_start_call {
+                        {
+                            let peers_v = call_peers.clone();
+                            let peers_vid = call_peers.clone();
+                            let toast_v = toast;
+                            let toast_vid = toast;
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Start voice call",
+                                    title: if calls_enabled_setting {
+                                        "Start voice call (NIP-AC)"
+                                    } else {
+                                        "Voice call (enable WebRTC calls in Settings → Messages)"
+                                    },
+                                    disabled: call_in_progress,
+                                    class: "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-45 cursor-pointer",
+                                    onclick: move |_| {
+                                        if !settings_store::SETTINGS.peek().calls.calls_enabled {
+                                            toast_v.info(
+                                                "WebRTC calls are off".to_string(),
+                                                ToastOptions::new()
+                                                    .description("Enable Audio & Video Calls in Settings → Messages (/settings/messages).")
+                                                    .duration(Duration::from_secs(5)),
+                                            );
+                                            return;
+                                        }
+                                        let peers = peers_v.clone();
+                                        spawn(async move {
+                                            if let Err(err) = call_store::start_call(peers, CallType::Voice).await {
+                                                toast_v.error(
+                                                    "Could not start voice call".to_string(),
+                                                    ToastOptions::new().description(err).duration(Duration::from_secs(4)),
+                                                );
+                                            }
+                                        });
+                                    },
+                                    PhoneCallIcon { class: "w-4 h-4".to_string() }
+                                }
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Start video call",
+                                    title: if calls_enabled_setting {
+                                        "Start video call (NIP-AC)"
+                                    } else {
+                                        "Video call (enable WebRTC calls in Settings → Messages)"
+                                    },
+                                    disabled: call_in_progress,
+                                    class: "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-45 cursor-pointer",
+                                    onclick: move |_| {
+                                        if !settings_store::SETTINGS.peek().calls.calls_enabled {
+                                            toast_vid.info(
+                                                "WebRTC calls are off".to_string(),
+                                                ToastOptions::new()
+                                                    .description("Enable Audio & Video Calls in Settings → Messages (/settings/messages).")
+                                                    .duration(Duration::from_secs(5)),
+                                            );
+                                            return;
+                                        }
+                                        let peers = peers_vid.clone();
+                                        spawn(async move {
+                                            if let Err(err) = call_store::start_call(peers, CallType::Video).await {
+                                                toast_vid.error(
+                                                    "Could not start video call".to_string(),
+                                                    ToastOptions::new().description(err).duration(Duration::from_secs(4)),
+                                                );
+                                            }
+                                        });
+                                    },
+                                    VideoIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        aria_label: "Search messages in group",
+                        title: "Search messages in group",
+                        class: if is_search_open {
+                            "p-2 rounded-xl bg-primary/15 text-primary transition cursor-pointer"
+                        } else {
+                            "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer"
+                        },
+                        onclick: move |_| {
+                            let next = !*search_open.peek();
+                            search_open.set(next);
+                            if !next {
+                                search_query.set(String::new());
+                                active_search_idx.set(0);
+                            }
+                        },
+                        SearchIcon { class: "w-4 h-4".to_string() }
+                    }
                     if is_admin && pending_reports_count > 0 {
                         button {
                             r#type: "button",
@@ -540,6 +754,87 @@ pub fn MarmotChatWorkspace(
                         title: "Group Info & MLS Diagnostics",
                         class: "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition",
                         InfoIcon { class: "w-4 h-4".to_string() }
+                    }
+                }
+            }
+
+            // In-group decrypted message search bar
+            if is_search_open {
+                {
+                    let hits_prev = search_hit_ids.clone();
+                    let hits_next = search_hit_ids.clone();
+                    let vis_prev = visible_ids_for_jump.clone();
+                    let vis_next = visible_ids_for_jump.clone();
+                    let mut jump_prev = jump_to_marmot_hit;
+                    let mut jump_next = jump_to_marmot_hit;
+                    rsx! {
+                        div { class: "px-3 sm:px-4 py-2 border-b border-border/70 bg-muted/40 flex items-center gap-2 shrink-0",
+                            div { class: "relative flex-1",
+                                SearchIcon { class: "w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                    placeholder: "Search decrypted messages in this group…",
+                                    value: "{search_query}",
+                                    oninput: move |e| {
+                                        search_query.set(e.value());
+                                        active_search_idx.set(0);
+                                    },
+                                }
+                            }
+                            if !query_trimmed.is_empty() {
+                                span { class: "text-[11px] text-muted-foreground font-mono shrink-0",
+                                    if search_hit_ids.is_empty() {
+                                        "0 / 0"
+                                    } else {
+                                        "{clamped_hit_idx + 1} / {search_hit_ids.len()}"
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Previous match",
+                                    disabled: search_hit_ids.is_empty(),
+                                    class: "p-1 rounded-lg border border-border bg-card hover:bg-accent text-foreground disabled:opacity-40 cursor-pointer",
+                                    onclick: move |_| {
+                                        if hits_prev.is_empty() {
+                                            return;
+                                        }
+                                        let cur = (*active_search_idx.peek()).min(hits_prev.len() - 1);
+                                        let next = if cur == 0 { hits_prev.len() - 1 } else { cur - 1 };
+                                        active_search_idx.set(next);
+                                        jump_prev(hits_prev[next].clone(), &vis_prev);
+                                    },
+                                    ChevronUpIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Next match",
+                                    disabled: search_hit_ids.is_empty(),
+                                    class: "p-1 rounded-lg border border-border bg-card hover:bg-accent text-foreground disabled:opacity-40 cursor-pointer",
+                                    onclick: move |_| {
+                                        if hits_next.is_empty() {
+                                            return;
+                                        }
+                                        let cur = (*active_search_idx.peek()).min(hits_next.len() - 1);
+                                        let next = (cur + 1) % hits_next.len();
+                                        active_search_idx.set(next);
+                                        jump_next(hits_next[next].clone(), &vis_next);
+                                    },
+                                    ChevronDownIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                aria_label: "Close search",
+                                class: "p-1 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer",
+                                onclick: move |_| {
+                                    search_open.set(false);
+                                    search_query.set(String::new());
+                                    active_search_idx.set(0);
+                                },
+                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                            }
+                        }
                     }
                 }
             }
@@ -834,13 +1129,38 @@ pub fn MarmotChatWorkspace(
                                     blocked_users_opt.as_deref(),
                                     is_auth,
                                 );
+                                let grouped_rxns = group_reactions_with_privacy(
+                                    &rxns,
+                                    &our_pk,
+                                    row_withhold_remote,
+                                    group_withhold_remote,
+                                    blocked_users_opt.as_deref(),
+                                    is_auth,
+                                );
 
+                                let is_search_focused = focused_hit_id
+                                    .as_deref()
+                                    .is_some_and(|fid| fid == msg.event_id);
+                                let is_search_match = search_hit_set.contains(&msg.event_id);
+                                let row_highlight_cls = if is_search_focused {
+                                    "rounded-xl ring-2 ring-primary bg-primary/8 transition"
+                                } else if is_search_match {
+                                    "rounded-xl bg-amber-500/10 transition"
+                                } else {
+                                    ""
+                                };
+
+                                let msg_event_id = msg.event_id.clone();
+                                let msg_kind = msg.kind;
                                 rsx! {
-                                    div { key: "m-msg-{msg.event_id}",
+                                    div {
+                                        key: "m-msg-{msg_event_id}",
+                                        id: "m-row-{msg_event_id}",
+                                        class: "{row_highlight_cls}",
                                         if show_divider {
                                             ChatDateDivider { label: day_label }
                                         }
-                                        if msg.kind == KIND_INNER_SYSTEM {
+                                        if msg_kind == KIND_INNER_SYSTEM {
                                             div { class: "flex justify-center py-1.5",
                                                 span { class: "px-3 py-1 rounded-full bg-muted/70 border border-border/50 text-[11px] text-muted-foreground text-center",
                                                     "{format_system_row(&msg)}"
@@ -860,6 +1180,7 @@ pub fn MarmotChatWorkspace(
                                                 deletion: del_rec,
                                                 edited: !edits_list.is_empty(),
                                                 reactions: rxns,
+                                                grouped_reactions: grouped_rxns,
                                                 thread_count,
                                                 thread_root_id: thread_root_for_msg,
                                                 reply_preview,
@@ -945,6 +1266,8 @@ pub fn MarmotChatWorkspace(
                 {
                     let gid_accept = canonical_gid.clone();
                     let gid_decline = canonical_gid.clone();
+                    let gid_step_down = canonical_gid.clone();
+                    let gid_ignore = canonical_gid.clone();
                     let welcomer_pk = group.welcomer_pubkey_hex.clone().unwrap_or_default();
                     let welcomer_name = if welcomer_pk.is_empty() {
                         "Unknown inviter".to_string()
@@ -956,6 +1279,8 @@ pub fn MarmotChatWorkspace(
                     let welcomer_trusted =
                         !welcomer_pk.is_empty() && wot_store::is_known_or_trusted(&welcomer_pk);
                     let decision_busy = *invite_decision_busy.read();
+                    let pending_step_down = *decline_admin_step_down_count.read();
+                    let is_admin_depletion = *decline_admin_depletion.read();
                     rsx! {
                         div { class: "border-t border-emerald-500/30 bg-card/95 p-3.5 sm:p-4 space-y-2.5 shrink-0",
                             div { class: "flex items-start gap-2.5",
@@ -981,7 +1306,65 @@ pub fn MarmotChatWorkspace(
                                     }
                                 }
                             }
-                            div { class: "flex items-center gap-2",
+                            if let Some(active_admins) = pending_step_down {
+                                div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300",
+                                    span {
+                                        "You were granted an admin seat ({active_admins} live admins). Confirm stepping down as admin and broadcasting Leave, or choose Ignore & Forget to drop locally without contacting relays."
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: decision_busy,
+                                        class: "px-3 py-1.5 rounded-lg bg-destructive text-destructive-foreground font-semibold disabled:opacity-50 cursor-pointer",
+                                        onclick: move |_| {
+                                            if *invite_decision_busy.peek() {
+                                                return;
+                                            }
+                                            let gid = gid_step_down.clone();
+                                            let toast = toast;
+                                            invite_decision_busy.set(true);
+                                            spawn(async move {
+                                                if let Some(port) = marmot_ui_port() {
+                                                    match port.decline_pending_group_invitation(gid, true).await {
+                                                        Ok(MarmotDeclineInviteOutcome::Declined) => {
+                                                            decline_admin_step_down_count.set(None);
+                                                            toast.info(
+                                                                "Stepped down and left group".to_string(),
+                                                                ToastOptions::new(),
+                                                            );
+                                                            if let Some(cb) = on_back {
+                                                                cb.call(());
+                                                            } else if !embedded {
+                                                                let _ = nav.push(route_paths::marmot());
+                                                            }
+                                                        }
+                                                        Ok(MarmotDeclineInviteOutcome::AdminDepletion) => {
+                                                            decline_admin_step_down_count.set(None);
+                                                            decline_admin_depletion.set(true);
+                                                        }
+                                                        Ok(MarmotDeclineInviteOutcome::AdminStepDownRequired { active_admin_count }) => {
+                                                            decline_admin_step_down_count.set(Some(active_admin_count));
+                                                        }
+                                                        Err(e) => {
+                                                            toast.error(
+                                                                format!("Couldn't publish Leave ({e}). You can use Ignore & Forget locally."),
+                                                                ToastOptions::new(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                invite_decision_busy.set(false);
+                                            });
+                                        },
+                                        "Confirm Step Down & Leave"
+                                    }
+                                }
+                            }
+                            if is_admin_depletion {
+                                div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300",
+                                    "You are the sole live admin in this invitation, so MLS cannot step down on relays. Use Ignore & Forget to remove it locally with zero relay contact."
+                                }
+                            }
+                            div { class: "flex flex-wrap items-center gap-2",
                                 button {
                                     r#type: "button",
                                     disabled: decision_busy,
@@ -1041,8 +1424,8 @@ pub fn MarmotChatWorkspace(
                                         invite_decision_busy.set(true);
                                         spawn(async move {
                                             if let Some(port) = marmot_ui_port() {
-                                                match port.decline_pending_group_invitation(gid).await {
-                                                    Ok(()) => {
+                                                match port.decline_pending_group_invitation(gid, false).await {
+                                                    Ok(MarmotDeclineInviteOutcome::Declined) => {
                                                         toast.info(
                                                             "Invitation declined and left group".to_string(),
                                                             ToastOptions::new(),
@@ -1053,9 +1436,17 @@ pub fn MarmotChatWorkspace(
                                                             let _ = nav.push(route_paths::marmot());
                                                         }
                                                     }
+                                                    Ok(MarmotDeclineInviteOutcome::AdminStepDownRequired { active_admin_count }) => {
+                                                        decline_admin_step_down_count.set(Some(active_admin_count));
+                                                        decline_admin_depletion.set(false);
+                                                    }
+                                                    Ok(MarmotDeclineInviteOutcome::AdminDepletion) => {
+                                                        decline_admin_step_down_count.set(None);
+                                                        decline_admin_depletion.set(true);
+                                                    }
                                                     Err(e) => {
                                                         toast.error(
-                                                            format!("Couldn't decline invitation: {e}"),
+                                                            format!("Couldn't publish Leave ({e}). Use Ignore & Forget to drop locally."),
                                                             ToastOptions::new(),
                                                         );
                                                     }
@@ -1066,6 +1457,46 @@ pub fn MarmotChatWorkspace(
                                     },
                                     XIcon { class: "w-3.5 h-3.5".to_string() }
                                     span { "Decline & Leave" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: decision_busy,
+                                    title: "Drop this invitation locally without contacting group relays",
+                                    class: "inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground disabled:opacity-50 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        if *invite_decision_busy.peek() {
+                                            return;
+                                        }
+                                        let gid = gid_ignore.clone();
+                                        let toast = toast;
+                                        invite_decision_busy.set(true);
+                                        spawn(async move {
+                                            if let Some(port) = marmot_ui_port() {
+                                                match port.decline_pending_group_invitation_local(gid).await {
+                                                    Ok(()) => {
+                                                        toast.info(
+                                                            "Invitation ignored and forgotten locally".to_string(),
+                                                            ToastOptions::new(),
+                                                        );
+                                                        if let Some(cb) = on_back {
+                                                            cb.call(());
+                                                        } else if !embedded {
+                                                            let _ = nav.push(route_paths::marmot());
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        toast.error(
+                                                            format!("Couldn't forget invitation locally: {e}"),
+                                                            ToastOptions::new(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            invite_decision_busy.set(false);
+                                        });
+                                    },
+                                    TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { "Ignore & Forget" }
                                 }
                             }
                         }
@@ -1359,6 +1790,7 @@ fn MarmotComposer(
             .unwrap_or_default()
     });
     let mut edit_buffer = use_signal(String::new);
+    let mut show_voice_recorder = use_signal(|| false);
     let sending = use_signal(|| false);
 
     // Reload persisted draft when switching groups.
@@ -1366,6 +1798,7 @@ fn MarmotComposer(
         let gid = group_id.read().to_ascii_lowercase();
         let rk = format!("mls:{gid}");
         edit_buffer.set(String::new());
+        show_voice_recorder.set(false);
         if let Some(port) = marmot_ui_port() {
             draft.set(port.get_draft_peek(&rk));
         } else {
@@ -1440,6 +1873,7 @@ fn MarmotComposer(
         }
     };
     let on_media_picked_input = on_media_picked.clone();
+    let upload_for_voice = upload_single.clone();
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     let upload_for_paste = upload_single;
 
@@ -1560,6 +1994,41 @@ fn MarmotComposer(
                 }
             }
 
+            // Inline MLS-encrypted Voice-Note Recorder panel (scrubbed & uploaded via Blossom)
+            if *show_voice_recorder.read() {
+                MarmotInlineVoiceRecorder {
+                    disabled: *uploading_media.read() || composer_blocked,
+                    on_close: move |_| show_voice_recorder.set(false),
+                    on_complete: {
+                        let upload_voice = upload_for_voice.clone();
+                        move |(bytes, mime_type): (Vec<u8>, String)| {
+                            show_voice_recorder.set(false);
+                            let ext = if mime_type.contains("mp4") || mime_type.contains("m4a") {
+                                "m4a"
+                            } else if mime_type.contains("ogg") {
+                                "ogg"
+                            } else if mime_type.contains("wav") {
+                                "wav"
+                            } else {
+                                "webm"
+                            };
+                            let clean_mime = mime_type
+                                .split(';')
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("audio/webm")
+                                .to_string();
+                            upload_voice(PickedFile {
+                                name: format!("voice-note.{ext}"),
+                                bytes,
+                                mime_type: clean_mime,
+                            });
+                        }
+                    },
+                }
+            }
+
             // Hidden cross-platform file picker input
             input {
                 r#type: "file",
@@ -1581,6 +2050,22 @@ fn MarmotComposer(
                     } else {
                         ImageAltIcon { class: "w-4 h-4".to_string() }
                     }
+                }
+                button {
+                    r#type: "button",
+                    title: "Record encrypted voice note (MLS + Blossom)",
+                    aria_label: "Record encrypted voice note",
+                    disabled: *uploading_media.read(),
+                    class: if *show_voice_recorder.read() {
+                        "p-2 rounded-xl bg-primary/15 text-primary transition cursor-pointer shrink-0"
+                    } else {
+                        "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50 shrink-0"
+                    },
+                    onclick: move |_| {
+                        let next = !*show_voice_recorder.peek();
+                        show_voice_recorder.set(next);
+                    },
+                    MicrophoneIcon { class: "w-4 h-4".to_string() }
                 }
                 button {
                     r#type: "button",
@@ -2006,6 +2491,7 @@ fn MarmotMessageRow(
     deletion: Option<crate::components::message_index::DeletionRecord>,
     edited: bool,
     reactions: Vec<ReactionEntry>,
+    grouped_reactions: Vec<GroupedReaction>,
     thread_count: usize,
     thread_root_id: String,
     reply_preview: Option<(Option<String>, String)>,
@@ -2029,36 +2515,6 @@ fn MarmotMessageRow(
     } else {
         Vec::new()
     };
-
-    // Group reactions by emoji display key and track our own reaction event ID for 1-click toggle.
-    let mut grouped_rxns: Vec<(
-        String,
-        usize,
-        Option<nostrblue_protocol::marmot_media::MarmotMediaAttachment>,
-        Option<String>,
-    )> = Vec::new();
-    for r in &reactions {
-        let key = if r.emoji == "+" {
-            "👍".to_string()
-        } else {
-            r.emoji.clone()
-        };
-        let is_own_rxn = !our_pubkey_hex.is_empty()
-            && r.sender_pubkey_hex.eq_ignore_ascii_case(&our_pubkey_hex);
-        if let Some(existing) = grouped_rxns.iter_mut().find(|(k, _, _, _)| k == &key) {
-            existing.1 += 1;
-            if is_own_rxn && existing.3.is_none() {
-                existing.3 = Some(r.event_id.clone());
-            }
-        } else {
-            grouped_rxns.push((
-                key,
-                1,
-                r.custom_imeta.clone(),
-                is_own_rxn.then(|| r.event_id.clone()),
-            ));
-        }
-    }
 
     let row_align = if is_mine { "justify-end" } else { "justify-start" };
     let bubble_class = if deletion.is_some() {
@@ -2272,10 +2728,15 @@ fn MarmotMessageRow(
                 }
 
                 // Interactive reaction pills row (1-click toggle own reaction + details viewer)
-                if !grouped_rxns.is_empty() {
+                if !grouped_reactions.is_empty() {
                     div { class: "flex flex-wrap items-center gap-1 px-1",
-                        for (emoji_str, count, custom_imeta, own_rxn_eid) in grouped_rxns {
+                        for rxn in grouped_reactions {
                             {
+                                let emoji_str = rxn.emoji;
+                                let count = rxn.count;
+                                let custom_imeta = rxn.custom_imeta;
+                                let rxn_withhold_remote = rxn.withhold_custom_imeta;
+                                let own_rxn_eid = rxn.own_reaction_event_id;
                                 let tid = message.event_id.clone();
                                 let em_click = emoji_str.clone();
                                 let is_mine_rxn = own_rxn_eid.is_some();
@@ -2311,7 +2772,7 @@ fn MarmotMessageRow(
                                                 group_id: group_id.clone(),
                                                 attachment: att,
                                                 compact_emoji: true,
-                                                withhold_remote,
+                                                withhold_remote: rxn_withhold_remote,
                                             }
                                         } else {
                                             span { "{emoji_str}" }
@@ -2369,11 +2830,18 @@ fn MarmotMessageRow(
                         EmojiPicker {
                             icon_only: true,
                             on_emoji_selected: move |sel| {
-                                let em = match sel {
-                                    nostrblue_core::utils::custom_emoji::EmojiSelection::Native { emoji } => emoji,
-                                    nostrblue_core::utils::custom_emoji::EmojiSelection::Custom { shortcode, .. } => format!(":{shortcode}:"),
-                                };
-                                actions.on_react.call((tid_for_picker.clone(), em, None));
+                                match sel {
+                                    nostrblue_core::utils::custom_emoji::EmojiSelection::Native { emoji } => {
+                                        actions.on_react.call((tid_for_picker.clone(), emoji, None));
+                                    }
+                                    nostrblue_core::utils::custom_emoji::EmojiSelection::Custom { shortcode, url, .. } => {
+                                        actions.on_custom_react.call((
+                                            tid_for_picker.clone(),
+                                            shortcode,
+                                            url,
+                                        ));
+                                    }
+                                }
                             },
                         }
                         button {
@@ -2434,6 +2902,585 @@ fn MarmotMessageRow(
                         CodeBracketIcon { class: "w-3.5 h-3.5".to_string() }
                     }
                 }
+            }
+        }
+    }
+}
+
+static MARMOT_VOICE_REC_COUNTER: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
+
+const MARMOT_VOICE_MAX_SECS: f64 = 60.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarmotVoicePreset {
+    Original,
+    Deep,
+    High,
+    Neutral,
+}
+
+impl MarmotVoicePreset {
+    const ALL: &'static [MarmotVoicePreset] = &[
+        MarmotVoicePreset::Original,
+        MarmotVoicePreset::Deep,
+        MarmotVoicePreset::High,
+        MarmotVoicePreset::Neutral,
+    ];
+
+    fn as_js(self) -> &'static str {
+        match self {
+            MarmotVoicePreset::Original => "original",
+            MarmotVoicePreset::Deep => "deep",
+            MarmotVoicePreset::High => "high",
+            MarmotVoicePreset::Neutral => "neutral",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            MarmotVoicePreset::Original => "Original",
+            MarmotVoicePreset::Deep => "Deep",
+            MarmotVoicePreset::High => "High",
+            MarmotVoicePreset::Neutral => "Neutral",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum MarmotVoiceState {
+    Idle,
+    Recording,
+    Processing,
+    Ready {
+        duration: f64,
+        size_bytes: usize,
+        mime_type: String,
+    },
+    Error(String),
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarmotJsStartStop {
+    success: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarmotJsRecorderStatus {
+    #[serde(default)]
+    ready: bool,
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default, rename = "mimeType")]
+    mime_type: String,
+    #[serde(default, rename = "sizeBytes")]
+    size_bytes: usize,
+    #[serde(default, rename = "previewUrl")]
+    preview_url: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MarmotJsBase64Export {
+    success: bool,
+    #[serde(default)]
+    base64: String,
+    #[serde(default, rename = "mimeType")]
+    mime_type: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[cfg(not(feature = "web"))]
+const MARMOT_VOICE_RECORDER_INJECT_SCRIPT: &str = concat!(
+    "try {\n",
+    "  if (window.voiceRecorderManager) {\n",
+    "    return { ok: true };\n",
+    "  }\n",
+    "  if (!window.__nbVoiceRecorderInit) {\n",
+    "    const p = (async () => {\n",
+    include_str!("../../../../public/voice-recorder.js"),
+    "\n      if (typeof VoiceRecorderManager !== 'undefined') {\n",
+    "        window.VoiceRecorderManager = VoiceRecorderManager;\n",
+    "      }\n",
+    "      if (!window.voiceRecorderManager && typeof VoiceRecorderManager !== 'undefined') {\n",
+    "        window.voiceRecorderManager = new VoiceRecorderManager();\n",
+    "      }\n",
+    "      return true;\n",
+    "    })();\n",
+    "    window.__nbVoiceRecorderInit = p;\n",
+    "    try {\n",
+    "      await p;\n",
+    "    } finally {\n",
+    "      if (window.__nbVoiceRecorderInit === p) {\n",
+    "        window.__nbVoiceRecorderInit = null;\n",
+    "      }\n",
+    "    }\n",
+    "  } else {\n",
+    "    await window.__nbVoiceRecorderInit;\n",
+    "  }\n",
+    "  if (typeof window.voiceRecorderManager === 'undefined') {\n",
+    "    return { ok: false, error: 'voice-recorder.js loaded but window.voiceRecorderManager is unavailable' };\n",
+    "  }\n",
+    "  return { ok: true };\n",
+    "} catch (e) {\n",
+    "  return { ok: false, error: String((e && e.message) || e) };\n",
+    "}\n",
+);
+
+async fn ensure_marmot_voice_recorder_js() -> Result<(), String> {
+    #[cfg(feature = "web")]
+    {
+        nostrblue_platform::dom::ensure_script_loaded("/voice-recorder.js").await
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let ready = document::eval(MARMOT_VOICE_RECORDER_INJECT_SCRIPT)
+            .await
+            .map_err(|e| format!("Failed to load voice recorder runtime: {e:?}"))?;
+        if ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            Ok(())
+        } else {
+            let msg = ready
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Voice recorder runtime failed to initialize");
+            Err(msg.to_string())
+        }
+    }
+}
+
+fn marmot_voice_js_str(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+async fn marmot_voice_js_cleanup(recorder_id: &str) {
+    let id_lit = marmot_voice_js_str(recorder_id);
+    let script = format!(
+        "if (window.voiceRecorderManager) {{ window.voiceRecorderManager.cleanup({id_lit}); }}"
+    );
+    let _ = document::eval(&script).await;
+}
+
+fn format_marmot_voice_duration(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn format_marmot_voice_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Compact inline voice-note recorder for Marmot encrypted chats.
+///
+/// Reuses `public/voice-recorder.js` (including client-side WSOLA voice
+/// anonymization with compact Opus/WebM re-encoding) and hands the resulting
+/// audio bytes directly to the MIP-04 encrypted Blossom upload pipeline.
+#[component]
+fn MarmotInlineVoiceRecorder(
+    disabled: bool,
+    on_close: EventHandler<()>,
+    on_complete: EventHandler<(Vec<u8>, String)>,
+) -> Element {
+    let recorder_id = use_hook(|| {
+        let seq = MARMOT_VOICE_REC_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("marmot-voice-rec-{seq}")
+    });
+
+    let mut state = use_signal(|| MarmotVoiceState::Idle);
+    let mut elapsed_secs = use_signal(|| 0.0f64);
+    let mut preview_url = use_signal(String::new);
+    let mut active_preset = use_signal(|| MarmotVoicePreset::Original);
+    let mut applying_preset = use_signal(|| false);
+    let mut exporting = use_signal(|| false);
+    let session_guard = use_stale_guard();
+
+    use_effect(move || {
+        spawn(async move {
+            if let Err(e) = ensure_marmot_voice_recorder_js().await {
+                log::warn!("Marmot voice recorder preload skipped: {e}");
+            }
+        });
+    });
+
+    let drop_id = recorder_id.clone();
+    use_drop(move || {
+        let id = drop_id.clone();
+        spawn_forever_catch_unwind("marmot_voice_recorder_unmount", async move {
+            marmot_voice_js_cleanup(&id).await;
+        });
+    });
+
+    let rec_id_stop = recorder_id.clone();
+    let stop_recording = use_callback(move |_: ()| {
+        if !matches!(*state.peek(), MarmotVoiceState::Recording) {
+            return;
+        }
+        let stamp = session_guard.current();
+        let rec_id = rec_id_stop.clone();
+        state.set(MarmotVoiceState::Processing);
+        spawn(async move {
+            let id_lit = marmot_voice_js_str(&rec_id);
+            let stop_js = format!(
+                "return window.voiceRecorderManager ? window.voiceRecorderManager.stopRecording({id_lit}) : {{success:false,error:'Not ready'}};"
+            );
+            let _ = document::eval(&stop_js).await;
+
+            for _ in 0..80 {
+                nostrblue_platform::timer::sleep_ms(60).await;
+                if session_guard.is_stale(stamp) {
+                    return;
+                }
+                let poll_js = format!(
+                    "return window.voiceRecorderManager ? window.voiceRecorderManager.getStatus({id_lit}) : {{ready:false}};"
+                );
+                if let Ok(val) = document::eval(&poll_js).await
+                    && let Ok(status) = serde_json::from_value::<MarmotJsRecorderStatus>(val)
+                    && status.ready
+                {
+                    if status.success {
+                        preview_url.set(status.preview_url);
+                        active_preset.set(MarmotVoicePreset::Original);
+                        state.set(MarmotVoiceState::Ready {
+                            duration: status.duration,
+                            size_bytes: status.size_bytes,
+                            mime_type: status.mime_type,
+                        });
+                    } else {
+                        state.set(MarmotVoiceState::Error(
+                            status
+                                .error
+                                .unwrap_or_else(|| "Recording failed".to_string()),
+                        ));
+                    }
+                    return;
+                }
+            }
+            if !session_guard.is_stale(stamp) {
+                state.set(MarmotVoiceState::Error(
+                    "Timed out finalizing audio recording".to_string(),
+                ));
+            }
+        });
+    });
+
+    let rec_id_start = recorder_id.clone();
+    let start_recording = use_callback(move |_: ()| {
+        if let Some(port) = nostrblue_core::lifecycle::playback_port() {
+            port.pause();
+        }
+        let stamp = session_guard.bump();
+        let rec_id = rec_id_start.clone();
+        elapsed_secs.set(0.0);
+        applying_preset.set(false);
+        active_preset.set(MarmotVoicePreset::Original);
+        preview_url.set(String::new());
+
+        spawn(async move {
+            if let Err(e) = ensure_marmot_voice_recorder_js().await {
+                if !session_guard.is_stale(stamp) {
+                    state.set(MarmotVoiceState::Error(e));
+                }
+                return;
+            }
+            let _audio_intent = nostrblue_platform::webrtc::AudioCaptureIntentGuard::acquire();
+            let id_lit = marmot_voice_js_str(&rec_id);
+            let start_js = format!(
+                "return await window.voiceRecorderManager.startRecording({id_lit});"
+            );
+            let res = document::eval(&start_js).await;
+            drop(_audio_intent);
+            if session_guard.is_stale(stamp) {
+                marmot_voice_js_cleanup(&rec_id).await;
+                return;
+            }
+            match res
+                .ok()
+                .and_then(|v| serde_json::from_value::<MarmotJsStartStop>(v).ok())
+            {
+                Some(ok) if ok.success => {
+                    state.set(MarmotVoiceState::Recording);
+                    let started_ms = nostrblue_platform::timestamp::now_millis();
+                    loop {
+                        nostrblue_platform::timer::sleep_ms(100).await;
+                        if session_guard.is_stale(stamp)
+                            || !matches!(*state.peek(), MarmotVoiceState::Recording)
+                        {
+                            break;
+                        }
+                        let elapsed =
+                            nostrblue_platform::timestamp::now_millis().saturating_sub(started_ms)
+                                as f64
+                                / 1000.0;
+                        elapsed_secs.set(elapsed);
+                        if elapsed >= MARMOT_VOICE_MAX_SECS {
+                            stop_recording.call(());
+                            break;
+                        }
+                    }
+                }
+                Some(err) => {
+                    state.set(MarmotVoiceState::Error(
+                        err.error
+                            .unwrap_or_else(|| "Microphone permission denied".to_string()),
+                    ));
+                }
+                None => {
+                    state.set(MarmotVoiceState::Error(
+                        "Could not start microphone recording".to_string(),
+                    ));
+                }
+            }
+        });
+    });
+
+    let rec_id_preset = recorder_id.clone();
+    let apply_preset = use_callback(move |preset: MarmotVoicePreset| {
+        if *applying_preset.peek() || *active_preset.peek() == preset {
+            return;
+        }
+        let stamp = session_guard.current();
+        let rec_id = rec_id_preset.clone();
+        applying_preset.set(true);
+        spawn(async move {
+            let id_lit = marmot_voice_js_str(&rec_id);
+            let preset_lit = marmot_voice_js_str(preset.as_js());
+            let js = format!(
+                "return await window.voiceRecorderManager.applyPreset({id_lit}, {preset_lit});"
+            );
+            let res = document::eval(&js).await;
+            if session_guard.is_stale(stamp) {
+                return;
+            }
+            if let Ok(val) = res
+                && let Ok(status) = serde_json::from_value::<MarmotJsRecorderStatus>(val)
+                && status.success
+            {
+                active_preset.set(preset);
+                preview_url.set(status.preview_url);
+                state.set(MarmotVoiceState::Ready {
+                    duration: status.duration,
+                    size_bytes: status.size_bytes,
+                    mime_type: status.mime_type,
+                });
+            }
+            applying_preset.set(false);
+        });
+    });
+
+    let rec_id_discard = recorder_id.clone();
+    let discard_recording = use_callback(move |_: ()| {
+        let _ = session_guard.bump();
+        let rec_id = rec_id_discard.clone();
+        applying_preset.set(false);
+        preview_url.set(String::new());
+        elapsed_secs.set(0.0);
+        active_preset.set(MarmotVoicePreset::Original);
+        state.set(MarmotVoiceState::Idle);
+        spawn(async move {
+            marmot_voice_js_cleanup(&rec_id).await;
+        });
+    });
+
+    let rec_id_send = recorder_id.clone();
+    let send_voice = move |_| {
+        if disabled || *exporting.peek() || !matches!(*state.peek(), MarmotVoiceState::Ready { .. }) {
+            return;
+        }
+        let stamp = session_guard.current();
+        let rec_id = rec_id_send.clone();
+        exporting.set(true);
+        spawn(async move {
+            let id_lit = marmot_voice_js_str(&rec_id);
+            let js = format!(
+                "return window.voiceRecorderManager ? window.voiceRecorderManager.getResultBase64({id_lit}) : {{success:false,error:'Not ready'}};"
+            );
+            let res = document::eval(&js).await;
+            if session_guard.is_stale(stamp) {
+                return;
+            }
+            match res
+                .ok()
+                .and_then(|v| serde_json::from_value::<MarmotJsBase64Export>(v).ok())
+            {
+                Some(export) if export.success => {
+                    match base64::engine::general_purpose::STANDARD.decode(&export.base64) {
+                        Ok(bytes) => {
+                            let mime = if export.mime_type.is_empty() {
+                                "audio/webm".to_string()
+                            } else {
+                                export.mime_type
+                            };
+                            exporting.set(false);
+                            on_complete.call((bytes, mime));
+                            return;
+                        }
+                        Err(e) => {
+                            state.set(MarmotVoiceState::Error(format!(
+                                "Failed to decode recorded audio: {e}"
+                            )));
+                        }
+                    }
+                }
+                Some(err) => {
+                    state.set(MarmotVoiceState::Error(
+                        err.error
+                            .unwrap_or_else(|| "Failed to read recorded audio".to_string()),
+                    ));
+                }
+                None => {
+                    state.set(MarmotVoiceState::Error(
+                        "Voice recorder could not export recorded audio".to_string(),
+                    ));
+                }
+            }
+            exporting.set(false);
+        });
+    };
+
+    let current_state = state.read().clone();
+    let current_preset = *active_preset.read();
+    let is_applying = *applying_preset.read();
+    let is_exporting = *exporting.read();
+    let current_preview = preview_url.read().clone();
+
+    rsx! {
+        div { class: "rounded-xl border border-border bg-card/95 p-3 space-y-2.5",
+            div { class: "flex items-center justify-between gap-2",
+                div { class: "flex items-center gap-1.5 text-xs font-medium text-foreground",
+                    LockIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
+                    span { "Encrypted Voice Note (MLS + Blossom)" }
+                }
+                button {
+                    r#type: "button",
+                    title: "Close voice recorder",
+                    aria_label: "Close voice recorder",
+                    class: "p-1 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                    onclick: move |_| {
+                        discard_recording.call(());
+                        on_close.call(());
+                    },
+                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                }
+            }
+
+            match current_state {
+                MarmotVoiceState::Idle => rsx! {
+                    div { class: "flex items-center justify-between gap-3",
+                        span { class: "text-xs text-muted-foreground",
+                            "Up to 60s · Metadata stripped & encrypted before upload"
+                        }
+                        button {
+                            r#type: "button",
+                            disabled,
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium hover:opacity-90 disabled:opacity-50 transition cursor-pointer shrink-0",
+                            onclick: move |_| start_recording.call(()),
+                            MicrophoneIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { "Record" }
+                        }
+                    }
+                },
+                MarmotVoiceState::Recording => rsx! {
+                    div { class: "flex items-center justify-between gap-3",
+                        div { class: "flex items-center gap-2 text-xs font-medium text-destructive",
+                            span { class: "w-2 h-2 rounded-full bg-destructive animate-pulse" }
+                            span {
+                                "Recording {format_marmot_voice_duration(*elapsed_secs.read())} / 1:00"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-3 py-1.5 rounded-lg bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 transition cursor-pointer",
+                            onclick: move |_| stop_recording.call(()),
+                            "Stop"
+                        }
+                    }
+                },
+                MarmotVoiceState::Processing => rsx! {
+                    div { class: "flex items-center gap-2 text-xs text-muted-foreground py-1",
+                        SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                        span { "Finalizing audio…" }
+                    }
+                },
+                MarmotVoiceState::Ready { duration, size_bytes, mime_type } => rsx! {
+                    div { class: "space-y-2",
+                        if !current_preview.is_empty() {
+                            audio {
+                                controls: true,
+                                src: "{current_preview}",
+                                class: "w-full h-9",
+                            }
+                        }
+                        div { class: "flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground",
+                            span {
+                                "{format_marmot_voice_duration(duration)} · {format_marmot_voice_bytes(size_bytes)} · {mime_type}"
+                            }
+                            div { class: "flex items-center gap-1 flex-wrap",
+                                span { class: "text-[10px] font-medium text-muted-foreground mr-0.5",
+                                    "Voice mask:"
+                                }
+                                for preset in MarmotVoicePreset::ALL.iter().copied() {
+                                    button {
+                                        key: "mv-preset-{preset.as_js()}",
+                                        r#type: "button",
+                                        disabled: is_applying || is_exporting,
+                                        class: if current_preset == preset {
+                                            "px-2 py-0.5 rounded-md bg-primary text-primary-foreground text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                                        } else {
+                                            "px-2 py-0.5 rounded-md border border-border bg-background hover:bg-accent text-foreground text-[11px] cursor-pointer disabled:opacity-50"
+                                        },
+                                        onclick: move |_| apply_preset.call(preset),
+                                        "{preset.label()}"
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "flex items-center justify-end gap-2 pt-0.5",
+                            button {
+                                r#type: "button",
+                                disabled: is_applying || is_exporting,
+                                class: "px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50",
+                                onclick: move |_| discard_recording.call(()),
+                                "Re-record"
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: disabled || is_applying || is_exporting,
+                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition cursor-pointer",
+                                onclick: send_voice,
+                                if is_exporting || is_applying {
+                                    SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                    span { if is_applying { "Masking…" } else { "Sending…" } }
+                                } else {
+                                    SendIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { "Send Encrypted Voice Note" }
+                                }
+                            }
+                        }
+                    }
+                },
+                MarmotVoiceState::Error(msg) => rsx! {
+                    div { class: "flex items-center justify-between gap-2 text-xs text-destructive",
+                        span { class: "truncate", "{msg}" }
+                        button {
+                            r#type: "button",
+                            class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-foreground text-xs cursor-pointer shrink-0",
+                            onclick: move |_| discard_recording.call(()),
+                            "Try Again"
+                        }
+                    }
+                },
             }
         }
     }

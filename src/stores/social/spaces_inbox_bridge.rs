@@ -101,7 +101,14 @@ pub fn nip28_room_key(channel_id: &str) -> String {
 }
 
 fn normalize_relay_url(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = RelayUrl::parse(trimmed) {
+        return parsed.as_str().trim_end_matches('/').to_ascii_lowercase();
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
 }
 
 fn encode_relay_url(url: &str) -> String {
@@ -285,16 +292,20 @@ async fn fetch_nip29_inbox_groups(
             && let (Some(gid), Some(relay_raw)) = (parts.get(1), parts.get(2))
         {
             let gid_clean = gid.trim().to_string();
-            let relay_clean = normalize_relay_url(relay_raw);
+            let initial_relay = normalize_relay_url(relay_raw);
             if !gid_clean.is_empty()
-                && (relay_clean.starts_with("wss://") || relay_clean.starts_with("ws://"))
-                && seen.insert((relay_clean.clone(), gid_clean.clone()))
+                && (initial_relay.starts_with("wss://") || initial_relay.starts_with("ws://"))
             {
-                let hint_name = parts
-                    .get(3)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                raw_entries.push((relay_clean, gid_clean, hint_name));
+                let relay_clean = normalize_relay_url(
+                    &crate::utils::relay::upgrade_to_secure_relay_url(&initial_relay),
+                );
+                if seen.insert((relay_clean.clone(), gid_clean.clone())) {
+                    let hint_name = parts
+                        .get(3)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    raw_entries.push((relay_clean, gid_clean, hint_name));
+                }
             }
         }
     };
@@ -326,33 +337,31 @@ async fn fetch_nip29_inbox_groups(
 
     let target_urls: Vec<String> = by_relay.keys().cloned().collect();
     let connected = relay::coverage::ensure_gossip_relays_connected(client, &target_urls).await;
-    let connected_set: HashSet<String> = connected
-        .iter()
-        .map(|u| normalize_relay_url(u.as_str()))
+    let connected_by_norm: HashMap<String, RelayUrl> = connected
+        .into_iter()
+        .map(|u| (normalize_relay_url(u.as_str()), u))
         .collect();
 
     let mut meta_targets: Vec<(RelayUrl, Vec<Filter>)> = Vec::new();
     let mut msg_targets: Vec<(RelayUrl, Vec<Filter>)> = Vec::new();
+    let mut relay_signing_pks: HashMap<String, PublicKey> = HashMap::new();
     let d_tag = SingleLetterTag::from_char('d').expect("d is ASCII");
     let h_tag = SingleLetterTag::from_char('h').expect("h is ASCII");
 
     for (relay_url, entries) in &by_relay {
-        if !connected_set.contains(relay_url) {
-            continue;
-        }
-        let Ok(parsed_url) = RelayUrl::parse(relay_url) else {
+        let Some(parsed_url) = connected_by_norm.get(relay_url).cloned() else {
             continue;
         };
         let gids: Vec<String> = entries.iter().map(|(g, _)| g.clone()).collect();
-        meta_targets.push((
-            parsed_url.clone(),
-            vec![
-                Filter::new()
-                    .kind(Kind::Custom(KIND_GROUP_METADATA))
-                    .custom_tags(d_tag, gids.clone())
-                    .limit(gids.len().max(1)),
-            ],
-        ));
+        let mut meta_filter = Filter::new()
+            .kind(Kind::Custom(KIND_GROUP_METADATA))
+            .custom_tags(d_tag, gids.clone())
+            .limit(gids.len().saturating_mul(2).max(1));
+        if let Some(relay_pk) = relay::nip11_info::cached_relay_signing_pubkey(parsed_url.as_str()) {
+            meta_filter = meta_filter.author(relay_pk);
+            relay_signing_pks.insert(relay_url.clone(), relay_pk);
+        }
+        meta_targets.push((parsed_url.clone(), vec![meta_filter]));
         let per_group_filters: Vec<Filter> = gids
             .into_iter()
             .map(|g| {
@@ -365,86 +374,140 @@ async fn fetch_nip29_inbox_groups(
         msg_targets.push((parsed_url, per_group_filters));
     }
 
-    let meta_events = if !meta_targets.is_empty() {
-        nostr_client::fetch_with_client(
-            client,
-            nostr_client::FetchTarget::Targeted(meta_targets),
-            nostr_client::FetchProfile::Ui,
-        )
-        .await
-        .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let fetch_timeout = nostr_client::FetchProfile::Ui.timeout();
+    let (meta_report, msg_report) = tokio::join!(
+        nostr_client::fetch_events_per_relay_report(client, meta_targets, fetch_timeout),
+        nostr_client::fetch_events_per_relay_report(client, msg_targets, fetch_timeout),
+    );
 
-    let msg_events = if !msg_targets.is_empty() {
-        nostr_client::fetch_with_client(
-            client,
-            nostr_client::FetchTarget::Targeted(msg_targets),
-            nostr_client::FetchProfile::Ui,
-        )
-        .await
-        .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    // Index metadata by group_id (`d` tag)
-    let mut meta_by_gid: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-    for ev in &meta_events {
-        let gid = ev
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(String::as_str) == Some("d"))
-            .and_then(|t| t.as_slice().get(1))
-            .map(|s| s.trim().to_string());
-        if let Some(gid) = gid {
-            let name = ev
-                .tags
-                .iter()
-                .find(|t| t.as_slice().first().map(String::as_str) == Some("name"))
-                .and_then(|t| t.as_slice().get(1))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let picture = ev
-                .tags
-                .iter()
-                .find(|t| t.as_slice().first().map(String::as_str) == Some("picture"))
-                .and_then(|t| t.as_slice().get(1))
-                .map(|s| s.trim().to_string())
-                .filter(|s| crate::utils::validation::is_public_media_url(s));
-            meta_by_gid.insert(gid, (name, picture));
-        }
-    }
-
-    // Index messages by group_id (`h` tag)
-    let mut msgs_by_gid: HashMap<String, Vec<&nostr::event::Event>> = HashMap::new();
-    for ev in &msg_events {
-        if let Some(gid) = ev
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(String::as_str) == Some("h"))
-            .and_then(|t| t.as_slice().get(1))
-            .map(|s| s.trim().to_string())
-        {
-            msgs_by_gid.entry(gid).or_default().push(ev);
-        }
-    }
+    let meta_pages: Vec<(&str, &[nostr::event::Event])> = meta_report
+        .relays
+        .iter()
+        .map(|page| (page.relay_url.as_str(), page.events.as_slice()))
+        .collect();
+    let msg_pages: Vec<(&str, &[nostr::event::Event])> = msg_report
+        .relays
+        .iter()
+        .map(|page| (page.relay_url.as_str(), page.events.as_slice()))
+        .collect();
 
     let read_map = dms::DM_LAST_READ.resolve().snapshot_entries();
     let now = crate::platform::timestamp::now_secs();
+
+    Ok(assemble_nip29_inbox_groups(
+        by_relay,
+        &meta_pages,
+        &msg_pages,
+        &relay_signing_pks,
+        our_hex,
+        &read_map,
+        now,
+    ))
+}
+
+type Nip29RelayEntries = BTreeMap<String, Vec<(String, Option<String>)>>;
+
+fn extract_nip29_meta_fields(ev: &nostr::event::Event) -> (Option<String>, Option<String>) {
+    let name = ev
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("name"))
+        .and_then(|t| t.as_slice().get(1))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let picture = ev
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("picture"))
+        .and_then(|t| t.as_slice().get(1))
+        .map(|s| s.trim().to_string())
+        .filter(|s| crate::utils::validation::is_public_media_url(s));
+    (name, picture)
+}
+
+fn assemble_nip29_inbox_groups(
+    by_relay: Nip29RelayEntries,
+    meta_pages: &[(&str, &[nostr::event::Event])],
+    msg_pages: &[(&str, &[nostr::event::Event])],
+    relay_signing_pks: &HashMap<String, PublicKey>,
+    our_hex: &str,
+    read_map: &HashMap<String, u64>,
+    now: u64,
+) -> Vec<Nip29InboxGroup> {
+    // Index newest valid kind:39000 metadata strictly by `(normalized_relay_url, group_id)`.
+    let mut meta_by_room: HashMap<(String, String), &nostr::event::Event> = HashMap::new();
+    for (page_relay_url, events) in meta_pages {
+        let norm_relay = normalize_relay_url(page_relay_url);
+        let expected_pk = relay_signing_pks.get(&norm_relay).copied();
+        for ev in *events {
+            if ev.kind != Kind::Custom(KIND_GROUP_METADATA) {
+                continue;
+            }
+            if let Some(pk) = expected_pk
+                && ev.pubkey != pk
+            {
+                continue;
+            }
+            let Some(gid) = ev
+                .tags
+                .iter()
+                .find(|t| t.as_slice().first().map(String::as_str) == Some("d"))
+                .and_then(|t| t.as_slice().get(1))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let room_key = (norm_relay.clone(), gid);
+            let replace = meta_by_room.get(&room_key).is_none_or(|cur| {
+                (ev.created_at, std::cmp::Reverse(ev.id))
+                    > (cur.created_at, std::cmp::Reverse(cur.id))
+            });
+            if replace {
+                meta_by_room.insert(room_key, ev);
+            }
+        }
+    }
+
+    // Index kind:9 chat messages strictly by `(normalized_relay_url, group_id)`.
+    let mut msgs_by_room: HashMap<(String, String), Vec<&nostr::event::Event>> = HashMap::new();
+    for (page_relay_url, events) in msg_pages {
+        let norm_relay = normalize_relay_url(page_relay_url);
+        for ev in *events {
+            if ev.kind != Kind::Custom(KIND_GROUP_CHAT) {
+                continue;
+            }
+            let Some(gid) = ev
+                .tags
+                .iter()
+                .find(|t| t.as_slice().first().map(String::as_str) == Some("h"))
+                .and_then(|t| t.as_slice().get(1))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let entry = msgs_by_room.entry((norm_relay.clone(), gid)).or_default();
+            if !entry.iter().any(|existing| existing.id == ev.id) {
+                entry.push(ev);
+            }
+        }
+    }
+
     let mut results = Vec::new();
-
     for (relay_url, entries) in by_relay {
+        let norm_relay = normalize_relay_url(&relay_url);
         for (gid, hint_name) in entries {
-            let (meta_name, picture) = meta_by_gid.get(&gid).cloned().unwrap_or((None, None));
-            let name = meta_name
-                .or(hint_name)
-                .unwrap_or_else(|| gid.clone());
-            let mut room_msgs = msgs_by_gid.remove(&gid).unwrap_or_default();
-            room_msgs.sort_compact_by_key(|e| e.created_at.as_secs());
+            let room_tuple = (norm_relay.clone(), gid.clone());
+            let (meta_name, picture) = meta_by_room
+                .get(&room_tuple)
+                .copied()
+                .map_or((None, None), extract_nip29_meta_fields);
+            let name = meta_name.or(hint_name).unwrap_or_else(|| gid.clone());
+            let mut room_msgs = msgs_by_room.remove(&room_tuple).unwrap_or_default();
+            room_msgs.sort_compact_by_key(|e| (e.created_at.as_secs(), e.id));
 
-            let rk = nip29_room_key(&relay_url, &gid);
+            let rk = nip29_room_key(&norm_relay, &gid);
             let last_read = read_map.get(&rk).copied().unwrap_or(0);
             let unread_count = room_msgs
                 .iter()
@@ -465,11 +528,11 @@ async fn fetch_nip29_inbox_groups(
                         Some(last.pubkey.to_hex()),
                     )
                 } else {
-                    (0, format!("NIP-29 · {}", relay_host_label(&relay_url)), None)
+                    (0, format!("NIP-29 · {}", relay_host_label(&norm_relay)), None)
                 };
 
             results.push(Nip29InboxGroup {
-                relay_url: relay_url.clone(),
+                relay_url: norm_relay.clone(),
                 group_id: gid,
                 name,
                 picture,
@@ -481,7 +544,7 @@ async fn fetch_nip29_inbox_groups(
         }
     }
 
-    Ok(results)
+    results
 }
 
 async fn fetch_nip28_inbox_channels(
@@ -559,21 +622,38 @@ async fn fetch_nip28_inbox_channels(
     .await
     .unwrap_or_default();
 
-    let mut creator_by_ch: HashMap<String, String> = HashMap::new();
-    let mut info_by_ch: HashMap<String, (Option<String>, Option<String>, u64)> = HashMap::new();
+    let read_map = dms::DM_LAST_READ.resolve().snapshot_entries();
+    let now = crate::platform::timestamp::now_secs();
+    Ok(assemble_nip28_inbox_channels(
+        &ids,
+        &combined,
+        our_hex,
+        &read_map,
+        now,
+    ))
+}
+
+fn assemble_nip28_inbox_channels(
+    ids: &[EventId],
+    combined: &[nostr::event::Event],
+    our_hex: &str,
+    read_map: &HashMap<String, u64>,
+    now: u64,
+) -> Vec<Nip28InboxChannel> {
+    let mut creator_by_ch: HashMap<String, (String, u64)> = HashMap::new();
+    let mut creation_meta_by_ch: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut newest_meta_by_ch: HashMap<String, &nostr::event::Event> = HashMap::new();
     let mut msgs_by_ch: HashMap<String, Vec<&nostr::event::Event>> = HashMap::new();
 
-    for ev in &combined {
+    for ev in combined {
         if ev.kind == Kind::ChannelCreation {
             let cid = ev.id.to_hex();
-            creator_by_ch.insert(cid.clone(), ev.pubkey.to_hex());
+            creator_by_ch.insert(cid.clone(), (ev.pubkey.to_hex(), ev.created_at.as_secs()));
             let (name, pic) = parse_nip28_json_meta(&ev.content);
-            info_by_ch
-                .entry(cid)
-                .or_insert((name, pic, ev.created_at.as_secs()));
+            creation_meta_by_ch.entry(cid).or_insert((name, pic));
         }
     }
-    for ev in &combined {
+    for ev in combined {
         if ev.kind == Kind::ChannelMetadata
             && let Some(cid) = ev
                 .tags
@@ -581,23 +661,17 @@ async fn fetch_nip28_inbox_channels(
                 .find(|t| t.as_slice().first().map(String::as_str) == Some("e"))
                 .and_then(|t| t.as_slice().get(1))
                 .map(|s| s.trim().to_ascii_lowercase())
-            && creator_by_ch
-                .get(&cid)
-                .is_none_or(|creator| creator.eq_ignore_ascii_case(&ev.pubkey.to_hex()))
+            && creator_by_ch.get(&cid).is_some_and(|(creator, creation_ts)| {
+                creator.eq_ignore_ascii_case(&ev.pubkey.to_hex())
+                    && ev.created_at.as_secs() >= *creation_ts
+            })
         {
-            let ts = ev.created_at.as_secs();
-            let existing_ts = info_by_ch.get(&cid).map(|x| x.2).unwrap_or(0);
-            if ts >= existing_ts {
-                let (name, pic) = parse_nip28_json_meta(&ev.content);
-                let prev = info_by_ch.get(&cid).cloned();
-                info_by_ch.insert(
-                    cid,
-                    (
-                        name.or_else(|| prev.as_ref().and_then(|p| p.0.clone())),
-                        pic.or_else(|| prev.as_ref().and_then(|p| p.1.clone())),
-                        ts,
-                    ),
-                );
+            let replace = newest_meta_by_ch.get(&cid).is_none_or(|cur| {
+                (ev.created_at, std::cmp::Reverse(ev.id))
+                    > (cur.created_at, std::cmp::Reverse(cur.id))
+            });
+            if replace {
+                newest_meta_by_ch.insert(cid, ev);
             }
         } else if ev.kind == Kind::ChannelMessage
             && let Some(cid) = ev
@@ -615,23 +689,33 @@ async fn fetch_nip28_inbox_channels(
                 .and_then(|t| t.as_slice().get(1))
                 .map(|s| s.trim().to_ascii_lowercase())
         {
-            msgs_by_ch.entry(cid).or_default().push(ev);
+            let entry = msgs_by_ch.entry(cid).or_default();
+            if !entry.iter().any(|existing| existing.id == ev.id) {
+                entry.push(ev);
+            }
         }
     }
 
-    let read_map = dms::DM_LAST_READ.resolve().snapshot_entries();
-    let now = crate::platform::timestamp::now_secs();
     let mut out = Vec::with_capacity(ids.len());
 
     for eid in ids {
         let cid = eid.to_hex();
-        let (meta_name, picture, _) = info_by_ch.get(&cid).cloned().unwrap_or((None, None, 0));
+        let (base_name, base_pic) = creation_meta_by_ch
+            .get(&cid)
+            .cloned()
+            .unwrap_or((None, None));
+        let (meta_name, picture) = if let Some(meta_ev) = newest_meta_by_ch.get(&cid) {
+            let (upd_name, upd_pic) = parse_nip28_json_meta(&meta_ev.content);
+            (upd_name.or(base_name), upd_pic.or(base_pic))
+        } else {
+            (base_name, base_pic)
+        };
         let name = meta_name.unwrap_or_else(|| {
             let short = &cid[..cid.len().min(8)];
             format!("Channel #{short}")
         });
         let mut ch_msgs = msgs_by_ch.remove(&cid).unwrap_or_default();
-        ch_msgs.sort_compact_by_key(|e| e.created_at.as_secs());
+        ch_msgs.sort_compact_by_key(|e| (e.created_at.as_secs(), e.id));
 
         let rk = nip28_room_key(&cid);
         let last_read = read_map.get(&rk).copied().unwrap_or(0);
@@ -668,7 +752,7 @@ async fn fetch_nip28_inbox_channels(
         });
     }
 
-    Ok(out)
+    out
 }
 
 fn parse_nip28_json_meta(raw: &str) -> (Option<String>, Option<String>) {
@@ -1057,5 +1141,241 @@ mod tests {
             unsafe_channel.avatar,
             UnifiedChatAvatar::ImageUrl(_)
         ));
+    }
+
+    #[test]
+    fn nip28_metadata_fails_closed_without_creation_and_orders_updates_deterministically() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        use nostr::key::Keys;
+        use nostr::types::Timestamp;
+
+        let creator = Keys::generate();
+        let attacker = Keys::generate();
+        let viewer = Keys::generate();
+        let viewer_hex = viewer.public_key().to_hex();
+
+        // Channel 1: kind 40 is absent, attacker sends kind 41 -> MUST fail closed.
+        let missing_cid = EventId::from_hex(&"cc".repeat(32)).unwrap();
+        let spoof_missing = EventBuilder::new(
+            Kind::ChannelMetadata,
+            r#"{"name":"Spoofed Channel","picture":"https://cdn.example.com/evil.png"}"#,
+        )
+        .tag(Tag::parse(["e", &missing_cid.to_hex()]).unwrap())
+        .custom_created_at(Timestamp::from(2_000))
+        .finalize(&attacker)
+        .unwrap();
+
+        let assembled_missing = assemble_nip28_inbox_channels(
+            &[missing_cid],
+            &[spoof_missing],
+            &viewer_hex,
+            &HashMap::new(),
+            3_000,
+        );
+        assert_eq!(assembled_missing.len(), 1);
+        assert_eq!(assembled_missing[0].name, "Channel #cccccccc");
+        assert_eq!(assembled_missing[0].picture, None);
+
+        // Channel 2: kind 40 present, attacker sends newer kind 41 (rejected),
+        // creator sends two same-timestamp kind 41 events -> deterministic by Reverse(id).
+        let creation = EventBuilder::new(
+            Kind::ChannelCreation,
+            r#"{"name":"Original","picture":"https://cdn.example.com/base.png"}"#,
+        )
+        .custom_created_at(Timestamp::from(1_000))
+        .finalize(&creator)
+        .unwrap();
+        let cid = creation.id;
+
+        let attacker_meta = EventBuilder::new(
+            Kind::ChannelMetadata,
+            r#"{"name":"Hijacked","picture":"https://cdn.example.com/bad.png"}"#,
+        )
+        .tag(Tag::parse(["e", &cid.to_hex()]).unwrap())
+        .custom_created_at(Timestamp::from(5_000))
+        .finalize(&attacker)
+        .unwrap();
+
+        let creator_meta_a = EventBuilder::new(Kind::ChannelMetadata, r#"{"name":"Creator A"}"#)
+            .tag(Tag::parse(["e", &cid.to_hex()]).unwrap())
+            .custom_created_at(Timestamp::from(2_000))
+            .finalize(&creator)
+            .unwrap();
+        let creator_meta_b = EventBuilder::new(Kind::ChannelMetadata, r#"{"name":"Creator B"}"#)
+            .tag(Tag::parse(["e", &cid.to_hex()]).unwrap())
+            .custom_created_at(Timestamp::from(2_000))
+            .finalize(&creator)
+            .unwrap();
+        let expected_winner_name = if creator_meta_a.id < creator_meta_b.id {
+            "Creator A"
+        } else {
+            "Creator B"
+        };
+
+        let fwd = assemble_nip28_inbox_channels(
+            &[cid],
+            &[
+                creation.clone(),
+                attacker_meta.clone(),
+                creator_meta_a.clone(),
+                creator_meta_b.clone(),
+            ],
+            &viewer_hex,
+            &HashMap::new(),
+            6_000,
+        );
+        let rev = assemble_nip28_inbox_channels(
+            &[cid],
+            &[creator_meta_b, creator_meta_a, attacker_meta, creation],
+            &viewer_hex,
+            &HashMap::new(),
+            6_000,
+        );
+        assert_eq!(fwd[0].name, expected_winner_name);
+        assert_eq!(rev[0].name, expected_winner_name);
+        assert_eq!(
+            fwd[0].picture.as_deref(),
+            Some("https://cdn.example.com/base.png")
+        );
+        assert_eq!(fwd[0].picture, rev[0].picture);
+    }
+
+    #[test]
+    fn nip29_same_group_id_across_two_relays_never_collides_or_steals_messages() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        use nostr::key::Keys;
+        use nostr::types::Timestamp;
+
+        let relay_a_url = "wss://alpha.groups.example";
+        let relay_b_url = "wss://beta.groups.example";
+        let relay_a_keys = Keys::generate();
+        let relay_b_keys = Keys::generate();
+        let attacker_keys = Keys::generate();
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let viewer = Keys::generate();
+        let viewer_hex = viewer.public_key().to_hex();
+
+        let mut by_relay: Nip29RelayEntries = BTreeMap::new();
+        by_relay.insert(relay_a_url.to_string(), vec![("general".to_string(), None)]);
+        by_relay.insert(relay_b_url.to_string(), vec![("general".to_string(), None)]);
+
+        // Relay A: older + newer metadata, plus a spoofed attacker kind:39000 that must be ignored
+        // when NIP-11 relay signing key is known.
+        let meta_a_old = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![
+                Tag::parse(["d", "general"]).unwrap(),
+                Tag::parse(["name", "Alpha Old"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&relay_a_keys)
+            .unwrap();
+        let meta_a_new = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![
+                Tag::parse(["d", "general"]).unwrap(),
+                Tag::parse(["name", "Alpha General"]).unwrap(),
+                Tag::parse(["picture", "https://cdn.example.com/alpha.png"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(1_500))
+            .finalize(&relay_a_keys)
+            .unwrap();
+        let meta_a_spoof = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![
+                Tag::parse(["d", "general"]).unwrap(),
+                Tag::parse(["name", "Spoofed Alpha"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(9_000))
+            .finalize(&attacker_keys)
+            .unwrap();
+
+        // Relay B: metadata + a wrong-kind event carrying `d=general` that must be ignored.
+        let meta_b = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![
+                Tag::parse(["d", "general"]).unwrap(),
+                Tag::parse(["name", "Beta General"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(1_200))
+            .finalize(&relay_b_keys)
+            .unwrap();
+        let wrong_kind_meta_b = EventBuilder::new(Kind::TextNote, "")
+            .tags(vec![
+                Tag::parse(["d", "general"]).unwrap(),
+                Tag::parse(["name", "Wrong Kind"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(8_000))
+            .finalize(&relay_b_keys)
+            .unwrap();
+
+        // Distinct messages on each relay sharing `h = general`, plus a wrong-kind event on Relay B.
+        let msg_a1 = EventBuilder::new(Kind::Custom(KIND_GROUP_CHAT), "Hello from Alpha")
+            .tag(Tag::parse(["h", "general"]).unwrap())
+            .custom_created_at(Timestamp::from(2_000))
+            .finalize(&alice)
+            .unwrap();
+        let msg_b1 = EventBuilder::new(Kind::Custom(KIND_GROUP_CHAT), "First on Beta")
+            .tag(Tag::parse(["h", "general"]).unwrap())
+            .custom_created_at(Timestamp::from(2_100))
+            .finalize(&bob)
+            .unwrap();
+        let msg_b2 = EventBuilder::new(Kind::Custom(KIND_GROUP_CHAT), "Second on Beta")
+            .tag(Tag::parse(["h", "general"]).unwrap())
+            .custom_created_at(Timestamp::from(2_200))
+            .finalize(&bob)
+            .unwrap();
+        let wrong_kind_msg_b = EventBuilder::new(Kind::TextNote, "Not a group chat message")
+            .tag(Tag::parse(["h", "general"]).unwrap())
+            .custom_created_at(Timestamp::from(2_900))
+            .finalize(&bob)
+            .unwrap();
+
+        let meta_a_events = vec![meta_a_old, meta_a_new, meta_a_spoof];
+        let meta_b_events = vec![meta_b, wrong_kind_meta_b];
+        let msg_a_events = vec![msg_a1];
+        let msg_b_events = vec![msg_b1, msg_b2, wrong_kind_msg_b];
+
+        let mut relay_signing_pks = HashMap::new();
+        relay_signing_pks.insert(relay_a_url.to_string(), relay_a_keys.public_key());
+        relay_signing_pks.insert(relay_b_url.to_string(), relay_b_keys.public_key());
+
+        let groups = assemble_nip29_inbox_groups(
+            by_relay,
+            &[
+                ("WSS://ALPHA.GROUPS.EXAMPLE/", meta_a_events.as_slice()),
+                ("wss://beta.groups.example/", meta_b_events.as_slice()),
+            ],
+            &[
+                ("wss://alpha.groups.example/", msg_a_events.as_slice()),
+                ("WSS://BETA.GROUPS.EXAMPLE/", msg_b_events.as_slice()),
+            ],
+            &relay_signing_pks,
+            &viewer_hex,
+            &HashMap::new(),
+            3_000,
+        );
+
+        assert_eq!(groups.len(), 2);
+        let alpha = groups
+            .iter()
+            .find(|g| g.relay_url == relay_a_url && g.group_id == "general")
+            .expect("alpha general group");
+        let beta = groups
+            .iter()
+            .find(|g| g.relay_url == relay_b_url && g.group_id == "general")
+            .expect("beta general group");
+
+        assert_eq!(alpha.name, "Alpha General");
+        assert_eq!(
+            alpha.picture.as_deref(),
+            Some("https://cdn.example.com/alpha.png")
+        );
+        assert_eq!(alpha.last_preview, "Hello from Alpha");
+        assert_eq!(alpha.last_activity_ts, 2_000);
+        assert_eq!(alpha.unread_count, 1);
+
+        assert_eq!(beta.name, "Beta General");
+        assert_eq!(beta.picture, None);
+        assert_eq!(beta.last_preview, "Second on Beta");
+        assert_eq!(beta.last_activity_ts, 2_200);
+        assert_eq!(beta.unread_count, 2);
     }
 }

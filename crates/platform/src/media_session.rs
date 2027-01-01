@@ -40,12 +40,22 @@ pub async fn set_playback_state(playing: bool) {
 
 #[cfg(feature = "web")]
 pub async fn set_position_state(duration: f64, position: f64, playback_rate: f64) {
-    if duration <= 0.0 || duration.is_infinite() {
+    if !duration.is_finite() || duration <= 0.0 {
         return;
     }
+    let clamped_pos = if position.is_finite() {
+        position.clamp(0.0, duration)
+    } else {
+        0.0
+    };
+    let safe_rate = if playback_rate.is_finite() && playback_rate > 0.0 {
+        playback_rate
+    } else {
+        1.0
+    };
     let script = format!(
-        "if ('mediaSession' in navigator) {{ navigator.mediaSession.setPositionState({{ duration: {}, playbackRate: {}, position: {} }}); }}",
-        duration, playback_rate, position
+        "if ('mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function') {{ try {{ navigator.mediaSession.setPositionState({{ duration: {}, playbackRate: {}, position: {} }}); }} catch (_) {{}} }}",
+        duration, safe_rate, clamped_pos
     );
     let _ = dioxus::document::eval(&script).await;
 }
@@ -55,20 +65,47 @@ pub async fn setup_action_handlers(audio_id: &str) {
     let audio_id_json = serde_json::to_string(audio_id).unwrap_or_else(|_| "''".to_string());
     let script = format!(
         r#"if ('mediaSession' in navigator) {{
-            var audio = document.getElementById({audio_id_json});
-            if (audio) {{
-                navigator.mediaSession.setActionHandler('play', function() {{ audio.play(); }});
-                navigator.mediaSession.setActionHandler('pause', function() {{ audio.pause(); }});
-                navigator.mediaSession.setActionHandler('seekto', function(details) {{
-                    if (details.seekTime !== undefined) {{ audio.currentTime = details.seekTime; }}
-                }});
-                navigator.mediaSession.setActionHandler('nexttrack', function() {{
-                    audio.dispatchEvent(new CustomEvent('mediaaction', {{ detail: 'next' }}));
-                }});
-                navigator.mediaSession.setActionHandler('previoustrack', function() {{
-                    audio.dispatchEvent(new CustomEvent('mediaaction', {{ detail: 'previous' }}));
-                }});
-            }}
+            var audioId = {audio_id_json};
+            var getAudio = function() {{ return document.getElementById(audioId); }};
+            var emit = function(detail) {{
+                window.dispatchEvent(new CustomEvent('mediaaction', {{ detail: detail }}));
+            }};
+            var bind = function(action, handler) {{
+                try {{ navigator.mediaSession.setActionHandler(action, handler); }} catch (_) {{}}
+            }};
+            bind('play', function() {{
+                var a = getAudio();
+                if (a && a.paused) {{
+                    try {{ var p = a.play(); if (p && p.catch) p.catch(function() {{}}); }} catch (_) {{}}
+                }}
+                emit({{ action: 'play' }});
+            }});
+            bind('pause', function() {{
+                var a = getAudio();
+                if (a && !a.paused) {{ a.pause(); }}
+                emit({{ action: 'pause' }});
+            }});
+            bind('seekto', function(details) {{
+                if (details && typeof details.seekTime === 'number' && isFinite(details.seekTime)) {{
+                    var a = getAudio();
+                    if (a) {{ a.currentTime = details.seekTime; }}
+                    emit({{ action: 'seekto', seekTime: details.seekTime }});
+                }}
+            }});
+            bind('seekbackward', function(details) {{
+                var offset = (details && typeof details.seekOffset === 'number' && isFinite(details.seekOffset)) ? details.seekOffset : null;
+                emit({{ action: 'seekbackward', seekOffset: offset }});
+            }});
+            bind('seekforward', function(details) {{
+                var offset = (details && typeof details.seekOffset === 'number' && isFinite(details.seekOffset)) ? details.seekOffset : null;
+                emit({{ action: 'seekforward', seekOffset: offset }});
+            }});
+            bind('nexttrack', function() {{
+                emit({{ action: 'nexttrack' }});
+            }});
+            bind('previoustrack', function() {{
+                emit({{ action: 'previoustrack' }});
+            }});
         }}"#
     );
     let _ = dioxus::document::eval(&script).await;

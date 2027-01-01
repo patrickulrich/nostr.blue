@@ -21,6 +21,9 @@ env:
   DX_VERSION: '0.7.12'
   WASM_BINDGEN_VERSION: '0.2.128'
   BINARYEN_VERSION: 'version_127'
+  ZSP_VERSION: '2.2.0'
+  # Verified SHA-256 of official zsp-2.2.0-linux-amd64.tar.gz (tag v2.2.0, commit d9193ccbb2c45e84afd6c4902bbeedcf5011067f).
+  ZSP_LINUX_AMD64_SHA256: '0e0861ee2ec8f63dad759c625e8af29be81c622141809c65b7a1b8a66cc71102'
   NODE_VERSION: '24'
   RELEASE_NOTES: "Automated release from main."
 
@@ -258,6 +261,9 @@ jobs:
     needs: metadata
     if: github.ref == 'refs/heads/main'
     timeout-minutes: 90
+    env:
+      # Shared by gradle/actions/setup-gradle@v6 cache restore/save and all Android Gradle steps.
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -341,7 +347,6 @@ jobs:
 
       - name: Build Android release APK
         env:
-          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
           ANDROID_BUILD_MODE: release
           ANDROID_KEYSTORE_FILE: .ci-secrets/android-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -369,7 +374,6 @@ jobs:
 
       - name: Build Play Store AAB
         env:
-          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
           ANDROID_BUILD_MODE: release
           ANDROID_KEYSTORE_FILE: .ci-secrets/android-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -389,8 +393,6 @@ jobs:
           ./scripts/verify-android-variants.sh --no-cargo-tree --aab "$AAB"
 
       - name: Validate AAB with bundletool when available
-        env:
-          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
         run: |
           BUNDLETOOL="$(find "$GRADLE_USER_HOME" "$HOME/.gradle" "$HOME/.cache" -type f \( -name 'bundletool-all*.jar' -o -name 'bundletool*.jar' \) 2>/dev/null | head -n1)"
           if [ -n "$BUNDLETOOL" ]; then
@@ -478,26 +480,47 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      - name: Create release
-        id: create_release
+      - name: Create or reuse draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.metadata.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "GitHub release $TAG already exists; leaving it unchanged."
-            echo "created=false" >> "$GITHUB_OUTPUT"
+            echo "GitHub release $TAG already exists (for verified commit $GITHUB_SHA); reconciling assets."
           else
-            gh release create "$TAG" --title "$TAG" --notes "$RELEASE_NOTES" --latest
-            echo "created=true" >> "$GITHUB_OUTPUT"
+            gh release create "$TAG" --draft --title "$TAG" --notes "$RELEASE_NOTES"
+            echo "Created draft GitHub release $TAG."
           fi
 
-      - name: Upload release assets
-        if: steps.create_release.outputs.created == 'true'
+      - name: Upload release assets (idempotent reconciliation)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.metadata.outputs.tag }}
-        run: gh release upload "$TAG" release-upload/*
+        run: gh release upload "$TAG" release-upload/* --clobber
+
+      - name: Verify all expected release assets are attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          ATTACHED="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          echo "Attached assets on $TAG:"
+          printf '%s\n' "$ATTACHED"
+          for expected in \
+            nostrblue-linux-x86_64.AppImage \
+            nostrblue-android-arm64-release.apk \
+            nostrblue-android-play-store-release.aab; do
+            if ! printf '%s\n' "$ATTACHED" | grep -Fxq "$expected"; then
+              echo "ERROR: Expected release asset '$expected' is missing from release $TAG" >&2
+              exit 1
+            fi
+          done
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false --latest
 
   deploy:
     name: Deploy Website
@@ -539,20 +562,35 @@ jobs:
           name: android-release
           path: release-assets
 
-      - name: Setup Go (for zsp)
-        uses: actions/setup-go@v6
-        with:
-          go-version: '1.24'
-
-      - name: Install Zapstore CLI (zsp)
-        run: go install github.com/zapstore/zsp/v2/cmd/zsp@latest
+      - name: Install pinned Zapstore CLI (zsp)
+        run: |
+          set -euo pipefail
+          TARBALL="zsp-${ZSP_VERSION}-linux-amd64.tar.gz"
+          URL="https://github.com/zapstore/zsp/releases/download/v${ZSP_VERSION}/${TARBALL}"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${TARBALL}" "$URL"
+          printf '%s  %s\n' "${ZSP_LINUX_AMD64_SHA256}" "${TMPDIR}/${TARBALL}" | sha256sum -c -
+          tar -xzf "${TMPDIR}/${TARBALL}" -C "${TMPDIR}" zsp
+          sudo install -m 0755 "${TMPDIR}/zsp" /usr/local/bin/zsp
+          INSTALLED_VERSION="$(/usr/local/bin/zsp --version)"
+          echo "Installed zsp: ${INSTALLED_VERSION}"
+          if ! printf '%s' "${INSTALLED_VERSION}" | grep -Fq "${ZSP_VERSION}"; then
+            echo "ERROR: Expected zsp version ${ZSP_VERSION}, got: ${INSTALLED_VERSION}" >&2
+            exit 1
+          fi
 
       - name: Publish release to Zapstore
         env:
           SIGN_WITH: ${{ secrets.ZAPSTORE_SIGN_WITH }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ZAPSTORE_RELAYS: ${{ vars.ZAPSTORE_RELAYS }}
         run: |
           if [ -z "$SIGN_WITH" ]; then
             echo "ERROR: ZAPSTORE_SIGN_WITH secret is not set" >&2
             exit 1
           fi
-          "$(go env GOPATH)/bin/zsp" publish zapstore.yaml
+          if [ -n "${ZAPSTORE_RELAYS:-}" ]; then
+            export RELAYS="${ZAPSTORE_RELAYS}"
+          fi
+          /usr/local/bin/zsp publish zapstore.yaml

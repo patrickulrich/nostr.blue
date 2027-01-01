@@ -27,6 +27,7 @@ pub fn ShopEvents() -> Element {
     let mut loading = use_signal(|| bundles.peek().is_empty());
     let mut wot_only = use_signal(|| false);
     let mut geohash_filter = use_signal(|| Option::<(String, String)>::None);
+    let mut geohash_precision = use_signal(|| 4usize);
     let mut query = use_signal(String::new);
     let mut show_past = use_signal(|| false);
 
@@ -63,16 +64,24 @@ pub fn ShopEvents() -> Element {
         let q = query.read().trim().to_ascii_lowercase();
         let wot = *wot_only.read();
         let gh = geohash_filter.read().as_ref().map(|(g, _)| g.clone());
+        let geo_prec = *geohash_precision.read();
         bundles
             .read()
             .iter()
             .filter(|b| !wot || shop_store::is_wot_trusted(&b.roster.organizer_pubkey))
             .filter(|b| {
                 if let Some(ref prefix) = gh {
-                    let match_roster =
-                        geohash_matches_with_neighbors(b.roster.geohash.as_deref(), prefix, 4);
+                    let match_roster = geohash_matches_with_neighbors(
+                        b.roster.geohash.as_deref(),
+                        prefix,
+                        geo_prec,
+                    );
                     let match_occ = b.occurrences.iter().any(|o| {
-                        geohash_matches_with_neighbors(o.event.geohash.as_deref(), prefix, 4)
+                        geohash_matches_with_neighbors(
+                            o.event.geohash.as_deref(),
+                            prefix,
+                            geo_prec,
+                        )
                     });
                     match_roster || match_occ
                 } else {
@@ -121,6 +130,8 @@ pub fn ShopEvents() -> Element {
                 on_toggle_wot: move |_| wot_only.with_mut(|v| *v = !*v),
                 around_me_label: geohash_filter.read().as_ref().map(|(_, l)| l.clone()),
                 on_select_geohash: move |v| geohash_filter.set(v),
+                geohash_precision: Some(*geohash_precision.read()),
+                on_select_precision: move |prec| geohash_precision.set(prec),
                 initial_search: query.read().clone(),
                 on_search_change: move |val| query.set(val),
             }

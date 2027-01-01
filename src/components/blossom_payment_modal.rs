@@ -29,7 +29,16 @@ pub fn BlossomPaymentModal() -> Element {
     let prompt = BLOSSOM_PAYMENT_PROMPT.read().clone();
     match prompt {
         None => rsx! {},
-        Some(prompt) => rsx! { PaymentModalInner { prompt } },
+        Some(prompt) => rsx! {
+            crate::components::PrivacyLockGate {
+                scope: crate::stores::privacy_lock::LockScope::Wallet,
+                label: Some("Blossom Payment".to_string()),
+                on_cancel: move |_| {
+                    dismiss_prompt();
+                },
+                PaymentModalInner { prompt }
+            }
+        },
     }
 }
 
@@ -202,6 +211,14 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
             if *paying.peek() || ambiguous_warning.peek().is_some() {
                 return;
             }
+            if crate::stores::privacy_lock::is_scope_locked_sync(
+                crate::stores::privacy_lock::LockScope::Wallet,
+            ) {
+                error.set(Some(
+                    "Wallet is locked. Unlock Privacy Lock to authorize payments.".to_string(),
+                ));
+                return;
+            }
             paying.set(true);
             error.set(None);
             status.set(None);
@@ -216,6 +233,15 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
             let selected_mint = active_mint.clone();
 
             spawn(async move {
+                if crate::stores::privacy_lock::is_scope_locked_sync(
+                    crate::stores::privacy_lock::LockScope::Wallet,
+                ) {
+                    error.set(Some(
+                        "Wallet is locked. Unlock Privacy Lock to authorize payments.".to_string(),
+                    ));
+                    paying.set(false);
+                    return;
+                }
                 // Direct Cashu BUD-07 X-Cashu proof path (preserves NUT-18 mint list + unit).
                 #[cfg(feature = "cashu")]
                 if rail_id == rail_ids::CASHU_DIRECT

@@ -308,7 +308,10 @@ impl GroupMessageIndex {
         let mut raw_valid: Vec<&DecryptedMarmotMessage> = Vec::with_capacity(messages.len());
 
         for m in messages {
-            if m.invalidated || m.expires_at.is_some_and(|exp| exp <= now_secs) {
+            if m.is_content_scrubbed()
+                || m.invalidated
+                || m.expires_at.is_some_and(|exp| exp <= now_secs)
+            {
                 continue;
             }
             let id_lower = m.event_id.to_ascii_lowercase();
@@ -383,12 +386,29 @@ impl GroupMessageIndex {
                         } else {
                             m.content.trim().to_string()
                         };
-                        let custom_shortcode = m.tags.iter().find_map(|t| {
-                            (t.first().map(String::as_str) == Some("emoji"))
-                                .then(|| t.get(1).cloned())
-                                .flatten()
+                        let emoji_tag = m.tags.iter().find(|t| {
+                            t.first().map(String::as_str) == Some("emoji")
                         });
-                        let custom_imeta = extract_imeta_attachments(&m.tags).into_iter().next();
+                        let custom_shortcode = emoji_tag.and_then(|t| t.get(1).cloned());
+                        let emoji_locator = emoji_tag
+                            .and_then(|t| t.get(2))
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty());
+                        let imetas = extract_imeta_attachments(&m.tags);
+                        // Canonical MIP-04 InlineEmoji matches `emoji[2]` to the
+                        // `imeta` locator URL; fall back to first `imeta` for legacy emitters.
+                        let custom_imeta = emoji_locator
+                            .and_then(|loc| {
+                                imetas
+                                    .iter()
+                                    .find(|att| {
+                                        att.blossom_urls()
+                                            .iter()
+                                            .any(|u| u.trim().eq_ignore_ascii_case(loc))
+                                    })
+                                    .cloned()
+                            })
+                            .or_else(|| imetas.into_iter().next());
                         let list = idx.reactions.entry(target_id).or_default();
                         // Deduplicate identical `(sender, emoji)` reaction pairs.
                         if !list.iter().any(|r| {
@@ -1027,59 +1047,89 @@ pub fn withholds_peer_remote_fetches(
     false
 }
 
+/// Grouped reaction pill ready for memoized rendering in `MarmotMessageRow`
+/// with per-reactor remote-fetch withholding precomputed (`P2-41`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupedReaction {
+    pub emoji: String,
+    pub count: usize,
+    pub custom_imeta: Option<MarmotMediaAttachment>,
+    /// True when the winning `custom_imeta` must not auto-fetch (either the
+    /// message/group withholds remote fetches OR every reactor supplying an
+    /// attachment is blocked/withheld).
+    pub withhold_custom_imeta: bool,
+    pub own_reaction_event_id: Option<String>,
+}
+
+/// Group reactions by display emoji key while enforcing per-reactor remote-fetch
+/// withholding (`P2-41`): prefers a non-withheld reactor's `custom_imeta` over
+/// a blocked reactor's `custom_imeta` so a blocked user reacting first can
+/// never poison the reaction pill or trigger an unauthorized media fetch.
+pub fn group_reactions_with_privacy(
+    reactions: &[ReactionEntry],
+    our_pubkey_hex: &str,
+    row_withhold_remote: bool,
+    group_withhold_remote: bool,
+    blocked_users: Option<&HashSet<String>>,
+    is_authenticated: bool,
+) -> Vec<GroupedReaction> {
+    let mut grouped: Vec<GroupedReaction> = Vec::new();
+    for r in reactions {
+        let key = if r.emoji == "+" {
+            "👍".to_string()
+        } else {
+            r.emoji.clone()
+        };
+        let is_own_rxn = !our_pubkey_hex.is_empty()
+            && r.sender_pubkey_hex.eq_ignore_ascii_case(our_pubkey_hex);
+        let rxn_withhold = row_withhold_remote
+            || withholds_peer_remote_fetches(
+                group_withhold_remote,
+                &r.sender_pubkey_hex,
+                blocked_users,
+                is_authenticated,
+            );
+        if let Some(existing) = grouped.iter_mut().find(|g| g.emoji == key) {
+            existing.count += 1;
+            if is_own_rxn && existing.own_reaction_event_id.is_none() {
+                existing.own_reaction_event_id = Some(r.event_id.clone());
+            }
+            if r.custom_imeta.is_some()
+                && (existing.custom_imeta.is_none()
+                    || (existing.withhold_custom_imeta && !rxn_withhold))
+            {
+                existing.custom_imeta = r.custom_imeta.clone();
+                existing.withhold_custom_imeta = rxn_withhold;
+            }
+        } else {
+            grouped.push(GroupedReaction {
+                emoji: key,
+                count: 1,
+                custom_imeta: r.custom_imeta.clone(),
+                withhold_custom_imeta: rxn_withhold,
+                own_reaction_event_id: is_own_rxn.then(|| r.event_id.clone()),
+            });
+        }
+    }
+    grouped
+}
+
 /// Extract deduplicated, punycode- and BiDi-safe untrusted host labels for an
-/// external-tree (`0xF2E1`) Welcome's `ratchet_tree_urls` (`P1-33`).
+/// external-tree (`0xF2E1`) Welcome's `ratchet_tree_urls` (`W2-P1-12`).
 ///
 /// Any dial-safe public HTTPS locator whose canonical origin is NOT in
 /// `trusted_servers` is returned so the UI can warn the user and require
 /// explicit consent before contacting that host.
 pub fn untrusted_ratchet_tree_hosts(urls: &[String], trusted_servers: &[String]) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for raw in urls {
-        let trimmed = raw.trim();
-        if !nostrblue_core::utils::validation::is_public_media_url(trimmed) {
-            continue;
-        }
-        if super::media_attachment::is_url_on_trusted_blossom_origin(trimmed, trusted_servers) {
-            continue;
-        }
-        if let Some(display_host) = format_untrusted_host_display(trimmed)
-            && !hosts.contains(&display_host)
-        {
-            hosts.push(display_host);
-        }
-    }
-    hosts
+    nostrblue_protocol::marmot_types::untrusted_ratchet_tree_hosts(urls, trusted_servers)
 }
 
 /// Format an untrusted remote host label (`host` or `host:port`) for explicit
-/// click-to-load prompts, preserving ASCII punycode (`xn--...` — never
-/// decoding homograph IDNs), stripping Unicode BiDi control characters, and
+/// click-to-load / `0xF2E1` prompts, displaying BOTH Unicode and ASCII punycode
+/// whenever they differ, stripping Unicode BiDi/control characters, and
 /// wrapping in LTR isolation marks (`\u{2066}...\u{2069}`).
 pub fn format_untrusted_host_display(raw_url: &str) -> Option<String> {
-    let parsed = nostrblue_core::utils::validation::parse_http_url(raw_url.trim())?;
-    let host_raw = parsed.host_str()?;
-    let sanitized: String = host_raw
-        .chars()
-        .filter(|&c| {
-            !matches!(
-                c,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-            ) && !c.is_control()
-        })
-        .collect();
-    if sanitized.is_empty() {
-        return None;
-    }
-    let host_port = match parsed.port() {
-        Some(port) => format!("{sanitized}:{port}"),
-        None => sanitized,
-    };
-    Some(format!("\u{2066}{host_port}\u{2069}"))
+    nostrblue_protocol::marmot_types::format_untrusted_host_display(raw_url)
 }
 
 /// Format a message JSON snapshot for the "View event data" inspector,
@@ -1690,10 +1740,13 @@ mod tests {
 
     #[test]
     fn phase2_format_untrusted_host_display_punycode_and_bidi_isolated() {
-        // IDN host stays ASCII punycode (never decoded to homograph Unicode) and is LTR-isolated.
+        // IDN host displays BOTH Unicode and ASCII punycode when they differ, wrapped in LTR isolation.
         let puny = format_untrusted_host_display("https://xn--pple-43d.example:8443/blob.png")
             .expect("punycode host");
-        assert_eq!(puny, "\u{2066}xn--pple-43d.example:8443\u{2069}");
+        assert_eq!(
+            puny,
+            "\u{2066}\u{0430}pple.example:8443 (xn--pple-43d.example:8443)\u{2069}"
+        );
 
         let plain = format_untrusted_host_display("https://cdn.example.com/a.jpg")
             .expect("plain host");
@@ -1720,9 +1773,94 @@ mod tests {
             untrusted,
             vec![
                 "\u{2066}untrusted.evil.example\u{2069}".to_string(),
-                "\u{2066}xn--pple-43d.example:9443\u{2069}".to_string(),
+                "\u{2066}\u{0430}pple.example:9443 (xn--pple-43d.example:9443)\u{2069}".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn p2_41_group_reactions_with_privacy_withholds_blocked_reactor_and_prefers_unblocked_imeta() {
+        let blocked_att = MarmotMediaAttachment {
+            version: "encrypted-media-v2".to_string(),
+            locators: vec![(
+                "blossom-v1".to_string(),
+                "https://evil.example/blocked".to_string(),
+            )],
+            ciphertext_sha256: "11".repeat(32),
+            plaintext_sha256: "22".repeat(32),
+            nonce_hex: "33".repeat(12),
+            media_type: "image/png".to_string(),
+            filename: "wave.png".to_string(),
+            dim: None,
+            thumbhash: None,
+        };
+        let clean_att = MarmotMediaAttachment {
+            version: "encrypted-media-v2".to_string(),
+            locators: vec![(
+                "blossom-v1".to_string(),
+                "https://trusted.example/clean".to_string(),
+            )],
+            ciphertext_sha256: "44".repeat(32),
+            plaintext_sha256: "55".repeat(32),
+            nonce_hex: "66".repeat(12),
+            media_type: "image/png".to_string(),
+            filename: "wave.png".to_string(),
+            dim: None,
+            thumbhash: None,
+        };
+        let mut blocked = HashSet::new();
+        blocked.insert("mallory".to_string());
+
+        // Case 1: Only blocked reactor attached custom_imeta -> must withhold.
+        let only_blocked = vec![ReactionEntry {
+            event_id: "rx1".to_string(),
+            sender_pubkey_hex: "mallory".to_string(),
+            emoji: ":wave:".to_string(),
+            custom_shortcode: Some("wave".to_string()),
+            custom_imeta: Some(blocked_att.clone()),
+            created_at: 100,
+        }];
+        let grouped_only =
+            group_reactions_with_privacy(&only_blocked, "me", false, false, Some(&blocked), true);
+        assert_eq!(grouped_only.len(), 1);
+        assert!(grouped_only[0].withhold_custom_imeta);
+
+        // Case 2: Blocked reactor reacted first, unblocked reactor reacted second ->
+        // unblocked reactor's custom_imeta must replace the poisoned one and allow display.
+        let mixed = vec![
+            only_blocked[0].clone(),
+            ReactionEntry {
+                event_id: "rx2".to_string(),
+                sender_pubkey_hex: "alice".to_string(),
+                emoji: ":wave:".to_string(),
+                custom_shortcode: Some("wave".to_string()),
+                custom_imeta: Some(clean_att.clone()),
+                created_at: 101,
+            },
+        ];
+        let grouped_mixed =
+            group_reactions_with_privacy(&mixed, "me", false, false, Some(&blocked), true);
+        assert_eq!(grouped_mixed.len(), 1);
+        assert_eq!(grouped_mixed[0].count, 2);
+        assert!(!grouped_mixed[0].withhold_custom_imeta);
+        assert_eq!(
+            grouped_mixed[0]
+                .custom_imeta
+                .as_ref()
+                .map(|a| a.ciphertext_sha256.as_str()),
+            Some(clean_att.ciphertext_sha256.as_str())
+        );
+    }
+
+    #[test]
+    fn w2_p1_14_scrubbed_tombstones_are_excluded_from_message_index() {
+        let mut expired = msg("aa", KIND_INNER_CHAT_RUMOR, "alice", "secret", vec![], 100);
+        expired.expires_at = Some(150);
+        expired.scrub_expired_in_place();
+        let active = msg("bb", KIND_INNER_CHAT_RUMOR, "alice", "hello", vec![], 110);
+        let idx = GroupMessageIndex::build(&[expired, active], 120);
+        assert!(!idx.by_id.contains_key("aa"));
+        assert!(idx.by_id.contains_key("bb"));
     }
 
     #[test]

@@ -20,8 +20,10 @@ pub mod shop_product_form;
 pub mod viewers;
 
 pub use orders_view::{
-    flow_kind_badge, order_date, use_shop_orders, OrderDigitalDeliveryCard, OrderInlineChatPanel,
-    OrderListRow, OrderPickupQrCard, OrderSide, OrderTimelineView,
+    classify_order_payment_flow, flow_kind_badge, order_date, use_shop_orders,
+    OrderDigitalDeliveryCard, OrderFlowStepper, OrderInlineChatPanel, OrderListRow,
+    OrderPaymentFlowKind, OrderPickupQrCard, OrderReturnRequestBanner, OrderSide,
+    OrderTimelineView,
 };
 pub use shop_product_form::ShopProductForm;
 pub use viewers::{ShopCollectionViewer, ShopProductViewer};

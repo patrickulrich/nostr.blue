@@ -13,11 +13,15 @@
 //! - UTXO Coin Control (freeze/unfreeze, custom label, lock & confirmation badges)
 //! - Activity list with direction, fee, confirmation, ambiguous-broadcast warning, and RBF Bump Fee
 
+#[cfg(feature = "cashu")]
+use base64::Engine as _;
 use dioxus::prelude::*;
 use nostrblue_core::stores::ui::settings_store::{
     AppSettingsStoreExt, OnchainBtcWalletMode, SETTINGS,
 };
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
+#[cfg(feature = "cashu")]
+use nostrblue_ui::use_stale_guard;
 
 use crate::components::icons::{
     AlertTriangleIcon, ArrowsExchangeIcon, BitcoinIcon, CheckCircleIcon, ClockIcon, DownloadIcon,
@@ -31,11 +35,12 @@ use crate::components::wallet_shared::{
     format_btc_fiat_reactive, format_relative_timestamp, is_balance_hidden, truncate_middle,
     AmountAsset, WalletAmountInput,
 };
-use crate::components::{CopyButton, Modal, QrCodeSvg};
+use crate::components::{CopyButton, Modal, QrCodeSvg, QrScanner};
 use crate::stores::btc::{
     self, BtcOnChainStoreStateStoreExt, BtcTxView, BtcUtxoView, WireSendPlanPreview,
     BTC_ONCHAIN_WALLET, CAP_EXTERNAL_NIP55, CAP_LOCAL_KEY,
 };
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, onboarding};
 
 /// External prefill action delivered from `/wallet` universal QR scanner or quick-send.
@@ -85,6 +90,15 @@ impl BtcWorkspaceTab {
             Self::Activity => "Activity",
         }
     }
+
+    fn display_label(self) -> String {
+        match self {
+            Self::Receive => tr("wallets.receive"),
+            Self::Send => tr("wallets.send"),
+            Self::Utxos => "UTXOs".to_string(),
+            Self::Activity => tr("wallets.activity"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,6 +108,71 @@ enum FeeTierSelection {
     Normal,
     Fast,
     Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PsbtExportFormat {
+    #[default]
+    Base64,
+    Hex,
+    #[cfg(feature = "cashu")]
+    UrQr,
+}
+
+/// Convert either Base64, Hex, or single/multi-part `ur:crypto-psbt/…` text into
+/// a clean PSBT payload suitable for `btc::import_and_broadcast_signed_psbt`.
+fn normalize_signed_psbt_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Paste a signed BIP-174 PSBT (Base64, Hex, or ur:crypto-psbt/…) first.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("ur:crypto-psbt/") {
+        #[cfg(feature = "cashu")]
+        {
+            let mut decoder = nostrblue_protocol::nips::cashu_ur::PsbtUrDecoder::default();
+            let mut count = 0usize;
+            for token in trimmed.split_whitespace() {
+                if token.to_ascii_lowercase().starts_with("ur:crypto-psbt/") {
+                    decoder.receive(token)?;
+                    count += 1;
+                    if decoder.complete() {
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                return Err("No valid ur:crypto-psbt/… frames found.".to_string());
+            }
+            if !decoder.complete() {
+                let resolved = decoder.resolved_fragment_count().unwrap_or(0);
+                let total = decoder.fragment_count();
+                return Err(format!(
+                    "Incomplete ur:crypto-psbt sequence ({resolved}/{total} frames received). Paste or scan the remaining frames."
+                ));
+            }
+            let bytes = decoder
+                .psbt_bytes()?
+                .ok_or_else(|| "UR crypto-psbt decoder returned empty payload.".to_string())?;
+            return Ok(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            return Err("BC-UR ur:crypto-psbt decoding is not enabled in this build; paste Base64 or Hex.".to_string());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(feature = "cashu")]
+fn encode_psbt_b64_to_ur_frames(psbt_b64: &str) -> Result<Vec<String>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(psbt_b64.trim())
+        .map_err(|e| format!("Invalid PSBT base64: {e}"))?;
+    nostrblue_protocol::nips::cashu_ur::encode_psbt_ur_frames(
+        &bytes,
+        nostrblue_protocol::nips::cashu_ur::DEFAULT_PSBT_MAX_FRAGMENT_LENGTH,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -162,11 +241,24 @@ pub fn BtcOnChainWorkspace(
     let mut active_review = use_signal(|| Option::<ActiveReviewPlan>::None);
     let mut broadcasting = use_signal(|| false);
 
-    // Watch-Only Unsigned PSBT export & Signed PSBT broadcast state
+    // Unsigned PSBT export & Signed PSBT broadcast state (supports both BIP-84 and NIP-BC)
     let mut exported_psbt_b64 = use_signal(|| Option::<String>::None);
     let mut exported_psbt_hex = use_signal(|| Option::<String>::None);
-    let mut show_psbt_hex = use_signal(|| false);
+    let mut psbt_export_format = use_signal(|| PsbtExportFormat::Base64);
+    #[cfg(feature = "cashu")]
+    let mut exported_psbt_ur_frames = use_signal(Vec::<String>::new);
+    #[cfg(feature = "cashu")]
+    let mut psbt_ur_frame_idx = use_signal(|| 0usize);
+    #[cfg(feature = "cashu")]
+    let mut psbt_ur_playing = use_signal(|| true);
+    #[cfg(feature = "cashu")]
+    let psbt_ur_anim_guard = use_stale_guard();
+    let mut show_funding_psbt_import = use_signal(|| false);
     let mut signed_psbt_input = use_signal(String::new);
+    #[cfg(feature = "cashu")]
+    let mut ur_import_buffer = use_signal(Vec::<String>::new);
+    #[cfg(feature = "cashu")]
+    let mut ur_import_progress = use_signal(|| Option::<String>::None);
     let mut psbt_broadcasting = use_signal(|| false);
     let mut psbt_error = use_signal(|| Option::<String>::None);
     let mut psbt_success = use_signal(|| Option::<String>::None);
@@ -184,6 +276,80 @@ pub fn BtcOnChainWorkspace(
     let mut rbf_new_rate_input = use_signal(|| "15.0".to_string());
     let mut rbf_error = use_signal(|| Option::<String>::None);
     let mut rbf_loading = use_signal(|| false);
+
+    // Ambiguous spend-lock release confirmation modal state
+    let mut release_lock_modal_open = use_signal(|| false);
+    let mut release_lock_txid = use_signal(|| Option::<String>::None);
+    let mut releasing_lock = use_signal(|| false);
+    let mut release_lock_error = use_signal(|| Option::<String>::None);
+    let mut release_lock_notice = use_signal(|| Option::<String>::None);
+
+    // Archived legacy BTC Funding Key scan & sweep state
+    let mut legacy_scanning = use_signal(|| false);
+    let mut legacy_sweeping = use_signal(|| false);
+    let mut legacy_scan_results =
+        use_signal(|| Option::<Vec<btc::WireLegacyMnemonicSweepResult>>::None);
+    let mut legacy_feedback = use_signal(|| Option::<Result<String, String>>::None);
+
+    // Review-modal watch-only PSBT format & animated BC-UR state
+    let mut review_psbt_format = use_signal(|| PsbtExportFormat::Base64);
+    #[cfg(feature = "cashu")]
+    let mut review_ur_frame_idx = use_signal(|| 0usize);
+    #[cfg(feature = "cashu")]
+    let review_ur_anim_guard = use_stale_guard();
+
+    // Animate multi-frame BC-UR `ur:crypto-psbt` QR in the Send tab export card.
+    #[cfg(feature = "cashu")]
+    use_effect(move || {
+        let fmt = *psbt_export_format.read();
+        let playing = *psbt_ur_playing.read();
+        let frame_count = exported_psbt_ur_frames.read().len();
+        let stamp = psbt_ur_anim_guard.bump();
+        if fmt != PsbtExportFormat::UrQr || !playing || frame_count <= 1 {
+            return;
+        }
+        spawn(async move {
+            loop {
+                crate::platform::timer::sleep_ms(350).await;
+                if psbt_ur_anim_guard.is_stale(stamp) {
+                    return;
+                }
+                let len = exported_psbt_ur_frames.peek().len();
+                if len <= 1 || !*psbt_ur_playing.peek() {
+                    return;
+                }
+                let next = (*psbt_ur_frame_idx.peek() + 1) % len;
+                psbt_ur_frame_idx.set(next);
+            }
+        });
+    });
+
+    // Animate multi-frame BC-UR `ur:crypto-psbt` QR in the Review Modal when watch-only PSBT is open.
+    #[cfg(feature = "cashu")]
+    use_effect(move || {
+        let open_now = *review_modal_open.read();
+        let fmt = *review_psbt_format.read();
+        let frame_count = active_review
+            .read()
+            .as_ref()
+            .and_then(|p| encode_psbt_b64_to_ur_frames(&p.preview.unsigned_psbt_base64).ok())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let stamp = review_ur_anim_guard.bump();
+        if !open_now || fmt != PsbtExportFormat::UrQr || frame_count <= 1 {
+            return;
+        }
+        spawn(async move {
+            loop {
+                crate::platform::timer::sleep_ms(350).await;
+                if review_ur_anim_guard.is_stale(stamp) {
+                    return;
+                }
+                let next = (*review_ur_frame_idx.peek() + 1) % frame_count;
+                review_ur_frame_idx.set(next);
+            }
+        });
+    });
 
     // Auto-init & sync strictly AFTER explicit opt-in (`accept_btc_onchain_terms == true`).
     use_effect(move || {
@@ -444,8 +610,8 @@ pub fn BtcOnChainWorkspace(
     let active_total = active_conf.saturating_add(active_unconf);
     let active_fiat = format_btc_fiat_reactive(active_total);
 
-    let is_watch_only_nipbc =
-        !is_funding_mode && nipbc_cap != CAP_LOCAL_KEY && nipbc_cap != CAP_EXTERNAL_NIP55;
+    let nipbc_is_watch_only = nipbc_cap != CAP_LOCAL_KEY && nipbc_cap != CAP_EXTERNAL_NIP55;
+    let is_watch_only_nipbc = !is_funding_mode && nipbc_is_watch_only;
 
     let selected_fee_rate: f64 = match *fee_selection.read() {
         FeeTierSelection::Slow => fee_tiers.slow_sat_vb,
@@ -677,7 +843,7 @@ pub fn BtcOnChainWorkspace(
                             if let Some(ref addr) = nipbc_addr {
                                 CopyButton {
                                     value: addr.clone(),
-                                    label: Some("Copy".to_string()),
+                                    label: Some(tr("common.copy")),
                                 }
                             }
                             if nipbc_total > 0 && funding_key_ready {
@@ -716,39 +882,212 @@ pub fn BtcOnChainWorkspace(
 
                 // Ambiguous broadcast alert banner
                 if let Some(ref amb_tx) = ambiguous_txid {
-                    div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2",
-                        div { class: "flex items-start gap-2 min-w-0",
-                            AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0 mt-0.5".to_string() }
-                            div { class: "space-y-0.5",
-                                div { class: "font-semibold", "Unconfirmed / Ambiguous Broadcast" }
-                                p {
-                                    "Tx {truncate_middle(amb_tx, 10, 8)} returned an uncertain transport status. Spent inputs stay locked until reconciled with Esplora."
+                    {
+                        let amb_tx_for_modal = amb_tx.clone();
+                        rsx! {
+                            div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2",
+                                div { class: "flex items-start gap-2 min-w-0",
+                                    AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0 mt-0.5".to_string() }
+                                    div { class: "space-y-0.5",
+                                        div { class: "font-semibold", "Unconfirmed / Ambiguous Broadcast" }
+                                        p {
+                                            "Tx {truncate_middle(amb_tx, 10, 8)} returned an uncertain transport status. Spent inputs stay locked until reconciled with Esplora."
+                                        }
+                                    }
+                                }
+                                div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
+                                    button {
+                                        r#type: "button",
+                                        disabled: syncing,
+                                        class: "px-3 py-1 rounded-lg border border-amber-500/40 hover:bg-amber-500/20 font-semibold cursor-pointer shrink-0 disabled:opacity-50",
+                                        onclick: move |_| {
+                                            release_lock_notice.set(None);
+                                            spawn(async move {
+                                                let _ = btc::sync_wallet().await;
+                                            });
+                                        },
+                                        "Reconcile Now"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: syncing || *releasing_lock.read(),
+                                        class: "px-3 py-1 rounded-lg border border-destructive/40 bg-destructive/10 hover:bg-destructive/20 text-destructive font-semibold cursor-pointer shrink-0 disabled:opacity-50",
+                                        onclick: move |_| {
+                                            release_lock_error.set(None);
+                                            release_lock_notice.set(None);
+                                            release_lock_txid.set(Some(amb_tx_for_modal.clone()));
+                                            release_lock_modal_open.set(true);
+                                        },
+                                        "Release Lock…"
+                                    }
                                 }
                             }
-                        }
-                        button {
-                            r#type: "button",
-                            disabled: syncing,
-                            class: "px-3 py-1 rounded-lg border border-amber-500/40 hover:bg-amber-500/20 font-semibold cursor-pointer shrink-0",
-                            onclick: move |_| {
-                                spawn(async move {
-                                    let _ = btc::sync_wallet().await;
-                                });
-                            },
-                            "Reconcile Now"
                         }
                     }
                 }
 
+                if let Some(ref notice) = *release_lock_notice.read() {
+                    div { class: "rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2",
+                        CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "{notice}" }
+                    }
+                }
+
                 if legacy_count > 0 {
-                    div { class: "rounded-xl border border-border bg-muted/35 px-3 py-2 text-[11px] text-muted-foreground flex items-center justify-between gap-2",
-                        span {
-                            "{legacy_count} archived legacy Funding Key phrase(s) saved in secure storage."
-                        }
-                        Link {
-                            to: crate::route_paths::settings_payments(),
-                            class: "text-primary font-semibold hover:underline shrink-0",
-                            "Payment Settings"
+                    {
+                        let scan_results_opt = legacy_scan_results.read().clone();
+                        let (scanned_total_found, scanned_total_sweepable, scanned_total_utxos, scanned_total_fee) =
+                            scan_results_opt.as_ref().map_or((0u64, 0u64, 0usize, 0u64), |list| {
+                                list.iter().fold((0u64, 0u64, 0usize, 0u64), |acc, r| {
+                                    (
+                                        acc.0.saturating_add(r.total_found_sats),
+                                        acc.1.saturating_add(r.sweepable_sats),
+                                        acc.2.saturating_add(r.utxo_count),
+                                        acc.3.saturating_add(r.fee_sats),
+                                    )
+                                })
+                            });
+                        let legacy_busy = *legacy_scanning.read() || *legacy_sweeping.read();
+                        rsx! {
+                            div { class: "rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3.5 space-y-2.5 text-xs",
+                                div { class: "flex flex-wrap items-start justify-between gap-2.5",
+                                    div { class: "flex items-start gap-2 min-w-0",
+                                        KeyIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5".to_string() }
+                                        div { class: "space-y-0.5",
+                                            div { class: "font-semibold text-foreground",
+                                                "Archived Legacy Funding Key Phrase(s) ({legacy_count})"
+                                            }
+                                            p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                                "Scan your archived BIP-39 phrase(s) for any remaining BIP-84 Bitcoin and sweep them into your active SegWit wallet."
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex flex-wrap items-center gap-2 shrink-0",
+                                        button {
+                                            r#type: "button",
+                                            disabled: legacy_busy || !funding_key_ready,
+                                            class: "px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-background hover:bg-accent text-[11px] font-semibold text-foreground transition cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let rate = BTC_ONCHAIN_WALLET
+                                                    .resolve()
+                                                    .fee_tiers()
+                                                    .peek()
+                                                    .normal_sat_vb;
+                                                legacy_scanning.set(true);
+                                                legacy_feedback.set(None);
+                                                spawn(async move {
+                                                    match btc::scan_archived_legacy_btc_mnemonics(rate).await {
+                                                        Ok(results) => {
+                                                            let total_found: u64 = results
+                                                                .iter()
+                                                                .map(|r| r.total_found_sats)
+                                                                .sum();
+                                                            let total_sweep: u64 = results
+                                                                .iter()
+                                                                .map(|r| r.sweepable_sats)
+                                                                .sum();
+                                                            legacy_scan_results.set(Some(results));
+                                                            if total_found == 0 {
+                                                                legacy_feedback.set(Some(Ok(
+                                                                    "No spendable BIP-84 Bitcoin found on archived phrase(s).".to_string(),
+                                                                )));
+                                                            } else if total_sweep == 0 {
+                                                                legacy_feedback.set(Some(Ok(format!(
+                                                                    "Found {} on archived phrase(s), below the sweep fee + dust floor at {:.1} sat/vB.",
+                                                                    format_sats_exact(total_found),
+                                                                    rate
+                                                                ))));
+                                                            }
+                                                        }
+                                                        Err(e) => legacy_feedback.set(Some(Err(e))),
+                                                    }
+                                                    legacy_scanning.set(false);
+                                                });
+                                            },
+                                            if *legacy_scanning.read() {
+                                                "Scanning…"
+                                            } else {
+                                                "Scan Legacy BTC"
+                                            }
+                                        }
+                                        if scanned_total_sweepable > 0 && funding_key_ready {
+                                            button {
+                                                r#type: "button",
+                                                disabled: legacy_busy,
+                                                class: "px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    let rate = BTC_ONCHAIN_WALLET
+                                                        .resolve()
+                                                        .fee_tiers()
+                                                        .peek()
+                                                        .normal_sat_vb;
+                                                    legacy_sweeping.set(true);
+                                                    legacy_feedback.set(None);
+                                                    spawn(async move {
+                                                        match btc::sweep_archived_legacy_btc_mnemonics(rate).await {
+                                                            Ok(results) => {
+                                                                let swept: u64 = results
+                                                                    .iter()
+                                                                    .filter(|r| r.signed.is_some())
+                                                                    .map(|r| r.sweepable_sats)
+                                                                    .sum();
+                                                                let txids: Vec<String> = results
+                                                                    .iter()
+                                                                    .filter_map(|r| r.signed.as_ref().map(|s| s.txid.clone()))
+                                                                    .collect();
+                                                                legacy_scan_results.set(None);
+                                                                if txids.is_empty() {
+                                                                    legacy_feedback.set(Some(Ok(
+                                                                        "No spendable BIP-84 Bitcoin remained to sweep.".to_string(),
+                                                                    )));
+                                                                } else {
+                                                                    legacy_feedback.set(Some(Ok(format!(
+                                                                        "Swept {} across {} tx(s) into your active SegWit wallet ({}).",
+                                                                        format_sats_exact(swept),
+                                                                        txids.len(),
+                                                                        txids.join(", ")
+                                                                    ))));
+                                                                }
+                                                            }
+                                                            Err(e) => legacy_feedback.set(Some(Err(e))),
+                                                        }
+                                                        legacy_sweeping.set(false);
+                                                    });
+                                                },
+                                                if *legacy_sweeping.read() {
+                                                    "Sweeping…"
+                                                } else {
+                                                    "Sweep {format_sats_exact(scanned_total_sweepable)}"
+                                                }
+                                            }
+                                        }
+                                        Link {
+                                            to: crate::route_paths::settings_payments(),
+                                            class: "text-[11px] text-primary font-semibold hover:underline shrink-0",
+                                            "Settings"
+                                        }
+                                    }
+                                }
+
+                                if scanned_total_sweepable > 0 {
+                                    div { class: "rounded-lg border border-emerald-500/25 bg-background/70 px-3 py-2 text-[11px] text-foreground flex flex-wrap items-center justify-between gap-2",
+                                        span {
+                                            "Found {format_sats_exact(scanned_total_found)} across {scanned_total_utxos} UTXO(s)"
+                                        }
+                                        span { class: "font-mono text-muted-foreground",
+                                            "Net: {format_sats_exact(scanned_total_sweepable)} (est. fee {format_sats_exact(scanned_total_fee)})"
+                                        }
+                                    }
+                                }
+
+                                if let Some(ref fb) = *legacy_feedback.read() {
+                                    if let Ok(msg) = fb {
+                                        p { class: "text-[11px] text-emerald-700 dark:text-emerald-300 break-all", "{msg}" }
+                                    } else if let Err(err) = fb {
+                                        p { class: "text-[11px] text-destructive break-all", "{err}" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -785,7 +1124,7 @@ pub fn BtcOnChainWorkspace(
                                     "px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent -mb-px transition whitespace-nowrap cursor-pointer"
                                 },
                                 onclick: move |_| switch_tab.call(t),
-                                "{t.label()}"
+                                {t.display_label()}
                             }
                         }
                     }
@@ -813,7 +1152,7 @@ pub fn BtcOnChainWorkspace(
                                     DownloadIcon { class: "w-4 h-4 text-emerald-500".to_string() }
                                     h3 { class: "text-sm font-bold text-foreground",
                                         if is_funding_mode {
-                                            "Receive Bitcoin (Native SegWit)"
+                                            {format!("{} {} ({})", tr("wallets.receive"), tr("wallets.bitcoin"), tr("wallets.onchain"))}
                                         } else {
                                             "Receive NIP-BC On-Chain Zaps (Taproot)"
                                         }
@@ -954,7 +1293,7 @@ pub fn BtcOnChainWorkspace(
                                 SendIcon { class: "w-4 h-4 text-orange-500".to_string() }
                                 h3 { class: "text-sm font-bold text-foreground",
                                     if is_funding_mode {
-                                        "Send Bitcoin from Funding Key (SegWit)"
+                                        {format!("{} {} ({})", tr("wallets.send"), tr("wallets.bitcoin"), tr("wallets.onchain"))}
                                     } else {
                                         "Send Bitcoin from NIP-BC (Taproot)"
                                     }
@@ -1115,7 +1454,7 @@ pub fn BtcOnChainWorkspace(
                             }
                         }
 
-                        // Primary Send / Build Unsigned PSBT action
+                        // Primary Send / Build Unsigned PSBT action (supports both BIP-84 and NIP-BC)
                         div { class: "flex flex-wrap items-center gap-2 pt-1",
                             if is_watch_only_nipbc {
                                 button {
@@ -1141,6 +1480,11 @@ pub fn BtcOnChainWorkspace(
                                         send_error.set(None);
                                         exported_psbt_b64.set(None);
                                         exported_psbt_hex.set(None);
+                                        #[cfg(feature = "cashu")]
+                                        {
+                                            exported_psbt_ur_frames.set(Vec::new());
+                                            psbt_ur_frame_idx.set(0);
+                                        }
                                         spawn(async move {
                                             match btc::build_unsigned_psbt(
                                                 mode,
@@ -1155,9 +1499,20 @@ pub fn BtcOnChainWorkspace(
                                                         &prev.unsigned_psbt_base64,
                                                     )
                                                     .ok();
+                                                    #[cfg(feature = "cashu")]
+                                                    {
+                                                        let frames = encode_psbt_b64_to_ur_frames(
+                                                            &prev.unsigned_psbt_base64,
+                                                        )
+                                                        .unwrap_or_default();
+                                                        exported_psbt_ur_frames.set(frames);
+                                                        psbt_ur_frame_idx.set(0);
+                                                        psbt_ur_playing.set(true);
+                                                    }
                                                     exported_psbt_b64
                                                         .set(Some(prev.unsigned_psbt_base64));
                                                     exported_psbt_hex.set(hx);
+                                                    show_funding_psbt_import.set(true);
                                                 }
                                                 Err(e) => send_error.set(Some(e)),
                                             }
@@ -1221,37 +1576,151 @@ pub fn BtcOnChainWorkspace(
                                         "Review Transaction"
                                     }
                                 }
+
+                                // Secondary air-gapped / hardware-signer export available in BOTH BIP-84 & NIP-BC modes
+                                button {
+                                    r#type: "button",
+                                    disabled: *building_preview.read()
+                                        || send_input.read().trim().is_empty()
+                                        || send_amount_sats.read().is_none(),
+                                    class: "px-4 py-2.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground transition cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        let raw = send_input.peek().clone();
+                                        let Some(sats) = *send_amount_sats.peek() else {
+                                            return;
+                                        };
+                                        let parsed = match btc::parse_btc_onchain_send_input(&raw) {
+                                            Ok(p) => p,
+                                            Err(e) => {
+                                                send_error.set(Some(e));
+                                                return;
+                                            }
+                                        };
+                                        let rbf = *enable_rbf.peek();
+                                        building_preview.set(true);
+                                        send_error.set(None);
+                                        exported_psbt_b64.set(None);
+                                        exported_psbt_hex.set(None);
+                                        #[cfg(feature = "cashu")]
+                                        {
+                                            exported_psbt_ur_frames.set(Vec::new());
+                                            psbt_ur_frame_idx.set(0);
+                                        }
+                                        spawn(async move {
+                                            match btc::build_unsigned_psbt(
+                                                mode,
+                                                vec![(parsed.address, sats)],
+                                                selected_fee_rate,
+                                                rbf,
+                                            )
+                                            .await
+                                            {
+                                                Ok(prev) => {
+                                                    let hx = btc::psbt_base64_to_hex(
+                                                        &prev.unsigned_psbt_base64,
+                                                    )
+                                                    .ok();
+                                                    #[cfg(feature = "cashu")]
+                                                    {
+                                                        let frames = encode_psbt_b64_to_ur_frames(
+                                                            &prev.unsigned_psbt_base64,
+                                                        )
+                                                        .unwrap_or_default();
+                                                        exported_psbt_ur_frames.set(frames);
+                                                        psbt_ur_frame_idx.set(0);
+                                                        psbt_ur_playing.set(true);
+                                                    }
+                                                    exported_psbt_b64
+                                                        .set(Some(prev.unsigned_psbt_base64));
+                                                    exported_psbt_hex.set(hx);
+                                                    show_funding_psbt_import.set(true);
+                                                }
+                                                Err(e) => send_error.set(Some(e)),
+                                            }
+                                            building_preview.set(false);
+                                        });
+                                    },
+                                    "Export Unsigned PSBT"
+                                }
                             }
                         }
 
-                        // Exported Unsigned PSBT card (Watch-Only NIP-BC or external hardware workflow)
+                        // Exported Unsigned PSBT card (Base64 / Hex / Animated BC-UR `ur:crypto-psbt`)
                         if let Some(ref b64) = *exported_psbt_b64.read() {
                             {
-                                let use_hex = *show_psbt_hex.read();
-                                let display_payload = if use_hex {
-                                    exported_psbt_hex
+                                let fmt = *psbt_export_format.read();
+                                #[cfg(feature = "cashu")]
+                                let ur_frames = exported_psbt_ur_frames.read().clone();
+                                #[cfg(feature = "cashu")]
+                                let cur_ur_idx = *psbt_ur_frame_idx.read();
+                                #[cfg(feature = "cashu")]
+                                let cur_ur_frame = ur_frames
+                                    .get(cur_ur_idx)
+                                    .or_else(|| ur_frames.first())
+                                    .cloned();
+                                let display_payload = match fmt {
+                                    PsbtExportFormat::Base64 => b64.clone(),
+                                    PsbtExportFormat::Hex => exported_psbt_hex
                                         .read()
                                         .clone()
-                                        .unwrap_or_else(|| b64.clone())
-                                } else {
-                                    b64.clone()
+                                        .unwrap_or_else(|| b64.clone()),
+                                    #[cfg(feature = "cashu")]
+                                    PsbtExportFormat::UrQr => ur_frames.join("\n"),
                                 };
-                                let show_qr = display_payload.len() <= 1400;
+                                let show_static_qr =
+                                    !matches!(fmt, PsbtExportFormat::Base64 | PsbtExportFormat::Hex)
+                                        || display_payload.len() <= 1400;
                                 rsx! {
                                     div { class: "rounded-xl border border-amber-500/35 bg-amber-500/5 p-4 space-y-3",
                                         div { class: "flex flex-wrap items-center justify-between gap-2",
                                             div { class: "text-xs font-bold text-foreground",
                                                 "Unsigned BIP-174 PSBT Ready for External Signer"
                                             }
-                                            div { class: "flex items-center gap-1.5",
+                                            div { class: "flex flex-wrap items-center gap-1.5",
                                                 button {
                                                     r#type: "button",
-                                                    class: "px-2 py-0.5 rounded-lg border border-border bg-background text-[11px] font-mono text-foreground cursor-pointer",
-                                                    onclick: move |_| {
-                                                        let cur = *show_psbt_hex.peek();
-                                                        show_psbt_hex.set(!cur);
+                                                    class: if fmt == PsbtExportFormat::Base64 {
+                                                        "px-2 py-0.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-mono cursor-pointer"
+                                                    } else {
+                                                        "px-2 py-0.5 rounded-lg border border-border bg-background text-[11px] font-mono text-foreground cursor-pointer"
                                                     },
-                                                    if use_hex { "Show Base64" } else { "Show Hex" }
+                                                    onclick: move |_| psbt_export_format.set(PsbtExportFormat::Base64),
+                                                    "Base64"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: if fmt == PsbtExportFormat::Hex {
+                                                        "px-2 py-0.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-mono cursor-pointer"
+                                                    } else {
+                                                        "px-2 py-0.5 rounded-lg border border-border bg-background text-[11px] font-mono text-foreground cursor-pointer"
+                                                    },
+                                                    onclick: move |_| psbt_export_format.set(PsbtExportFormat::Hex),
+                                                    "Hex"
+                                                }
+                                                {
+                                                    #[cfg(feature = "cashu")]
+                                                    {
+                                                        if !ur_frames.is_empty() {
+                                                            rsx! {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: if fmt == PsbtExportFormat::UrQr {
+                                                                        "px-2 py-0.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-mono cursor-pointer"
+                                                                    } else {
+                                                                        "px-2 py-0.5 rounded-lg border border-border bg-background text-[11px] font-mono text-foreground cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| psbt_export_format.set(PsbtExportFormat::UrQr),
+                                                                    "BC-UR QR"
+                                                                }
+                                                            }
+                                                        } else {
+                                                            rsx! {}
+                                                        }
+                                                    }
+                                                    #[cfg(not(feature = "cashu"))]
+                                                    {
+                                                        rsx! {}
+                                                    }
                                                 }
                                                 CopyButton {
                                                     value: display_payload.clone(),
@@ -1259,13 +1728,68 @@ pub fn BtcOnChainWorkspace(
                                                 }
                                             }
                                         }
-                                        if show_qr {
-                                            div { class: "flex justify-center",
-                                                div { class: "bg-white p-2.5 rounded-xl",
-                                                    QrCodeSvg {
-                                                        value: display_payload.clone(),
-                                                        label: "Unsigned BIP-174 PSBT QR".to_string(),
-                                                        class: "w-44 h-44".to_string(),
+                                        {
+                                            #[cfg(feature = "cashu")]
+                                            let is_ur_mode = fmt == PsbtExportFormat::UrQr;
+                                            #[cfg(not(feature = "cashu"))]
+                                            let is_ur_mode = false;
+
+                                            if is_ur_mode {
+                                                #[cfg(feature = "cashu")]
+                                                {
+                                                    if let Some(ref frame) = cur_ur_frame {
+                                                        let upper_frame = frame.to_ascii_uppercase();
+                                                        let total_f = ur_frames.len();
+                                                        let playing_now = *psbt_ur_playing.read();
+                                                        rsx! {
+                                                            div { class: "flex flex-col items-center gap-2",
+                                                                div { class: "bg-white p-2.5 rounded-xl",
+                                                                    QrCodeSvg {
+                                                                        value: upper_frame,
+                                                                        label: "Unsigned BIP-174 PSBT BC-UR QR".to_string(),
+                                                                        class: "w-52 h-52".to_string(),
+                                                                    }
+                                                                }
+                                                                div { class: "flex items-center gap-2 text-[11px] font-mono text-muted-foreground",
+                                                                    span { "ur:crypto-psbt · Frame {cur_ur_idx + 1} / {total_f}" }
+                                                                    if total_f > 1 {
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            class: "px-2 py-0.5 rounded border border-border bg-background text-foreground cursor-pointer",
+                                                                            onclick: move |_| {
+                                                                                let p = *psbt_ur_playing.peek();
+                                                                                psbt_ur_playing.set(!p);
+                                                                            },
+                                                                            if playing_now { "Pause" } else { "Play" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "cashu"))]
+                                                {
+                                                    rsx! {}
+                                                }
+                                            } else if show_static_qr {
+                                                rsx! {
+                                                    div { class: "flex justify-center",
+                                                        div { class: "bg-white p-2.5 rounded-xl",
+                                                            QrCodeSvg {
+                                                                value: display_payload.clone(),
+                                                                label: "Unsigned BIP-174 PSBT QR".to_string(),
+                                                                class: "w-44 h-44".to_string(),
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                rsx! {
+                                                    p { class: "text-[11px] text-muted-foreground",
+                                                        "PSBT is larger than a single static QR — switch to BC-UR QR for animated fountain frames or copy the text below."
                                                     }
                                                 }
                                             }
@@ -1281,17 +1805,30 @@ pub fn BtcOnChainWorkspace(
                             }
                         }
 
-                        // Broadcast Signed PSBT panel (always available on NIP-BC / Watch-Only)
-                        if !is_funding_mode {
-                            div { class: "pt-3 border-t border-border/60 space-y-2.5",
+                        // Import / Broadcast Signed PSBT panel (available in BOTH Funding Key BIP-84 and NIP-BC Taproot modes)
+                        div { class: "pt-3 border-t border-border/60 space-y-2.5",
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
                                 div { class: "flex items-center gap-2 text-xs font-bold text-foreground",
                                     UploadIcon { class: "w-3.5 h-3.5 text-orange-500".to_string() }
-                                    "Broadcast Signed PSBT (External / Hardware Signer)"
+                                    "Import / Broadcast Signed PSBT (Hardware / Air-Gapped Signer)"
                                 }
+                                if is_funding_mode {
+                                    button {
+                                        r#type: "button",
+                                        class: "text-[11px] font-medium text-primary hover:underline cursor-pointer",
+                                        onclick: move |_| {
+                                            let cur = *show_funding_psbt_import.peek();
+                                            show_funding_psbt_import.set(!cur);
+                                        },
+                                        if *show_funding_psbt_import.read() { "Hide" } else { "Show" }
+                                    }
+                                }
+                            }
+                            if !is_funding_mode || *show_funding_psbt_import.read() {
                                 textarea {
                                     rows: 3,
-                                    aria_label: "Signed BIP-174 PSBT base64 or hex",
-                                    placeholder: "Paste signed BIP-174 PSBT (Base64 cHNidP8… or Hex 70736274ff…)",
+                                    aria_label: "Signed BIP-174 PSBT base64, hex, or ur:crypto-psbt frames",
+                                    placeholder: "Paste signed BIP-174 PSBT (Base64 cHNidP8…, Hex 70736274ff…, or ur:crypto-psbt/…)",
                                     value: "{signed_psbt_input}",
                                     disabled: *psbt_broadcasting.read(),
                                     class: "w-full rounded-xl border border-border bg-background p-3 text-xs font-mono text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary/40",
@@ -1300,49 +1837,128 @@ pub fn BtcOnChainWorkspace(
                                         psbt_error.set(None);
                                     },
                                 }
+                                {
+                                    #[cfg(feature = "cashu")]
+                                    {
+                                        if let Some(ref prog) = *ur_import_progress.read() {
+                                            rsx! {
+                                                p { class: "text-[11px] font-mono text-amber-700 dark:text-amber-300", "{prog}" }
+                                            }
+                                        } else {
+                                            rsx! {}
+                                        }
+                                    }
+                                    #[cfg(not(feature = "cashu"))]
+                                    {
+                                        rsx! {}
+                                    }
+                                }
                                 if let Some(ref err) = *psbt_error.read() {
                                     p { class: "text-xs text-destructive", "{err}" }
                                 }
                                 if let Some(ref ok) = *psbt_success.read() {
                                     p { class: "text-xs text-emerald-600 dark:text-emerald-400 break-all", "{ok}" }
                                 }
-                                button {
-                                    r#type: "button",
-                                    disabled: *psbt_broadcasting.read() || signed_psbt_input.read().trim().is_empty(),
-                                    class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground transition cursor-pointer disabled:opacity-50",
-                                    onclick: move |_| {
-                                        let raw_psbt = signed_psbt_input.peek().clone();
-                                        psbt_broadcasting.set(true);
-                                        psbt_error.set(None);
-                                        psbt_success.set(None);
-                                        spawn(async move {
-                                            match btc::import_and_broadcast_signed_psbt(
-                                                raw_psbt,
-                                                false,
-                                                None,
-                                            )
-                                            .await
-                                            {
-                                                Ok(res) => {
-                                                    signed_psbt_input.set(String::new());
-                                                    psbt_success.set(Some(if res.ambiguous {
-                                                        format!(
-                                                            "Broadcast ambiguous for {}. Inputs stay locked until reconciled.",
-                                                            res.txid
-                                                        )
-                                                    } else {
-                                                        format!("Signed PSBT broadcast! TxID: {}", res.txid)
-                                                    }));
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    QrScanner {
+                                        label: "Scan PSBT / UR QR".to_string(),
+                                        on_scan: move |decoded: String| {
+                                            psbt_error.set(None);
+                                            let trimmed = decoded.trim().to_string();
+                                            #[cfg(feature = "cashu")]
+                                            if trimmed.to_ascii_lowercase().starts_with("ur:crypto-psbt/") {
+                                                let mut buf = ur_import_buffer.peek().clone();
+                                                buf.push(trimmed);
+                                                let mut dec = nostrblue_protocol::nips::cashu_ur::PsbtUrDecoder::default();
+                                                let mut valid = true;
+                                                for part in &buf {
+                                                    if let Err(e) = dec.receive(part) {
+                                                        psbt_error.set(Some(e));
+                                                        valid = false;
+                                                        break;
+                                                    }
                                                 }
-                                                Err(e) => psbt_error.set(Some(e)),
+                                                if valid {
+                                                    if dec.complete() {
+                                                        match dec.psbt_bytes() {
+                                                            Ok(Some(bytes)) => {
+                                                                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                                                signed_psbt_input.set(b64);
+                                                                ur_import_buffer.set(Vec::new());
+                                                                ur_import_progress.set(Some("BC-UR crypto-psbt reassembled! Ready to broadcast.".to_string()));
+                                                            }
+                                                            Ok(None) => {
+                                                                psbt_error.set(Some("BC-UR crypto-psbt returned empty payload.".to_string()));
+                                                            }
+                                                            Err(e) => psbt_error.set(Some(e)),
+                                                        }
+                                                    } else {
+                                                        let resolved = dec.resolved_fragment_count().unwrap_or(0);
+                                                        let total = dec.fragment_count();
+                                                        ur_import_buffer.set(buf);
+                                                        ur_import_progress.set(Some(format!(
+                                                            "Scanned ur:crypto-psbt ({resolved}/{total} frames) — scan next frame…"
+                                                        )));
+                                                    }
+                                                }
+                                                return;
                                             }
-                                            psbt_broadcasting.set(false);
-                                        });
-                                    },
-                                    if *psbt_broadcasting.read() {
-                                        "Verifying & Broadcasting…"
-                                    } else {
-                                        "Verify, Finalize & Broadcast Signed PSBT"
+                                            signed_psbt_input.set(trimmed);
+                                        },
+                                        on_error: move |err: String| {
+                                            psbt_error.set(Some(err));
+                                        },
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: *psbt_broadcasting.read() || signed_psbt_input.read().trim().is_empty(),
+                                        class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground transition cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| {
+                                            let raw_input = signed_psbt_input.peek().clone();
+                                            let normalized = match normalize_signed_psbt_input(&raw_input) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    psbt_error.set(Some(e));
+                                                    return;
+                                                }
+                                            };
+                                            psbt_broadcasting.set(true);
+                                            psbt_error.set(None);
+                                            psbt_success.set(None);
+                                            #[cfg(feature = "cashu")]
+                                            {
+                                                ur_import_buffer.set(Vec::new());
+                                                ur_import_progress.set(None);
+                                            }
+                                            spawn(async move {
+                                                match btc::import_and_broadcast_signed_psbt(
+                                                    normalized,
+                                                    false,
+                                                    None,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(res) => {
+                                                        signed_psbt_input.set(String::new());
+                                                        psbt_success.set(Some(if res.ambiguous {
+                                                            format!(
+                                                                "Broadcast ambiguous for {}. Inputs stay locked until reconciled.",
+                                                                res.txid
+                                                            )
+                                                        } else {
+                                                            format!("Signed PSBT broadcast! TxID: {}", res.txid)
+                                                        }));
+                                                    }
+                                                    Err(e) => psbt_error.set(Some(e)),
+                                                }
+                                                psbt_broadcasting.set(false);
+                                            });
+                                        },
+                                        if *psbt_broadcasting.read() {
+                                            "Verifying & Broadcasting…"
+                                        } else {
+                                            "Verify, Finalize & Broadcast Signed PSBT"
+                                        }
                                     }
                                 }
                             }
@@ -1501,7 +2117,7 @@ pub fn BtcOnChainWorkspace(
                                                                     utxo_busy.set(None);
                                                                 });
                                                             },
-                                                            "Save"
+                                                            {tr("common.save")}
                                                         }
                                                         button {
                                                             r#type: "button",
@@ -1784,16 +2400,162 @@ pub fn BtcOnChainWorkspace(
                                     }
                                 }
 
-                                // Watch-only sweep fallback PSBT export inside modal if user cannot sign NIP-BC locally
-                                if is_sweep && is_watch_only_nipbc {
-                                    div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2 text-[11px] text-amber-800 dark:text-amber-200",
-                                        p {
-                                            "Your active Nostr signer is watch-only for NIP-BC Taproot. Copy this unsigned sweep PSBT, sign it externally, and paste the signed PSBT in the Send tab."
+                                // Watch-only NIP-BC PSBT export inside modal (works regardless of whether
+                                // opened from the Funding Key sweep banner or the NIP-BC tab!)
+                                {
+                                    let review_requires_watch_only_psbt = nipbc_is_watch_only
+                                        && (is_sweep
+                                            || prev.wallet_mode == btc::WireWalletMode::NipBcTaproot);
+                                    if review_requires_watch_only_psbt {
+                                        let fmt = *review_psbt_format.read();
+                                        #[cfg(feature = "cashu")]
+                                        let ur_frames = encode_psbt_b64_to_ur_frames(&prev.unsigned_psbt_base64)
+                                            .unwrap_or_default();
+                                        #[cfg(feature = "cashu")]
+                                        let cur_ur_idx = (*review_ur_frame_idx.read())
+                                            % ur_frames.len().max(1);
+                                        let review_psbt_payload = match fmt {
+                                            PsbtExportFormat::Base64 => prev.unsigned_psbt_base64.clone(),
+                                            PsbtExportFormat::Hex => {
+                                                btc::psbt_base64_to_hex(&prev.unsigned_psbt_base64)
+                                                    .unwrap_or_else(|_| prev.unsigned_psbt_base64.clone())
+                                            }
+                                            #[cfg(feature = "cashu")]
+                                            PsbtExportFormat::UrQr => ur_frames.join("\n"),
+                                        };
+                                        let show_static_qr = review_psbt_payload.len() <= 1400;
+                                        rsx! {
+                                            div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2.5 text-[11px] text-amber-800 dark:text-amber-200",
+                                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                    span { class: "font-semibold",
+                                                        "Watch-Only NIP-BC Unsigned PSBT"
+                                                    }
+                                                    div { class: "flex flex-wrap items-center gap-1.5",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: if fmt == PsbtExportFormat::Base64 {
+                                                                "px-2 py-0.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-mono cursor-pointer"
+                                                            } else {
+                                                                "px-2 py-0.5 rounded-lg border border-border bg-background text-[11px] font-mono text-foreground cursor-pointer"
+                                                            },
+                                                            onclick: move |_| review_psbt_format.set(PsbtExportFormat::Base64),
+                                                            "Base64"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: if fmt == PsbtExportFormat::Hex {
+                                                                "px-2 py-0.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-mono cursor-pointer"
+                                                            } else {
+                                                                "px-2 py-0.5 rounded-lg border border-border bg-background text-[11px] font-mono text-foreground cursor-pointer"
+                                                            },
+                                                            onclick: move |_| review_psbt_format.set(PsbtExportFormat::Hex),
+                                                            "Hex"
+                                                        }
+                                                        {
+                                                            #[cfg(feature = "cashu")]
+                                                            {
+                                                                if !ur_frames.is_empty() {
+                                                                    rsx! {
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            class: if fmt == PsbtExportFormat::UrQr {
+                                                                                "px-2 py-0.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-mono cursor-pointer"
+                                                                            } else {
+                                                                                "px-2 py-0.5 rounded-lg border border-border bg-background text-[11px] font-mono text-foreground cursor-pointer"
+                                                                            },
+                                                                            onclick: move |_| {
+                                                                                review_ur_frame_idx.set(0);
+                                                                                review_psbt_format.set(PsbtExportFormat::UrQr);
+                                                                            },
+                                                                            "BC-UR QR"
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    rsx! {}
+                                                                }
+                                                            }
+                                                            #[cfg(not(feature = "cashu"))]
+                                                            {
+                                                                rsx! {}
+                                                            }
+                                                        }
+                                                        CopyButton {
+                                                            value: review_psbt_payload.clone(),
+                                                            label: Some("Copy Unsigned PSBT".to_string()),
+                                                        }
+                                                    }
+                                                }
+                                                p {
+                                                    "Your active Nostr signer is watch-only for NIP-BC Taproot. Export this unsigned PSBT, sign it externally, and paste or scan the signed PSBT in the Send tab to broadcast."
+                                                }
+                                                {
+                                                    #[cfg(feature = "cashu")]
+                                                    let is_ur = fmt == PsbtExportFormat::UrQr;
+                                                    #[cfg(not(feature = "cashu"))]
+                                                    let is_ur = false;
+                                                    if is_ur {
+                                                        #[cfg(feature = "cashu")]
+                                                        {
+                                                            if let Some(frame) = ur_frames.get(cur_ur_idx) {
+                                                                let total_f = ur_frames.len();
+                                                                rsx! {
+                                                                    div { class: "flex flex-col items-center gap-1.5",
+                                                                        div { class: "bg-white p-2 rounded-xl",
+                                                                            QrCodeSvg {
+                                                                                value: frame.to_ascii_uppercase(),
+                                                                                label: "Unsigned NIP-BC Sweep BC-UR PSBT QR".to_string(),
+                                                                                class: "w-44 h-44".to_string(),
+                                                                            }
+                                                                        }
+                                                                        span { class: "font-mono text-[10px]", "ur:crypto-psbt · Frame {cur_ur_idx + 1} / {total_f}" }
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                rsx! {}
+                                                            }
+                                                        }
+                                                        #[cfg(not(feature = "cashu"))]
+                                                        {
+                                                            rsx! {}
+                                                        }
+                                                    } else if show_static_qr {
+                                                        rsx! {
+                                                            div { class: "flex justify-center",
+                                                                div { class: "bg-white p-2 rounded-xl",
+                                                                    QrCodeSvg {
+                                                                        value: review_psbt_payload.clone(),
+                                                                        label: "Unsigned NIP-BC Sweep BIP-174 PSBT QR".to_string(),
+                                                                        class: "w-40 h-40".to_string(),
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                                textarea {
+                                                    readonly: true,
+                                                    rows: 3,
+                                                    value: "{review_psbt_payload}",
+                                                    class: "w-full rounded-xl border border-border bg-background p-2 text-[10px] font-mono text-foreground break-all",
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-semibold text-foreground cursor-pointer",
+                                                    onclick: move |_| {
+                                                        review_modal_open.set(false);
+                                                        switch_tab.call(BtcWorkspaceTab::Send);
+                                                        spawn(async move {
+                                                            let _ = btc::set_active_mode(OnchainBtcWalletMode::NipBc).await;
+                                                        });
+                                                    },
+                                                    "Go to NIP-BC Signed PSBT Broadcast →"
+                                                }
+                                            }
                                         }
-                                        CopyButton {
-                                            value: prev.unsigned_psbt_base64.clone(),
-                                            label: Some("Copy Unsigned Sweep PSBT".to_string()),
-                                        }
+                                    } else {
+                                        rsx! {}
                                     }
                                 }
 
@@ -1805,7 +2567,10 @@ pub fn BtcOnChainWorkspace(
                                         onclick: move |_| review_modal_open.set(false),
                                         "Cancel"
                                     }
-                                    if !(is_sweep && is_watch_only_nipbc) {
+                                    if !(nipbc_is_watch_only
+                                        && (is_sweep
+                                            || prev.wallet_mode == btc::WireWalletMode::NipBcTaproot))
+                                    {
                                         button {
                                             r#type: "button",
                                             disabled: *broadcasting.read(),
@@ -2073,6 +2838,116 @@ pub fn BtcOnChainWorkspace(
                     rsx! {}
                 }
             }
+
+            // ── Explicit User-Confirmed Ambiguous Spend-Lock Release Modal ──
+            {
+                let target_txid_opt = release_lock_txid.read().clone();
+                if *release_lock_modal_open.read()
+                    && let Some(target_txid) = target_txid_opt
+                {
+                    let txid_display = truncate_middle(&target_txid, 14, 10);
+                    let txid_for_release = target_txid.clone();
+                    rsx! {
+                        Modal {
+                            open: release_lock_modal_open,
+                            title: Some("Release Ambiguous Spend Lock?".to_string()),
+                            size: Some(ModalSize::Sm),
+                            dismissible: !*releasing_lock.read(),
+                            on_close: move |_| {
+                                if !*releasing_lock.peek() {
+                                    release_lock_modal_open.set(false);
+                                }
+                            },
+                            div { class: "p-4 sm:p-5 space-y-4 text-xs",
+                                div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 flex items-start gap-2 text-amber-800 dark:text-amber-200",
+                                    AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0 mt-0.5".to_string() }
+                                    div { class: "space-y-1",
+                                        div { class: "font-semibold", "Double-Spend Safety Check" }
+                                        p {
+                                            "This probes Esplora (/tx/{txid_display}) to verify the transaction is NOT in the mempool (HTTP 404) and that your locked UTXOs remain unspent before unlocking them."
+                                        }
+                                    }
+                                }
+                                div { class: "rounded-xl border border-border bg-muted/35 p-2.5 font-mono text-[11px] break-all text-foreground",
+                                    "{target_txid}"
+                                }
+                                if let Some(ref err) = *release_lock_error.read() {
+                                    div { class: "rounded-xl border border-destructive/35 bg-destructive/10 p-2.5 text-xs text-destructive",
+                                        "{err}"
+                                    }
+                                }
+                                div { class: "flex items-center justify-end gap-2",
+                                    button {
+                                        r#type: "button",
+                                        disabled: *releasing_lock.read(),
+                                        class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| release_lock_modal_open.set(false),
+                                        "Cancel"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: *releasing_lock.read(),
+                                        class: "px-3.5 py-2 rounded-xl bg-destructive hover:bg-destructive/90 text-destructive-foreground text-xs font-semibold cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| {
+                                            let txid_val = txid_for_release.clone();
+                                            releasing_lock.set(true);
+                                            release_lock_error.set(None);
+                                            spawn(async move {
+                                                match btc::release_ambiguous_spend_lock(&txid_val).await {
+                                                    Ok(()) => {
+                                                        release_lock_modal_open.set(false);
+                                                        release_lock_txid.set(None);
+                                                        release_lock_notice.set(Some(
+                                                            "Verified absent on Esplora (HTTP 404) and released spend lock.".to_string(),
+                                                        ));
+                                                    }
+                                                    Err(e) => release_lock_error.set(Some(e)),
+                                                }
+                                                releasing_lock.set(false);
+                                            });
+                                        },
+                                        if *releasing_lock.read() {
+                                            "Checking Esplora…"
+                                        } else {
+                                            "Verify 404 & Release Lock"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    rsx! {}
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod psbt_ur_ui_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_signed_psbt_input_accepts_base64_and_rejects_empty() {
+        assert!(normalize_signed_psbt_input("   ").is_err());
+        assert_eq!(
+            normalize_signed_psbt_input("  cHNidP8BAHECAAAA  ").unwrap(),
+            "cHNidP8BAHECAAAA"
+        );
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn normalize_signed_psbt_input_reassembles_ur_crypto_psbt_frames() {
+        let mut raw = vec![0x70, 0x73, 0x62, 0x74, 0xff];
+        for i in 0u8..180 {
+            raw.push(i.wrapping_mul(17));
+        }
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let frames = encode_psbt_b64_to_ur_frames(&expected_b64).expect("encode ur");
+        let joined = frames.join("\n");
+        let decoded_b64 = normalize_signed_psbt_input(&joined).expect("decode ur");
+        assert_eq!(decoded_b64, expected_b64);
     }
 }

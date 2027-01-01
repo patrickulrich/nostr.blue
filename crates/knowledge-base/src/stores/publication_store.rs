@@ -295,12 +295,13 @@ impl PartialEq for PublicationTree {
 impl PublicationTree {
     pub fn new(root: PublicationIndex) -> Self {
         let mut nodes = HashMap::new();
-        // Filter out self-loops (`section_ref.address == root.a_tag`) so a malformed
-        // index cannot overwrite the root node and wipe the TOC.
+        // Filter out self-loops (`section_ref.address == root.a_tag`) and duplicates so a
+        // malformed index cannot overwrite the root node or duplicate TOC entries.
+        let mut seen_root = HashSet::new();
         let root_children: Vec<String> = root
             .section_addresses
             .iter()
-            .filter(|s| s.address != root.a_tag)
+            .filter(|s| s.address != root.a_tag && seen_root.insert(s.address.as_str()))
             .map(|s| s.address.clone())
             .collect();
         let is_root_leaf = root_children.is_empty();
@@ -317,7 +318,7 @@ impl PublicationTree {
             },
         );
         for (idx, section_ref) in root.section_addresses.iter().enumerate() {
-            if section_ref.address == root.a_tag {
+            if section_ref.address == root.a_tag || nodes.contains_key(&section_ref.address) {
                 continue;
             }
             let fallback_title = parse_coordinate_address(&section_ref.address)
@@ -347,6 +348,9 @@ impl PublicationTree {
 
     /// Resolve a fetched section into the tree and register any nested `30040` children
     /// (enforcing `MAX_TREE_DEPTH` and cycle guards).
+    ///
+    /// Idempotent when the identical event ID (with unchanged newer-version metadata) is
+    /// already resolved: returns early without bumping `self.revision`.
     pub fn resolve_section(&mut self, section: PublicationSection) {
         let addr = section.a_tag.clone();
         let ev_hex = section.event.id.to_hex();
@@ -369,19 +373,49 @@ impl PublicationTree {
             self.nodes.insert(addr.clone(), migrated);
         }
 
+        // No-op if this exact resolved event is already stored, preventing redundant
+        // `revision` bumps and reactive refetch loops.
+        if self.sections.get(&addr).is_some_and(|existing| {
+            existing.event.id == section.event.id
+                && existing.has_newer_version == section.has_newer_version
+                && existing.newer_event_id == section.newer_event_id
+        }) && self.nodes.get(&addr).is_some_and(|n| n.resolved)
+        {
+            return;
+        }
+
         let depth = self.nodes.get(&addr).map(|n| n.depth).unwrap_or(1);
-        let child_addrs: Vec<String> = section
-            .child_addresses
+
+        // Filter out self-loops, ancestor back-edges, and duplicates BEFORE setting
+        // `node.children` / `node.is_leaf` so cyclic sub-indexes never appear expandable.
+        let ancestors = self.ancestor_set_for(&addr);
+        let mut seen_children = HashSet::new();
+        let filtered_children: Vec<&SectionReference> =
+            if section.is_index && depth < MAX_TREE_DEPTH {
+                section
+                    .child_addresses
+                    .iter()
+                    .filter(|c| {
+                        c.address != addr
+                            && !ancestors.contains(&c.address)
+                            && seen_children.insert(c.address.as_str())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let child_addrs: Vec<String> = filtered_children
             .iter()
             .map(|c| c.address.clone())
             .collect();
+        let is_leaf = !(section.is_index && !child_addrs.is_empty());
 
         if let Some(node) = self.nodes.get_mut(&addr) {
             node.title = section.title.clone();
             node.resolved = true;
-            node.is_leaf = !(section.is_index && !section.child_addresses.is_empty());
-            if section.is_index && !child_addrs.is_empty() {
-                node.children = child_addrs.clone();
+            node.is_leaf = is_leaf;
+            if section.is_index {
+                node.children = child_addrs;
             }
         } else {
             self.nodes.insert(
@@ -390,42 +424,47 @@ impl PublicationTree {
                     address: addr.clone(),
                     title: section.title.clone(),
                     parent: Some(self.root.a_tag.clone()),
-                    children: child_addrs.clone(),
-                    is_leaf: !(section.is_index && !section.child_addresses.is_empty()),
+                    children: child_addrs,
+                    is_leaf,
                     resolved: true,
                     depth,
                 },
             );
         }
 
-        // Register child nodes for nested `30040` sub-indexes (cycle- & depth-safe).
-        if section.is_index && depth < MAX_TREE_DEPTH {
-            let ancestors = self.ancestor_set(&addr);
-            for (idx, child_ref) in section.child_addresses.iter().enumerate() {
-                if ancestors.contains(&child_ref.address) || child_ref.address == addr {
-                    continue;
-                }
-                self.nodes
-                    .entry(child_ref.address.clone())
-                    .or_insert_with(|| {
-                        let fallback_title = parse_coordinate_address(&child_ref.address)
-                            .map(|(_, _, d)| format_d_tag_as_title(&d))
-                            .unwrap_or_else(|| format!("Section {}", idx + 1));
-                        PublicationNode {
-                            address: child_ref.address.clone(),
-                            title: fallback_title,
-                            parent: Some(addr.clone()),
-                            children: vec![],
-                            is_leaf: !child_ref.address.starts_with("30040:"),
-                            resolved: false,
-                            depth: depth + 1,
-                        }
-                    });
-            }
+        // Register child nodes for filtered, cycle-safe nested `30040` sub-indexes.
+        for (idx, child_ref) in filtered_children.into_iter().enumerate() {
+            self.nodes
+                .entry(child_ref.address.clone())
+                .or_insert_with(|| {
+                    let fallback_title = parse_coordinate_address(&child_ref.address)
+                        .map(|(_, _, d)| format_d_tag_as_title(&d))
+                        .unwrap_or_else(|| format!("Section {}", idx + 1));
+                    PublicationNode {
+                        address: child_ref.address.clone(),
+                        title: fallback_title,
+                        parent: Some(addr.clone()),
+                        children: vec![],
+                        is_leaf: !child_ref.address.starts_with("30040:"),
+                        resolved: false,
+                        depth: depth + 1,
+                    }
+                });
         }
 
         self.sections.insert(addr, section);
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Return the set of addresses consisting of `address` itself and all of its ancestors
+    /// up to the publication root, for cycle-safe TOC rendering and child filtering.
+    pub fn ancestor_set_for(&self, address: &str) -> HashSet<String> {
+        let mut set = self.ancestor_set(address);
+        set.insert(address.to_string());
+        if address != self.root.a_tag {
+            set.insert(self.root.a_tag.clone());
+        }
+        set
     }
 
     fn ancestor_set(&self, start: &str) -> HashSet<String> {
@@ -2792,5 +2831,109 @@ mod tests {
         .unwrap();
         let wiki_sec = parse_publication_section(&ev_30818).unwrap();
         assert_eq!(wiki_sec.title, "Distributed Consensus");
+    }
+
+    #[test]
+    fn test_resolve_section_filters_self_loops_ancestors_and_avoids_redundant_revision_bumps() {
+        let keys = Keys::generate();
+        let pk = keys.public_key().to_hex();
+        let root_a = format!("{KIND_INDEX}:{pk}:book");
+        let pure_cycle_a = format!("{KIND_INDEX}:{pk}:cycle-only");
+        let mixed_sub_a = format!("{KIND_INDEX}:{pk}:mixed-sub");
+        let leaf_a = format!("{KIND_CONTENT}:{pk}:leaf-1");
+
+        let root_ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("book"),
+                Tag::custom("title", vec!["Book"]),
+                Tag::custom("a", vec![pure_cycle_a.clone()]),
+                Tag::custom("a", vec![mixed_sub_a.clone()]),
+                Tag::custom("a", vec![root_a.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let mut tree = PublicationTree::new(parse_publication_index(&root_ev).unwrap());
+        assert_eq!(
+            tree.nodes.get(&root_a).unwrap().children,
+            vec![pure_cycle_a.clone(), mixed_sub_a.clone()]
+        );
+
+        // Sub-index whose ONLY children are a self-loop and a back-edge to root must become a leaf!
+        let cycle_only_ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("cycle-only"),
+                Tag::custom("title", vec!["Cycle Only"]),
+                Tag::custom("a", vec![pure_cycle_a.clone()]),
+                Tag::custom("a", vec![root_a.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let cycle_only_sec = parse_publication_section(&cycle_only_ev).unwrap();
+        tree.resolve_section(cycle_only_sec.clone());
+        let cycle_node = tree.nodes.get(&pure_cycle_a).unwrap();
+        assert!(cycle_node.children.is_empty());
+        assert!(cycle_node.is_leaf);
+
+        // Re-resolving the exact same section must NOT bump `revision`.
+        let rev_before = tree.revision;
+        tree.resolve_section(cycle_only_sec);
+        assert_eq!(tree.revision, rev_before);
+
+        // Sub-index with a valid child + self-loop + ancestor back-edge + duplicate retains only the valid child.
+        let mixed_ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("mixed-sub"),
+                Tag::custom("title", vec!["Mixed Sub"]),
+                Tag::custom("a", vec![mixed_sub_a.clone()]),
+                Tag::custom("a", vec![leaf_a.clone()]),
+                Tag::custom("a", vec![root_a.clone()]),
+                Tag::custom("a", vec![leaf_a.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        tree.resolve_section(parse_publication_section(&mixed_ev).unwrap());
+        let mixed_node = tree.nodes.get(&mixed_sub_a).unwrap();
+        assert_eq!(mixed_node.children, vec![leaf_a.clone()]);
+        assert!(!mixed_node.is_leaf);
+        assert!(tree.ancestor_set_for(&mixed_sub_a).contains(&root_a));
+        assert!(tree.ancestor_set_for(&mixed_sub_a).contains(&mixed_sub_a));
+    }
+
+    #[test]
+    fn test_build_publication_index_tags_emits_mime_version_and_preserves_pinned_refs() {
+        let pk = Keys::generate().public_key().to_hex();
+        let pinned_eid = "c".repeat(64);
+        let coord = format!("{KIND_CONTENT}:{pk}:ch-1");
+        let params = PublicationIndexParams {
+            title: "Pinned Book".to_string(),
+            identifier: Some("pinned-book".to_string()),
+            summary: None,
+            cover_image: None,
+            pub_type: PublicationType::Book,
+            authors: vec![],
+            topics: vec![],
+            auto_update: AutoUpdate::No,
+            version: Some("1.2".to_string()),
+            external_ids: vec![],
+            source_url: None,
+            published_on: None,
+            published_by: None,
+            collection: None,
+            derivative_author_pubkey: None,
+            derivative_source_coord: None,
+            section_addresses: vec![SectionReference {
+                address: coord.clone(),
+                relay_hint: Some("wss://kb.example.com".to_string()),
+                event_id: Some(pinned_eid.clone()),
+            }],
+            publish_options: None,
+        };
+        let tags = build_publication_index_tags(&params, "pinned-book", "Pinned Book");
+        assert!(tags.iter().any(|t| t.as_slice() == ["version", "1.2"]));
+        assert!(tags.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("m")));
+        assert!(tags.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("M")));
+        assert!(tags.iter().any(|t| {
+            t.as_slice() == ["a", coord.as_str(), "wss://kb.example.com", pinned_eid.as_str()]
+        }));
     }
 }

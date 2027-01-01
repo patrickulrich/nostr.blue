@@ -15,6 +15,26 @@ use crate::components::modal::ModalAnchor;
 use crate::components::modal::ModalSize;
 
 const MAX_LENGTH: usize = 5000;
+const MAX_SUMMARY_LENGTH: usize = 200;
+
+fn resolve_initial_edit_content(original_content: &str, prefill_content: Option<&str>) -> String {
+    prefill_content
+        .map(str::to_string)
+        .unwrap_or_else(|| original_content.to_string())
+}
+
+fn normalize_edit_summary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(MAX_SUMMARY_LENGTH).collect())
+    }
+}
+
+fn should_apply_edit_to_cache(is_proposal: bool) -> bool {
+    !is_proposal
+}
 
 #[component]
 pub fn EditPostView(
@@ -25,22 +45,37 @@ pub fn EditPostView(
     #[props(default)] is_proposal: bool,
 ) -> Element {
     let open = use_signal(|| true);
-    let initial_content = prefill_content
-        .clone()
-        .unwrap_or_else(|| original_event.content.clone());
+    let initial_content =
+        resolve_initial_edit_content(&original_event.content, prefill_content.as_deref());
+    let mut last_seed = use_signal(|| (original_event.id, initial_content.clone()));
     let editor = use_composer_editor(ComposerConfig {
         draft_context: None,
-        initial_content,
+        initial_content: initial_content.clone(),
         initial_mentions: Vec::new(),
     });
-    let content = editor.content;
+    let mut content = editor.content;
+    let mut edit_summary = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
     let mut show_media_uploader = editor.show_media_uploader;
     let mut uploaded_media = use_signal(Vec::<String>::new);
     let toast = consume_toast();
+
+    let seed_event_id = original_event.id;
+    let seed_content = initial_content;
+    use_effect(use_reactive!(|(seed_event_id, seed_content)| {
+        let next_seed = (seed_event_id, seed_content.clone());
+        let seed_changed = *last_seed.peek() != next_seed;
+        if seed_changed {
+            last_seed.set(next_seed);
+            content.set(seed_content);
+            edit_summary.set(String::new());
+            uploaded_media.set(Vec::new());
+        }
+    }));
+
     let content_hash = use_memo(move || {
         let media = uploaded_media.read().join("\0");
-        calculate_multi_hash(&[&content.read(), &media])
+        calculate_multi_hash(&[&content.read(), &edit_summary.read(), &media])
     });
     let unsaved = use_unsaved_changes(content_hash);
 
@@ -147,6 +182,7 @@ pub fn EditPostView(
         is_publishing.set(true);
 
         let content_for_publish = content_value.clone();
+        let summary_for_publish = normalize_edit_summary(&edit_summary.peek());
         let toast_for_async = toast;
         let original_event_clone = original_event.clone();
         let notify = notify_pubkey;
@@ -155,7 +191,7 @@ pub fn EditPostView(
             match edits::publish_edit(
                 &original_event_clone,
                 content_for_publish,
-                None,
+                summary_for_publish,
                 notify,
             )
             .await
@@ -163,15 +199,24 @@ pub fn EditPostView(
                 Ok(result) => {
                     if result.publish.is_success() {
                         log::info!("Edit published: {}", result.publish.event_id);
-                        // The stored original supplies the author the edit
-                        // must be checked against.
-                        edit_cache::process_edit_event(
-                            &original_event_clone.id,
-                            &result.event,
-                            original_event_clone.pubkey,
-                        );
+                        if should_apply_edit_to_cache(is_proposal) {
+                            // The stored original supplies the author the edit
+                            // must be checked against. Proposals from other users
+                            // must never overwrite the author's accepted edit cache.
+                            edit_cache::process_edit_event(
+                                &original_event_clone.id,
+                                &result.event,
+                                original_event_clone.pubkey,
+                            );
+                        } else {
+                            toast_for_async.success(
+                                "Edit proposal sent".to_string(),
+                                ToastOptions::new().duration(Duration::from_secs(3)),
+                            );
+                        }
                         unsaved.mark_saved(*content_hash.peek());
                         editor.clear();
+                        edit_summary.set(String::new());
                         uploaded_media.set(Vec::new());
                         unsaved.reset();
                         on_success.call(original_event_clone);
@@ -201,6 +246,7 @@ pub fn EditPostView(
 
     let handle_cancel = move |_| {
         editor.clear();
+        edit_summary.set(String::new());
         uploaded_media.set(Vec::new());
         unsaved.reset();
         on_close.call(());
@@ -234,6 +280,7 @@ pub fn EditPostView(
                     RichContent {
                         content: reply_content.clone(),
                         tags: reply_tags.clone(),
+                        show_link_preview: false,
                     }
                 }
             }
@@ -261,6 +308,25 @@ pub fn EditPostView(
                             span { "Over limit by {char_count - MAX_LENGTH}" }
                         } else {
                             span { "{char_count} / {MAX_LENGTH}" }
+                        }
+                    }
+                    div { class: "mt-3",
+                        label {
+                            class: "block text-xs font-medium text-muted-foreground mb-1",
+                            "Edit summary (optional)"
+                        }
+                        input {
+                            r#type: "text",
+                            maxlength: "{MAX_SUMMARY_LENGTH}",
+                            disabled: *is_publishing.read(),
+                            placeholder: if is_proposal {
+                                "Explain why you're proposing this edit (optional)"
+                            } else {
+                                "Brief note on what changed (optional)"
+                            },
+                            class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50",
+                            value: "{edit_summary}",
+                            oninput: move |e| edit_summary.set(e.value()),
                         }
                     }
                     if *show_media_uploader.read() {
@@ -343,5 +409,43 @@ pub fn EditPostView(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_summary_normalizes_and_bounds_length() {
+        assert_eq!(normalize_edit_summary(""), None);
+        assert_eq!(normalize_edit_summary("   \t\n  "), None);
+        assert_eq!(
+            normalize_edit_summary("  Fixed typo in link  "),
+            Some("Fixed typo in link".to_string())
+        );
+        let long = "a".repeat(MAX_SUMMARY_LENGTH + 40);
+        assert_eq!(
+            normalize_edit_summary(&long).map(|s| s.chars().count()),
+            Some(MAX_SUMMARY_LENGTH)
+        );
+    }
+
+    #[test]
+    fn proposals_do_not_update_author_edit_cache() {
+        assert!(should_apply_edit_to_cache(false));
+        assert!(!should_apply_edit_to_cache(true));
+    }
+
+    #[test]
+    fn prefill_content_overrides_original_content() {
+        assert_eq!(
+            resolve_initial_edit_content("original text", None),
+            "original text"
+        );
+        assert_eq!(
+            resolve_initial_edit_content("original text", Some("latest edited text")),
+            "latest edited text"
+        );
     }
 }

@@ -12,6 +12,7 @@ use bitcoin::transaction::Version;
 use bitcoin::{Address, Amount, Network, OutPoint, Script, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use serde::{Deserialize, Serialize};
 
+use crate::esplora::{BroadcastOutcome, EsploraClient, EsploraHttpTransport};
 use crate::hd::{Bip84Chain, Bip84WalletKeys};
 use crate::psbt::{
     decode_psbt_any, encode_psbt_base64, finalize_psbt, inspect_and_verify_psbt, sign_psbt,
@@ -139,6 +140,45 @@ impl SpendLockTable {
             norm_txid.clone(),
             SpendLockEntry {
                 txid: norm_txid,
+                outpoints,
+                locked_at_secs: now_secs,
+                ambiguous: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Atomically transfer a spend lock from an unconfirmed RBF transaction (`old_txid`) to its
+    /// replacement (`new_txid`), permitting outpoints currently owned by `old_txid` while still
+    /// rejecting any outpoint locked by an unrelated transaction.
+    pub fn replace_tx_lock(
+        &mut self,
+        old_txid: &str,
+        new_txid: &str,
+        outpoints: Vec<String>,
+        now_secs: u64,
+    ) -> BtcResult<()> {
+        let norm_old = old_txid.trim().to_ascii_lowercase();
+        let norm_new = new_txid.trim().to_ascii_lowercase();
+        for op in &outpoints {
+            if let Some(holder) = self.entries.values().find(|e| {
+                e.txid != norm_old
+                    && e.txid != norm_new
+                    && e.outpoints.iter().any(|existing| existing == op)
+            }) {
+                return Err(BtcError::UtxoLocked(format!(
+                    "outpoint {op} is already reserved by pending tx {}",
+                    holder.txid
+                )));
+            }
+        }
+        if norm_old != norm_new {
+            self.entries.remove(&norm_old);
+        }
+        self.entries.insert(
+            norm_new.clone(),
+            SpendLockEntry {
+                txid: norm_new,
                 outpoints,
                 locked_at_secs: now_secs,
                 ambiguous: false,
@@ -923,8 +963,13 @@ pub fn build_sweep_tx(
 /// - Original transaction MUST signal RBF (`sequence <= 0xfffffffd` on at least one input).
 /// - `new_fee_rate_sat_vb` MUST strictly exceed the original effective fee rate.
 /// - New fee MUST satisfy BIP-125 Rule 4 (`new_fee_sats >= old_fee_sats + new_vbytes`).
-/// - Deducts the extra fee from our verified change output (absorbing sub-dust change into fee
-///   if necessary, or pulling from `extra_utxos` if change alone is insufficient).
+/// - When `uses_silent_payment == true`, strictly forbids adding `extra_utxos` (changing the input
+///   set invalidates BIP-352 derived outputs); only deducting from an existing change output is
+///   permitted, otherwise fails closed guiding the user to CPFP.
+/// - When `change_output_index` is `None`, derives a fresh fallback change script from
+///   `funding_keys` + `fallback_change_index` (BIP-84) or `nipbc_watch` (NIP-BC) and propagates
+///   its `change_index` into PSBT derivation metadata; enforces the hard invariant
+///   `absorbed_dust < change_dust_floor` fail-closed so extra-UTXO surplus is never burned as fees.
 #[allow(clippy::too_many_arguments)]
 pub fn build_rbf_bump(
     original_tx_hex: &str,
@@ -933,6 +978,8 @@ pub fn build_rbf_bump(
     new_fee_rate_sat_vb: f64,
     change_output_index: Option<usize>,
     change_index: Option<u32>,
+    fallback_change_index: Option<u32>,
+    uses_silent_payment: bool,
     extra_utxos: &[BtcUtxo],
     funding_keys: Option<&Bip84WalletKeys>,
     nipbc_watch: Option<&NipBcTaprootWatchOnly>,
@@ -971,18 +1018,50 @@ pub fn build_rbf_bump(
         )));
     }
 
+    if uses_silent_payment && change_output_index.is_none() {
+        return Err(BtcError::InvalidTransaction(
+            "Cannot RBF-bump a BIP-352 Silent Payment transaction without a change output: adding extra inputs invalidates derived Silent Payment outputs. Use CPFP (Child-Pays-For-Parent) instead.".into(),
+        ));
+    }
+
     let change_dust_floor = wallet_mode.change_dust_floor_sats();
     let mut selected_inputs = original_inputs.to_vec();
     let mut outputs = orig_tx.output.clone();
 
-    let (mut current_change_idx, change_script_opt) = match change_output_index {
-        Some(idx) if idx < outputs.len() => (Some(idx), Some(outputs[idx].script_pubkey.clone())),
+    let (mut current_change_idx, change_script_opt, effective_change_index): (
+        Option<usize>,
+        Option<ScriptBuf>,
+        Option<u32>,
+    ) = match change_output_index {
+        Some(idx) if idx < outputs.len() => (
+            Some(idx),
+            Some(outputs[idx].script_pubkey.clone()),
+            change_index,
+        ),
         Some(_) => {
             return Err(BtcError::InvalidArgument(
                 "change_output_index out of bounds".into(),
             ));
         }
-        None => (None, None),
+        None => match wallet_mode {
+            WalletMode::FundingKeySegwit => {
+                if let (Some(fk), Some(fb_idx)) =
+                    (funding_keys, fallback_change_index.or(change_index))
+                {
+                    let spk = fk.derive_script_pubkey(Bip84Chain::Change, fb_idx)?;
+                    (None, Some(spk), Some(fb_idx))
+                } else {
+                    (None, None, None)
+                }
+            }
+            WalletMode::NipBcTaproot => {
+                if let Some(watch) = nipbc_watch {
+                    (None, Some(watch.script_pubkey().clone()), None)
+                } else {
+                    (None, None, None)
+                }
+            }
+        },
     };
 
     // Determine fixed recipient outputs (all outputs except optional change output)
@@ -994,7 +1073,35 @@ pub fn build_rbf_bump(
         .collect();
     let recipient_total: u64 = recipient_outputs.iter().map(|o| o.value.to_sat()).sum();
 
-    let mut extra_iter = extra_utxos.iter();
+    // Filter eligible extra UTXOs defensively:
+    // - Strictly forbidden (empty) when `uses_silent_payment == true`!
+    // - Never pull frozen UTXOs, mismatched wallet-mode UTXOs, or already-selected outpoints.
+    let existing_ops: HashSet<String> = selected_inputs.iter().map(BtcUtxo::outpoint_key).collect();
+    let mut eligible_extras: Vec<BtcUtxo> = if uses_silent_payment {
+        Vec::new()
+    } else {
+        extra_utxos
+            .iter()
+            .filter(|u| !u.frozen && !existing_ops.contains(&u.outpoint_key()))
+            .filter(|u| {
+                matches!(
+                    (wallet_mode, &u.derivation),
+                    (WalletMode::FundingKeySegwit, UtxoDerivation::Bip84 { .. })
+                        | (WalletMode::NipBcTaproot, UtxoDerivation::NipBcTaproot)
+                )
+            })
+            .cloned()
+            .collect()
+    };
+    eligible_extras.sort_by(|a, b| {
+        b.confirmed
+            .cmp(&a.confirmed)
+            .then_with(|| b.value_sats.cmp(&a.value_sats))
+            .then_with(|| a.txid.cmp(&b.txid))
+            .then_with(|| a.vout.cmp(&b.vout))
+    });
+
+    let mut extra_iter = eligible_extras.into_iter();
     let final_fee: u64;
     let final_vbytes: usize;
     let final_change: u64;
@@ -1003,7 +1110,7 @@ pub fn build_rbf_bump(
     loop {
         let total_in: u64 = selected_inputs.iter().map(|u| u.value_sats).sum();
 
-        // Try keeping change output if we have a change script
+        // Try keeping or synthesizing a change output whenever we have a change script
         if let Some(ref chg_spk) = change_script_opt {
             let mut probe_with_chg = recipient_outputs.clone();
             probe_with_chg.push(TxOut {
@@ -1030,40 +1137,58 @@ pub fn build_rbf_bump(
             }
         }
 
-        // Try without change output (absorbing sub-dust remainder into fee)
+        // Try without change output, enforcing hard invariant `absorbed_dust < change_dust_floor` fail-closed
         let vb_no_chg = measure_exact_dummy_vsize(&selected_inputs, &recipient_outputs, true)?;
         let req_fee_no_chg = fee_for_vbytes(vb_no_chg, new_fee_rate_sat_vb)
             .max(orig_fee_sats.saturating_add(vb_no_chg as u64));
         if let Some(rem) = total_in.checked_sub(recipient_total.saturating_add(req_fee_no_chg)) {
-            outputs = recipient_outputs.clone();
-            current_change_idx = None;
-            final_fee = req_fee_no_chg.saturating_add(rem);
-            final_vbytes = vb_no_chg;
-            final_change = 0;
-            absorbed_dust = rem;
-            break;
+            if rem < change_dust_floor {
+                outputs = recipient_outputs.clone();
+                current_change_idx = None;
+                final_fee = req_fee_no_chg.saturating_add(rem);
+                final_vbytes = vb_no_chg;
+                final_change = 0;
+                absorbed_dust = rem;
+                break;
+            }
+            if change_script_opt.is_none() {
+                return Err(BtcError::InvalidTransaction(format!(
+                    "RBF bump refused to burn {rem} surplus sats (>= dust floor {change_dust_floor} sats) into fees because no fallback change script could be derived"
+                )));
+            }
+            if let Some(extra) = extra_iter.next() {
+                selected_inputs.push(extra);
+                continue;
+            }
+            if uses_silent_payment {
+                return Err(BtcError::InvalidTransaction(
+                    "Cannot RBF-bump BIP-352 Silent Payment transaction at this fee rate without adding inputs (which invalidates derived Silent Payment outputs) or burning non-dust change. Adjust the fee rate or use CPFP (Child-Pays-For-Parent) instead.".into(),
+                ));
+            }
+            return Err(BtcError::InvalidTransaction(format!(
+                "RBF bump refused to burn {rem} surplus sats (>= dust floor {change_dust_floor} sats) into fees without a change output; add spendable UTXOs or adjust the fee rate"
+            )));
         }
 
-        // Otherwise pull an extra UTXO if available
+        // Otherwise pull an extra UTXO if available (strictly prohibited when `uses_silent_payment`)
         if let Some(extra) = extra_iter.next() {
-            if !selected_inputs
-                .iter()
-                .any(|u| u.outpoint_key() == extra.outpoint_key())
-            {
-                selected_inputs.push(extra.clone());
-            }
+            selected_inputs.push(extra);
             continue;
-        } else {
-            return Err(BtcError::InsufficientFunds {
-                needed_sats: recipient_total.saturating_add(req_fee_no_chg),
-                available_sats: total_in,
-            });
         }
+        if uses_silent_payment {
+            return Err(BtcError::InvalidTransaction(
+                "Cannot add extra inputs when RBF-bumping a BIP-352 Silent Payment transaction (changing the input set invalidates derived Silent Payment outputs). Existing change is insufficient; use CPFP (Child-Pays-For-Parent) instead.".into(),
+            ));
+        }
+        return Err(BtcError::InsufficientFunds {
+            needed_sats: recipient_total.saturating_add(req_fee_no_chg),
+            available_sats: total_in,
+        });
     }
 
     let change_meta = current_change_idx.and_then(|pos| {
         if wallet_mode == WalletMode::FundingKeySegwit {
-            change_index.map(|ci| (pos, Bip84Chain::Change, ci))
+            effective_change_index.map(|ci| (pos, Bip84Chain::Change, ci))
         } else {
             None
         }
@@ -1109,14 +1234,148 @@ pub fn build_rbf_bump(
         recipient_total_sats: recipient_total,
         change_sats: final_change,
         change_address,
-        change_index: if final_change > 0 { change_index } else { None },
+        change_index: if final_change > 0 && wallet_mode == WalletMode::FundingKeySegwit {
+            effective_change_index
+        } else {
+            None
+        },
         fee_sats: final_fee,
         vbytes: final_vbytes,
         effective_fee_rate: (final_fee as f64) / (final_vbytes.max(1) as f64),
         absorbed_dust_sats: absorbed_dust,
         is_rbf_enabled: true,
-        uses_silent_payment: false,
+        uses_silent_payment,
         unsigned_psbt_base64: encode_psbt_base64(&psbt),
+    })
+}
+
+/// Outcome of scanning and optionally sweeping an archived legacy BIP-39 Funding Key
+/// (`m/84'/0'/0'/{0|1}/{i}`) into the active wallet's BIP-84 SegWit address.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LegacyMnemonicSweepResult {
+    pub master_fingerprint: String,
+    pub utxo_count: usize,
+    pub total_found_sats: u64,
+    pub sweepable_sats: u64,
+    pub fee_sats: u64,
+    pub destination_address: String,
+    #[serde(default)]
+    pub preview: Option<SendPlanPreview>,
+    #[serde(default)]
+    pub signed: Option<SignedBtcTx>,
+    #[serde(default)]
+    pub outcome: Option<BroadcastOutcome>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Discover BIP-84 external + change UTXOs on an archived legacy BIP-39 mnemonic via Esplora,
+/// build a sweep transaction to `destination_address`, and (when `execute == true`) sign,
+/// verify (`FEE_ABOVE_PREVIEW` + fee ceiling), and broadcast it.
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_and_sweep_legacy_mnemonic<T: EsploraHttpTransport>(
+    client: &EsploraClient<T>,
+    legacy_mnemonic: &str,
+    destination_address: &str,
+    fee_rate_sat_vb: f64,
+    gap_limit: u32,
+    execute: bool,
+    max_fee_sats: Option<u64>,
+) -> BtcResult<LegacyMnemonicSweepResult> {
+    let legacy_keys = Bip84WalletKeys::from_mnemonic(legacy_mnemonic)?;
+    let fp = legacy_keys.master_fingerprint_hex();
+    let disc = client.discover_bip84_wallet(&legacy_keys, gap_limit).await?;
+    let utxo_count = disc.utxos.len();
+    let total_found_sats: u64 = disc
+        .utxos
+        .iter()
+        .fold(0u64, |acc, u| acc.saturating_add(u.value_sats));
+
+    if disc.utxos.is_empty() {
+        return Ok(LegacyMnemonicSweepResult {
+            master_fingerprint: fp,
+            utxo_count: 0,
+            total_found_sats: 0,
+            sweepable_sats: 0,
+            fee_sats: 0,
+            destination_address: destination_address.trim().to_string(),
+            preview: None,
+            signed: None,
+            outcome: None,
+            note: Some("No spendable BIP-84 UTXOs found on this archived phrase.".into()),
+        });
+    }
+
+    let empty_locks = SpendLockTable::default();
+    let preview = match build_sweep_plan(
+        WalletMode::FundingKeySegwit,
+        &disc.utxos,
+        &empty_locks,
+        destination_address,
+        fee_rate_sat_vb,
+        Some(&legacy_keys),
+        None,
+    ) {
+        Ok(p) => p,
+        Err(BtcError::DustOutput { .. } | BtcError::InsufficientFunds { .. }) => {
+            return Ok(LegacyMnemonicSweepResult {
+                master_fingerprint: fp,
+                utxo_count,
+                total_found_sats,
+                sweepable_sats: 0,
+                fee_sats: 0,
+                destination_address: destination_address.trim().to_string(),
+                preview: None,
+                signed: None,
+                outcome: None,
+                note: Some(format!(
+                    "Found {total_found_sats} sats across {utxo_count} UTXO(s), below the sweep fee + dust floor at {fee_rate_sat_vb:.1} sat/vB."
+                )),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    let sweepable_sats = preview.recipient_total_sats;
+    let fee_sats = preview.fee_sats;
+
+    if !execute {
+        return Ok(LegacyMnemonicSweepResult {
+            master_fingerprint: fp,
+            utxo_count,
+            total_found_sats,
+            sweepable_sats,
+            fee_sats,
+            destination_address: destination_address.trim().to_string(),
+            preview: Some(preview),
+            signed: None,
+            outcome: None,
+            note: None,
+        });
+    }
+
+    let mut policy = PsbtVerifyPolicy {
+        next_receive_index: disc.next_receive_index,
+        next_change_index: disc.next_change_index,
+        ..PsbtVerifyPolicy::default()
+    };
+    if let Some(ceiling) = max_fee_sats {
+        policy.max_fee_sats = ceiling;
+    }
+    let signed = sign_and_finalize_send_plan(&preview, Some(&legacy_keys), None, &policy)?;
+    let outcome = client.broadcast_tx(&signed.raw_hex, &signed.txid).await?;
+
+    Ok(LegacyMnemonicSweepResult {
+        master_fingerprint: fp,
+        utxo_count,
+        total_found_sats,
+        sweepable_sats,
+        fee_sats: signed.fee_sats,
+        destination_address: destination_address.trim().to_string(),
+        preview: Some(preview),
+        signed: Some(signed),
+        outcome: Some(outcome),
+        note: None,
     })
 }
 
@@ -1378,7 +1637,7 @@ mod tests {
         .unwrap();
         assert_eq!(sp_signed.txid.len(), 64);
 
-        // 2. RBF bump of the signed tx from 5 sat/vB -> 20 sat/vB
+        // 2. RBF bump of the signed SP tx from 5 sat/vB -> 20 sat/vB (change-only: safe!)
         let rbf_preview = build_rbf_bump(
             &sp_signed.raw_hex,
             &sp_preview.selected_inputs,
@@ -1386,11 +1645,14 @@ mod tests {
             20.0,
             Some(1),
             Some(0),
+            None,
+            true,
             &[],
             Some(&keys),
             None,
         )
         .unwrap();
+        assert!(rbf_preview.uses_silent_payment);
         assert!(rbf_preview.fee_sats >= sp_signed.fee_sats + rbf_preview.vbytes as u64);
         let rbf_signed = sign_and_finalize_send_plan(
             &rbf_preview,
@@ -1463,5 +1725,304 @@ mod tests {
         assert!(locks.lock_outpoints(&"22".repeat(32), vec![op.clone()], 1_700_000_001).is_err());
         locks.release_tx(&"11".repeat(32));
         assert!(!locks.is_locked(&op));
+    }
+
+    #[test]
+    fn spend_lock_table_replace_tx_lock_permits_rbf_and_blocks_unrelated_conflict() {
+        let mut locks = SpendLockTable::default();
+        let tx_orig = "11".repeat(32);
+        let tx_rbf = "22".repeat(32);
+        let tx_other = "33".repeat(32);
+        let op1 = format!("{}:0", "aa".repeat(32));
+        let op2 = format!("{}:1", "bb".repeat(32));
+        let op3 = format!("{}:0", "cc".repeat(32));
+
+        locks
+            .lock_outpoints(&tx_orig, vec![op1.clone()], 1_700_000_000)
+            .unwrap();
+        locks
+            .lock_outpoints(&tx_other, vec![op2.clone()], 1_700_000_001)
+            .unwrap();
+
+        // Standard lock_outpoints rejects re-spending op1 under tx_rbf
+        assert!(matches!(
+            locks.lock_outpoints(&tx_rbf, vec![op1.clone(), op3.clone()], 1_700_000_002),
+            Err(BtcError::UtxoLocked(_))
+        ));
+
+        // replace_tx_lock allows transferring tx_orig -> tx_rbf while adding free op3
+        locks
+            .replace_tx_lock(
+                &tx_orig,
+                &tx_rbf,
+                vec![op1.clone(), op3.clone()],
+                1_700_000_003,
+            )
+            .unwrap();
+        assert!(!locks.entries.contains_key(&tx_orig));
+        assert!(locks.entries.contains_key(&tx_rbf));
+        assert!(locks.is_locked(&op1));
+        assert!(locks.is_locked(&op3));
+
+        // Still rejects pulling op2 which belongs to unrelated tx_other
+        let tx_rbf2 = "44".repeat(32);
+        assert!(matches!(
+            locks.replace_tx_lock(&tx_rbf, &tx_rbf2, vec![op1, op2], 1_700_000_004),
+            Err(BtcError::UtxoLocked(_))
+        ));
+        // Original tx_rbf lock remains intact on failure
+        assert!(locks.entries.contains_key(&tx_rbf));
+    }
+
+    #[test]
+    fn rbf_no_change_with_large_extra_utxo_derives_fallback_change_and_enforces_dust_invariant() {
+        let keys = Bip84WalletKeys::from_mnemonic(MNEMONIC).unwrap();
+        let dest = keys.derive_address(Bip84Chain::External, 9).unwrap().address;
+        let locks = SpendLockTable::default();
+
+        // Build a no-change sweep tx (change_output_index == None) from a 30,000 sat UTXO at 5 sat/vB
+        let small_utxo = sample_bip84_utxo(&keys, 0, 30_000, 0x11);
+        let (orig_preview, orig_signed) = build_sweep_tx(
+            WalletMode::FundingKeySegwit,
+            std::slice::from_ref(&small_utxo),
+            &locks,
+            &dest,
+            5.0,
+            Some(&keys),
+            None,
+            &PsbtVerifyPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(orig_preview.change_sats, 0);
+        assert!(orig_preview.change_address.is_none());
+
+        // Large 500,000-sat extra UTXO + a frozen 900,000-sat UTXO (frozen MUST be skipped!)
+        let large_extra = sample_bip84_utxo(&keys, 1, 500_000, 0x22);
+        let mut frozen_extra = sample_bip84_utxo(&keys, 2, 900_000, 0x33);
+        frozen_extra.frozen = true;
+
+        // 1. With fallback_change_index = Some(7) + funding_keys: synthesizes real change output!
+        let rbf_preview = build_rbf_bump(
+            &orig_signed.raw_hex,
+            &orig_preview.selected_inputs,
+            WalletMode::FundingKeySegwit,
+            25.0,
+            None,
+            None,
+            Some(7),
+            false,
+            &[frozen_extra.clone(), large_extra.clone()],
+            Some(&keys),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rbf_preview.selected_inputs.len(), 2);
+        assert!(!rbf_preview.selected_inputs.iter().any(|u| u.frozen));
+        assert!(
+            rbf_preview.change_sats > 490_000,
+            "extra UTXO surplus must go to change, not miner fees (got change={})",
+            rbf_preview.change_sats
+        );
+        assert_eq!(rbf_preview.absorbed_dust_sats, 0);
+        assert_eq!(rbf_preview.change_index, Some(7));
+        let expected_chg_addr = keys.derive_address(Bip84Chain::Change, 7).unwrap().address;
+        assert_eq!(rbf_preview.change_address.as_deref(), Some(expected_chg_addr.as_str()));
+
+        // Verify synthesized change output carries valid BIP-32 derivation metadata and signs cleanly
+        let policy = PsbtVerifyPolicy {
+            next_change_index: 7,
+            ..PsbtVerifyPolicy::default()
+        };
+        let mut psbt = decode_psbt_any(&rbf_preview.unsigned_psbt_base64).unwrap();
+        let summary = inspect_and_verify_psbt(&mut psbt, Some(&keys), None, &policy).unwrap();
+        assert_eq!(summary.verified_change_sats, rbf_preview.change_sats);
+        assert!(summary.outputs.iter().any(|o| o.verified_is_change));
+        let _signed = sign_and_finalize_send_plan(&rbf_preview, Some(&keys), None, &policy).unwrap();
+
+        // 2. Without any derivable change script (funding_keys = None, fallback_change_index = None),
+        //    no-change RBF + large extra UTXO MUST fail closed instead of burning surplus!
+        let err = build_rbf_bump(
+            &orig_signed.raw_hex,
+            &orig_preview.selected_inputs,
+            WalletMode::FundingKeySegwit,
+            25.0,
+            None,
+            None,
+            None,
+            false,
+            &[large_extra],
+            None,
+            None,
+        )
+        .expect_err("no-change RBF with surplus >= dust floor and no change script must fail closed");
+        assert!(matches!(err, BtcError::InvalidTransaction(_)));
+    }
+
+    #[test]
+    fn rbf_silent_payment_forbids_adding_extra_inputs_and_guides_to_cpfp() {
+        let keys = Bip84WalletKeys::from_mnemonic(MNEMONIC).unwrap();
+        let locks = SpendLockTable::default();
+
+        // Silent Payment tx with small change (~3,000 sats) at 5 sat/vB
+        let utxo = sample_bip84_utxo(&keys, 0, 29_000, 0x44);
+        let sp_preview = build_send_plan(
+            WalletMode::FundingKeySegwit,
+            std::slice::from_ref(&utxo),
+            &locks,
+            &[SendRecipient {
+                address: OFFICIAL_SP_ADDR.to_string(),
+                amount_sats: 25_000,
+            }],
+            5.0,
+            true,
+            0,
+            Some(&keys),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(sp_preview.uses_silent_payment);
+        let sp_signed =
+            sign_and_finalize_send_plan(&sp_preview, Some(&keys), None, &PsbtVerifyPolicy::default())
+                .unwrap();
+
+        // Attempt RBF to 50 sat/vB (~5,500+ sats fee > 4,000 sats headroom) with a large extra UTXO:
+        // MUST fail closed forbidding extra inputs and guiding user to CPFP!
+        let big_extra = sample_bip84_utxo(&keys, 1, 500_000, 0x55);
+        let err = build_rbf_bump(
+            &sp_signed.raw_hex,
+            &sp_preview.selected_inputs,
+            WalletMode::FundingKeySegwit,
+            50.0,
+            sp_preview.change_address.as_ref().map(|_| sp_preview.resolved_outputs.len()),
+            sp_preview.change_index,
+            Some(1),
+            true,
+            &[big_extra.clone()],
+            Some(&keys),
+            None,
+        )
+        .expect_err("Silent Payment RBF requiring extra inputs must fail closed");
+        assert!(
+            err.to_string().contains("CPFP"),
+            "error should guide user to CPFP, got: {err}"
+        );
+
+        // No-change Silent Payment tx must also fail closed immediately
+        let err_no_chg = build_rbf_bump(
+            &sp_signed.raw_hex,
+            &sp_preview.selected_inputs,
+            WalletMode::FundingKeySegwit,
+            10.0,
+            None,
+            None,
+            Some(1),
+            true,
+            &[big_extra],
+            Some(&keys),
+            None,
+        )
+        .expect_err("no-change Silent Payment RBF must fail closed");
+        assert!(err_no_chg.to_string().contains("CPFP"));
+    }
+
+    #[tokio::test]
+    async fn scan_and_sweep_legacy_mnemonic_discovers_and_broadcasts() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct LegacyMockTransport {
+            gets: HashMap<String, BtcResult<String>>,
+            last_post: Mutex<Option<String>>,
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl EsploraHttpTransport for LegacyMockTransport {
+            async fn get_text(&self, url: &str) -> BtcResult<String> {
+                self.gets
+                    .get(url)
+                    .cloned()
+                    .unwrap_or_else(|| Ok("[]".to_string()))
+            }
+
+            async fn post_text(&self, _url: &str, body: &str) -> BtcResult<String> {
+                *self.last_post.lock().unwrap() = Some(body.to_string());
+                let raw = hex::decode(body).unwrap();
+                let tx: Transaction = consensus_encode::deserialize(&raw).unwrap();
+                Ok(tx.compute_txid().to_string())
+            }
+        }
+
+        let legacy_keys = Bip84WalletKeys::from_mnemonic(MNEMONIC).unwrap();
+        let active_keys = Bip84WalletKeys::from_mnemonic(
+            "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+        )
+        .unwrap();
+        let legacy_ext0 = legacy_keys.derive_address(Bip84Chain::External, 0).unwrap();
+        let dest = active_keys.derive_address(Bip84Chain::External, 0).unwrap().address;
+        let base = "https://esplora.example/api";
+        let funding_txid = "aa".repeat(32);
+
+        let mut gets = HashMap::new();
+        gets.insert(format!("{base}/blocks/tip/height"), Ok("890000".into()));
+        gets.insert(
+            format!("{base}/address/{}/utxo", legacy_ext0.address),
+            Ok(format!(
+                r#"[{{"txid":"{funding_txid}","vout":0,"value":50000,"status":{{"confirmed":true,"block_height":889990}}}}]"#
+            )),
+        );
+        gets.insert(
+            format!("{base}/address/{}/txs", legacy_ext0.address),
+            Ok(format!(
+                r#"[{{"txid":"{funding_txid}","version":2,"locktime":0,"vin":[],"vout":[{{"scriptpubkey":"{}","value":50000}}],"size":140,"weight":560,"fee":200,"status":{{"confirmed":true,"block_height":889990}}}}]"#,
+                legacy_ext0.script_pubkey_hex
+            )),
+        );
+
+        let client = EsploraClient::new(
+            LegacyMockTransport {
+                gets,
+                last_post: Mutex::new(None),
+            },
+            Some(base.to_string()),
+        )
+        .unwrap();
+
+        // 1. Dry-run scan (execute = false)
+        let preview_res = scan_and_sweep_legacy_mnemonic(
+            &client,
+            MNEMONIC,
+            &dest,
+            10.0,
+            2,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview_res.utxo_count, 1);
+        assert_eq!(preview_res.total_found_sats, 50_000);
+        assert!(preview_res.sweepable_sats > 48_000);
+        assert!(preview_res.preview.is_some());
+        assert!(preview_res.signed.is_none());
+
+        // 2. Execute sweep (execute = true)
+        let exec_res = scan_and_sweep_legacy_mnemonic(
+            &client,
+            MNEMONIC,
+            &dest,
+            10.0,
+            2,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(exec_res.signed.is_some());
+        assert!(matches!(
+            exec_res.outcome,
+            Some(BroadcastOutcome::ConfirmedBroadcast { .. })
+        ));
     }
 }

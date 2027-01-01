@@ -67,6 +67,12 @@ impl EsploraHttpTransport for ReqwestEsploraTransport {
             .text()
             .await
             .map_err(|e| BtcError::Transport(format!("reading response body from {url}: {e}")))?;
+        if status.as_u16() == 404 {
+            return Err(BtcError::NotFound(format!(
+                "GET {url} returned HTTP 404: {}",
+                text.trim()
+            )));
+        }
         if !status.is_success() {
             return Err(BtcError::Transport(format!(
                 "GET {url} returned HTTP {}: {}",
@@ -221,6 +227,22 @@ pub enum BroadcastOutcome {
     Ambiguous { txid: String, reason: String },
 }
 
+/// Result of probing Esplora `GET /tx/{txid}` for spend-lock reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TxLookupStatus {
+    /// Transaction is confirmed in a block.
+    Confirmed { block_height: Option<u64> },
+    /// Transaction is currently present in the Esplora mempool (unconfirmed).
+    InMempool,
+    /// Every configured Esplora endpoint definitively returned HTTP 404 (not in mempool or chain).
+    NotFound,
+}
+
+fn is_valid_txid_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Output of a full BIP-84 gap-limit-20 wallet discovery scan across both external and change chains.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryScanResult {
@@ -318,7 +340,7 @@ impl<T: EsploraHttpTransport> EsploraClient<T> {
 
     pub async fn fetch_tx(&self, txid: &str) -> BtcResult<EsploraTx> {
         let clean = txid.trim().to_ascii_lowercase();
-        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_valid_txid_hex(&clean) {
             return Err(BtcError::InvalidArgument(
                 "txid must be 64 hex characters".into(),
             ));
@@ -326,6 +348,62 @@ impl<T: EsploraHttpTransport> EsploraClient<T> {
         let text = self.get_with_failover(&format!("/tx/{clean}")).await?;
         serde_json::from_str(&text)
             .map_err(|e| BtcError::Transport(format!("invalid Esplora tx JSON: {e}")))
+    }
+
+    /// Probe `GET /tx/{txid}` across configured Esplora endpoints to classify whether a transaction
+    /// is confirmed, in the mempool, or definitively absent (`HTTP 404` across every endpoint).
+    ///
+    /// Fails closed (returns `Err`) if any endpoint returns a transport/parse error while others
+    /// returned 404 so transient network issues can never falsely claim `NotFound`.
+    pub async fn check_tx_status(&self, txid: &str) -> BtcResult<TxLookupStatus> {
+        let clean = txid.trim().to_ascii_lowercase();
+        if !is_valid_txid_hex(&clean) {
+            return Err(BtcError::InvalidArgument(
+                "txid must be 64 hex characters".into(),
+            ));
+        }
+        let mut not_found_count = 0usize;
+        let mut last_err: Option<BtcError> = None;
+
+        for base in &self.endpoints {
+            let url = format!("{base}/tx/{clean}");
+            match self.transport.get_text(&url).await {
+                Ok(text) => match serde_json::from_str::<EsploraTx>(&text) {
+                    Ok(tx) if tx.txid.trim().eq_ignore_ascii_case(&clean) => {
+                        if tx.status.confirmed {
+                            return Ok(TxLookupStatus::Confirmed {
+                                block_height: tx.status.block_height,
+                            });
+                        }
+                        return Ok(TxLookupStatus::InMempool);
+                    }
+                    Ok(_) => {
+                        last_err = Some(BtcError::Transport(format!(
+                            "GET {url} returned mismatched txid"
+                        )));
+                    }
+                    Err(e) => {
+                        last_err = Some(BtcError::Transport(format!(
+                            "invalid Esplora tx JSON from {url}: {e}"
+                        )));
+                    }
+                },
+                Err(BtcError::NotFound(_)) => {
+                    not_found_count += 1;
+                }
+                Err(BtcError::Transport(ref msg)) if msg.contains("HTTP 404") => {
+                    not_found_count += 1;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if last_err.is_none() && not_found_count == self.endpoints.len() && not_found_count > 0 {
+            return Ok(TxLookupStatus::NotFound);
+        }
+        Err(last_err.unwrap_or_else(|| BtcError::Transport("no Esplora endpoints configured".into())))
     }
 
     pub async fn fetch_tx_merkle_proof(&self, txid: &str) -> BtcResult<EsploraMerkleProof> {
@@ -391,6 +469,11 @@ impl<T: EsploraHttpTransport> EsploraClient<T> {
         if body.is_empty() || !body.len().is_multiple_of(2) {
             return Err(BtcError::InvalidTransaction("invalid raw tx hex".into()));
         }
+        if !is_valid_txid_hex(&norm_txid) {
+            return Err(BtcError::InvalidArgument(
+                "expected_txid must be 64 hex characters".into(),
+            ));
+        }
 
         let mut last_transport_reason: Option<String> = None;
         for base in &self.endpoints {
@@ -398,16 +481,15 @@ impl<T: EsploraHttpTransport> EsploraClient<T> {
             match self.transport.post_text(&url, body).await {
                 Ok(resp_text) => {
                     let returned = resp_text.trim().to_ascii_lowercase();
-                    if returned == norm_txid || returned.is_empty() {
+                    if is_valid_txid_hex(&returned) && returned == norm_txid {
                         return Ok(BroadcastOutcome::ConfirmedBroadcast {
                             txid: norm_txid,
                             endpoint: base.clone(),
                         });
                     }
-                    return Ok(BroadcastOutcome::ConfirmedBroadcast {
-                        txid: returned,
-                        endpoint: base.clone(),
-                    });
+                    last_transport_reason = Some(format!(
+                        "POST {url} returned HTTP 200 with unexpected response body (expected txid {norm_txid})"
+                    ));
                 }
                 Err(BtcError::BroadcastRejected(msg)) => {
                     let lower = msg.to_ascii_lowercase();
@@ -429,8 +511,10 @@ impl<T: EsploraHttpTransport> EsploraClient<T> {
             }
         }
 
-        // Network/5xx ambiguity: probe once whether the tx reached mempool before classifying ambiguous.
-        if self.fetch_tx(&norm_txid).await.is_ok() {
+        // Network/5xx or unexpected HTTP 200 ambiguity: probe once whether the tx reached mempool before classifying ambiguous.
+        if let Ok(tx) = self.fetch_tx(&norm_txid).await
+            && tx.txid.trim().eq_ignore_ascii_case(&norm_txid)
+        {
             return Ok(BroadcastOutcome::ConfirmedBroadcast {
                 txid: norm_txid,
                 endpoint: self.endpoints[0].clone(),
@@ -777,5 +861,121 @@ mod tests {
 
         let outcome = client.broadcast_tx("02000000", &txid_b).await.unwrap();
         assert!(matches!(outcome, BroadcastOutcome::Ambiguous { .. }));
+    }
+
+    #[tokio::test]
+    async fn broadcast_tx_rejects_non_matching_http_200_bodies_as_ambiguous() {
+        let base = "https://esplora.example/api";
+        let expected_txid = "ab".repeat(32);
+        let wrong_txid = "cd".repeat(32);
+
+        for bogus_body in [
+            "",
+            "   ",
+            "<html><body>Captive portal login</body></html>",
+            &wrong_txid,
+            "not-a-txid",
+        ] {
+            let mut gets = HashMap::new();
+            gets.insert(
+                format!("{base}/tx/{expected_txid}"),
+                Err(BtcError::NotFound("HTTP 404".into())),
+            );
+            let mut posts = HashMap::new();
+            posts.insert(format!("{base}/tx"), Ok(bogus_body.to_string()));
+
+            let client = EsploraClient::new(
+                MockEsploraTransport {
+                    gets,
+                    posts: Mutex::new(posts),
+                },
+                Some(base.to_string()),
+            )
+            .unwrap();
+            let outcome = client.broadcast_tx("02000000", &expected_txid).await.unwrap();
+            assert!(
+                matches!(outcome, BroadcastOutcome::Ambiguous { ref txid, .. } if txid == &expected_txid),
+                "bogus HTTP 200 body '{bogus_body}' must classify as Ambiguous"
+            );
+        }
+
+        // Exact matching 64-hex txid (case-insensitive / whitespace-trimmed) confirms cleanly
+        let mut posts = HashMap::new();
+        posts.insert(
+            format!("{base}/tx"),
+            Ok(format!("  {} \n", expected_txid.to_ascii_uppercase())),
+        );
+        let client = EsploraClient::new(
+            MockEsploraTransport {
+                gets: HashMap::new(),
+                posts: Mutex::new(posts),
+            },
+            Some(base.to_string()),
+        )
+        .unwrap();
+        let ok = client.broadcast_tx("02000000", &expected_txid).await.unwrap();
+        assert_eq!(
+            ok,
+            BroadcastOutcome::ConfirmedBroadcast {
+                txid: expected_txid,
+                endpoint: base.to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn check_tx_status_classifies_confirmed_mempool_not_found_and_errors() {
+        let base = "https://esplora.example/api";
+        let tx_conf = "11".repeat(32);
+        let tx_mem = "22".repeat(32);
+        let tx_404 = "33".repeat(32);
+        let tx_err = "44".repeat(32);
+
+        let mut gets = HashMap::new();
+        gets.insert(
+            format!("{base}/tx/{tx_conf}"),
+            Ok(format!(
+                r#"{{"txid":"{tx_conf}","version":2,"locktime":0,"vin":[],"vout":[],"size":110,"weight":440,"fee":200,"status":{{"confirmed":true,"block_height":890001}}}}"#
+            )),
+        );
+        gets.insert(
+            format!("{base}/tx/{tx_mem}"),
+            Ok(format!(
+                r#"{{"txid":"{tx_mem}","version":2,"locktime":0,"vin":[],"vout":[],"size":110,"weight":440,"fee":200,"status":{{"confirmed":false}}}}"#
+            )),
+        );
+        gets.insert(
+            format!("{base}/tx/{tx_404}"),
+            Err(BtcError::NotFound("GET returned HTTP 404".into())),
+        );
+        gets.insert(
+            format!("{base}/tx/{tx_err}"),
+            Err(BtcError::Transport("503 service unavailable".into())),
+        );
+
+        let client = EsploraClient::new(
+            MockEsploraTransport {
+                gets,
+                posts: Mutex::new(HashMap::new()),
+            },
+            Some(base.to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client.check_tx_status(&tx_conf).await.unwrap(),
+            TxLookupStatus::Confirmed {
+                block_height: Some(890_001)
+            }
+        );
+        assert_eq!(
+            client.check_tx_status(&tx_mem).await.unwrap(),
+            TxLookupStatus::InMempool
+        );
+        assert_eq!(
+            client.check_tx_status(&tx_404).await.unwrap(),
+            TxLookupStatus::NotFound
+        );
+        assert!(client.check_tx_status(&tx_err).await.is_err());
     }
 }

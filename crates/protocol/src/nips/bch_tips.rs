@@ -611,8 +611,106 @@ pub fn format_bch_auto(sats: u64) -> String {
     }
 }
 
+/// Validate and strip strictly canonical English thousands-grouped commas
+/// (e.g., `"1,234"` or `"12,345,678"`) from an integer whole-part string.
+///
+/// Rejects ambiguous or locale-decimal comma formats such as `"0,01"`, `"0,001"`,
+/// `"1,5"`, `"1,23"`, `",5"`, `"1,234,"`, or `"1234,567"`.
+fn strip_valid_thousands_commas(whole_str: &str) -> Result<String, &'static str> {
+    if !whole_str.contains(',') {
+        return Ok(whole_str.to_string());
+    }
+    let mut parts = whole_str.split(',');
+    let first = parts.next().unwrap_or("");
+    if first.is_empty()
+        || first.len() > 3
+        || first.starts_with('0')
+        || !first.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("Ambiguous comma placement in BCH amount (use '.' for decimals)");
+    }
+    let mut out = String::with_capacity(whole_str.len());
+    out.push_str(first);
+    let mut saw_group = false;
+    for group in parts {
+        if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Ambiguous comma placement in BCH amount (use '.' for decimals)");
+        }
+        saw_group = true;
+        out.push_str(group);
+    }
+    if !saw_group {
+        return Err("Ambiguous comma placement in BCH amount (use '.' for decimals)");
+    }
+    Ok(out)
+}
+
+/// Strictly parse a BIP-21 `bitcoincash:` URI `amount=` decimal BCH value into
+/// exact satoshis (`1 BCH = 100_000_000 sats`).
+///
+/// Allows ONLY ASCII digits `0..=9` and at most one `.` (no commas, no `+`/`-`
+/// signs, no unit suffixes, non-empty digits, `<= 8` fractional digits, strictly `> 0`).
+pub fn parse_bch_uri_amount(raw: &str) -> Result<u64, String> {
+    let s = raw;
+    if s.is_empty() {
+        return Err("Empty BCH URI amount".to_string());
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(
+            "Invalid BCH URI amount: only ASCII digits and at most one '.' are permitted"
+                .to_string(),
+        );
+    }
+    let (whole_str, frac_str) = match s.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') {
+                return Err("Invalid decimal BCH URI amount".to_string());
+            }
+            (w, Some(f))
+        }
+        None => (s, None),
+    };
+    if whole_str.is_empty() && frac_str.is_none_or(str::is_empty) {
+        return Err("Invalid BCH URI amount".to_string());
+    }
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str
+            .parse::<u64>()
+            .map_err(|_| "BCH URI amount overflow".to_string())?
+    };
+    let frac: u64 = match frac_str {
+        None | Some("") => 0,
+        Some(f) => {
+            if f.len() > 8 {
+                return Err("BCH supports at most 8 decimal places (1 sat = 10^-8 BCH)".to_string());
+            }
+            let mut padded = String::with_capacity(8);
+            padded.push_str(f);
+            for _ in f.len()..8 {
+                padded.push('0');
+            }
+            padded
+                .parse::<u64>()
+                .map_err(|_| "Invalid fractional BCH URI amount".to_string())?
+        }
+    };
+    let sats = whole
+        .checked_mul(BCH_SATS_PER_BCH)
+        .and_then(|w| w.checked_add(frac))
+        .ok_or_else(|| "BCH URI amount exceeds maximum representable satoshis".to_string())?;
+    if sats == 0 {
+        return Err("bitcoincash: URI amount must be greater than 0".to_string());
+    }
+    Ok(sats)
+}
+
 /// Parse a user-entered decimal BCH string (up to 8 fractional digits) into exact satoshis
 /// without floating-point precision loss.
+///
+/// Accepts strictly valid thousands-grouped commas in the integer part (e.g. `"1,234.56"`)
+/// and rejects ambiguous comma formats (such as European decimals `"0,01"` or `"1,5"`).
 pub fn parse_bch_to_sats(input: &str) -> Result<u64, String> {
     let mut trimmed = input.trim();
     // Strip at most ONE case-insensitive trailing "bch" unit suffix (with optional whitespace).
@@ -622,23 +720,23 @@ pub fn parse_bch_to_sats(input: &str) -> Result<u64, String> {
     {
         trimmed = trimmed[..trimmed.len() - 3].trim_end();
     }
-    let cleaned = trimmed.replace(',', "");
-    if cleaned.is_empty() {
+    if trimmed.is_empty() {
         return Err("Empty BCH amount".to_string());
     }
-    if cleaned.starts_with('-') {
+    if trimmed.starts_with('-') {
         return Err("BCH amount cannot be negative".to_string());
     }
-    let cleaned = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    let cleaned = trimmed.strip_prefix('+').unwrap_or(trimmed);
     if cleaned.is_empty() {
         return Err("Invalid BCH amount".to_string());
     }
     let mut parts = cleaned.split('.');
-    let whole_str = parts.next().unwrap_or("");
+    let raw_whole = parts.next().unwrap_or("");
     let frac_str = parts.next();
     if parts.next().is_some() {
         return Err("Invalid decimal BCH amount".to_string());
     }
+    let whole_str = strip_valid_thousands_commas(raw_whole).map_err(str::to_string)?;
     if whole_str.is_empty() && frac_str.is_none_or(str::is_empty) {
         return Err("Invalid BCH amount".to_string());
     }
@@ -783,6 +881,34 @@ pub fn is_legacy_bch_tip_event(event: &Event) -> bool {
     !has_bolt11 && has_bch_tip
 }
 
+/// Parse an optional `["vout", "<u32>"]` tag on canonical `kind:9323` BCH tip events.
+///
+/// Fails closed (`Err`) on duplicate `"vout"` tags, missing values (`["vout"]`),
+/// empty strings, or non-`u32` values so malformed tags never silently widen
+/// downstream on-chain verification to full-transaction output aggregation (`P2-17`).
+fn parse_optional_vout_tag(event: &Event) -> Result<Option<u32>, String> {
+    let mut found: Option<u32> = None;
+    for tag in event.tags.iter() {
+        let s = tag.as_slice();
+        if s.first().map(String::as_str) != Some("vout") {
+            continue;
+        }
+        if found.is_some() {
+            return Err("kind:9323 contains duplicate 'vout' tags".to_string());
+        }
+        let raw = s
+            .get(1)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "kind:9323 'vout' tag is missing output index".to_string())?;
+        let parsed = raw
+            .parse::<u32>()
+            .map_err(|_| format!("kind:9323 has invalid 'vout' tag value '{raw}'"))?;
+        found = Some(parsed);
+    }
+    Ok(found)
+}
+
 /// Parse and structurally validate either a canonical `kind:9323` NBIP-05 tip receipt
 /// or a legacy `kind:9735` `#bch-tip` receipt.
 ///
@@ -828,7 +954,7 @@ pub fn parse_bch_tip_event(event: &Event) -> Result<ParsedBchTip, String> {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| is_64_lower_hex(s))
                 .ok_or_else(|| "kind:9323 missing valid 64-hex 'txid' tag".to_string())?;
-            let vout = tag_value(event, "vout").and_then(|s| s.trim().parse::<u32>().ok());
+            let vout = parse_optional_vout_tag(event)?;
             let claimed_amount_sats =
                 tag_value(event, "amount").and_then(|s| s.trim().parse::<u64>().ok());
             let address_hint = tag_value(event, "address")
@@ -1230,6 +1356,30 @@ mod tests {
         assert!(parse_bch_to_sats("1.5BCHbch").is_err());
         assert!(parse_bch_to_sats("1.5 BCH BCH").is_err());
         assert!(parse_bch_to_sats("BCH").is_err());
+
+        // Interactive input accepts valid thousands grouping, rejects ambiguous locale decimals.
+        assert_eq!(parse_bch_to_sats("1,234.56").unwrap(), 123_456_000_000);
+        assert_eq!(parse_bch_to_sats("10,000").unwrap(), 1_000_000_000_000);
+        for bad in ["0,01", "0,001", "1,5", "1,23", "1234,567", ",5", "1,234,", "1.2,3"] {
+            assert!(
+                parse_bch_to_sats(bad).is_err(),
+                "interactive parse_bch_to_sats must reject ambiguous comma format {bad:?}"
+            );
+        }
+
+        // Strict BIP-21 URI amount parser rejects commas, signs, suffixes, zero, and bare dot.
+        assert_eq!(parse_bch_uri_amount("0.01").unwrap(), 1_000_000);
+        assert_eq!(parse_bch_uri_amount("12.34567890").unwrap(), 1_234_567_890);
+        assert_eq!(parse_bch_uri_amount(".5").unwrap(), 50_000_000);
+        for bad in [
+            "", "0", "0.0", ".", "+.", "+1", "-1", "0,01", "1,5", "1,234", "1,234.56", "1BCH",
+            "1 BCH", "0.000000001", "1..2",
+        ] {
+            assert!(
+                parse_bch_uri_amount(bad).is_err(),
+                "parse_bch_uri_amount must reject {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1456,5 +1606,70 @@ mod tests {
                 .finalize(&keys)
                 .unwrap();
         assert!(!is_legacy_wallet_event_tombstoned(&alt_other));
+    }
+
+    #[test]
+    fn p2_17_canonical_9323_distinguishes_absent_vout_from_malformed_or_duplicate_vout() {
+        let sender = Keys::generate();
+        let recipient = Keys::generate().public_key().to_hex();
+        let txid = "ab".repeat(32);
+
+        // 1. Missing `vout` tag -> Ok(None).
+        let no_vout = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "nice post")
+            .tags(vec![
+                Tag::custom("p", vec![recipient.clone()]),
+                Tag::custom("txid", vec![txid.clone()]),
+            ])
+            .finalize(&sender)
+            .unwrap();
+        let parsed_none = parse_bch_tip_event(&no_vout).expect("absent vout is allowed");
+        assert_eq!(parsed_none.vout, None);
+
+        // 2. Valid `["vout", "2"]` -> Ok(Some(2)).
+        let valid_vout = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "nice post")
+            .tags(vec![
+                Tag::custom("p", vec![recipient.clone()]),
+                Tag::custom("txid", vec![txid.clone()]),
+                Tag::custom("vout", vec!["2".to_string()]),
+            ])
+            .finalize(&sender)
+            .unwrap();
+        let parsed_some = parse_bch_tip_event(&valid_vout).expect("valid vout parses");
+        assert_eq!(parsed_some.vout, Some(2));
+
+        // 3. Malformed / empty / bare `vout` tags MUST fail closed (never coerce to None).
+        for bad_tag in [
+            Tag::custom("vout", Vec::<String>::new()),
+            Tag::custom("vout", vec!["".to_string()]),
+            Tag::custom("vout", vec!["   ".to_string()]),
+            Tag::custom("vout", vec!["abc".to_string()]),
+            Tag::custom("vout", vec!["-1".to_string()]),
+            Tag::custom("vout", vec!["4294967296".to_string()]),
+        ] {
+            let ev = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "")
+                .tags(vec![
+                    Tag::custom("p", vec![recipient.clone()]),
+                    Tag::custom("txid", vec![txid.clone()]),
+                    bad_tag,
+                ])
+                .finalize(&sender)
+                .unwrap();
+            assert!(
+                parse_bch_tip_event(&ev).is_err(),
+                "malformed vout tag must fail closed"
+            );
+        }
+
+        // 4. Duplicate `vout` tags MUST fail closed.
+        let dup_vout = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "")
+            .tags(vec![
+                Tag::custom("p", vec![recipient]),
+                Tag::custom("txid", vec![txid]),
+                Tag::custom("vout", vec!["0".to_string()]),
+                Tag::custom("vout", vec!["1".to_string()]),
+            ])
+            .finalize(&sender)
+            .unwrap();
+        assert!(parse_bch_tip_event(&dup_vout).is_err());
     }
 }

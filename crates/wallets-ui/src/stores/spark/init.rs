@@ -500,6 +500,7 @@ pub async fn disconnect_wallet() {
         log::warn!("spark::disconnect_wallet: disconnect returned warning: {e}");
     }
     clear_connected_display_state();
+    nostrblue_core::stores::wallet_balance_cache::clear_spark_sats();
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET
             .resolve()
@@ -979,19 +980,289 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
     import_standalone_mnemonic_for_session(words, session_gen, &pk).await
 }
 
-/// Remove the standalone imported Spark key and revert to the Unified Funding Key.
+/// Non-empty asset holdings on a Spark wallet snapshot that cannot be ignored
+/// during standalone key removal, migration, or legacy sweep (`W1-P1-07`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SparkAssetHoldingsSummary {
+    pub balance_sats: u64,
+    pub token_count: usize,
+    pub unclaimed_deposit_count: usize,
+    pub recoverable_funds_sats: u64,
+}
+
+fn token_holding_has_nonzero_balance(token: &nostrblue_spark::SparkTokenHolding) -> bool {
+    let trimmed = token.raw_balance_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .parse::<u128>()
+        .map(|v| v > 0)
+        .unwrap_or_else(|_| trimmed != "0")
+}
+
+impl SparkAssetHoldingsSummary {
+    pub fn from_snapshot(snap: &nostrblue_spark::SparkWalletSnapshot) -> Self {
+        Self {
+            balance_sats: snap.balance_sats,
+            token_count: snap
+                .tokens
+                .iter()
+                .filter(|t| token_holding_has_nonzero_balance(t))
+                .count(),
+            unclaimed_deposit_count: snap
+                .unclaimed_deposits
+                .iter()
+                .filter(|d| !d.is_already_claimed)
+                .count(),
+            recoverable_funds_sats: snap.recoverable_funds_sats,
+        }
+    }
+
+    pub fn has_any_assets(&self) -> bool {
+        self.balance_sats > 0
+            || self.token_count > 0
+            || self.unclaimed_deposit_count > 0
+            || self.recoverable_funds_sats > 0
+    }
+
+    /// Assets other than standard spendable Spark BTC sats that cannot be swept
+    /// by a simple BTC Spark transfer and require manual transfer/claim/recovery.
+    pub fn has_non_btc_or_locked_assets(&self) -> bool {
+        self.token_count > 0
+            || self.unclaimed_deposit_count > 0
+            || self.recoverable_funds_sats > 0
+    }
+
+    pub fn describe_blocking_assets(&self, include_balance_sats: bool) -> Option<String> {
+        let mut parts = Vec::new();
+        if include_balance_sats && self.balance_sats > 0 {
+            parts.push(format!("{} sats spendable balance", self.balance_sats));
+        }
+        if self.token_count > 0 {
+            parts.push(format!("{} Spark token holding(s)", self.token_count));
+        }
+        if self.unclaimed_deposit_count > 0 {
+            parts.push(format!(
+                "{} unclaimed Bitcoin L1 deposit(s)",
+                self.unclaimed_deposit_count
+            ));
+        }
+        if self.recoverable_funds_sats > 0 {
+            parts.push(format!(
+                "{} sats recoverable funds (Emergency Recovery)",
+                self.recoverable_funds_sats
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
+}
+
+/// Fail-closed archive-before-delete helper for removing a standalone Spark phrase (`W1-P1-07`).
+///
+/// Always archives the existing standalone mnemonic into `legacy_spark_mnemonics` BEFORE
+/// deleting the standalone slot, aborting on any read or archival failure so funds are never orphaned.
+pub(crate) fn archive_and_delete_standalone_spark_with<FLoad, FArchive, FDelete>(
+    try_load: FLoad,
+    archive_legacy: FArchive,
+    delete_standalone: FDelete,
+) -> Result<bool, String>
+where
+    FLoad: FnOnce() -> Result<Option<ZeroizeString>, String>,
+    FArchive: FnOnce(&str) -> Result<(), String>,
+    FDelete: FnOnce() -> Result<(), String>,
+{
+    let prev = try_load()?;
+    let archived = if let Some(ref phrase) = prev {
+        archive_legacy(phrase).map_err(|e| {
+            format!("Refusing to remove standalone Spark key without archiving recovery backup: {e}")
+        })?;
+        true
+    } else {
+        false
+    };
+    delete_standalone()?;
+    Ok(archived)
+}
+
+/// Decide whether an active Spark engine must tear down and re-initialize after a
+/// Unified Funding Key rotation/upgrade (`W1-P1-06`).
+///
+/// Preserves standalone Spark overrides when the active resolved mnemonic fingerprint matches
+/// the currently loaded engine.
+pub(crate) fn spark_needs_rekey(
+    active_owner_and_fp: Option<&(String, String)>,
+    current_owner: &str,
+    resolved_fp: Option<&str>,
+) -> bool {
+    let Some((owner, fp)) = active_owner_and_fp else {
+        return false;
+    };
+    match resolved_fp {
+        Some(next_fp) => !(owner.eq_ignore_ascii_case(current_owner) && fp == next_fp),
+        None => true,
+    }
+}
+
+/// Tear down and re-initialize an active Spark engine cleanly when the Unified Funding Key
+/// (or remote standalone Spark key) changes, preserving standalone Spark overrides (`W1-P1-06`).
+pub async fn rekey_on_funds_key_change() {
+    let session_gen = auth_store::session_generation();
+    if dioxus::core::Runtime::try_current().is_some() {
+        let store = SPARK_WALLET.resolve();
+        store
+            .has_standalone_key()
+            .set(onboarding::load_standalone_spark_mnemonic().is_some());
+        store
+            .legacy_spark_mnemonics_count()
+            .set(onboarding::load_legacy_spark_mnemonics().len());
+    }
+    let Some(pk) = active_pubkey_hex() else {
+        return;
+    };
+    let active = {
+        let guard = SPARK_ENGINE.lock().await;
+        guard
+            .as_ref()
+            .map(|h| (h.owner_pubkey.clone(), h.seed_fingerprint.clone()))
+    };
+    let resolved_fp = resolve_active_mnemonic()
+        .and_then(|(m, _)| spark_seed_fingerprint_8hex(&m).ok());
+    if !spark_needs_rekey(active.as_ref(), &pk, resolved_fp.as_deref()) {
+        return;
+    }
+    log::info!("Spark effective seed changed; disconnecting and re-initializing active Spark wallet");
+    disconnect_wallet().await;
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
+    if resolved_fp.is_some() && has_effective_api_key() {
+        if let Err(e) = init_wallet().await {
+            log::warn!("Spark wallet re-initialization after Funding Key rotation failed: {e}");
+        }
+    } else if resolved_fp.is_none() && dioxus::core::Runtime::try_current().is_some() {
+        SPARK_WALLET
+            .resolve()
+            .status()
+            .set(SparkWalletStatus::NeedsKey);
+    }
+}
+
+/// Inspect live assets (spendable sats, Spark tokens, unclaimed Bitcoin L1 deposits, and
+/// recoverable funds) on the stored standalone Spark key before destructive removal (`W1-P1-07`).
+pub async fn inspect_standalone_assets() -> Result<SparkAssetHoldingsSummary, String> {
+    let session_gen = auth_store::session_generation();
+    let pk = active_pubkey_hex().ok_or("Not authenticated")?;
+    let standalone = onboarding::try_load_standalone_spark_mnemonic()?
+        .ok_or("No standalone Spark key configured")?;
+    let standalone_fp = spark_seed_fingerprint_8hex(&standalone).map_err(|e| e.to_string())?;
+
+    // Fast path: the currently connected Spark engine is already running the standalone key.
+    let active_matches_standalone = {
+        let guard = SPARK_ENGINE.lock().await;
+        guard.as_ref().and_then(|h| {
+            let current_gen = SPARK_ENGINE_GEN.load(Ordering::SeqCst);
+            if h.owner_pubkey == pk
+                && h.seed_fingerprint == standalone_fp
+                && h.generation == current_gen
+            {
+                Some((h.engine.clone(), h.generation))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((engine, engine_gen)) = active_matches_standalone {
+        let _op = acquire_operation("Inspecting standalone Spark wallet assets…").await;
+        ensure_spark_session(session_gen, &pk)?;
+        let _ = engine.sync_wallet().await;
+        if !is_engine_still_current(session_gen, engine_gen) {
+            return Err("Spark wallet session changed".to_string());
+        }
+        let snap = engine
+            .snapshot(true)
+            .await
+            .map_err(|e| format!("Failed reading standalone Spark assets: {e}"))?;
+        if !is_engine_still_current(session_gen, engine_gen) {
+            return Err("Spark wallet session changed".to_string());
+        }
+        project_snapshot_if_current(session_gen, engine_gen, &snap);
+        return Ok(SparkAssetHoldingsSummary::from_snapshot(&snap));
+    }
+
+    // Slow path: currently connected to Unified key (or disconnected) — temporarily inspect
+    // the standalone wallet, then reconnect the user's prior wallet if one was connected.
+    let was_connected = {
+        let guard = SPARK_ENGINE.lock().await;
+        guard.is_some()
+    };
+    let _op = acquire_operation("Inspecting standalone Spark wallet assets…").await;
+    ensure_spark_session(session_gen, &pk)?;
+    if was_connected {
+        disconnect_wallet().await;
+        ensure_spark_session(session_gen, &pk)?;
+    }
+
+    let inspect_res = async {
+        let (standalone_engine, _) = SparkEngineClient::connect(
+            build_init_config(standalone)?,
+            format!("spark_wallet_{pk}_{standalone_fp}"),
+            false,
+            None,
+        )
+        .await
+        .map_err(|e| format!("Failed connecting standalone Spark wallet for inspection: {e}"))?;
+        let inner = async {
+            ensure_spark_session(session_gen, &pk)?;
+            let _ = standalone_engine.sync_wallet().await;
+            ensure_spark_session(session_gen, &pk)?;
+            let snap = standalone_engine
+                .snapshot(true)
+                .await
+                .map_err(|e| format!("Failed reading standalone Spark assets: {e}"))?;
+            Ok(SparkAssetHoldingsSummary::from_snapshot(&snap))
+        }
+        .await;
+        let _ = standalone_engine.disconnect(None).await;
+        inner
+    }
+    .await;
+
+    drop(_op);
+    if was_connected && ensure_spark_session(session_gen, &pk).is_ok() {
+        let _ = init_wallet().await;
+    }
+    inspect_res
+}
+
+/// Remove the standalone imported Spark key (archiving it fail-closed into
+/// `legacy_spark_mnemonics` first so it can never be silently lost) and revert to
+/// the Unified Funding Key (`W1-P1-07`).
 pub async fn clear_standalone_mnemonic() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
     let pk = active_pubkey_hex().ok_or("Not authenticated")?;
     disconnect_wallet().await;
+    nostrblue_core::stores::wallet_balance_cache::clear_spark_sats();
     ensure_spark_session(session_gen, &pk)?;
-    onboarding::delete_standalone_spark_mnemonic()?;
+    archive_and_delete_standalone_spark_with(
+        onboarding::try_load_standalone_spark_mnemonic,
+        onboarding::archive_legacy_spark_mnemonic,
+        onboarding::delete_standalone_spark_mnemonic,
+    )?;
     crate::platform::secure_storage::flush_web_vault()
         .await
         .map_err(|e| format!("Failed to flush Spark recovery phrase removal to secure vault: {e}"))?;
     ensure_spark_session(session_gen, &pk)?;
     if dioxus::core::Runtime::try_current().is_some() {
-        SPARK_WALLET.resolve().has_standalone_key().set(false);
+        let store = SPARK_WALLET.resolve();
+        store.has_standalone_key().set(false);
+        store
+            .legacy_spark_mnemonics_count()
+            .set(onboarding::load_legacy_spark_mnemonics().len());
     }
     update_spark_prefs(|p| p.key_source = SparkKeySource::UnifiedFundingKey);
     if auth_store::is_authenticated() {
@@ -1089,6 +1360,12 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
     let mut transfer_auth = None;
     let migrate_res: Result<(u64, Option<_>), String> = async {
         ensure_spark_session(session_gen, &pk)?;
+        let holdings = SparkAssetHoldingsSummary::from_snapshot(&snap);
+        if let Some(blocking) = holdings.describe_blocking_assets(false) {
+            return Err(format!(
+                "Cannot migrate standalone Spark wallet yet — it still holds {blocking}. Transfer Spark tokens, claim or refund Bitcoin L1 deposits, and finish any Emergency Recovery on the standalone wallet before consolidating."
+            ));
+        }
         if transfer_lightning_address && snap.lightning_address.is_some() {
             let auth = standalone_engine
                 .authorize_lightning_address_transfer(&unified_id_pk)
@@ -1231,6 +1508,7 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
                 .map_err(|e| format!("Failed reading archived Spark balance: {e}"))?;
             ensure_spark_session(session_gen, &pk)?;
 
+            let holdings = SparkAssetHoldingsSummary::from_snapshot(&snap);
             let mut swept = 0u64;
             if snap.balance_sats > 0 {
                 let row = legacy_engine
@@ -1262,6 +1540,17 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
                         ));
                     }
                 }
+            }
+            if let Some(blocking) = holdings.describe_blocking_assets(false) {
+                return Err(if swept > 0 {
+                    format!(
+                        "Swept {swept} sats (0 fee), but archived Spark key STILL holds {blocking}. Import this archived key temporarily to transfer tokens, claim/refund L1 deposits, or run Emergency Recovery."
+                    )
+                } else {
+                    format!(
+                        "Archived Spark key has 0 spendable BTC sats, but STILL holds {blocking}. Import this archived key temporarily to transfer tokens, claim/refund L1 deposits, or run Emergency Recovery."
+                    )
+                });
             }
             Ok(swept)
         }
@@ -2198,5 +2487,137 @@ mod tests {
 
         assert_eq!(status, SparkWalletStatus::Error(proxy_err.clone()));
         assert_eq!(last_error, Some(proxy_err));
+    }
+
+    #[test]
+    fn spark_needs_rekey_preserves_standalone_override_and_detects_seed_rotation() {
+        let pk = "aa".repeat(32);
+        let active = (pk.clone(), "deadbeef".to_string());
+
+        // No active engine -> never auto-starts.
+        assert!(!spark_needs_rekey(None, &pk, Some("cafebabe")));
+        // Same owner + same resolved fingerprint (e.g. standalone override unaffected by unified rotation) -> no-op.
+        assert!(!spark_needs_rekey(
+            Some(&active),
+            &pk.to_uppercase(),
+            Some("deadbeef"),
+        ));
+        // Effective seed changed -> must rekey.
+        assert!(spark_needs_rekey(Some(&active), &pk, Some("cafebabe")));
+        // Active seed removed -> must disconnect.
+        assert!(spark_needs_rekey(Some(&active), &pk, None));
+    }
+
+    #[test]
+    fn spark_asset_holdings_summary_tracks_balance_tokens_deposits_and_recoverable_funds() {
+        let empty = nostrblue_spark::SparkWalletSnapshot::default();
+        let summary_empty = SparkAssetHoldingsSummary::from_snapshot(&empty);
+        assert!(!summary_empty.has_any_assets());
+        assert!(!summary_empty.has_non_btc_or_locked_assets());
+        assert!(summary_empty.describe_blocking_assets(true).is_none());
+
+        let mut snap = nostrblue_spark::SparkWalletSnapshot {
+            balance_sats: 12_500,
+            recoverable_funds_sats: 4_000,
+            ..Default::default()
+        };
+        snap.tokens.push(nostrblue_spark::SparkTokenHolding {
+            token_identifier: "tok1".into(),
+            name: "USD".into(),
+            ticker: "USDB".into(),
+            decimals: 2,
+            raw_balance_str: "500".into(),
+            formatted_balance: "5.00".into(),
+        });
+        snap.tokens.push(nostrblue_spark::SparkTokenHolding {
+            token_identifier: "tok0".into(),
+            name: "Zero".into(),
+            ticker: "Z".into(),
+            decimals: 0,
+            raw_balance_str: "0".into(),
+            formatted_balance: "0".into(),
+        });
+        snap.unclaimed_deposits
+            .push(nostrblue_spark::SparkUnclaimedDeposit {
+                txid: "11".repeat(32),
+                vout: 0,
+                amount_sats: 50_000,
+                is_mature: true,
+                claim_error: None,
+                refund_txid: None,
+                is_claim_submitted: false,
+                is_already_claimed: false,
+            });
+
+        let summary = SparkAssetHoldingsSummary::from_snapshot(&snap);
+        assert_eq!(summary.balance_sats, 12_500);
+        assert_eq!(summary.token_count, 1);
+        assert_eq!(summary.unclaimed_deposit_count, 1);
+        assert_eq!(summary.recoverable_funds_sats, 4_000);
+        assert!(summary.has_any_assets());
+        assert!(summary.has_non_btc_or_locked_assets());
+
+        let non_btc_desc = summary.describe_blocking_assets(false).unwrap();
+        assert!(!non_btc_desc.contains("12500"));
+        assert!(non_btc_desc.contains("1 Spark token"));
+        assert!(non_btc_desc.contains("1 unclaimed Bitcoin L1 deposit"));
+        assert!(non_btc_desc.contains("4000 sats recoverable"));
+
+        let full_desc = summary.describe_blocking_assets(true).unwrap();
+        assert!(full_desc.contains("12500 sats spendable"));
+    }
+
+    #[test]
+    fn clear_standalone_spark_archives_before_deleting_and_fails_closed_on_errors() {
+        const PHRASE: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+        // 1. Storage read error -> fail closed, never delete.
+        let mut deleted = false;
+        let err = archive_and_delete_standalone_spark_with(
+            || Err("vault locked".to_string()),
+            |_| panic!("archive must not run on load error"),
+            || {
+                deleted = true;
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert!(!deleted);
+
+        // 2. Archive error -> fail closed, never delete.
+        let err = archive_and_delete_standalone_spark_with(
+            || Ok(Some(ZeroizeString::from(PHRASE))),
+            |_| Err("archive disk full".to_string()),
+            || {
+                deleted = true;
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert!(!deleted);
+
+        // 3. Normal removal -> archives FIRST, then deletes!
+        let events = std::cell::RefCell::new(Vec::<(&'static str, String)>::new());
+        let archived = archive_and_delete_standalone_spark_with(
+            || Ok(Some(ZeroizeString::from(PHRASE))),
+            |p| {
+                events.borrow_mut().push(("archive", p.to_string()));
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push(("delete", String::new()));
+                Ok(())
+            },
+        )
+        .expect("archive-then-delete must succeed");
+        assert!(archived);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                ("archive", PHRASE.to_string()),
+                ("delete", String::new()),
+            ]
+        );
     }
 }

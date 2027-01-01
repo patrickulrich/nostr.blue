@@ -29,6 +29,24 @@
   const point = (p) => ({ lat: p.lat, lon: ((p.lng + 540) % 360) - 180 });
   const SAFE_PACK_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
+  function isLocalOfflineUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return false;
+    const inner = rawUrl.startsWith('pmtiles://') ? rawUrl.slice('pmtiles://'.length) : rawUrl;
+    if (inner.startsWith('nb-opfs://') || inner.startsWith('blob:') || inner.startsWith('data:')) {
+      return true;
+    }
+    try {
+      const parsed = new URL(inner, window.location.href);
+      const host = (parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (host === '127.0.0.1' || host === '::1' || host === 'localhost')
+      );
+    } catch {
+      return false;
+    }
+  }
+
   // Browser offline map pack storage: OPFS primary with IndexedDB Blob fallback.
   const IDB_NAME = 'nostr-blue-map-packs';
   const IDB_STORE = 'packs';
@@ -324,8 +342,16 @@
     };
   }
 
-  function vectorStyle(style, dark) {
-    if (style?.offline_url) return offlinePmtilesStyle(style.offline_url, dark);
+  function vectorStyle(style, dark, offlineOnly = false) {
+    if (style?.offline_url) {
+      if (offlineOnly && !isLocalOfflineUrl(style.offline_url)) {
+        throw Error('Blocked external map pack URL while offline-only mode is active.');
+      }
+      return offlinePmtilesStyle(style.offline_url, dark);
+    }
+    if (offlineOnly) {
+      throw Error('Online map tiles are disabled while offline-only mode is active.');
+    }
     if (style === 'osm' || style?.custom?.includes('{z}'))
       return {
         version: 8,
@@ -355,7 +381,8 @@
     let center = cfg.center,
       zoom = cfg.zoom,
       style = cfg.style,
-      dark = Boolean(cfg.dark);
+      dark = Boolean(cfg.dark),
+      offlineOnly = Boolean(cfg.offline_only);
     const layers = new Map(),
       rendered = new Map();
     const alive = () => instances.get(id) === instance && node.isConnected;
@@ -642,9 +669,16 @@
       if (op === 'style') {
         const nextStyle = d && typeof d === 'object' && 'style' in d ? d.style : d;
         const nextDark = d && typeof d === 'object' && 'dark' in d ? Boolean(d.dark) : dark;
-        if (JSON.stringify(style) !== JSON.stringify(nextStyle) || dark !== nextDark) {
+        const nextOfflineOnly =
+          d && typeof d === 'object' && 'offline_only' in d ? Boolean(d.offline_only) : offlineOnly;
+        if (
+          JSON.stringify(style) !== JSON.stringify(nextStyle) ||
+          dark !== nextDark ||
+          offlineOnly !== nextOfflineOnly
+        ) {
           style = nextStyle;
           dark = nextDark;
+          offlineOnly = nextOfflineOnly;
           changeStyle();
         }
         return;
@@ -689,6 +723,9 @@
       }
       let key = op;
       if (op === 'archive') {
+        if (offlineOnly && !isLocalOfflineUrl(d)) {
+          return error('Online camera archives are disabled while offline-only mode is active.');
+        }
         key = 'nb-deflock';
         if (!gl) return error('Camera PMTiles need WebGL. Choose a GeoJSON mirror for 2D.');
         const entry = {};
@@ -725,6 +762,9 @@
         layers.set(key, { data: d[1], paint: d[2] });
       }
       if (op === 'raster') {
+        if (offlineOnly && !isLocalOfflineUrl(d?.[1]?.url)) {
+          return error('Online raster overlays are disabled while offline-only mode is active.');
+        }
         key = 'nb-' + d[0];
         layers.set(key, { raster: d[1] });
       }
@@ -842,12 +882,17 @@
       const token = ++version;
       if (!gl) {
         base?.remove();
+        base = null;
         const pmUrl =
           style?.offline_url ||
-          (style?.custom && !style.custom.includes('{z}') && style.custom.includes('.pmtiles')
+          (!offlineOnly && style?.custom && !style.custom.includes('{z}') && style.custom.includes('.pmtiles')
             ? style.custom
             : null);
         if (pmUrl) {
+          if (offlineOnly && !isLocalOfflineUrl(pmUrl)) {
+            error('Online map packs are disabled while offline-only mode is active.');
+            return;
+          }
           try {
             await load('pmtiles.js');
             const archive = openPmtilesArchive(pmUrl);
@@ -864,7 +909,12 @@
           } catch {
             error('Could not load offline map pack in 2D mode.');
           }
-          if (!alive() || version !== token) return;
+          // Never fall through from an offline/PMTiles pack to clearnet OpenStreetMap tiles.
+          return;
+        }
+        if (offlineOnly) {
+          error('Online map tiles are disabled while offline-only mode is active. Select an offline map pack.');
+          return;
         }
         base = L.tileLayer(xyz(style), {
           attribution: credit,
@@ -877,7 +927,7 @@
         return;
       }
       try {
-        const next = await vectorStyle(style, dark);
+        const next = await vectorStyle(style, dark, offlineOnly);
         if (alive() && version === token) {
           ready = false;
           map.setStyle(next, { diff: false });
@@ -929,7 +979,7 @@
         window.nbTilesProtocol = new pmtiles.Protocol();
         maplibregl.addProtocol('pmtiles', window.nbTilesProtocol.tile);
       }
-      const initial = await vectorStyle(style, dark);
+      const initial = await vectorStyle(style, dark, offlineOnly);
       if (!alive()) return;
       gl = true;
       map = new maplibregl.Map({
@@ -940,10 +990,14 @@
         minZoom: 2,
         maxZoom: 19,
         interactive: cfg.interactive,
-        transformRequest: (url) =>
-          url.startsWith('https://tile.openstreetmap.org/')
+        transformRequest: (url) => {
+          if (offlineOnly && !isLocalOfflineUrl(url)) {
+            throw Error('Blocked external map request while offline-only mode is active');
+          }
+          return url.startsWith('https://tile.openstreetmap.org/')
             ? { url, referrerPolicy: 'origin' }
-            : { url },
+            : { url };
+        },
       });
       if (cfg.interactive) map.addControl(new maplibregl.NavigationControl(), 'bottom-right');
       map.on('style.load', loaded);

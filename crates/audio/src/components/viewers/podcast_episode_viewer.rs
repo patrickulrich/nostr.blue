@@ -16,6 +16,7 @@ use crate::services::podcast_rss::{self, format_duration};
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, nostr_client, nostr_music};
 use crate::utils::podcast::{self, PodcastMetadata};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey};
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
@@ -34,6 +35,9 @@ enum RssEpisodeDetailState {
 pub struct PodcastNostrEpisodeDetailProps {
     /// Episode naddr or coordinate
     pub naddr: String,
+    /// Optional `?t={secs}` deep-link playback offset.
+    #[props(default)]
+    pub t: Option<u64>,
 }
 /// Detail page for a Nostr podcast episode
 #[component]
@@ -66,7 +70,11 @@ pub fn PodcastEpisodeViewer(props: PodcastNostrEpisodeDetailProps) -> Element {
             } else {
                 match episode_data.read().as_ref() {
                     Some(Ok((episode, metadata))) => rsx! {
-                        EpisodeDetailContent { episode: episode.clone(), podcast_metadata: Some(metadata.clone()) }
+                        EpisodeDetailContent {
+                            episode: episode.clone(),
+                            podcast_metadata: Some(metadata.clone()),
+                            start_at_secs: props.t,
+                        }
                     },
                     Some(Err(e)) => rsx! {
                         div { class: "p-4 text-center",
@@ -88,6 +96,9 @@ pub struct PodcastRssEpisodeDetailProps {
     pub podcast_id: String,
     /// Episode GUID
     pub episode_id: String,
+    /// Optional `?t={secs}` deep-link playback offset.
+    #[props(default)]
+    pub t: Option<u64>,
 }
 /// Detail page for an RSS podcast episode
 #[component]
@@ -123,7 +134,11 @@ pub fn PodcastRssEpisodeDetail(props: PodcastRssEpisodeDetailProps) -> Element {
                         }
                 },
                 Some(RssEpisodeDetailState::Loaded(episode)) => rsx! {
-                    EpisodeDetailContent { episode: (**episode).clone(), podcast_metadata: None }
+                    EpisodeDetailContent {
+                        episode: (**episode).clone(),
+                        podcast_metadata: None,
+                        start_at_secs: props.t,
+                    }
                 },
                 Some(RssEpisodeDetailState::AuthRequired) => rsx! {
                     {podcast_index_auth_required("episode", crate::route_paths::podcast_home().into(), "Back To Podcasts")}
@@ -156,6 +171,8 @@ struct EpisodeDetailContentProps {
     episode: DisplayEpisode,
     #[props(default)]
     podcast_metadata: Option<PodcastMetadata>,
+    #[props(default)]
+    start_at_secs: Option<u64>,
 }
 /// Main episode detail content
 #[component]
@@ -188,6 +205,35 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
         .map(format_duration)
         .unwrap_or_else(|| "--:--".to_string());
     let track = episode.to_music_track();
+    let mut applied_deep_link = use_signal(|| None::<(String, u64)>);
+    {
+        let deep_link_track = track.clone();
+        let deep_link_id = episode.id.clone();
+        let start_at = props.start_at_secs;
+        use_effect(use_reactive((&deep_link_id, &start_at), move |(id, start_opt)| {
+            if let Some(secs) = start_opt {
+                let already_applied = *applied_deep_link.peek() == Some((id.clone(), secs));
+                if !already_applied {
+                    applied_deep_link.set(Some((id.clone(), secs)));
+                    let already_current = music_player::MUSIC_PLAYER
+                        .peek()
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|cur| cur.id == id);
+                    if already_current {
+                        music_player::seek_to(secs as f64);
+                    } else {
+                        music_player::play_track_at(
+                            deep_link_track.clone(),
+                            None,
+                            None,
+                            secs as f64,
+                        );
+                    }
+                }
+            }
+        }));
+    }
     let safe_bg = nostrblue_protocol::css_safe_url(&image_url);
     rsx! {
         div { class: "pb-mobile-shell sm:pb-safe-player",
@@ -256,12 +302,12 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                             div { class: "flex items-center gap-2 mb-4 flex-wrap",
                                 if episode.chapters_url.is_some() {
                                     span { class: "px-2 py-1 text-xs bg-blue-500/20 text-blue-400 rounded-full font-medium flex items-center gap-1",
-                                        "Chapters"
+                                        {tr("audio.chapters")}
                                     }
                                 }
                                 if episode.has_transcript {
                                     span { class: "px-2 py-1 text-xs bg-green-500/20 text-green-400 rounded-full font-medium",
-                                        "Transcript"
+                                        {tr("audio.transcript")}
                                     }
                                 }
                                 if !episode.soundbites.is_empty() {
@@ -282,9 +328,17 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                     class: "flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-full font-semibold hover:bg-primary/90 transition",
                                     onclick: {
                                         let track = track.clone();
+                                        let start_at = props.start_at_secs;
                                         move |_| {
                                             if is_current_track {
                                                 music_player::toggle_play();
+                                            } else if let Some(secs) = start_at {
+                                                music_player::play_track_at(
+                                                    track.clone(),
+                                                    None,
+                                                    None,
+                                                    secs as f64,
+                                                );
                                             } else {
                                                 music_player::play_track(track.clone(), None, None);
                                             }
@@ -433,7 +487,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                             let current = *show_chapters.read();
                             show_chapters.set(!current);
                         },
-                        h2 { class: "font-semibold text-lg", "Chapters" }
+                        h2 { class: "font-semibold text-lg", {tr("audio.chapters")} }
                         span {
                             class: "text-muted-foreground transition-transform",
                             style: if *show_chapters.read() { "" } else { "transform: rotate(180deg)" },
@@ -453,7 +507,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
             if !episode.transcripts.is_empty() {
                 div { class: "border-b border-border",
                     div { class: "px-6 py-4",
-                        h2 { class: "font-semibold text-lg", "Transcript" }
+                        h2 { class: "font-semibold text-lg", {tr("audio.transcript")} }
                     }
                     div { class: "px-6 pb-4",
                         PodcastTranscript {

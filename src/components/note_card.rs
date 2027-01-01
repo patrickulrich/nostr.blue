@@ -20,6 +20,7 @@ use crate::services::aggregation::InteractionCounts;
 use crate::stores::bookmarks;
 use crate::stores::edit_cache;
 use crate::stores::nostr_client::{delete_repost, publish_repost, HAS_SIGNER};
+use crate::stores::ui::i18n::{tr, tr_plural};
 use crate::utils::{
     format_relative_time_or, is_valid_http_url, nip48, nip73, truncate_pubkey,
 };
@@ -785,7 +786,10 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                     fetch_on_mount: false,
                                     compact: true,
                                 }
-                                NoteOtsBadge { event_id: event_id.clone() }
+                                NoteOtsBadge {
+                                    event_id: event_id.clone(),
+                                    allow_verify_trigger: !collapsible,
+                                }
                             }
                             NoteMenu {
                                 author_pubkey: author_pubkey.clone(),
@@ -1553,8 +1557,8 @@ fn NoteModals(
                 ConfirmModal {
                     title: "Delete Repost?".to_string(),
                     message: "Are you sure you want to remove this repost?".to_string(),
-                    confirm_text: Some("Delete".to_string()),
-                    cancel_text: Some("Cancel".to_string()),
+                    confirm_text: Some(tr("common.delete")),
+                    cancel_text: Some(tr("common.cancel")),
                     on_cancel: move |_| active_modal.set(NoteModal::None),
                     on_confirm: move |_| {
                         active_modal.set(NoteModal::None);
@@ -1698,24 +1702,34 @@ fn NoteAuthorIdentityLine(
 }
 
 /// Isolated O(1) OpenTimestamps verification badge leaf for `NoteCard`.
-/// Renders only when this event has a cached `Verified` or `Pending` verdict.
+/// Reads cached verdicts only (zero eager network requests during scroll).
+/// Clicking a pending pill or the detail-view `"Verify OTS"` trigger lazily
+/// verifies `kind:1040` proofs on demand.
 #[component]
-fn NoteOtsBadge(event_id: String) -> Element {
-    let Some(verdict) = crate::stores::social::ots_store::get_ots_verdict_tracked(&event_id) else {
-        return rsx! {};
-    };
+fn NoteOtsBadge(
+    event_id: String,
+    #[props(default = false)] allow_verify_trigger: bool,
+) -> Element {
+    let mut verifying = use_signal(|| false);
+    let verdict = crate::stores::social::ots_store::get_ots_verdict_tracked(&event_id);
+    let is_verifying = *verifying.read();
+
     match verdict {
-        crate::stores::social::ots_store::OtsVerdict::Verified {
+        Some(crate::stores::social::ots_store::OtsVerdict::Verified {
             block_height,
+            block_time,
             block_hash,
-            ..
-        } => {
+        }) => {
             let mempool_base = crate::stores::settings_store::get_mempool_endpoint()
                 .trim_end_matches("/api")
                 .trim_end_matches('/')
                 .to_string();
             let valid_hash =
                 block_hash.len() == 64 && block_hash.bytes().all(|b| b.is_ascii_hexdigit());
+            let block_date = crate::utils::time::to_human_datetime(Timestamp::from(block_time));
+            let tooltip = format!(
+                "Verified OpenTimestamps Bitcoin block #{block_height} ({block_date})"
+            );
             if valid_hash && is_valid_http_url(&mempool_base) {
                 rsx! {
                     a {
@@ -1724,7 +1738,7 @@ fn NoteOtsBadge(event_id: String) -> Element {
                         rel: "noopener noreferrer",
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20 transition",
-                        title: "Verified OpenTimestamps Bitcoin block #{block_height}",
+                        title: "{tooltip}",
                         CheckCircleIcon { class: "w-3 h-3".to_string() }
                         "BTC #{block_height}"
                     }
@@ -1733,21 +1747,65 @@ fn NoteOtsBadge(event_id: String) -> Element {
                 rsx! {
                     span {
                         class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30",
-                        title: "Verified OpenTimestamps Bitcoin block #{block_height}",
+                        title: "{tooltip}",
                         CheckCircleIcon { class: "w-3 h-3".to_string() }
                         "BTC #{block_height}"
                     }
                 }
             }
         }
-        crate::stores::social::ots_store::OtsVerdict::Pending { .. } => rsx! {
-            span {
-                class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30",
-                title: "OpenTimestamps proof pending Bitcoin confirmation",
-                ClockIcon { class: "w-3 h-3".to_string() }
-                "OTS Pending"
+        Some(crate::stores::social::ots_store::OtsVerdict::Pending { .. }) => {
+            let eid = event_id.clone();
+            rsx! {
+                button {
+                    r#type: "button",
+                    disabled: is_verifying,
+                    class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 disabled:opacity-60 transition cursor-pointer",
+                    title: "OpenTimestamps proof pending Bitcoin confirmation — click to re-check",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        if *verifying.peek() {
+                            return;
+                        }
+                        let id = eid.clone();
+                        verifying.set(true);
+                        spawn(async move {
+                            let _ = crate::stores::social::ots_store::verify_ots_for_target(&id, true).await;
+                            verifying.set(false);
+                        });
+                    },
+                    ClockIcon { class: "w-3 h-3".to_string() }
+                    if is_verifying { "Checking…" } else { "OTS Pending" }
+                }
             }
-        },
+        }
+        None | Some(crate::stores::social::ots_store::OtsVerdict::NetworkError { .. })
+            if allow_verify_trigger =>
+        {
+            let eid = event_id.clone();
+            rsx! {
+                button {
+                    r#type: "button",
+                    disabled: is_verifying,
+                    class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium text-muted-foreground hover:text-foreground border border-border/70 bg-muted/40 hover:bg-muted disabled:opacity-60 transition cursor-pointer",
+                    title: "Check for NIP-03 OpenTimestamps (kind:1040) proof",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        if *verifying.peek() {
+                            return;
+                        }
+                        let id = eid.clone();
+                        verifying.set(true);
+                        spawn(async move {
+                            let _ = crate::stores::social::ots_store::verify_ots_for_target(&id, true).await;
+                            verifying.set(false);
+                        });
+                    },
+                    ClockIcon { class: "w-3 h-3".to_string() }
+                    if is_verifying { "Verifying…" } else { "Verify timestamp" }
+                }
+            }
+        }
         _ => rsx! {},
     }
 }
@@ -2115,12 +2173,29 @@ fn NoteActionBar(
     let event_id_bookmark = event_id.clone();
     #[cfg(feature = "bch")]
     let bch_author_pk_hex = event.pubkey.to_hex();
+    let current_reply_count = *reply_count.read();
+    let reply_aria = if current_reply_count > 0 {
+        format!(
+            "{} ({})",
+            tr("social.reply"),
+            tr_plural("social.replies", current_reply_count as u64, &[])
+        )
+    } else {
+        tr("social.reply")
+    };
+    let reply_title = if has_signer {
+        reply_aria.clone()
+    } else if current_reply_count > 0 {
+        tr_plural("social.replies", current_reply_count as u64, &[])
+    } else {
+        "Sign in to reply".to_string()
+    };
     rsx! {
         div { class: "flex items-center justify-between max-w-md mt-2 -ml-2",
             button {
                 r#type: "button",
-                aria_label: "Reply",
-                title: if has_signer { "Reply" } else { "Sign in to reply" },
+                aria_label: "{reply_aria}",
+                title: "{reply_title}",
                 disabled: !has_signer,
                 class: "flex items-center gap-1 hover:text-blue-500 hover:bg-blue-500/10 transition px-2 py-1.5 rounded disabled:opacity-50",
                 onclick: move |e: MouseEvent| {
@@ -2135,11 +2210,10 @@ fn NoteActionBar(
                 }
                 span { class: "text-xs",
                     {
-                        let count = *reply_count.read();
-                        if count > 500 {
+                        if current_reply_count > 500 {
                             "500+".to_string()
-                        } else if count > 0 {
-                            count.to_string()
+                        } else if current_reply_count > 0 {
+                            current_reply_count.to_string()
                         } else {
                             "".to_string()
                         }
@@ -2245,7 +2319,7 @@ fn NoteActionBar(
                             if *is_reposted.read() {
                                 "Undo Repost"
                             } else {
-                                "Repost"
+                                "{tr(\"social.repost\")}"
                             }
                         }
                         {
@@ -2274,7 +2348,9 @@ fn NoteActionBar(
                     }
                 }
             }
-            ReactionButton { reaction, has_signer }
+            div { class: "inline-flex items-center", title: "{tr(\"social.like\")}",
+                ReactionButton { reaction, has_signer }
+            }
             {
                 let author_pk_zap = event.pubkey.to_hex();
                 let has_lightning = author_metadata
@@ -2362,7 +2438,7 @@ fn NoteActionBar(
                                 button_class: zap_button_class.to_string(),
                                 icon_class: "h-4 w-4".to_string(),
                                 count_class: "text-xs".to_string(),
-                                aria_label: "Zap note".to_string(),
+                                aria_label: tr("social.zap"),
                                 on_mouse_enter: move |_| {
                                     #[cfg(feature = "bch")]
                                     {
@@ -2446,8 +2522,8 @@ fn NoteActionBar(
             }
             button {
                 r#type: "button",
-                aria_label: if is_bookmarked { "Remove bookmark" } else { "Bookmark note" },
-                title: if is_bookmarked { "Bookmarked" } else { "Bookmark" },
+                aria_label: if is_bookmarked { tr("social.bookmarked") } else { tr("social.bookmark") },
+                title: if is_bookmarked { tr("social.bookmarked") } else { tr("social.bookmark") },
                 class: "{bookmark_button_class} hover:bg-blue-500/10 px-2 py-1.5 rounded disabled:opacity-50",
                 disabled: !has_signer || *is_bookmarking.read(),
                 onclick: move |e: MouseEvent| {

@@ -22,6 +22,7 @@ use crate::stores::pinned_communities::{is_community_pinned, pin_community, unpi
 use crate::stores::ui::notices::{push_notice, NoticeLevel, UserNotice};
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 /// Interactive Join / Leave / Status button supporting optional join request notes (`4552`)
 /// and leave requests (`4553`).
@@ -234,7 +235,7 @@ pub fn JoinButton(
                             class: "px-3.5 py-2 rounded-xl border border-border hover:bg-accent text-sm font-medium transition cursor-pointer",
                             disabled: *is_loading.read(),
                             onclick: move |_| show_join_modal.set(false),
-                            "Cancel"
+                            {tr("common.cancel")}
                         }
                         button {
                             r#type: "button",

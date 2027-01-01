@@ -1,8 +1,12 @@
 use super::super::*;
-use super::onchain_zap_verify::{onchain_zap_dedup_key, OnchainZapVerifier, VerifiedOnchainZap};
+use super::onchain_zap_verify::{onchain_zap_outpoint_key, OnchainZapVerifier, VerifiedOnchainZap};
 use super::zap_verify::verified_zap_for_recipients;
+use crate::stores::bolt12_store::{
+    self, Bolt12OfferBinding,
+};
 use nostr::nips::nip10::Nip10Tag;
 use nostr::prelude::{Event, EventId, Kind};
+use nostrblue_protocol::CompactSortExt;
 use nostrblue_protocol::nips::nip_b1::{
     verify_bolt12_zap_event, VerifiedBolt12Zap, KIND_BOLT12_ZAP,
 };
@@ -588,8 +592,9 @@ pub(crate) fn verify_live_bch_tip(
     }
 }
 
-/// Accumulates fail-closed offline-verified NIP-B1 (`kind:9736`) BOLT12 zap events
-/// and deduplicates strictly by `payment_hash_hex`.
+/// Accumulates fail-closed verified NIP-B1 (`kind:9736`) BOLT12 zap events,
+/// binds each zap's offer strictly against the recipient's published `kind:10058`
+/// offer list, and deduplicates strictly by `payment_hash_hex`.
 #[derive(Default)]
 pub(super) struct Bolt12ZapAccumulator {
     verified: Vec<(String, VerifiedBolt12Zap)>,
@@ -608,6 +613,9 @@ impl Bolt12ZapAccumulator {
         let Ok(verified) = verify_bolt12_zap_event(event) else {
             return;
         };
+        if !verified.offer_crypto_bound {
+            return;
+        }
         if verified.target_event_id.as_deref() != Some(event_key) {
             return;
         }
@@ -625,9 +633,41 @@ impl Bolt12ZapAccumulator {
         counts_map: &mut HashMap<String, InteractionCounts>,
         current_user_pk: Option<nostr::key::PublicKey>,
     ) {
+        self.finalize_with_offer_lookup(counts_map, current_user_pk, |recipient_pk, offer| {
+            let binding = bolt12_store::check_recipient_offer_binding(recipient_pk, offer);
+            match binding {
+                Bolt12OfferBinding::Pending => {
+                    bolt12_store::request_bolt12_offers_resolution(recipient_pk);
+                }
+                Bolt12OfferBinding::Unbound
+                    if bolt12_store::fresh_cached_bolt12_offers(recipient_pk).is_none() =>
+                {
+                    bolt12_store::request_bolt12_offers_resolution(recipient_pk);
+                }
+                _ => {}
+            }
+            binding
+        });
+    }
+
+    pub(super) fn finalize_with_offer_lookup<F>(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+        lookup_binding: F,
+    ) where
+        F: Fn(&str, &str) -> Bolt12OfferBinding,
+    {
         let current_user_hex = current_user_pk.map(|pk| pk.to_hex());
         let mut seen_payment_hashes: HashSet<String> = HashSet::new();
         for (event_key, zap) in self.verified {
+            // Fail closed unless the proof is cryptographically bound to the offer AND
+            // that exact offer is published in the recipient's `kind:10058` offer list.
+            if !zap.offer_crypto_bound
+                || lookup_binding(&zap.recipient_pubkey, &zap.offer) != Bolt12OfferBinding::Bound
+            {
+                continue;
+            }
             let hash_key = zap.payment_hash_hex.to_ascii_lowercase();
             let is_me = current_user_hex
                 .as_deref()
@@ -648,9 +688,10 @@ impl Bolt12ZapAccumulator {
     }
 }
 
-/// Verify a single live-streamed NIP-B1 `kind:9736` BOLT12 zap fail-closed offline,
-/// binding strictly to `target_event_id` and `allowed_recipients` and deduplicating
-/// by `payment_hash_hex`. Returns `(amount_sats, payer_pubkey)` on first observation.
+/// Verify a single live-streamed NIP-B1 `kind:9736` BOLT12 zap fail-closed,
+/// binding strictly to `target_event_id`, `allowed_recipients`, recipient's
+/// published `kind:10058` offer list, and deduplicating by `payment_hash_hex`.
+/// Returns `(amount_sats, payer_pubkey)` on first observation.
 pub(crate) fn verify_live_bolt12_zap(
     event: &Event,
     target_event_id: &str,
@@ -661,6 +702,9 @@ pub(crate) fn verify_live_bolt12_zap(
         return None;
     }
     let verified = verify_bolt12_zap_event(event).ok()?;
+    if !verified.offer_crypto_bound {
+        return None;
+    }
     if verified.target_event_id.as_deref() != Some(target_event_id) {
         return None;
     }
@@ -670,6 +714,19 @@ pub(crate) fn verify_live_bolt12_zap(
     {
         return None;
     }
+    match bolt12_store::check_recipient_offer_binding(&verified.recipient_pubkey, &verified.offer) {
+        Bolt12OfferBinding::Bound => {}
+        Bolt12OfferBinding::Pending => {
+            bolt12_store::request_bolt12_offers_resolution(&verified.recipient_pubkey);
+            return None;
+        }
+        Bolt12OfferBinding::Unbound => {
+            if bolt12_store::fresh_cached_bolt12_offers(&verified.recipient_pubkey).is_none() {
+                bolt12_store::request_bolt12_offers_resolution(&verified.recipient_pubkey);
+            }
+            return None;
+        }
+    }
     if !seen_payment_hashes.insert(verified.payment_hash_hex.to_ascii_lowercase()) {
         return None;
     }
@@ -677,8 +734,8 @@ pub(crate) fn verify_live_bolt12_zap(
 }
 
 /// Accumulates candidate NIP-BC (`kind:8333`) on-chain BTC zap events for fail-closed
-/// Esplora verification, strict `(txid, target_key)` deduplication, and exclusion of
-/// unconfirmed (`Pending`) transactions from confirmed totals.
+/// Esplora verification, strict global `(txid, vout)` deduplication across notes,
+/// and exclusion of unconfirmed (`Pending`) transactions from confirmed totals.
 #[derive(Default)]
 pub(super) struct OnchainZapAccumulator {
     candidates: Vec<(String, Event)>,
@@ -724,50 +781,75 @@ impl OnchainZapAccumulator {
     }
 
     pub(super) fn finalize_with_verifier<V>(
-        self,
+        mut self,
         counts_map: &mut HashMap<String, InteractionCounts>,
         current_user_pk: Option<nostr::key::PublicKey>,
         lookup_verified: V,
     ) where
         V: Fn(&Event) -> Option<VerifiedOnchainZap>,
     {
+        // Deterministic canonical winner selection (earliest `created_at`, tie-broken by
+        // lowest `event.id`) so global `(txid, vout)` attribution does not depend on relay order.
+        self.candidates.sort_compact_by(|(_, a), (_, b)| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
         let current_user_hex = current_user_pk.map(|pk| pk.to_hex());
-        let mut seen_tx_targets: HashSet<(String, String)> = HashSet::new();
+        // Global per-batch `(txid, vout) -> winning target_event_key` map matching
+        // `BchTipAccumulator` so one on-chain tx output cannot replay across notes.
+        let mut seen_outpoints: HashMap<(String, u32), String> = HashMap::new();
         for (event_key, ev) in self.candidates {
             let Some(verified) = lookup_verified(&ev) else {
                 continue;
             };
             // Strictly exclude unconfirmed (`Pending`) transactions from confirmed totals.
-            let Some(confirmed_sats) = verified.status.confirmed_sats() else {
+            if !verified.status.is_confirmed() {
                 continue;
-            };
-            let key = onchain_zap_dedup_key(&verified.txid, Some(&event_key));
+            }
+            let mut claimed_sats = 0u64;
+            let mut same_target_duplicate = false;
+            for &(vout, val_sats) in &verified.matched_vouts {
+                let op_key = onchain_zap_outpoint_key(&verified.txid, vout);
+                match seen_outpoints.get(&op_key) {
+                    None => {
+                        seen_outpoints.insert(op_key, event_key.clone());
+                        claimed_sats = claimed_sats.saturating_add(val_sats);
+                    }
+                    Some(owner_target) if owner_target == &event_key => {
+                        same_target_duplicate = true;
+                    }
+                    Some(_) => {}
+                }
+            }
             let is_me = current_user_hex
                 .as_deref()
                 .is_some_and(|me| verified.sender_pubkey.eq_ignore_ascii_case(me));
-            if seen_tx_targets.insert(key) {
+            if claimed_sats > 0 {
                 let counts = counts_map.entry(event_key).or_default();
                 counts.zaps += 1;
-                counts.zap_amount_sats = counts.zap_amount_sats.saturating_add(confirmed_sats);
-                counts.onchain_zap_sats = counts.onchain_zap_sats.saturating_add(confirmed_sats);
+                counts.zap_amount_sats = counts.zap_amount_sats.saturating_add(claimed_sats);
+                counts.onchain_zap_sats = counts.onchain_zap_sats.saturating_add(claimed_sats);
                 if is_me {
                     counts.user_zapped = Some(true);
                 }
-            } else if is_me {
+            } else if same_target_duplicate && is_me {
                 counts_map.entry(event_key).or_default().user_zapped = Some(true);
             }
         }
     }
 }
 
-/// Bind and deduplicate an Esplora-verified live-streamed NIP-BC `kind:8333` zap.
+/// Bind and globally deduplicate an Esplora-verified live-streamed NIP-BC `kind:8333` zap
+/// by `(txid, vout)` across notes (stored as `(txid_lower, vout.to_string())` in `seen_outpoints`).
 ///
 /// Only [`OnchainZapStatus::Confirmed`] contributes to counts; `Pending` returns `None`.
 pub(crate) fn record_live_onchain_zap(
     verified: &VerifiedOnchainZap,
     target_event_id: &str,
     allowed_recipients: &[nostr::key::PublicKey],
-    seen_tx_targets: &mut HashSet<(String, String)>,
+    seen_outpoints: &mut HashSet<(String, String)>,
 ) -> Option<(u64, String)> {
     if allowed_recipients.is_empty() {
         return None;
@@ -781,12 +863,17 @@ pub(crate) fn record_live_onchain_zap(
     {
         return None;
     }
-    let confirmed_sats = verified.status.confirmed_sats()?;
-    let key = onchain_zap_dedup_key(&verified.txid, Some(target_event_id));
-    if !seen_tx_targets.insert(key) {
+    if !verified.status.is_confirmed() {
         return None;
     }
-    Some((confirmed_sats, verified.sender_pubkey.clone()))
+    let txid_lower = verified.txid.trim().to_ascii_lowercase();
+    let mut claimed_sats = 0u64;
+    for &(vout, val_sats) in &verified.matched_vouts {
+        if seen_outpoints.insert((txid_lower.clone(), vout.to_string())) {
+            claimed_sats = claimed_sats.saturating_add(val_sats);
+        }
+    }
+    (claimed_sats > 0).then(|| (claimed_sats, verified.sender_pubkey.clone()))
 }
 
 /// Apply one interaction event's effect on a single attributed anchor's
@@ -923,6 +1010,219 @@ pub(super) fn apply_count_for_reference(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use super::super::onchain_zap_verify::verify_esplora_tx_json;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+    use nostr::types::Timestamp;
+    use nostrblue_protocol::nips::nip_bc::{
+        build_onchain_zap_event_builder, derive_nostr_taproot_script_pubkey, OnchainZapParams,
+    };
+
+    #[test]
+    fn onchain_zap_accumulator_and_live_helper_dedup_globally_by_txid_vout_across_notes() {
+        let author = Keys::generate();
+        let author_b = Keys::generate();
+        let payer = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let author_b_hex = author_b.public_key().to_hex();
+
+        let note_a = EventBuilder::new(Kind::TextNote, "note A")
+            .finalize(&author)
+            .unwrap();
+        let note_b = EventBuilder::new(Kind::TextNote, "note B")
+            .finalize(&author)
+            .unwrap();
+        let note_c = EventBuilder::new(Kind::TextNote, "note C")
+            .finalize(&author_b)
+            .unwrap();
+        let note_a_hex = note_a.id.to_hex();
+        let note_b_hex = note_b.id.to_hex();
+        let note_c_hex = note_c.id.to_hex();
+
+        let txid = "7".repeat(64);
+        // Earliest event targets note_a; attacker/sender replays the SAME txid on note_b!
+        let ev_a = build_onchain_zap_event_builder(&OnchainZapParams {
+            txid: &txid,
+            recipient_pubkey: &author_hex,
+            amount_sats: 21_000,
+            target_event_id: Some(&note_a_hex),
+            target_relay_hint: None,
+            target_coordinate: None,
+            block_height: None,
+            spv_block_hash: None,
+            spv_proof_hex: None,
+            comment: "legit",
+        })
+        .unwrap()
+        .custom_created_at(Timestamp::from(1_700_000_010))
+        .finalize(&payer)
+        .unwrap();
+
+        let ev_b_replay = build_onchain_zap_event_builder(&OnchainZapParams {
+            txid: &txid,
+            recipient_pubkey: &author_hex,
+            amount_sats: 21_000,
+            target_event_id: Some(&note_b_hex),
+            target_relay_hint: None,
+            target_coordinate: None,
+            block_height: None,
+            spv_block_hash: None,
+            spv_proof_hex: None,
+            comment: "replayed across note B",
+        })
+        .unwrap()
+        .custom_created_at(Timestamp::from(1_700_000_020))
+        .finalize(&payer)
+        .unwrap();
+
+        // Separate vout=1 in the same batched tx pays author_b on note_c -> MUST count!
+        let ev_c_batched = build_onchain_zap_event_builder(&OnchainZapParams {
+            txid: &txid,
+            recipient_pubkey: &author_b_hex,
+            amount_sats: 30_000,
+            target_event_id: Some(&note_c_hex),
+            target_relay_hint: None,
+            target_coordinate: None,
+            block_height: None,
+            spv_block_hash: None,
+            spv_proof_hex: None,
+            comment: "distinct vout",
+        })
+        .unwrap()
+        .custom_created_at(Timestamp::from(1_700_000_030))
+        .finalize(&payer)
+        .unwrap();
+
+        let spk_a = hex::encode(derive_nostr_taproot_script_pubkey(&author_hex).unwrap());
+        let spk_b = hex::encode(derive_nostr_taproot_script_pubkey(&author_b_hex).unwrap());
+        let tx_json = serde_json::json!({
+            "txid": txid,
+            "vout": [
+                { "scriptpubkey": spk_a, "value": 21_000 },
+                { "scriptpubkey": spk_b, "value": 30_000 }
+            ],
+            "status": { "confirmed": true, "block_height": 880_000 }
+        });
+
+        // Feed ev_b_replay BEFORE ev_a to prove canonical earliest-timestamp ordering wins!
+        let mut acc = OnchainZapAccumulator::default();
+        acc.record(&note_b_hex, &ev_b_replay, &[author.public_key()]);
+        acc.record(&note_a_hex, &ev_a, &[author.public_key()]);
+        acc.record(&note_c_hex, &ev_c_batched, &[author_b.public_key()]);
+
+        let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+        acc.finalize_with_verifier(&mut counts_map, Some(payer.public_key()), |ev| {
+            let receipt = parse_onchain_zap_event(ev).ok()?;
+            verify_esplora_tx_json(&receipt, &tx_json, Some(880_003)).ok()
+        });
+
+        let ca = counts_map.get(&note_a_hex).expect("canonical winner note_a counted");
+        assert_eq!(ca.zaps, 1);
+        assert_eq!(ca.onchain_zap_sats, 21_000);
+        assert_eq!(ca.user_zapped, Some(true));
+        assert!(
+            !counts_map.contains_key(&note_b_hex),
+            "cross-note replay of (txid, vout=0) on note_b must credit 0 zaps and 0 sats"
+        );
+        let cc = counts_map.get(&note_c_hex).expect("distinct vout=1 note_c counted");
+        assert_eq!(cc.zaps, 1);
+        assert_eq!(cc.onchain_zap_sats, 30_000);
+
+        // Live helper must likewise block cross-note replay of (txid, vout=0) while allowing (txid, vout=1).
+        let va = verify_esplora_tx_json(
+            &parse_onchain_zap_event(&ev_a).unwrap(),
+            &tx_json,
+            Some(880_003),
+        )
+        .unwrap();
+        let vb = verify_esplora_tx_json(
+            &parse_onchain_zap_event(&ev_b_replay).unwrap(),
+            &tx_json,
+            Some(880_003),
+        )
+        .unwrap();
+        let vc = verify_esplora_tx_json(
+            &parse_onchain_zap_event(&ev_c_batched).unwrap(),
+            &tx_json,
+            Some(880_003),
+        )
+        .unwrap();
+
+        let mut live_seen: HashSet<(String, String)> = HashSet::new();
+        assert_eq!(
+            record_live_onchain_zap(&va, &note_a_hex, &[author.public_key()], &mut live_seen),
+            Some((21_000, payer.public_key().to_hex()))
+        );
+        assert_eq!(
+            record_live_onchain_zap(&vb, &note_b_hex, &[author.public_key()], &mut live_seen),
+            None,
+            "live helper must reject cross-note replay of same (txid, vout=0)"
+        );
+        assert_eq!(
+            record_live_onchain_zap(&vc, &note_c_hex, &[author_b.public_key()], &mut live_seen),
+            Some((30_000, payer.public_key().to_hex()))
+        );
+    }
+
+    #[test]
+    fn bolt12_zap_accumulator_fails_closed_when_offer_not_bound_in_kind_10058() {
+        let recipient_hex = Keys::generate().public_key().to_hex();
+        let payer_hex = Keys::generate().public_key().to_hex();
+        let note_hex = "a".repeat(64);
+        let offer = "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg".to_string();
+
+        let sample_zap = VerifiedBolt12Zap {
+            event_id: "b".repeat(64),
+            payment_hash_hex: "c".repeat(64),
+            recipient_pubkey: recipient_hex.clone(),
+            payer_pubkey: Some(payer_hex.clone()),
+            amount_msats: 42_000,
+            target_event_id: Some(note_hex.clone()),
+            target_coordinate: None,
+            comment: "hi".to_string(),
+            offer: offer.clone(),
+            offer_crypto_bound: true,
+            created_at: 1_700_000_000,
+        };
+
+        // 1. Pending (kind:10058 not cached) -> fails closed (0 sats).
+        let mut counts_pending = HashMap::new();
+        Bolt12ZapAccumulator {
+            verified: vec![(note_hex.clone(), sample_zap.clone())],
+        }
+        .finalize_with_offer_lookup(&mut counts_pending, None, |_, _| Bolt12OfferBinding::Pending);
+        assert!(counts_pending.is_empty());
+
+        // 2. Unbound (attacker self-signed offer not in recipient's kind:10058) -> fails closed (0 sats).
+        let mut counts_unbound = HashMap::new();
+        Bolt12ZapAccumulator {
+            verified: vec![(note_hex.clone(), sample_zap.clone())],
+        }
+        .finalize_with_offer_lookup(&mut counts_unbound, None, |_, _| Bolt12OfferBinding::Unbound);
+        assert!(counts_unbound.is_empty());
+
+        // 3. Bound in recipient's kind:10058 -> credits accurately.
+        let mut counts_bound = HashMap::new();
+        Bolt12ZapAccumulator {
+            verified: vec![(note_hex.clone(), sample_zap)],
+        }
+        .finalize_with_offer_lookup(&mut counts_bound, None, |r, o| {
+            if r == recipient_hex && o == offer {
+                Bolt12OfferBinding::Bound
+            } else {
+                Bolt12OfferBinding::Unbound
+            }
+        });
+        let c = counts_bound.get(&note_hex).expect("bound bolt12 zap counted");
+        assert_eq!(c.zaps, 1);
+        assert_eq!(c.zap_amount_sats, 42);
+        assert_eq!(c.bolt12_zap_sats, 42);
     }
 }
 

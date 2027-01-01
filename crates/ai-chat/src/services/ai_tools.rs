@@ -1229,17 +1229,29 @@ async fn tool_get_received_zaps(args_str: &str) -> Result<serde_json::Value, Str
     Ok(json!({"zaps": zaps, "count": zaps.len()}))
 }
 
-/// Event kinds carrying private DMs, gift wraps, MLS/Marmot state, wallet/CLINK/NWC
-/// secrets, NIP-46 remote-signer RPCs, NIP-37 drafts, or encrypted user preferences —
-/// never exposed via the AI `query_events` or `get_note` tools.
+/// Event kinds carrying private DMs, NIP-17 files, gift wraps, MLS/Marmot &
+/// MIP-05 push state, push registrations, NIP-AC call signaling, NIP-42/98 auth
+/// tokens, wallet/CLINK/NWC secrets & notifications, NIP-46 remote-signer RPCs,
+/// NIP-37 drafts, or encrypted user preferences — never exposed via AI event
+/// lookup or search tools.
 const QUERY_EVENTS_DENIED_KINDS: &[u16] = &[
-    4, 13, 14, 443, 444, 445, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 1059, 7374, 7375,
-    7376, 10050, 10051, 13194, 17375, 21001, 21002, 21003, 23194, 23195, 24133, 30078, 30443,
-    31234,
+    4, 13, 14, 15, 443, 444, 445, 446, 447, 448, 449, 452, 453, 454, 455, 456, 457, 458, 459, 460,
+    461, 1059, 3079, 3080, 3081, 3082, 3083, 7374, 7375, 7376, 10050, 10051, 13194, 17375, 21001,
+    21002, 21003, 21059, 22242, 23194, 23195, 23196, 23197, 24133, 25050, 25051, 25052, 25053,
+    25054, 25055, 27235, 30078, 30443, 31234,
 ];
 
 fn is_denied_event_kind(kind: u16) -> bool {
     QUERY_EVENTS_DENIED_KINDS.contains(&kind)
+}
+
+fn validate_allowed_kinds(kinds: &[u16]) -> Result<(), String> {
+    if let Some(denied) = kinds.iter().copied().find(|k| is_denied_event_kind(*k)) {
+        return Err(format!(
+            "Querying sensitive/private event kind {denied} is not permitted"
+        ));
+    }
+    Ok(())
 }
 
 fn format_allowed_event_summary(event: &Event) -> Result<serde_json::Value, String> {
@@ -1259,11 +1271,7 @@ async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> 
     let client = get_client().ok_or("Nostr client not initialized")?;
     let mut filter = Filter::new().limit(limit);
     if let Some(kinds) = args.kinds {
-        if let Some(denied) = kinds.iter().copied().find(|k| is_denied_event_kind(*k)) {
-            return Err(format!(
-                "Querying sensitive/private event kind {denied} is not permitted"
-            ));
-        }
+        validate_allowed_kinds(&kinds)?;
         filter = filter.kinds(kinds.into_iter().map(Kind::from));
     }
     if let Some(authors) = args.authors {
@@ -1751,6 +1759,7 @@ async fn tool_brainstorm_events_search(args_str: &str) -> Result<Value, String> 
     if let Some(kinds) = args.kinds
         && !kinds.is_empty()
     {
+        validate_allowed_kinds(&kinds)?;
         mcp_args.insert("kinds".to_string(), json!(kinds));
     }
     let author_hexes = normalize_author_hex_list(args.authors);
@@ -1797,6 +1806,7 @@ async fn tool_brainstorm_events_count(args_str: &str) -> Result<Value, String> {
     if let Some(kinds) = args.kinds
         && !kinds.is_empty()
     {
+        validate_allowed_kinds(&kinds)?;
         mcp_args.insert("kinds".to_string(), json!(kinds));
     }
     let author_hexes = normalize_author_hex_list(args.authors);
@@ -2228,21 +2238,64 @@ mod tests {
     }
 
     #[test]
-    fn denied_event_kinds_cover_wallet_signer_draft_and_mls_kinds() {
+    fn denied_event_kinds_cover_wallet_signer_draft_push_call_and_mls_kinds() {
         for denied in [
-            4, 13, 14, 443, 444, 445, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 1059,
-            7374, 7375, 7376, 10050, 10051, 13194, 17375, 21001, 21002, 21003, 23194, 23195,
-            24133, 30078, 30443, 31234,
+            4, 13, 14, 15, 443, 444, 445, 446, 447, 448, 449, 452, 453, 454, 455, 456, 457, 458,
+            459, 460, 461, 1059, 3079, 3080, 3081, 3082, 3083, 7374, 7375, 7376, 10050, 10051,
+            13194, 17375, 21001, 21002, 21003, 21059, 22242, 23194, 23195, 23196, 23197, 24133,
+            25050, 25051, 25052, 25053, 25054, 25055, 27235, 30078, 30443, 31234,
         ] {
             assert!(
                 is_denied_event_kind(denied),
                 "expected sensitive kind {denied} to be denied"
             );
+            assert!(
+                validate_allowed_kinds(&[1, denied]).is_err(),
+                "validate_allowed_kinds must reject mixed batch containing kind {denied}"
+            );
         }
+        assert!(validate_allowed_kinds(&[0, 1, 3, 7, 9735, 10002, 30023]).is_ok());
         for allowed in [0, 1, 3, 7, 9735, 10002, 30023] {
             assert!(
                 !is_denied_event_kind(allowed),
                 "expected public kind {allowed} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn brainstorm_search_and_count_reject_denied_kinds_before_network() {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        for denied in [15u16, 446, 3079, 21059, 22242, 23196, 25050, 27235] {
+            let search_args = json!({
+                "query": "test",
+                "kinds": [1, denied],
+            })
+            .to_string();
+            let mut search_fut = std::pin::pin!(tool_brainstorm_events_search(&search_args));
+            let search_err = match search_fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(Err(err)) => err,
+                other => panic!("expected immediate rejection for kind {denied}, got {other:?}"),
+            };
+            assert!(
+                search_err.contains(&denied.to_string()),
+                "brainstorm_events_search must reject kind {denied}: {search_err}"
+            );
+
+            let count_args = json!({
+                "query": "test",
+                "kinds": [denied],
+            })
+            .to_string();
+            let mut count_fut = std::pin::pin!(tool_brainstorm_events_count(&count_args));
+            let count_err = match count_fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(Err(err)) => err,
+                other => panic!("expected immediate rejection for kind {denied}, got {other:?}"),
+            };
+            assert!(
+                count_err.contains(&denied.to_string()),
+                "brainstorm_events_count must reject kind {denied}: {count_err}"
             );
         }
     }

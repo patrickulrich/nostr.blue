@@ -87,7 +87,13 @@ pub use nostrblue_faith::stores::faith_store;
 pub use nostrblue_faith::stores::quran_store;
 pub use nostrblue_core::stores::bookmarks;
 pub use nostrblue_core::stores::call_store;
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "btc",
+    feature = "spark"
+))]
 pub use nostrblue_core::stores::clink_store;
 pub use nostrblue_events_places::stores::calendar_store;
 pub mod close_friends_store;

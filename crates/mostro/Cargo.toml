@@ -17,7 +17,7 @@ lightning-invoice = { workspace = true }
 log = { workspace = true }
 mostro-core = { workspace = true }
 nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "os-rng"] }
-nostrblue-protocol = { path = "../protocol" }
+nostrblue-protocol = { path = "../protocol", default-features = false }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

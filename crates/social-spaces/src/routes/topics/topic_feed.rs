@@ -3,16 +3,19 @@ use crate::components::topic::{
     BoardViewMode, TopicCatalogCard, TopicInfoCard, TopicTrustFilter, TopicsHeader,
 };
 use crate::components::{TopicPostCard, TopicPostComposer};
-use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
+use crate::hooks::{
+    use_infinite_scroll_with_generation, use_stale_guard, use_windowed_list_scoped, WindowConfig,
+};
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::profiles::prefetch_profiles;
 use crate::stores::subscription_manager;
 use crate::stores::topic_store::{
     compute_hot_score, fetch_topic_metadata, fetch_topic_pins, fetch_topic_posts,
-    fetch_votes_batch, is_topic_post, is_topic_subscribed, parse_topic_post,
-    query_topic_posts_from_db, query_votes_from_db, subscribe_to_topic, summarize_threads,
-    topic_posts_filter, unsubscribe_from_topic, TopicMetadata, TopicPost, VoteCounts,
+    fetch_votes_batch, is_topic_post, is_topic_subscribed, nip7d_topic_posts_filter,
+    parse_topic_post, query_topic_posts_from_db, query_votes_from_db, subscribe_to_topic,
+    summarize_threads, topic_posts_filter, unsubscribe_from_topic, TopicMetadata, TopicPost,
+    TopicThreadSummary, VoteCounts,
 };
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
@@ -32,7 +35,6 @@ pub fn TopicFeed(topic: String) -> Element {
     let mut vote_counts = use_signal(HashMap::<String, VoteCounts>::new);
     let mut has_more = use_signal(|| true);
     let mut pagination_loading = use_signal(|| false);
-    let mut subscribed = use_signal(|| is_topic_subscribed(&topic));
     let mut subscribing = use_signal(|| false);
     let has_signer = *HAS_SIGNER.read();
     let mut loading = use_signal(|| true);
@@ -80,7 +82,12 @@ pub fn TopicFeed(topic: String) -> Element {
                 }
             });
         }
+        posts.set(Vec::new());
+        vote_counts.write().clear();
+        topic_metadata.set(None);
+        pinned_ids.set(Vec::new());
         pending_posts.set(Vec::new());
+        has_more.set(true);
         loading.set(true);
         loading_new.set(false);
 
@@ -90,9 +97,21 @@ pub fn TopicFeed(topic: String) -> Element {
             }
             let is_stale = || stale.is_stale(token);
 
-            let filter = topic_posts_filter(&current_topic, 30, None);
-
-            let db_posts = query_topic_posts_from_db(filter.clone()).await;
+            let filter_1111 = topic_posts_filter(&current_topic, 30, None);
+            let filter_11 = nip7d_topic_posts_filter(&current_topic, 30, None);
+            let (db_1111, db_11) = futures::future::join(
+                query_topic_posts_from_db(filter_1111),
+                query_topic_posts_from_db(filter_11),
+            )
+            .await;
+            let mut db_posts = Vec::new();
+            let mut db_seen = HashSet::new();
+            for p in db_1111.into_iter().chain(db_11.into_iter()) {
+                if db_seen.insert(p.id.clone()) {
+                    db_posts.push(p);
+                }
+            }
+            db_posts.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
             if is_stale() {
                 return;
             }
@@ -165,11 +184,16 @@ pub fn TopicFeed(topic: String) -> Element {
             }
             if let Some(client) = nostr_client::get_client() {
                 let topic_hashtag = format!("#{}", current_topic);
-                let sub_filter = Filter::new()
+                let now_ts = Timestamp::from_secs(crate::platform::timestamp::now_secs());
+                let sub_filter_1111 = Filter::new()
                     .kind(Kind::Comment)
                     .custom_tags(SingleLetterTag::from_char('I').unwrap(), [topic_hashtag])
                     .custom_tag(SingleLetterTag::from_char('K').unwrap(), "#".to_string())
-                    .since(Timestamp::from_secs(crate::platform::timestamp::now_secs()));
+                    .since(now_ts);
+                let sub_filter_11 = Filter::new()
+                    .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
+                    .hashtag(current_topic.to_ascii_lowercase())
+                    .since(now_ts);
 
                 let mut pending = pending_posts;
                 let current_posts = posts;
@@ -179,19 +203,19 @@ pub fn TopicFeed(topic: String) -> Element {
                 #[allow(clippy::arc_with_non_send_sync)] // signals are thread-local; same contract as use_relay_subscription
                 let on_event: subscription_manager::OnEvent = std::sync::Arc::new(
                     std::sync::Mutex::new(Box::new(move |event: &nostr::event::Event| {
-                        if event.kind != Kind::Comment || !is_topic_post(event) {
+                        if !is_topic_post(event) {
                             return;
                         }
                         let Some(post) = parse_topic_post(event) else {
                             return;
                         };
-                        if post.topic != topic_for_cb {
+                        if !post.topic.eq_ignore_ascii_case(&topic_for_cb) {
                             return;
                         }
                         let already_buffered =
-                            pending.read().iter().any(|p| p.id == post.id);
+                            pending.peek().iter().any(|p| p.id == post.id);
                         let already_in_feed =
-                            current_posts.read().iter().any(|p| p.id == post.id);
+                            current_posts.peek().iter().any(|p| p.id == post.id);
                         if !already_buffered && !already_in_feed {
                             let author_pk = post.pubkey.clone();
                             spawn(async move {
@@ -208,7 +232,10 @@ pub fn TopicFeed(topic: String) -> Element {
                     })));
                 match subscription_manager::spawn_subscription(
                     client,
-                    subscription_manager::SubTarget::Auto(sub_filter),
+                    subscription_manager::SubTarget::AutoMulti(vec![
+                        sub_filter_1111,
+                        sub_filter_11,
+                    ]),
                     None,
                     cb_is_stale,
                     on_event,
@@ -352,6 +379,7 @@ pub fn TopicFeed(topic: String) -> Element {
     let sentinel_id =
         use_infinite_scroll_with_generation(load_more, has_more, pagination_loading, list_generation);
     let topic_val = topic_sig.read().clone();
+    let is_subscribed = is_topic_subscribed(&topic_val);
     let my_pubkey = crate::stores::auth_store::get_pubkey();
     let is_creator = topic_metadata
         .read()
@@ -379,30 +407,27 @@ pub fn TopicFeed(topic: String) -> Element {
                         class: "flex items-center gap-2",
                         if has_signer {
                             button {
-                                class: if *subscribed.read() {
+                                class: if is_subscribed {
                                     "px-4 py-1.5 text-xs font-semibold rounded-full border border-border text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition cursor-pointer"
                                 } else {
                                     "px-4 py-1.5 text-xs font-semibold rounded-full bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer"
                                 },
                                 disabled: *subscribing.read(),
                                 onclick: move |_| {
-                                    let topic = topic_sig.read().clone();
-                                    let currently = *subscribed.read();
+                                    let topic = topic_sig.peek().clone();
+                                    let currently = is_subscribed;
                                     subscribing.set(true);
                                     spawn(async move {
-                                        let result = if currently {
+                                        let _ = if currently {
                                             unsubscribe_from_topic(&topic).await
                                         } else {
                                             subscribe_to_topic(&topic).await
                                         };
-                                        if result.is_ok() {
-                                            subscribed.set(!currently);
-                                        }
                                         subscribing.set(false);
                                     });
                                 },
                                 if *subscribing.read() { "…" }
-                                else if *subscribed.read() { "Subscribed" }
+                                else if is_subscribed { "Subscribed" }
                                 else { "Subscribe" }
                             }
                         }
@@ -514,13 +539,14 @@ pub fn TopicFeed(topic: String) -> Element {
                         let pins_for_regular = pins.clone();
                         let cp_pin = creator_pk.clone();
                         let cp_regular = creator_pk.clone();
+                        let votes_snap = vote_counts.read().clone();
                         let pinned_cards: Vec<Element> = pinned_posts
                             .iter()
                             .map(|post| {
                                 let post_id = post.id.clone();
                                 let sum = summaries.get(&post_id).cloned();
                                 let post = post.clone();
-                                let vc = vote_counts.read().get(&post_id).cloned();
+                                let vc = votes_snap.get(&post_id).cloned();
                                 let cp = cp_pin.clone();
                                 let pins = pins_for_pin.clone();
                                 let topic = topic_sig.read().clone();
@@ -545,36 +571,7 @@ pub fn TopicFeed(topic: String) -> Element {
                                 }
                             })
                             .collect();
-                        let regular_cards: Vec<Element> = regular_posts
-                            .iter()
-                            .map(|post| {
-                                let post_id = post.id.clone();
-                                let sum = summaries.get(&post_id).cloned();
-                                let post = post.clone();
-                                let vc = vote_counts.read().get(&post_id).cloned();
-                                let cp = cp_regular.clone();
-                                let pins = pins_for_regular.clone();
-                                let topic = topic_sig.read().clone();
-                                rsx! {
-                                    TopicPostCard {
-                                        key: "{post_id}",
-                                        post,
-                                        vote_counts: vc,
-                                        summary: sum,
-                                        creator_pubkey: cp.clone(),
-                                        current_pins: pins,
-                                        on_pin_toggle: move |_| {
-                                            let t = topic.clone();
-                                            let cp2 = cp.clone().unwrap_or_default();
-                                            spawn(async move {
-                                                let p = fetch_topic_pins(&t, &cp2).await;
-                                                pinned_ids.set(p);
-                                            });
-                                        },
-                                    }
-                                }
-                            })
-                            .collect();
+                        let topic_for_window = topic_val.clone();
                         rsx! {
                             if !pinned_cards.is_empty() {
                                 div { class: "mb-3",
@@ -588,10 +585,14 @@ pub fn TopicFeed(topic: String) -> Element {
                                     }
                                 }
                             }
-                            div { class: "flex flex-col gap-2.5",
-                                for card in regular_cards {
-                                    {card}
-                                }
+                            TopicRegularPostsWindow {
+                                posts: regular_posts,
+                                vote_counts: votes_snap,
+                                summaries: summaries.clone(),
+                                creator_pubkey: cp_regular,
+                                current_pins: pins_for_regular,
+                                topic: topic_for_window,
+                                on_pins_updated: move |p: Vec<String>| pinned_ids.set(p),
                             }
                         }
                     }
@@ -607,6 +608,77 @@ pub fn TopicFeed(topic: String) -> Element {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Windowed topic post list keeping mounted DOM nodes bounded on active boards.
+#[component]
+fn TopicRegularPostsWindow(
+    posts: Vec<TopicPost>,
+    vote_counts: HashMap<String, VoteCounts>,
+    summaries: HashMap<String, TopicThreadSummary>,
+    creator_pubkey: Option<String>,
+    current_pins: Vec<String>,
+    topic: String,
+    on_pins_updated: EventHandler<Vec<String>>,
+) -> Element {
+    let list_container_id = use_hook(|| format!("topic-posts-window-{}", uuid::Uuid::new_v4()));
+    let head_key = posts.first().map(|p| p.id.clone());
+    let slice = use_windowed_list_scoped(
+        posts.len(),
+        head_key,
+        Some(list_container_id.clone()),
+        WindowConfig::FEED,
+    );
+    let visible = &posts[slice.range()];
+
+    rsx! {
+        div { id: "{list_container_id}", class: "flex flex-col gap-2.5",
+            if slice.top_spacer_px > 0.0 {
+                div {
+                    style: "height: {slice.top_spacer_px}px;",
+                    "aria-hidden": "true",
+                }
+            }
+            for (offset, post) in visible.iter().enumerate() {
+                {
+                    let post_id = post.id.clone();
+                    let sum = summaries.get(&post_id).cloned();
+                    let vc = vote_counts.get(&post_id).cloned();
+                    let cp = creator_pubkey.clone();
+                    let pins = current_pins.clone();
+                    let t_for_cb = topic.clone();
+                    rsx! {
+                        div {
+                            key: "{post_id}",
+                            class: "nb-virtual-item",
+                            "data-virtual-index": "{slice.start + offset}",
+                            TopicPostCard {
+                                post: post.clone(),
+                                vote_counts: vc,
+                                summary: sum,
+                                creator_pubkey: cp.clone(),
+                                current_pins: pins,
+                                on_pin_toggle: move |_| {
+                                    let t = t_for_cb.clone();
+                                    let cp2 = cp.clone().unwrap_or_default();
+                                    spawn(async move {
+                                        let p = fetch_topic_pins(&t, &cp2).await;
+                                        on_pins_updated.call(p);
+                                    });
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            if slice.bottom_spacer_px > 0.0 {
+                div {
+                    style: "height: {slice.bottom_spacer_px}px;",
+                    "aria-hidden": "true",
                 }
             }
         }

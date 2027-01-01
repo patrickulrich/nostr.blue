@@ -22,6 +22,7 @@ use crate::stores::{profiles, shop_store};
 use crate::utils::format::format_npub_short;
 use crate::utils::nip99::{ListingStatus, Product};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr::prelude::ToBech32;
 use nostrblue_protocol::nip99_commerce::{
     compute_variation_axes, extract_variation_attributes, is_axis_option_available,
@@ -136,9 +137,12 @@ pub fn ProductCard(
     };
 
     let active_variant: Option<&Product> = match &selection_state {
-        Some(FamilySelectionResult::Selected { coordinate, .. }) => family_variants
-            .iter()
-            .find(|v| v.coordinate.eq_ignore_ascii_case(coordinate)),
+        Some(FamilySelectionResult::Selected { coordinate, .. }) => {
+            let norm_target = shop_store::normalize_shop_coord(coordinate);
+            family_variants
+                .iter()
+                .find(|v| shop_store::normalize_shop_coord(&v.coordinate) == norm_target)
+        }
         _ => None,
     };
 
@@ -270,7 +274,7 @@ pub fn ProductCard(
                         },
                         ListingStatus::OutOfStock => rsx! {
                             span { class: "px-2 py-0.5 rounded-full text-[11px] font-semibold bg-background/90 text-foreground backdrop-blur-sm border border-border/60",
-                                "Out of Stock"
+                                {tr("marketplace.out_of_stock")}
                             }
                         },
                         ListingStatus::PreOrder => rsx! {
@@ -310,7 +314,7 @@ pub fn ProductCard(
                 if allow_direct_add {
                     button {
                         r#type: "button",
-                        title: "Add to cart",
+                        title: "{tr(\"marketplace.add_to_cart\")}",
                         aria_label: "Add {display_product.title} to cart",
                         class: "absolute bottom-2.5 right-2.5 z-10 w-9 h-9 rounded-full bg-background/90 hover:bg-primary hover:text-primary-foreground text-foreground border border-border/70 shadow-sm backdrop-blur-sm flex items-center justify-center transition opacity-95 sm:opacity-0 sm:group-hover:opacity-100 pointer-coarse:opacity-100 focus:opacity-100 cursor-pointer",
                         onclick: move |evt| {
@@ -412,7 +416,7 @@ pub fn ProductCard(
                                                         .duration(Duration::from_secs(2)),
                                                 );
                                             },
-                                            "Add to Cart · {chosen.price.display_compact()}"
+                                            "{tr(\"marketplace.add_to_cart\")} · {chosen.price.display_compact()}"
                                         }
                                     }
                                 }

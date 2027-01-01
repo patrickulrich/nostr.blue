@@ -16,6 +16,7 @@ use crate::stores::music_player::{
     PlayerViewMode, SleepTimerState, MUSIC_PLAYER,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 use super::player_bar::ChapterArtwork;
 use super::queue_drawer::QueueListBody;
@@ -71,7 +72,13 @@ fn ActiveMarkerBanner(track: MusicTrack) -> Element {
 #[component]
 fn ExpandedMarkersList() -> Element {
     let store = MUSIC_PLAYER.resolve();
-    let markers = store.active_markers().read().clone();
+    let markers: Vec<_> = store
+        .active_markers()
+        .read()
+        .iter()
+        .filter(|m| m.toc)
+        .cloned()
+        .collect();
     let current_time = *store.current_time().read();
     let active_idx = if !markers.is_empty() {
         let idx = markers
@@ -164,7 +171,7 @@ pub fn PlayerExpanded() -> Element {
     let now_playing = store.now_playing().cloned();
     let playback_error = store.playback_error().cloned();
     let queue_len = store.playlist().read().len();
-    let has_markers = !store.active_markers().read().is_empty();
+    let has_markers = store.active_markers().read().iter().any(|m| m.toc);
     let sleep_active = *store.sleep_timer().read() != SleepTimerState::Off;
     let active_sheet = *store.active_sheet().read();
 
@@ -585,7 +592,7 @@ pub fn PlayerExpanded() -> Element {
                             class: "h-9 px-3 inline-flex items-center gap-1.5 rounded-full border border-border bg-card/80 hover:bg-destructive/15 text-destructive text-xs font-medium transition",
                             onclick: move |_| music_player::close_player(),
                             icons::XIcon { class: "w-4 h-4" }
-                            "Close"
+                            {tr("common.close")}
                         }
                     }
 
@@ -640,7 +647,7 @@ pub fn PlayerExpanded() -> Element {
                                     "px-3 py-1.5 rounded-xl text-muted-foreground hover:text-foreground text-xs font-medium whitespace-nowrap transition"
                                 },
                                 onclick: move |_| drawer_tab.set(DrawerTab::Queue),
-                                "Up Next ({queue_len})"
+                                "{tr(\"audio.queue\")} ({queue_len})"
                             }
                             if has_markers {
                                 button {
@@ -654,7 +661,7 @@ pub fn PlayerExpanded() -> Element {
                                     if caps.profile == PlayerProfile::ScriptureBible {
                                         "Verses"
                                     } else {
-                                        "Chapters"
+                                        {tr("audio.chapters")}
                                     }
                                 }
                             }
@@ -667,7 +674,7 @@ pub fn PlayerExpanded() -> Element {
                                         "px-3 py-1.5 rounded-xl text-muted-foreground hover:text-foreground text-xs font-medium whitespace-nowrap transition"
                                     },
                                     onclick: move |_| drawer_tab.set(DrawerTab::Transcript),
-                                    "Transcript"
+                                    {tr("audio.transcript")}
                                 }
                             }
                             if has_notes {

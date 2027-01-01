@@ -132,17 +132,41 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
         initial_load_complete.set(false);
         spawn(async move {
             log::info!("Loading initial episodes for podcast {}", pid);
-            match podcast_index::get_episodes_by_feed_id(pid, Some(30), None).await {
-                Ok(eps) => {
+            match podcast_index::get_episodes_with_live_by_feed_id(pid, Some(30), None).await {
+                Ok((eps, live_items)) => {
                     if load_guard.is_stale(stamp) {
                         return;
                     }
-                    log::info!("Loaded {} initial episodes", eps.len());
+                    log::info!(
+                        "Loaded {} initial episodes ({} live items)",
+                        eps.len(),
+                        live_items.len()
+                    );
                     has_more.set(eps.len() >= 30);
-                    let display_eps: Vec<DisplayEpisode> = eps
-                        .iter()
-                        .map(|ep| DisplayEpisode::from_podcast_index_episode(ep, &feed))
-                        .collect();
+                    let mut display_eps: Vec<DisplayEpisode> = Vec::with_capacity(
+                        eps.len() + live_items.len(),
+                    );
+                    let mut seen_live_ids: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for live in &live_items {
+                        if live
+                            .status
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("ended"))
+                        {
+                            continue;
+                        }
+                        let de = DisplayEpisode::from_podcast_index_live_episode(live, &feed);
+                        if seen_live_ids.insert(de.id.clone()) {
+                            display_eps.push(de);
+                        }
+                    }
+                    for ep in &eps {
+                        let de = DisplayEpisode::from_podcast_index_episode(ep, &feed);
+                        if !seen_live_ids.contains(&de.id) {
+                            display_eps.push(de);
+                        }
+                    }
                     #[cfg(feature = "android_auto")]
                     {
                         let mut music_tracks: Vec<crate::stores::music_player::MusicTrack> =
@@ -427,6 +451,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                                                         fee: d.fee,
                                                     })
                                                     .collect(),
+                                                time_splits: Vec::new(),
                                             }
                                         }),
                                         chapters_url: None,

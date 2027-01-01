@@ -21,6 +21,7 @@ use crate::stores::{auth_store, bible_store, nostr_client, quran_store};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip84::{Highlight, HighlightColor};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
@@ -257,13 +258,13 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
                     }
                 }
                 div { class: "flex gap-1 bg-muted/50 p-1 rounded-lg shrink-0",
-                    for (mode, label, count) in [
-                        (PrivacyFilter::All, "All", priv_count + pub_count),
-                        (PrivacyFilter::Private, "Private", priv_count),
-                        (PrivacyFilter::Public, "Public", pub_count),
+                    for (mode, key_id, label, count) in [
+                        (PrivacyFilter::All, "all", "All".to_string(), priv_count + pub_count),
+                        (PrivacyFilter::Private, "private", tr("faith.study_notes"), priv_count),
+                        (PrivacyFilter::Public, "public", tr("faith.highlights"), pub_count),
                     ] {
                         button {
-                            key: "{label}",
+                            key: "{key_id}",
                             r#type: "button",
                             class: if cur_privacy == mode {
                                 "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold transition cursor-pointer"

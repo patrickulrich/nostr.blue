@@ -99,7 +99,7 @@ async fn union_page_for_feed(
                 .await
                 .map_err(NostrBlueError::Other)?;
             Ok(FeedPage {
-                raw_count: page.items.len(),
+                raw_count: page.raw_count,
                 items: page.items,
                 raw_floor: page.raw_floor,
                 added_relays: page.added_relays,
@@ -139,7 +139,11 @@ pub(super) struct HomePaginationCtx {
 /// hydration strictly for the newly revealed items.
 ///
 /// Returns `(revealed_count, remaining_buffer_len)`.
-fn reveal_from_buffer(mut ctx: HomePaginationCtx, sort_order: FeedSortOrder) -> (usize, usize) {
+fn reveal_from_buffer(
+    mut ctx: HomePaginationCtx,
+    sort_order: FeedSortOrder,
+    preserve_dvm_rank: bool,
+) -> (usize, usize) {
     let buffered = std::mem::take(&mut *ctx.buffered_older.write());
     if buffered.is_empty() {
         return (0, 0);
@@ -153,13 +157,26 @@ fn reveal_from_buffer(mut ctx: HomePaginationCtx, sort_order: FeedSortOrder) -> 
         }
     };
     let existing_ids: HashSet<EventId> = current_vec.iter().map(|i| i.event().id).collect();
-    let (revealed, remaining) = split_reveal_batch(
-        buffered,
-        Vec::new(),
-        &existing_ids,
-        PAGE_REVEAL_SIZE,
-        sort_order,
-    );
+    let (revealed, remaining) = if preserve_dvm_rank {
+        let mut pool: Vec<FeedItem> = buffered
+            .into_iter()
+            .filter(|item| !existing_ids.contains(&item.event().id))
+            .collect();
+        if pool.len() <= PAGE_REVEAL_SIZE {
+            (pool, Vec::new())
+        } else {
+            let rem = pool.split_off(PAGE_REVEAL_SIZE);
+            (pool, rem)
+        }
+    } else {
+        split_reveal_batch(
+            buffered,
+            Vec::new(),
+            &existing_ids,
+            PAGE_REVEAL_SIZE,
+            sort_order,
+        )
+    };
     let remaining_len = remaining.len();
     ctx.buffered_older.set(remaining);
 
@@ -170,7 +187,7 @@ fn reveal_from_buffer(mut ctx: HomePaginationCtx, sort_order: FeedSortOrder) -> 
     // For chronological feeds, guard against a late sparse-relay item sorting
     // strictly above the rendered top (route strictly-newer items to
     // `pending_posts` instead of shifting the viewport).
-    let to_append = if sort_order == FeedSortOrder::Chronological {
+    let to_append = if sort_order == FeedSortOrder::Chronological && !preserve_dvm_rank {
         let top_ts = current_vec.first().map(|i| i.sort_timestamp().as_secs());
         let (strictly_newer, older_or_equal) =
             crate::feeds::list::partition_by_cache_top(revealed, top_ts);
@@ -194,8 +211,19 @@ fn reveal_from_buffer(mut ctx: HomePaginationCtx, sort_order: FeedSortOrder) -> 
         return (0, remaining_len);
     }
 
-    let (updated, unique_items, existing_mutated, _merge_cursor) =
-        merge_paginated_feed_items_ordered(current_vec, to_append, sort_order);
+    let (updated, unique_items, existing_mutated) = if preserve_dvm_rank {
+        let unique: Vec<FeedItem> = to_append
+            .into_iter()
+            .filter(|i| !existing_ids.contains(&i.event().id))
+            .collect();
+        let mut combined = current_vec;
+        combined.extend(unique.iter().cloned());
+        (combined, unique, false)
+    } else {
+        let (u, uniq, mutated, _merge_cursor) =
+            merge_paginated_feed_items_ordered(current_vec, to_append, sort_order);
+        (u, uniq, mutated)
+    };
     let revealed_count = unique_items.len();
 
     if revealed_count > 0 || existing_mutated {
@@ -271,6 +299,7 @@ fn spawn_network_page_fetch(mut ctx: HomePaginationCtx, reveal_on_finish: bool) 
         let current_feed_type = ctx.feed_type.peek().clone();
         let open_wot = *ctx.open_feed_wot_only.peek();
         let sort_order = current_feed_type.sort_order();
+        let preserve_dvm_rank = current_feed_type.preserves_dvm_rank();
         log::info!(
             "Home network page fetch executing - until: {:?}, feed_type: {:?}, foreground: {}",
             until,
@@ -428,18 +457,28 @@ fn spawn_network_page_fetch(mut ctx: HomePaginationCtx, reveal_on_finish: bool) 
                     _ => HashSet::new(),
                 };
                 let existing_buf = std::mem::take(&mut *ctx.buffered_older.write());
-                let combined: Vec<FeedItem> =
+                let combined: Vec<FeedItem> = if preserve_dvm_rank {
+                    crate::routes::home::feed_epoch::merge_items_preserving_order(
+                        existing_buf,
+                        incoming_items,
+                    )
+                    .into_iter()
+                    .filter(|i| !existing_ids.contains(&i.event().id))
+                    .collect()
+                } else {
                     feed_cache::merge_feed_items_ordered(existing_buf, incoming_items, sort_order)
                         .into_iter()
                         .filter(|i| !existing_ids.contains(&i.event().id))
-                        .collect();
+                        .collect()
+                };
                 ctx.buffered_older.set(combined);
             }
             ctx.prefetch_in_flight.set(false);
             let should_reveal = *ctx.pending_reveal_after_prefetch.peek();
             if should_reveal {
                 ctx.pending_reveal_after_prefetch.set(false);
-                let (_revealed, _remaining) = reveal_from_buffer(ctx, sort_order);
+                let (_revealed, _remaining) =
+                    reveal_from_buffer(ctx, sort_order, preserve_dvm_rank);
                 ctx.pagination_loading.set(false);
             }
             let remaining_len = ctx.buffered_older.peek().len();
@@ -615,13 +654,17 @@ pub(super) fn trigger_home_load_more(mut ctx: HomePaginationCtx) {
         return;
     }
 
-    let sort_order = ctx.feed_type.peek().sort_order();
+    let (sort_order, preserve_dvm_rank) = {
+        let ft = ctx.feed_type.peek();
+        (ft.sort_order(), ft.preserves_dvm_rank())
+    };
 
     // Fast path (0ms buffer hit): reveal up to `PAGE_REVEAL_SIZE` (20) items
     // synchronously in one frame and silently refill `buffered_older` in the
     // background whenever it drops to or below `PREFETCH_LOW_WATERMARK`.
     if !ctx.buffered_older.peek().is_empty() {
-        let (revealed_count, remaining_len) = reveal_from_buffer(ctx, sort_order);
+        let (revealed_count, remaining_len) =
+            reveal_from_buffer(ctx, sort_order, preserve_dvm_rank);
         let exhausted = *ctx.relays_exhausted.peek();
         ctx.has_more.set(compute_has_more(exhausted, remaining_len));
         log::info!(

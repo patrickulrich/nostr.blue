@@ -71,7 +71,10 @@ pub fn marmot_wasm_call(request_json: String) -> Result<String, JsValue> {
 
     let resp = SESSION
         .with(|cell| {
-            let mut slot = cell.borrow_mut();
+            let mut slot = cell.try_borrow_mut().map_err(|_| {
+                "Marmot WASM session poisoned after prior trap — worker restart required"
+                    .to_string()
+            })?;
             dispatch_worker_request(&mut slot, req)
         })
         .map_err(|e| JsValue::from_str(&e))?;
@@ -178,4 +181,40 @@ pub fn marmot_push_v2_check_group_policy(
         "kem_id": nostrblue_marmot::push_v2::XWING_DRAFT06_KEM_ID,
     }))
     .map_err(|e| JsValue::from_str(&format!("Failed serializing group push policy: {e}")))
+}
+
+/// Seal a canonical `kind 473` `HistoryBundle` JSON string inside the Marmot
+/// WASM sidecar using ChaCha20-Poly1305 (zero nonce, AAD `"marmot history bundle v1"`).
+#[wasm_bindgen]
+pub fn marmot_history_seal_bundle(
+    bundle_json: String,
+    max_plaintext_bytes: usize,
+) -> Result<String, JsValue> {
+    nostrblue_marmot::facade::history::seal_history_bundle_json(&bundle_json, max_plaintext_bytes)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Verify SHA-256 and open a base64-encoded ChaCha20-Poly1305 `kind 473`
+/// `HistoryBundle` inside the Marmot WASM sidecar.
+#[wasm_bindgen]
+pub fn marmot_history_open_bundle(
+    key_hex: String,
+    expected_sha256_hex: String,
+    ciphertext_b64: String,
+    max_plaintext_bytes: usize,
+) -> Result<String, JsValue> {
+    nostrblue_marmot::facade::history::open_history_bundle_json(
+        &key_hex,
+        &expected_sha256_hex,
+        &ciphertext_b64,
+        max_plaintext_bytes,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Validate a canonical inner `kind 473` history delivery JSON envelope.
+#[wasm_bindgen]
+pub fn marmot_history_validate_delivery(delivery_json: String) -> Result<String, JsValue> {
+    nostrblue_marmot::facade::history::validate_history_delivery_json(&delivery_json)
+        .map_err(|e| JsValue::from_str(&e))
 }

@@ -53,6 +53,7 @@ pub fn PollCard(
     let mut poll_data = use_signal(|| None::<Poll>);
     let mut selected_options = use_signal(Vec::<String>::new);
     let mut show_results = use_signal(|| false);
+    let mut changing_vote = use_signal(|| false);
     let mut show_results_sheet = use_signal(|| false);
     let mut is_voting = use_signal(|| false);
     // Interaction bar state
@@ -153,18 +154,23 @@ pub fn PollCard(
 
     let submit_vote = move |e: MouseEvent| {
         e.stop_propagation();
-        let options = selected_options.read().clone();
+        let options = selected_options.peek().clone();
         if options.is_empty() {
             return;
         }
         let poll_id = event_id;
-        let poll = match poll_data.read().as_ref() {
+        let poll = match poll_data.peek().as_ref() {
             Some(p) => p.clone(),
             None => return,
         };
+        let prev_vote_ts = user_vote.peek().as_ref().map(|v| v.created_at.as_secs());
+        let ends_at_secs = poll.ends_at.map(|t| t.as_secs());
         let previous_selected = options.clone();
-        let previous_show_results = *show_results.read();
+        let previous_show_results = *show_results.peek();
+        let previous_changing = *changing_vote.peek();
+        let toast_api = toast;
         show_results.set(true);
+        changing_vote.set(false);
         is_voting.set(true);
         spawn(async move {
             let response = match poll.r#type {
@@ -178,7 +184,15 @@ pub fn PollCard(
                 },
             };
             let relays = poll.relays.clone();
-            match nostr_client::publish_poll_vote(poll_id, response, relays.clone()).await {
+            match nostr_client::publish_poll_vote(
+                poll_id,
+                response,
+                relays,
+                prev_vote_ts,
+                ends_at_secs,
+            )
+            .await
+            {
                 Ok(_event_id) => {
                     log::info!("Vote published successfully");
                     subscription_coordinator::refresh_poll_votes(poll_id);
@@ -186,8 +200,16 @@ pub fn PollCard(
                 }
                 Err(e) => {
                     log::error!("Failed to publish vote: {}", e);
+                    toast_api.error(
+                        "Failed to submit vote".to_string(),
+                        ToastOptions::new()
+                            .description(e)
+                            .duration(std::time::Duration::from_secs(4))
+                            .permanent(false),
+                    );
                     selected_options.set(previous_selected);
                     show_results.set(previous_show_results);
+                    changing_vote.set(previous_changing);
                 }
             }
             is_voting.set(false);
@@ -228,7 +250,11 @@ pub fn PollCard(
     let is_expired = poll_ends_at
         .map(|ends_at| ends_at.as_secs() < crate::platform::timestamp::now_secs())
         .unwrap_or(false);
-    let show_voting_ui = !*show_results.read() && !has_voted && !is_expired;
+    let can_change_vote = poll_ends_at
+        .map(|ends_at| crate::platform::timestamp::now_secs() < ends_at.as_secs())
+        .unwrap_or(true);
+    let is_changing_vote = *changing_vote.read() && !is_expired;
+    let show_voting_ui = !is_expired && (is_changing_vote || (!*show_results.read() && !has_voted));
     let is_multi = matches!(poll_type, PollType::MultipleChoice);
 
     let voter_avatars: Vec<(String, String, Option<String>)> = voters_list
@@ -400,6 +426,8 @@ pub fn PollCard(
                                         "Submitting..."
                                     } else if !has_signer {
                                         "Sign in to Vote"
+                                    } else if is_changing_vote {
+                                        "Update Vote"
                                     } else {
                                         "Submit Vote"
                                     }
@@ -409,15 +437,16 @@ pub fn PollCard(
                                     class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-border hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition shrink-0 cursor-pointer",
                                     onclick: move |e: MouseEvent| {
                                         e.stop_propagation();
+                                        changing_vote.set(false);
                                         show_results.set(true);
                                     },
                                     EyeIcon { class: "w-3.5 h-3.5".to_string() }
-                                    "Results"
+                                    if is_changing_vote { "Cancel" } else { "Results" }
                                 }
                             }
                         }
                     }
-                    if *show_results.read() || has_voted || is_expired {
+                    if (*show_results.read() || has_voted || is_expired) && !is_changing_vote {
                         div { class: "space-y-2 mb-3",
                             for option in poll_options.iter() {
                                 {
@@ -483,6 +512,23 @@ pub fn PollCard(
                                         show_results.set(false);
                                     },
                                     "Back to voting"
+                                }
+                            } else if can_change_vote && has_voted && has_signer {
+                                {
+                                    let initial_picks: Vec<String> = user_picked.iter().cloned().collect();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "w-full mt-1 py-1 text-xs font-medium text-blue-500 hover:underline cursor-pointer",
+                                            onclick: move |e: MouseEvent| {
+                                                e.stop_propagation();
+                                                selected_options.set(initial_picks.clone());
+                                                show_results.set(false);
+                                                changing_vote.set(true);
+                                            },
+                                            "Change vote"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -949,13 +995,15 @@ fn extract_vote_option_ids(vote_event: &NostrEvent, poll: Option<&Poll>) -> Hash
         let Ok(Nip88Tag::PollResponse(option_id)) = Nip88Tag::try_from(tag) else {
             continue;
         };
-        if let Some(ref valid) = valid_ids
-            && !valid.contains(option_id.as_str())
-        {
-            continue;
+        let is_valid = valid_ids
+            .as_ref()
+            .is_none_or(|valid| valid.contains(option_id.as_str()));
+        if is_valid {
+            picked.insert(option_id);
         }
-        picked.insert(option_id);
-        if is_single && !picked.is_empty() {
+        // NIP-88: for singlechoice polls, strictly the FIRST `response` tag is
+        // considered the actual response (even if invalid — never skip to a later tag).
+        if is_single {
             break;
         }
     }
@@ -980,9 +1028,9 @@ fn extract_poll_voters(poll: &Poll, vote_events: &[NostrEvent]) -> Vec<PollVoter
             };
             if valid_ids.contains(option_id.as_str()) && seen_in_event.insert(option_id.clone()) {
                 ordered_picks.push(option_id);
-                if is_single_choice {
-                    break;
-                }
+            }
+            if is_single_choice {
+                break;
             }
         }
         if !ordered_picks.is_empty() {
@@ -1018,10 +1066,10 @@ fn calculate_poll_results(poll: &Poll, vote_events: &[NostrEvent]) -> HashMap<St
             if valid_ids.contains(option_id.as_str())
                 && seen_in_event.insert(option_id.clone())
             {
-                if is_single_choice && seen_in_event.len() > 1 {
-                    break;
-                }
                 *counts.get_mut(option_id.as_str()).unwrap() += 1;
+            }
+            if is_single_choice {
+                break;
             }
         }
     }
@@ -1083,5 +1131,51 @@ mod tests {
         let voters = extract_poll_voters(&poll, &[vote]);
         assert_eq!(voters.len(), 1);
         assert_eq!(voters[0].option_ids, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn single_choice_inspects_strictly_first_response_tag() {
+        let author = Keys::generate();
+        let voter_invalid_first = Keys::generate();
+        let voter_valid_first = Keys::generate();
+        let poll_ev = EventBuilder::new(Kind::Poll, "One choice")
+            .tags([
+                Tag::custom("option", ["a", "Alpha"]),
+                Tag::custom("option", ["b", "Beta"]),
+                Tag::custom("polltype", ["singlechoice"]),
+            ])
+            .finalize(&author)
+            .unwrap();
+        let poll = Poll::from_event(&poll_ev).unwrap();
+
+        // First response tag is invalid -> entire vote must NOT fall through to "b".
+        let bad_first = EventBuilder::new(Kind::PollResponse, "")
+            .tags([
+                Tag::custom("response", ["nonexistent"]),
+                Tag::custom("response", ["b"]),
+            ])
+            .finalize(&voter_invalid_first)
+            .unwrap();
+        assert!(extract_vote_option_ids(&bad_first, Some(&poll)).is_empty());
+
+        // First response tag is valid "a" -> second response "b" is ignored.
+        let good_first = EventBuilder::new(Kind::PollResponse, "")
+            .tags([
+                Tag::custom("response", ["a"]),
+                Tag::custom("response", ["b"]),
+            ])
+            .finalize(&voter_valid_first)
+            .unwrap();
+        let picks = extract_vote_option_ids(&good_first, Some(&poll));
+        assert_eq!(picks.len(), 1);
+        assert!(picks.contains("a"));
+
+        let counts = calculate_poll_results(&poll, &[bad_first.clone(), good_first.clone()]);
+        assert_eq!(counts.get("a"), Some(&1));
+        assert_eq!(counts.get("b"), Some(&0));
+
+        let voters = extract_poll_voters(&poll, &[bad_first, good_first]);
+        assert_eq!(voters.len(), 1);
+        assert_eq!(voters[0].option_ids, vec!["a".to_string()]);
     }
 }

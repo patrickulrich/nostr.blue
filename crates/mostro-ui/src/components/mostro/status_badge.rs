@@ -2,6 +2,7 @@
 //!
 //! Color-coded status indicator for NIP-69 P2P orders
 use crate::components::icons::{BitcoinIcon, BoltIcon, GlobeIcon, WalletIcon};
+use crate::stores::mostro::i18n;
 use crate::utils::nip69::{Layer, Network, OrderStatus, OrderType};
 use dioxus::prelude::*;
 /// Status badge with color-coded styling
@@ -10,31 +11,31 @@ pub fn P2PStatusBadge(status: OrderStatus) -> Element {
     let (class, label) = match status {
         OrderStatus::Pending => (
             "bg-amber-500/15 text-amber-700 dark:text-amber-300",
-            "Pending",
+            "Pending".to_string(),
         ),
         OrderStatus::InProgress => (
             "bg-blue-500/15 text-blue-700 dark:text-blue-300",
-            "In Progress",
+            "In Progress".to_string(),
         ),
         OrderStatus::Success => (
             "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-            "Completed",
+            "Completed".to_string(),
         ),
         OrderStatus::CompletedByAdmin => (
             "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-            "Completed (Admin)",
+            "Completed (Admin)".to_string(),
         ),
         OrderStatus::Canceled => (
             "bg-muted text-muted-foreground",
-            "Canceled",
+            i18n::tr("mostro.canceled"),
         ),
         OrderStatus::Expired => (
             "bg-destructive/15 text-destructive",
-            "Expired",
+            i18n::tr("mostro.expired"),
         ),
         OrderStatus::Unknown => (
             "bg-muted text-muted-foreground",
-            "Unknown",
+            "Unknown".to_string(),
         ),
     };
     rsx! {

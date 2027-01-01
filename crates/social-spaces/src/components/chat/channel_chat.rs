@@ -13,7 +13,10 @@ use crate::components::chat::{
     ChatReplyContext, ChatTimeline,
 };
 use crate::components::icons::{EyeOffIcon, VolumeXIcon};
-use crate::hooks::{use_mute_block_cache, use_relay_subscription_to, use_stale_guard, StaleGuard};
+use crate::hooks::{
+    compute_chat_tail_window, use_mute_block_cache, use_relay_subscription_to, use_stale_guard,
+    StaleGuard,
+};
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, FetchProfile, HAS_SIGNER};
 use crate::stores::profiles;
@@ -37,6 +40,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const MESSAGES_PAGE_SIZE: usize = 80;
+const INITIAL_VISIBLE_MESSAGES: usize = 80;
+const VISIBLE_MESSAGES_STEP: usize = 80;
 const REACTION_SUB_CAP: usize = 150;
 
 fn release_and_cleanup_chat_relays(relays: Vec<String>, task_name: &'static str) {
@@ -155,6 +160,8 @@ pub fn ChannelChat(
     let mut active_channel_relays: Signal<Vec<String>> =
         use_signal(|| compute_channel_target_relays(&channel_relays, &[], &[]));
     let mut loaded_channel_key: Signal<String> = use_signal(String::new);
+    let mut visible_msg_limit = use_signal(|| INITIAL_VISIBLE_MESSAGES);
+    let mut had_prefetched = use_signal(|| prefetched_channel.is_some());
 
     let has_signer = *HAS_SIGNER.read();
     let (_, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
@@ -176,10 +183,13 @@ pub fn ChannelChat(
         release_and_cleanup_chat_relays(to_clean, "channel_chat_room_relays_cleanup");
     });
 
-    // Sync prefetched channel updates from parent
+    // Sync prefetched channel updates from parent (including clearing on room switch)
     use_effect(use_reactive(&prefetched_channel, move |ch| {
         if ch.is_some() {
+            had_prefetched.set(true);
             channel_info.set(ch);
+        } else if *had_prefetched.peek() {
+            channel_info.set(None);
         }
     }));
 
@@ -215,9 +225,22 @@ pub fn ChannelChat(
                 local_reactions.write().clear();
                 seen_reaction_ids.write().clear();
                 reaction_sub_ids.write().clear();
+                draft.set(String::new());
                 reply_target.set(None);
+                let new_hex = decode_channel_id(&cid).ok().map(|(eid, _)| eid.to_hex());
+                let keep_info = channel_info
+                    .try_peek()
+                    .ok()
+                    .and_then(|c| c.as_ref().map(|ch| ch.id.clone()))
+                    .zip(new_hex)
+                    .is_some_and(|(cur, next)| cur.eq_ignore_ascii_case(&next));
+                if !keep_info {
+                    channel_info.set(None);
+                }
+                relay_url_for_send.set(None);
                 oldest_ts.set(None);
                 has_more.set(true);
+                visible_msg_limit.set(INITIAL_VISIBLE_MESSAGES);
                 loading.set(true);
                 active_channel_relays.set(prop_relays.clone());
             }
@@ -376,10 +399,14 @@ pub fn ChannelChat(
                         if load_guard.is_stale(stamp) {
                             return;
                         }
+                        // Compute pagination cursor and has_more from the raw relay page
+                        // BEFORE broadcast spam filtering so spam bursts never stall paging.
+                        let raw_count = page.len();
+                        let raw_oldest_ts = page.iter().map(|e| e.created_at.as_secs()).min();
                         let cleaned = filter_broadcast_spam(page);
                         let (pubkeys, msg_ids, sub_ids) = if switched_channel {
-                            has_more.set(cleaned.len() >= MESSAGES_PAGE_SIZE / 2);
-                            oldest_ts.set(cleaned.first().map(|e| e.created_at.as_secs()));
+                            has_more.set(raw_count > 0 && raw_oldest_ts.is_some_and(|t| t > 1));
+                            oldest_ts.set(raw_oldest_ts);
                             let pks: Vec<PublicKey> =
                                 cleaned.iter().map(|e| e.pubkey).collect();
                             let mids: Vec<EventId> = cleaned.iter().map(|e| e.id).collect();
@@ -398,19 +425,21 @@ pub fn ChannelChat(
                                 .collect();
                             let pks: Vec<PublicKey> = fresh.iter().map(|e| e.pubkey).collect();
                             let mids: Vec<EventId> = fresh.iter().map(|e| e.id).collect();
+                            let merged_oldest = match (*oldest_ts.peek(), raw_oldest_ts) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            };
+                            oldest_ts.set(merged_oldest);
+                            if raw_count > 0 && raw_oldest_ts.is_some_and(|t| t > 1) {
+                                has_more.set(true);
+                            }
                             if !fresh.is_empty()
                                 && let Ok(mut cur) = messages.try_write()
                             {
                                 cur.extend(fresh);
                                 cur.sort_compact_by_key(|e| (e.created_at, e.id));
-                                let first_ts = cur.first().map(|e| e.created_at.as_secs());
-                                let cur_len = cur.len();
                                 let sids = recent_message_ids_for_reactions(&cur);
                                 drop(cur);
-                                oldest_ts.set(first_ts);
-                                if cur_len >= MESSAGES_PAGE_SIZE / 2 {
-                                    has_more.set(true);
-                                }
                                 (pks, mids, sids)
                             } else {
                                 let sids = messages
@@ -578,10 +607,26 @@ pub fn ChannelChat(
                     if load_guard.is_stale(stamp) {
                         return;
                     }
-                    let cleaned = filter_broadcast_spam(older);
-                    if cleaned.is_empty() {
+                    // Advance cursor and has_more from the raw relay page BEFORE spam filtering
+                    // so spam-heavy history pages never strand pagination.
+                    let raw_count = older.len();
+                    let raw_oldest_ts = older.iter().map(|e| e.created_at.as_secs()).min();
+                    if raw_count == 0 {
                         has_more.set(false);
                     } else {
+                        match raw_oldest_ts {
+                            Some(next_ts) if next_ts < until_sec && next_ts > 1 => {
+                                oldest_ts.set(Some(next_ts));
+                            }
+                            Some(next_ts) => {
+                                oldest_ts.set(Some(next_ts));
+                                has_more.set(false);
+                            }
+                            None => {
+                                has_more.set(false);
+                            }
+                        }
+                        let cleaned = filter_broadcast_spam(older);
                         let existing: HashSet<EventId> = messages
                             .try_peek()
                             .ok()
@@ -591,12 +636,7 @@ pub fn ChannelChat(
                             .into_iter()
                             .filter(|e| !existing.contains(&e.id))
                             .collect();
-                        if fresh.is_empty() {
-                            has_more.set(false);
-                        } else {
-                            if let Some(first) = fresh.first() {
-                                oldest_ts.set(Some(first.created_at.as_secs()));
-                            }
+                        if !fresh.is_empty() {
                             let pubkeys: Vec<PublicKey> = fresh.iter().map(|e| e.pubkey).collect();
                             let older_ids: Vec<EventId> = fresh.iter().map(|e| e.id).collect();
                             if let Ok(mut current) = messages.try_write() {
@@ -789,6 +829,11 @@ pub fn ChannelChat(
         .unwrap_or_else(|| "Public Chat".to_string());
 
     let rx_map = local_reactions.read();
+    let (visible_range, hidden_earlier) =
+        compute_chat_tail_window(visible_messages.len(), *visible_msg_limit.read());
+    let windowed_messages = &visible_messages[visible_range.clone()];
+    let timeline_has_more = hidden_earlier > 0 || *has_more.read();
+    let tail_key = visible_messages.last().map(|m| m.id.to_hex());
 
     rsx! {
         div { class: "flex-1 min-h-0 flex flex-col bg-background",
@@ -801,11 +846,21 @@ pub fn ChannelChat(
             ChatTimeline {
                 container_id: chat_container_id,
                 room_key: channel_id.clone(),
-                message_count: visible_messages.len(),
+                message_count: windowed_messages.len(),
+                tail_key,
                 loading: *loading.read(),
-                has_more: *has_more.read(),
+                has_more: timeline_has_more,
                 loading_more: *loading_older.read(),
-                on_load_older: handle_load_older,
+                on_load_older: move |_: ()| {
+                    if hidden_earlier > 0 {
+                        let next = visible_msg_limit.peek().saturating_add(VISIBLE_MESSAGES_STEP);
+                        visible_msg_limit.set(next);
+                    } else {
+                        let next = visible_msg_limit.peek().saturating_add(MESSAGES_PAGE_SIZE);
+                        visible_msg_limit.set(next);
+                        handle_load_older.call(());
+                    }
+                },
                 empty_title: if wot_only {
                     "No messages from your Web of Trust".to_string()
                 } else {
@@ -816,8 +871,9 @@ pub fn ChannelChat(
                 } else {
                     "Say hello and start the conversation.".to_string()
                 },
-                for (idx, msg) in visible_messages.iter().enumerate() {
+                for (offset, msg) in windowed_messages.iter().enumerate() {
                     {
+                        let idx = visible_range.start + offset;
                         let cur_day = msg.created_at.as_secs() / 86_400;
                         let prev_day = idx
                             .checked_sub(1)

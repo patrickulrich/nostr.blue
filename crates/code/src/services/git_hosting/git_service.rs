@@ -46,66 +46,399 @@ fn redact_url_for_log(url: &str) -> String {
     }
 }
 
+/// Build the Git Smart HTTP endpoint URL for `service` from a base remote URL.
 #[cfg(all(
     not(feature = "web"),
     any(feature = "desktop", feature = "mobile_platform")
 ))]
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_documentation()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                && !(a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
-                && a != 0
+fn git_smart_endpoint_url(base_url: &str, service: git2::transport::Service) -> Result<String, String> {
+    let trimmed = base_url.trim_end_matches('/');
+    match service {
+        git2::transport::Service::UploadPackLs => {
+            Ok(format!("{trimmed}/info/refs?service=git-upload-pack"))
         }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_public_ip(std::net::IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && (seg0 & 0xfe00) != 0xfc00 // fc00::/7 ULA
-                && (seg0 & 0xffc0) != 0xfe80 // fe80::/10 link-local
+        git2::transport::Service::UploadPack => Ok(format!("{trimmed}/git-upload-pack")),
+        git2::transport::Service::ReceivePackLs | git2::transport::Service::ReceivePack => {
+            Err("Git push (receive-pack) is not enabled in the read-only native transport".to_string())
         }
     }
 }
 
-/// Resolve hostname via OS DNS before `git2` connects (when not using a proxy)
-/// to defeat DNS-rebinding SSRF targeting loopback or LAN addresses.
+/// Validate a native Git HTTPS URL and resolve + pin public IPs via
+/// `nostrblue_protocol::validation::is_public_ip` (closing DNS-rebinding TOCTOU).
 #[cfg(all(
     not(feature = "web"),
     any(feature = "desktop", feature = "mobile_platform")
 ))]
-fn verify_dns_public_host(raw_url: &str) -> Result<(), String> {
-    use std::net::ToSocketAddrs;
-    let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid clone URL: {e}"))?;
+async fn build_pinned_git_http_client(raw_url: &str) -> Result<reqwest::Client, String> {
+    if !nostrblue_protocol::validation::is_public_media_url(raw_url) {
+        return Err(format!(
+            "Refusing to connect to non-public or non-HTTPS Git URL: {}",
+            redact_url_for_log(raw_url)
+        ));
+    }
+    let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid Git URL: {e}"))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| "Clone URL is missing a host".to_string())?;
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Git URL is missing a host".to_string())?;
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("DNS resolution returned no addresses for {host}"));
+
+    if crate::platform::http::is_onion_host(host) {
+        if !crate::platform::http::is_proxy_active() {
+            return Err("Tor/SOCKS5 proxy is required for .onion Git remotes".to_string());
+        }
+        return crate::platform::http::pinned_streaming_http_client(host, &[]);
     }
-    for addr in addrs {
-        if !is_public_ip(addr.ip()) {
-            return Err(format!(
-                "Refusing to connect to non-public address resolved for {host}"
-            ));
+
+    if crate::platform::http::is_full_proxy_active() {
+        return crate::platform::http::pinned_streaming_http_client(host, &[]);
+    }
+
+    let addrs = crate::platform::http::resolve_and_validate_public_host(
+        host,
+        port,
+        nostrblue_protocol::validation::is_non_public_ip,
+    )
+    .await?;
+    crate::platform::http::pinned_streaming_http_client(host, &addrs)
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+const MAX_UPLOAD_PACK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+const NATIVE_GIT_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+struct PinnedHttpsSubtransport {
+    cached_client: std::sync::Mutex<Option<(String, reqwest::Client)>>,
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+impl PinnedHttpsSubtransport {
+    fn new() -> Self {
+        Self {
+            cached_client: std::sync::Mutex::new(None),
         }
     }
-    Ok(())
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+struct PinnedHttpsStream {
+    rt: tokio::runtime::Handle,
+    client: reqwest::Client,
+    endpoint_url: String,
+    service: git2::transport::Service,
+    request_body: Vec<u8>,
+    response: Option<reqwest::Response>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    bytes_received: usize,
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+impl PinnedHttpsStream {
+    fn ensure_response(&mut self) -> std::io::Result<()> {
+        if self.response.is_some() {
+            return Ok(());
+        }
+        let (expected_content_type, req_builder) = match self.service {
+            git2::transport::Service::UploadPackLs => (
+                "application/x-git-upload-pack-advertisement",
+                self.client
+                    .get(&self.endpoint_url)
+                    .header("Accept", "application/x-git-upload-pack-advertisement")
+                    .header("User-Agent", "git/nostr-blue"),
+            ),
+            git2::transport::Service::UploadPack => {
+                let body = std::mem::take(&mut self.request_body);
+                (
+                    "application/x-git-upload-pack-result",
+                    self.client
+                        .post(&self.endpoint_url)
+                        .header("Content-Type", "application/x-git-upload-pack-request")
+                        .header("Accept", "application/x-git-upload-pack-result")
+                        .header("User-Agent", "git/nostr-blue")
+                        .body(body),
+                )
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "Unsupported Git service",
+                ));
+            }
+        };
+
+        let resp = self
+            .rt
+            .block_on(tokio::time::timeout(
+                NATIVE_GIT_HTTP_TIMEOUT,
+                req_builder.send(),
+            ))
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Git HTTPS request timed out",
+                )
+            })?
+            .map_err(|e| std::io::Error::other(format!("Git HTTPS request failed: {}", e.without_url())))?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Git HTTPS redirect blocked ({status})"),
+            ));
+        }
+        if status != reqwest::StatusCode::OK {
+            return Err(std::io::Error::other(format!(
+                "Git HTTPS server returned unexpected HTTP status {status}"
+            )));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.split(';').next().unwrap_or("").trim())
+            .unwrap_or("");
+        if !content_type.eq_ignore_ascii_case(expected_content_type) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Unexpected Git HTTP Content-Type '{content_type}' (expected '{expected_content_type}')"
+                ),
+            ));
+        }
+
+        self.response = Some(resp);
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+impl std::io::Write for PinnedHttpsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.service != git2::transport::Service::UploadPack {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Cannot write request body to read-only Git info/refs service",
+            ));
+        }
+        if self.response.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Cannot write after Git HTTP response has started",
+            ));
+        }
+        if self
+            .request_body
+            .len()
+            .saturating_add(buf.len())
+            > MAX_UPLOAD_PACK_REQUEST_BYTES
+        {
+            return Err(std::io::Error::other(
+                "Git upload-pack request exceeds maximum size limit",
+            ));
+        }
+        self.request_body.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+impl std::io::Read for PinnedHttpsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_response()?;
+        if self.read_pos < self.read_buf.len() {
+            let remaining = &self.read_buf[self.read_pos..];
+            let to_copy = remaining.len().min(buf.len());
+            buf[..to_copy].copy_from_slice(&remaining[..to_copy]);
+            self.read_pos += to_copy;
+            if self.read_pos >= self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+            return Ok(to_copy);
+        }
+
+        loop {
+            let Some(resp) = self.response.as_mut() else {
+                return Ok(0);
+            };
+            let chunk_opt = self
+                .rt
+                .block_on(tokio::time::timeout(NATIVE_GIT_HTTP_TIMEOUT, resp.chunk()))
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Git HTTPS response stream timed out",
+                    )
+                })?
+                .map_err(|e| {
+                    std::io::Error::other(format!("Git HTTPS stream read failed: {}", e.without_url()))
+                })?;
+
+            let Some(chunk) = chunk_opt else {
+                return Ok(0);
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            self.bytes_received = self.bytes_received.saturating_add(chunk.len());
+            if self.bytes_received > NATIVE_GIT_MAX_BYTES {
+                return Err(std::io::Error::other(format!(
+                    "Repository transfer exceeded safety limit ({} MiB)",
+                    NATIVE_GIT_MAX_BYTES / (1024 * 1024)
+                )));
+            }
+            let to_copy = chunk.len().min(buf.len());
+            buf[..to_copy].copy_from_slice(&chunk[..to_copy]);
+            if to_copy < chunk.len() {
+                self.read_buf.clear();
+                self.read_buf.extend_from_slice(&chunk[to_copy..]);
+                self.read_pos = 0;
+            }
+            return Ok(to_copy);
+        }
+    }
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+impl git2::transport::SmartSubtransport for PinnedHttpsSubtransport {
+    fn action(
+        &self,
+        url: &str,
+        action: git2::transport::Service,
+    ) -> Result<Box<dyn git2::transport::SmartSubtransportStream>, git2::Error> {
+        let to_git_err = |msg: String| {
+            git2::Error::new(git2::ErrorCode::GenericError, git2::ErrorClass::Net, msg)
+        };
+        let endpoint_url = git_smart_endpoint_url(url, action).map_err(to_git_err)?;
+        let rt = tokio::runtime::Handle::try_current().map_err(|e| {
+            to_git_err(format!(
+                "Native Git pinned HTTPS transport requires an active Tokio runtime: {e}"
+            ))
+        })?;
+
+        let origin_key = url::Url::parse(url)
+            .ok()
+            .map(|u| {
+                format!(
+                    "{}://{}:{}",
+                    u.scheme(),
+                    u.host_str().unwrap_or(""),
+                    u.port_or_known_default().unwrap_or(443)
+                )
+            })
+            .unwrap_or_default();
+
+        let existing_client = self
+            .cached_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(k, c)| (*k == origin_key && !origin_key.is_empty()).then(|| c.clone()));
+
+        let client = match existing_client {
+            Some(c) => c,
+            None => {
+                let c = rt
+                    .block_on(build_pinned_git_http_client(url))
+                    .map_err(to_git_err)?;
+                if !origin_key.is_empty() {
+                    *self.cached_client.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((origin_key, c.clone()));
+                }
+                c
+            }
+        };
+
+        Ok(Box::new(PinnedHttpsStream {
+            rt,
+            client,
+            endpoint_url,
+            service: action,
+            request_body: Vec::new(),
+            response: None,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            bytes_received: 0,
+        }))
+    }
+
+    fn close(&self) -> Result<(), git2::Error> {
+        *self.cached_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+}
+
+/// Register our DNS-pinned `https://` smart transport and fail-closed `http://`
+/// blocker with `libgit2` once per process so `git2` never performs an
+/// unvalidated second DNS lookup (closing the DNS-rebinding TOCTOU).
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+fn ensure_pinned_git_transports_registered() -> Result<(), String> {
+    static REGISTER_RESULT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    REGISTER_RESULT
+        .get_or_init(|| {
+            // SAFETY: Executed at most once inside `OnceLock::get_or_init` before
+            // any native `git2` clone/fetch creates a network transport.
+            unsafe {
+                git2::transport::register("https", |remote| {
+                    git2::transport::Transport::smart(remote, true, PinnedHttpsSubtransport::new())
+                })
+                .map_err(|e| format!("Failed to register pinned HTTPS Git transport: {e}"))?;
+                git2::transport::register("http", |_remote| {
+                    Err(git2::Error::new(
+                        git2::ErrorCode::GenericError,
+                        git2::ErrorClass::Net,
+                        "Plaintext HTTP Git transport is disabled; HTTPS is required",
+                    ))
+                })
+                .map_err(|e| format!("Failed to register HTTP Git transport guard: {e}"))?;
+            }
+            Ok(())
+        })
+        .clone()
 }
 
 /// Validate a git branch/tag ref name before interpolating it into a refspec.
@@ -185,9 +518,11 @@ fn native_repo_lock(dir: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 }
 
 /// Build hardened `git2::FetchOptions` shared by both `ensure_cloned` and
-/// `fetch_ref`: enforces fail-closed proxy routing (refusing clearnet fallback
-/// when SOCKS5/onion proxy is active), disables HTTP redirects, verifies public
-/// DNS when direct, and caps downloaded bytes & object counts.
+/// `fetch_ref`: registers our DNS-pinned `https://` smart transport (which
+/// validates every resolved IP via `nostrblue_protocol::validation::is_public_ip`
+/// and pins it into `reqwest` with `Policy::none()`, closing DNS-rebinding
+/// TOCTOU while also honoring SOCKS5h/Tor and HTTP proxies), disables HTTP
+/// redirects, and caps downloaded bytes & object counts.
 #[cfg(all(
     not(feature = "web"),
     any(feature = "desktop", feature = "mobile_platform")
@@ -197,41 +532,32 @@ fn build_native_fetch_options(
     active_proxy: Option<&str>,
     depth: i32,
 ) -> Result<(git2::FetchOptions<'static>, std::sync::Arc<std::sync::atomic::AtomicBool>), String> {
+    ensure_pinned_git_transports_registered()?;
+    if !nostrblue_protocol::validation::is_public_media_url(clone_url) {
+        return Err(format!(
+            "Refusing to connect to non-public or non-HTTPS Git URL: {}",
+            redact_url_for_log(clone_url)
+        ));
+    }
+    if let Some(spec) = active_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_onion_only = spec.starts_with("onion://");
+        let is_onion_target = url::Url::parse(clone_url)
+            .ok()
+            .and_then(|u| u.host_str().map(crate::platform::http::is_onion_host))
+            .unwrap_or(false);
+        if (!is_onion_only && !crate::platform::http::is_full_proxy_active())
+            || (is_onion_target && !crate::platform::http::is_proxy_active())
+        {
+            return Err(
+                "Proxy is configured but not active in HTTP transport — failing closed to prevent clearnet Git leaks."
+                    .to_string(),
+            );
+        }
+    }
     let mut fetch_opts = git2::FetchOptions::new();
     fetch_opts.depth(depth);
     // Block HTTP 301/302 redirect SSRF to private/loopback hosts.
     fetch_opts.follow_redirects(git2::RemoteRedirect::None);
-    let mut using_proxy = false;
-    if let Some(spec) = active_proxy {
-        let trimmed = spec.trim();
-        let is_onion_target = url::Url::parse(clone_url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-            .is_some_and(|h| h.ends_with(".onion"));
-        let proxy_url_for_git = if let Some(rest) = trimmed.strip_prefix("onion://") {
-            is_onion_target.then(|| format!("socks5h://{rest}"))
-        } else if !trimmed.is_empty() {
-            Some(trimmed.to_string())
-        } else {
-            None
-        };
-        if let Some(p_url) = proxy_url_for_git {
-            let lower = p_url.to_ascii_lowercase();
-            if !lower.starts_with("http://") && !lower.starts_with("https://") {
-                return Err(
-                    "Native Git network operations require an HTTP CONNECT proxy (e.g. Tor HTTPTunnelPort http://127.0.0.1:8118); libgit2 does not support SOCKS5 proxies and refuses to connect directly."
-                        .to_string(),
-                );
-            }
-            let mut proxy_opts = git2::ProxyOptions::new();
-            proxy_opts.url(&p_url);
-            fetch_opts.proxy_options(proxy_opts);
-            using_proxy = true;
-        }
-    }
-    if !using_proxy {
-        verify_dns_public_host(clone_url)?;
-    }
     let limit_exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let limit_flag = limit_exceeded.clone();
     let mut callbacks = git2::RemoteCallbacks::new();
@@ -1193,5 +1519,75 @@ mod tests {
         assert!(map.contains_key("repo-third"));
         drop(active);
         drop(third);
+    }
+
+    #[test]
+    fn canonical_is_public_ip_blocks_transition_benchmark_and_reserved_ranges() {
+        use nostrblue_protocol::validation::is_public_ip;
+        use std::net::IpAddr;
+
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "2001::1",
+            "2002:7f00:1::1",
+            "100::1",
+            "2001:db8::1",
+            "fe80::1",
+            "fec0::1",
+            "fc00::1",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("valid test IP");
+            assert!(
+                !is_public_ip(ip),
+                "non-public / transition IP {blocked} must be rejected"
+            );
+        }
+
+        for allowed in ["93.184.216.34", "1.1.1.1", "2606:4700::6810:84e5"] {
+            let ip: IpAddr = allowed.parse().expect("valid public IP");
+            assert!(is_public_ip(ip), "public IP {allowed} must be allowed");
+        }
+    }
+
+    #[test]
+    fn git_smart_endpoint_url_handles_trailing_slash_and_blocks_receive_pack() {
+        assert_eq!(
+            git_smart_endpoint_url(
+                "https://github.com/org/repo.git/",
+                git2::transport::Service::UploadPackLs
+            )
+            .unwrap(),
+            "https://github.com/org/repo.git/info/refs?service=git-upload-pack"
+        );
+        assert_eq!(
+            git_smart_endpoint_url(
+                "https://github.com/org/repo",
+                git2::transport::Service::UploadPack
+            )
+            .unwrap(),
+            "https://github.com/org/repo/git-upload-pack"
+        );
+        assert!(git_smart_endpoint_url(
+            "https://github.com/org/repo",
+            git2::transport::Service::ReceivePack
+        )
+        .is_err());
     }
 }

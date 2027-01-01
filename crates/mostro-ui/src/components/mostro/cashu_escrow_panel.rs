@@ -36,24 +36,31 @@ pub struct CashuEscrowPanelProps {
 }
 
 /// Filter peer-shared Cashu escrow bundles strictly offline so bogus,
-/// wrong-mint, non-`sat`, or wrong-amount counterparty chat messages are never
-/// trusted or allowed to shadow a valid trade bundle (`P1-21`).
+/// wrong-mint, non-`sat`, wrong-amount, or invalid NUT-11 2-of-3 P2PK
+/// counterparty chat messages are never trusted or allowed to shadow a valid
+/// trade bundle (`P0-17`, `P1-21`).
 fn filter_valid_peer_bundles(
     bundles: Vec<CashuPeerEscrowBundle>,
-    expected_mint_url: Option<&str>,
-    expected_sats: Option<u64>,
+    expected_spec: Option<&nostrblue_core::lifecycle::MostroCashuEscrowSpec>,
 ) -> Vec<CashuPeerEscrowBundle> {
+    let Some(spec) = expected_spec else {
+        return Vec::new();
+    };
     bundles
         .into_iter()
-        .filter(|b| {
-            cashu_escrow::validate_escrow_sweep_token_offline(
-                &b.token,
-                expected_mint_url,
-                expected_sats,
-            )
-            .is_ok()
-        })
+        .filter(|b| cashu_escrow::validate_escrow_sweep_token_offline(&b.token, spec).is_ok())
         .collect()
+}
+
+/// Pure Track C buyer refund eligibility gate: buyer may co-sign a cooperative
+/// cancel refund strictly AFTER cooperative cancel completes
+/// (`TradeStatus::CooperativelyCanceled`), NEVER during `CancelPending`.
+fn buyer_can_sign_track_c_refund(
+    is_buyer: bool,
+    status: TradeStatus,
+    has_valid_bundle: bool,
+) -> bool {
+    is_buyer && matches!(status, TradeStatus::CooperativelyCanceled) && has_valid_bundle
 }
 
 /// Select the escrow token candidate for sweeping with strict `local_token`
@@ -157,6 +164,7 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     let mut sweeping = use_signal(|| false);
     let mut sharing_sig = use_signal(|| false);
     let mut confirm_release_sig_open = use_signal(|| false);
+    let mut confirm_refund_sig_open = use_signal(|| false);
     let mut locktime_unlocked_live = use_signal(|| false);
     let mut manual_open = use_signal(|| false);
     let mut manual_token = use_signal(String::new);
@@ -166,9 +174,13 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     // Hoist toast handle into component render scope — never call `consume_toast()`
     // inside `async move` / detached tasks.
     let toast = consume_toast();
+    let any_confirm_open = *confirm_release_sig_open.read() || *confirm_refund_sig_open.read();
     use_mostro_back_dismiss(
-        *confirm_release_sig_open.read(),
-        use_callback(move |()| confirm_release_sig_open.set(false)),
+        any_confirm_open,
+        use_callback(move |()| {
+            confirm_release_sig_open.set(false);
+            confirm_refund_sig_open.set(false);
+        }),
     );
     {
         let oid = props.trade.order_id.clone();
@@ -180,6 +192,7 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                 sweeping.set(false);
                 sharing_sig.set(false);
                 confirm_release_sig_open.set(false);
+                confirm_refund_sig_open.set(false);
                 locktime_unlocked_live.set(false);
                 manual_open.set(false);
                 manual_token.set(String::new());
@@ -192,13 +205,23 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
 
     // Pin Cashu escrow metadata (mints, P_M, locktime_days) to this trade's
     // hosting daemon rather than the global active daemon.
-    let node_cfg = mostro::resolve_daemon_for_trade(&props.trade)
-        .ok()
-        .map(|r| r.config)
+    let resolved_daemon = mostro::resolve_daemon_for_trade(&props.trade).ok();
+    let node_cfg = resolved_daemon
+        .as_ref()
+        .map(|r| r.config.clone())
         .or_else(|| MOSTRO_NODE_CONFIG.read().clone());
     if !cashu_escrow::is_cashu_trade(&props.trade, node_cfg.as_ref()) {
         return rsx! {};
     }
+    let node_pk_hex = resolved_daemon
+        .as_ref()
+        .map(|r| r.pubkey.to_hex())
+        .or_else(|| {
+            node_cfg
+                .as_ref()
+                .and_then(|c| crate::stores::mostro::helpers::parse_node_pubkey(&c.pubkey).ok())
+                .map(|pk| pk.to_hex())
+        });
 
     let mint_url = props
         .trade
@@ -218,10 +241,31 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
 
     // Detect counterparty-shared 2-of-3 Cashu release/refund bundles from NIP-44
     // trade chat (`!m.is_me` ONLY — never treat our own echoed message as a
-    // counterparty signature!), validating offline against the trade's authorized
-    // mint, explicit `Sat` unit, and expected satoshi amount BEFORE trusting (`P1-21`).
-    let expected_mint_opt = (!mint_url.trim().is_empty()).then_some(mint_url.as_str());
-    let expected_sats_opt = (order_sats > 0).then_some(order_sats);
+    // counterparty signature!), validating offline against the trade's full
+    // NUT-11 2-of-3 P2PK structure (`{P_B, P_S, P_M}`, `n_sigs == 2`, `SIG_INPUTS`,
+    // `refund == [P_S]`, `locktime > 0`, explicit `Sat`, canonical mint, exact
+    // sats, zero duplicate secrets) BEFORE trusting (`P0-17`, `P1-21`).
+    let our_trade_pk_hex = mostro::try_get()
+        .and_then(|k| {
+            k.require_ephemeral_trade_key(
+                props.trade.trade_index,
+                props.trade.my_trade_pubkey.as_deref(),
+            )
+            .ok()
+        })
+        .map(|tk| tk.public_key().to_hex());
+    let escrow_spec = our_trade_pk_hex
+        .as_deref()
+        .zip(node_pk_hex.as_deref())
+        .and_then(|(our_pk, node_pk)| {
+            cashu_escrow::build_escrow_spec_for_trade(
+                &props.trade,
+                our_pk,
+                node_pk,
+                (!mint_url.trim().is_empty()).then_some(mint_url.as_str()),
+            )
+            .ok()
+        });
     let raw_peer_bundles: Vec<CashuPeerEscrowBundle> = props
         .peer_messages
         .iter()
@@ -229,8 +273,7 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
         .filter(|m| !m.is_me)
         .filter_map(|m| extract_peer_escrow_bundle(&m.content))
         .collect();
-    let peer_bundles =
-        filter_valid_peer_bundles(raw_peer_bundles, expected_mint_opt, expected_sats_opt);
+    let peer_bundles = filter_valid_peer_bundles(raw_peer_bundles, escrow_spec.as_ref());
     let detected_signed_bundle: Option<CashuPeerEscrowBundle> = peer_bundles
         .iter()
         .find(|b| !b.signatures.is_empty())
@@ -308,12 +351,13 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
             props.trade.status,
             TradeStatus::CancelPending | TradeStatus::CooperativelyCanceled
         );
-    let buyer_in_coop_cancel = is_buyer
-        && matches!(
-            props.trade.status,
-            TradeStatus::CancelPending | TradeStatus::CooperativelyCanceled
-        );
-    let buyer_can_sign_refund = buyer_in_coop_cancel && detected_bundle.is_some();
+    // Track C: per Mostro Cashu Track C, buyer MUST ONLY co-sign the cooperative
+    // refund AFTER cooperative cancel completes (`TradeStatus::CooperativelyCanceled`),
+    // NEVER during `CancelPending` (`P0-17`).
+    let buyer_in_coop_cancel =
+        is_buyer && matches!(props.trade.status, TradeStatus::CooperativelyCanceled);
+    let buyer_can_sign_refund =
+        buyer_can_sign_track_c_refund(is_buyer, props.trade.status, detected_bundle.is_some());
     // Track D solo sweep is ONLY unlocked once `now >= locktime` (or external counter-sigs arrived) (`H7`).
     let seller_solo_recovery_eligible = is_seller
         && local_token.is_some()
@@ -582,8 +626,8 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                 {
                     let tok = local_token.clone().unwrap_or_default();
                     let m = mint_url.clone();
-                    let trade_idx = props.trade.trade_index;
-                    let privacy = props.trade.privacy_mode;
+                    let trade_for_release = props.trade.clone();
+                    let node_pk_for_release = node_pk_hex.clone();
                     let on_share = props.on_share_in_chat;
                     rsx! {
                         ConfirmModal {
@@ -602,23 +646,43 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                                     sharing_sig.set(false);
                                     return;
                                 };
-                                match keys.get_trade_key_for_trade(trade_idx, privacy) {
-                                    Ok(tk) => match cashu_escrow::sign_escrow_token_for_peer(
-                                        &tok,
-                                        &tk,
-                                        if m.is_empty() { None } else { Some(m.clone()) },
-                                    ) {
-                                        Ok(bundle) => match format_peer_escrow_bundle(&bundle) {
-                                            Ok(msg) => {
-                                                on_share.call(msg);
-                                                status_ok.set(Some(
-                                                    "Signed & sent P2P Cashu release bundle in E2E trade chat.".to_string(),
-                                                ));
-                                            }
+                                let Some(ref node_pk) = node_pk_for_release else {
+                                    status_error.set(Some("Hosting Mostro daemon pubkey not available.".to_string()));
+                                    sharing_sig.set(false);
+                                    return;
+                                };
+                                match keys.require_ephemeral_trade_key(
+                                    trade_for_release.trade_index,
+                                    trade_for_release.my_trade_pubkey.as_deref(),
+                                ) {
+                                    Ok(tk) => {
+                                        let fallback_mint = (!m.trim().is_empty()).then_some(m.as_str());
+                                        match cashu_escrow::build_escrow_spec_for_trade(
+                                            &trade_for_release,
+                                            &tk.public_key().to_hex(),
+                                            node_pk,
+                                            fallback_mint,
+                                        ) {
+                                            Ok(spec) => match cashu_escrow::sign_escrow_token_for_peer(
+                                                &tok,
+                                                &tk,
+                                                if m.is_empty() { None } else { Some(m.clone()) },
+                                                &spec,
+                                            ) {
+                                                Ok(bundle) => match format_peer_escrow_bundle(&bundle) {
+                                                    Ok(msg) => {
+                                                        on_share.call(msg);
+                                                        status_ok.set(Some(
+                                                            "Signed & sent P2P Cashu release bundle in E2E trade chat.".to_string(),
+                                                        ));
+                                                    }
+                                                    Err(e) => status_error.set(Some(e)),
+                                                },
+                                                Err(e) => status_error.set(Some(e)),
+                                            },
                                             Err(e) => status_error.set(Some(e)),
-                                        },
-                                        Err(e) => status_error.set(Some(e)),
-                                    },
+                                        }
+                                    }
                                     Err(e) => status_error.set(Some(format!("Key error: {e}"))),
                                 }
                                 sharing_sig.set(false);
@@ -670,50 +734,131 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
             }
 
             // Track C (Buyer side): sign cooperative-cancel refund signature for Seller
+            // strictly in `CooperativelyCanceled` and gated behind a destructive `ConfirmModal` (`P0-17`).
             if buyer_can_sign_refund && has_cashu_wallet {
-                if let Some(ref bundle) = detected_bundle {
-                    {
-                        let tok = bundle.token.clone();
-                        let m = bundle.mint_url.clone();
-                        let trade_idx = props.trade.trade_index;
-                        let privacy = props.trade.privacy_mode;
-                        let on_share = props.on_share_in_chat;
-                        rsx! {
-                            div { class: "p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs",
-                                p { class: "font-medium text-amber-800 dark:text-amber-300",
-                                    "Track C — Cooperative Cancel Refund Signature"
-                                }
-                                button {
-                                    r#type: "button",
-                                    class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium cursor-pointer",
-                                    onclick: move |_| {
-                                        let Some(keys) = mostro::try_get() else {
-                                            status_error.set(Some("Mostro keys not initialized.".to_string()));
-                                            return;
-                                        };
-                                        match keys.get_trade_key_for_trade(trade_idx, privacy) {
-                                            Ok(tk) => match cashu_escrow::sign_escrow_token_for_peer(&tok, &tk, m.clone()) {
-                                                Ok(refund_bundle) => match format_peer_escrow_bundle(&refund_bundle) {
-                                                    Ok(msg) => {
-                                                        on_share.call(msg);
-                                                        status_ok.set(Some("Sent cooperative-cancel refund signature in E2E chat.".to_string()));
-                                                    }
-                                                    Err(e) => status_error.set(Some(e)),
-                                                },
-                                                Err(e) => status_error.set(Some(e)),
-                                            },
-                                            Err(e) => status_error.set(Some(format!("Key error: {e}"))),
-                                        }
-                                    },
-                                    "Sign & Send Refund Signature to Seller"
-                                }
-                            }
+                div { class: "p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs",
+                    p { class: "font-medium text-amber-800 dark:text-amber-300",
+                        "Track C — Cooperative Cancel Refund Signature"
+                    }
+                    if props.trade.fiat_was_sent {
+                        p { class: "text-destructive font-medium",
+                            "Warning: Fiat was previously marked sent on this trade. Only co-sign this refund if your fiat transfer bounced or was fully returned by the seller."
                         }
+                    } else {
+                        p { class: "text-muted-foreground",
+                            "Both parties cooperatively canceled this trade. Co-signing lets the seller sweep the 2-of-3 Cashu escrow back immediately without waiting for the locktime."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium disabled:opacity-50 cursor-pointer",
+                        disabled: *sharing_sig.read() || props.busy,
+                        onclick: move |_| confirm_refund_sig_open.set(true),
+                        "Sign & Send Refund Signature to Seller"
                     }
                 }
             } else if buyer_in_coop_cancel && detected_bundle.is_none() {
                 div { class: "p-2.5 rounded-xl bg-muted/40 border border-border text-xs text-muted-foreground",
                     "To co-sign a cooperative refund, ask the seller to click \"Share Unsigned Escrow Token\" in their Cashu Escrow panel."
+                }
+            }
+
+            if *confirm_refund_sig_open.read() && buyer_can_sign_refund && has_cashu_wallet {
+                if let Some(ref bundle) = detected_bundle {
+                    {
+                        let tok = bundle.token.clone();
+                        let m = bundle.mint_url.clone();
+                        let mint_fallback = mint_url.clone();
+                        let trade_for_refund = props.trade.clone();
+                        let node_pk_for_refund = node_pk_hex.clone();
+                        let on_share = props.on_share_in_chat;
+                        let fiat_sent = props.trade.fiat_was_sent;
+                        rsx! {
+                            ConfirmModal {
+                                title: if fiat_sent {
+                                    "WARNING: Sign Cashu Refund After Fiat Sent?".to_string()
+                                } else {
+                                    "Send Irreversible Cashu Refund Signature?".to_string()
+                                },
+                                message: if fiat_sent {
+                                    format!(
+                                        "DANGER: Fiat was already marked as sent on this trade. Sending your 2-of-3 Cashu refund signature in E2E chat irreversibly returns {order_sats_fmt} sats to the seller immediately and CANNOT reverse your fiat payment. Only proceed if you confirmed a full fiat refund or your transfer bounced."
+                                    )
+                                } else {
+                                    format!(
+                                        "This trade is cooperatively canceled. Sending your 2-of-3 Cashu refund signature in E2E chat irreversibly allows the seller to sweep {order_sats_fmt} sats back immediately at the mint."
+                                    )
+                                },
+                                confirm_text: Some(if fiat_sent {
+                                    "I Understand — Send Refund Signature".to_string()
+                                } else {
+                                    "Send Refund Signature".to_string()
+                                }),
+                                cancel_text: Some("Cancel".to_string()),
+                                destructive: true,
+                                on_confirm: move |_| {
+                                    confirm_refund_sig_open.set(false);
+                                    if trade_for_refund.status != TradeStatus::CooperativelyCanceled {
+                                        status_error.set(Some(
+                                            "Refusing Track C refund signature: trade must be in CooperativelyCanceled status."
+                                                .to_string(),
+                                        ));
+                                        return;
+                                    }
+                                    sharing_sig.set(true);
+                                    status_error.set(None);
+                                    let Some(keys) = mostro::try_get() else {
+                                        status_error.set(Some("Mostro keys not initialized.".to_string()));
+                                        sharing_sig.set(false);
+                                        return;
+                                    };
+                                    let Some(ref node_pk) = node_pk_for_refund else {
+                                        status_error.set(Some("Hosting Mostro daemon pubkey not available.".to_string()));
+                                        sharing_sig.set(false);
+                                        return;
+                                    };
+                                    match keys.require_ephemeral_trade_key(
+                                        trade_for_refund.trade_index,
+                                        trade_for_refund.my_trade_pubkey.as_deref(),
+                                    ) {
+                                        Ok(tk) => {
+                                            let fb = (!mint_fallback.trim().is_empty())
+                                                .then_some(mint_fallback.as_str());
+                                            match cashu_escrow::build_escrow_spec_for_trade(
+                                                &trade_for_refund,
+                                                &tk.public_key().to_hex(),
+                                                node_pk,
+                                                fb,
+                                            ) {
+                                                Ok(spec) => match cashu_escrow::sign_escrow_token_for_peer(
+                                                    &tok,
+                                                    &tk,
+                                                    m.clone(),
+                                                    &spec,
+                                                ) {
+                                                    Ok(refund_bundle) => match format_peer_escrow_bundle(&refund_bundle) {
+                                                        Ok(msg) => {
+                                                            on_share.call(msg);
+                                                            status_ok.set(Some(
+                                                                "Sent cooperative-cancel refund signature in E2E chat."
+                                                                    .to_string(),
+                                                            ));
+                                                        }
+                                                        Err(e) => status_error.set(Some(e)),
+                                                    },
+                                                    Err(e) => status_error.set(Some(e)),
+                                                },
+                                                Err(e) => status_error.set(Some(e)),
+                                            }
+                                        }
+                                        Err(e) => status_error.set(Some(format!("Key error: {e}"))),
+                                    }
+                                    sharing_sig.set(false);
+                                },
+                                on_cancel: move |_| confirm_refund_sig_open.set(false),
+                            }
+                        }
+                    }
                 }
             }
 
@@ -772,8 +917,8 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                                 let tok_opt = sweep_token_candidate.clone();
                                 let sigs = external_sigs.clone();
                                 let m = mint_url.clone();
-                                let trade_idx = props.trade.trade_index;
-                                let privacy = props.trade.privacy_mode;
+                                let trade_for_sweep = props.trade.clone();
+                                let node_pk_for_sweep = node_pk_hex.clone();
                                 let toast_api = toast;
                                 move |_| {
                                     let Some(tok) = tok_opt.clone() else { return };
@@ -781,25 +926,44 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                                         status_error.set(Some("Mostro keys not initialized.".to_string()));
                                         return;
                                     };
-                                    let Ok(tk) = keys.get_trade_key_for_trade(trade_idx, privacy) else {
-                                        status_error.set(Some("Could not derive trade key.".to_string()));
+                                    let Some(ref node_pk) = node_pk_for_sweep else {
+                                        status_error.set(Some("Hosting Mostro daemon pubkey not available.".to_string()));
                                         return;
                                     };
+                                    let tk = match keys.require_ephemeral_trade_key(
+                                        trade_for_sweep.trade_index,
+                                        trade_for_sweep.my_trade_pubkey.as_deref(),
+                                    ) {
+                                        Ok(k) => k,
+                                        Err(e) => {
+                                            status_error.set(Some(format!("Key error: {e}")));
+                                            return;
+                                        }
+                                    };
+                                    let fallback_mint = (!m.trim().is_empty()).then_some(m.as_str());
+                                    let spec = match cashu_escrow::build_escrow_spec_for_trade(
+                                        &trade_for_sweep,
+                                        &tk.public_key().to_hex(),
+                                        node_pk,
+                                        fallback_mint,
+                                    ) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            status_error.set(Some(e));
+                                            return;
+                                        }
+                                    };
                                     let sigs = sigs.clone();
-                                    let m = m.clone();
                                     sweeping.set(true);
                                     status_error.set(None);
                                     status_ok.set(None);
                                     let session_gen = crate::stores::auth_store::session_generation();
                                     crate::platform::spawn::spawn_forever_catch_unwind("mostro_cashu_sweep_escrow", async move {
-                                        let hint = if m.is_empty() { None } else { Some(m.as_str()) };
-                                        let expected_sats = (order_sats > 0).then_some(order_sats);
                                         let outcome = cashu_escrow::sweep_escrow_token_to_wallet(
                                             &tok,
                                             &sigs,
                                             &tk,
-                                            hint,
-                                            expected_sats,
+                                            &spec,
                                         )
                                         .await;
                                         if !crate::stores::auth_store::session_current(session_gen) {
@@ -879,10 +1043,13 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_valid_peer_bundles, select_sweep_token_candidate};
+    use super::{
+        buyer_can_sign_track_c_refund, filter_valid_peer_bundles, select_sweep_token_candidate,
+    };
     use crate::stores::mostro::cashu_escrow::CashuPeerEscrowBundle;
+    use crate::stores::mostro::trade_store::TradeStatus;
 
-    fn mk_token(mint: &str, unit: Option<&str>, amount: u64) -> String {
+    fn mk_token(mint: &str, unit: Option<&str>, amount: u64, secret: String) -> String {
         use base64::Engine;
         let mut body = serde_json::json!({
             "token": [{
@@ -890,7 +1057,7 @@ mod tests {
                 "proofs": [{
                     "id": "009a1f293253e41e",
                     "amount": amount,
-                    "secret": "panel-test-secret",
+                    "secret": secret,
                     "C": format!("02{}", "11".repeat(32))
                 }]
             }]
@@ -907,11 +1074,63 @@ mod tests {
 
     #[test]
     fn sweep_candidate_prioritizes_local_token_and_filters_invalid_peer_bundles() {
-        let good_tok = mk_token("https://MINT.example.com/", Some("sat"), 5_000);
-        let wrong_mint = mk_token("https://evil.example.com", Some("sat"), 5_000);
-        let wrong_unit = mk_token("https://mint.example.com", Some("msat"), 5_000);
-        let no_unit = mk_token("https://mint.example.com", None, 5_000);
-        let wrong_amt = mk_token("https://mint.example.com", Some("sat"), 4_999);
+        let buyer = nostr::key::Keys::generate().public_key().to_hex();
+        let seller = nostr::key::Keys::generate().public_key().to_hex();
+        let node = nostr::key::Keys::generate().public_key().to_hex();
+        let p_b = format!("02{buyer}");
+        let p_s = format!("02{seller}");
+        let p_m = format!("02{node}");
+        let valid_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "panel-n1",
+                "data": p_b,
+                "tags": [
+                    ["pubkeys", p_s, p_m],
+                    ["n_sigs", "2"],
+                    ["locktime", "1800003600"],
+                    ["refund", p_s],
+                    ["sigflag", "SIG_INPUTS"]
+                ]
+            }
+        ])
+        .to_string();
+
+        let spec = nostrblue_core::lifecycle::MostroCashuEscrowSpec {
+            buyer_pk: buyer.clone(),
+            seller_pk: seller,
+            node_pk: node,
+            canonical_mint_url: Some("https://mint.example.com".to_string()),
+            expected_sats: Some(5_000),
+            min_locktime_secs: None,
+        };
+
+        let good_tok = mk_token(
+            "https://MINT.example.com/",
+            Some("sat"),
+            5_000,
+            valid_secret.clone(),
+        );
+        let wrong_mint = mk_token(
+            "https://evil.example.com",
+            Some("sat"),
+            5_000,
+            valid_secret.clone(),
+        );
+        let wrong_unit = mk_token(
+            "https://mint.example.com",
+            Some("msat"),
+            5_000,
+            valid_secret.clone(),
+        );
+        let no_unit = mk_token("https://mint.example.com", None, 5_000, valid_secret.clone());
+        let wrong_amt = mk_token("https://mint.example.com", Some("sat"), 4_999, valid_secret);
+        let plain_oracle = mk_token(
+            "https://mint.example.com",
+            Some("sat"),
+            5_000,
+            format!("[0,\"{buyer}\",1700000000,1,[],\"forged-event\"]"),
+        );
 
         let filtered = filter_valid_peer_bundles(
             vec![
@@ -936,16 +1155,39 @@ mod tests {
                     signatures: vec![],
                 },
                 CashuPeerEscrowBundle {
+                    token: plain_oracle,
+                    mint_url: None,
+                    signatures: vec![],
+                },
+                CashuPeerEscrowBundle {
                     token: good_tok.clone(),
                     mint_url: None,
                     signatures: vec![],
                 },
             ],
-            Some("https://mint.example.com"),
-            Some(5_000),
+            Some(&spec),
         );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].token, good_tok);
+        // Without a resolved escrow spec, peer bundles fail closed.
+        assert!(filter_valid_peer_bundles(filtered.clone(), None).is_empty());
+
+        // Track C buyer refund signing is strictly forbidden during CancelPending.
+        assert!(!buyer_can_sign_track_c_refund(
+            true,
+            TradeStatus::CancelPending,
+            true
+        ));
+        assert!(buyer_can_sign_track_c_refund(
+            true,
+            TradeStatus::CooperativelyCanceled,
+            true
+        ));
+        assert!(!buyer_can_sign_track_c_refund(
+            false,
+            TradeStatus::CooperativelyCanceled,
+            true
+        ));
 
         // Local seller token MUST take precedence over any peer chat bundle.
         assert_eq!(

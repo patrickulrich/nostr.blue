@@ -433,6 +433,8 @@ pub struct DiscoveredMint {
     pub author_pubkey: String,
     /// Number of recommendations
     pub recommendation_count: usize,
+    /// Number of unique followed (Web-of-Trust) pubkeys recommending this mint
+    pub followed_recommender_count: usize,
     /// Recommenders (pubkeys of users who recommended this mint)
     pub recommenders: Vec<String>,
     /// Detailed recommendations with comments

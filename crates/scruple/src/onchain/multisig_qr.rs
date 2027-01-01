@@ -170,6 +170,7 @@ pub fn create_signed_pairing_response(
     let pop_sig = sign_message_checked(&pubkey0, sk0, &digest)
         .map_err(|e| ScrupleError::Crypto(format!("PairingResponse PoP signing failed: {e}")))?;
     let resp = PairingResponse {
+        version: XSLMS_VERSION_POP_V3,
         network: proto_net,
         session_id,
         cosigner_role: role,
@@ -218,40 +219,56 @@ pub fn verify_pairing_response_compat(
     validate_public_key_curve(&resp.cosigner_pubkey)
         .map_err(|_| ScrupleError::Crypto("invalid cosigner index-0 SQIsign curve".into()))?;
 
-    // 3. PoP verification BEFORE iterating `extra_pubkeys` curve checks (CPU DoS defense)
-    let v3_digest = response_pop_digest_v3(
-        resp.network,
-        &resp.session_id,
-        initiator_pubkey,
-        &resp.cosigner_pubkey,
-        resp.cosigner_role,
-        &resp.cosigner_label,
-        &resp.extra_pubkeys,
-    );
-    let auth = if verify_signature(&resp.cosigner_pubkey, &v3_digest, &resp.pop_sig).is_ok() {
-        PopMetadataAuth::Authenticated
-    } else {
-        let legacy_digest = if resp.extra_pubkeys.is_empty() {
-            response_pop_digest(
+    // 3. Strict wire-version PoP verification BEFORE iterating `extra_pubkeys` curve checks
+    //    (zero downgrade across v3 / v2 / v1; `W1-P1-15`).
+    let (expected_digest, auth) = match resp.version {
+        XSLMS_VERSION_POP_V3 => (
+            response_pop_digest_v3(
                 resp.network,
                 &resp.session_id,
                 initiator_pubkey,
                 &resp.cosigner_pubkey,
-            )
-        } else {
+                resp.cosigner_role,
+                &resp.cosigner_label,
+                &resp.extra_pubkeys,
+            ),
+            PopMetadataAuth::Authenticated,
+        ),
+        XSLMS_VERSION_POOL => (
             response_pop_digest_v2(
                 resp.network,
                 &resp.session_id,
                 initiator_pubkey,
                 &resp.cosigner_pubkey,
                 &resp.extra_pubkeys,
+            ),
+            PopMetadataAuth::UnauthenticatedLegacy,
+        ),
+        XSLMS_VERSION => {
+            if !resp.extra_pubkeys.is_empty() {
+                return Err(ScrupleError::InvalidArgument(
+                    "v1 pairing response must not include extra_pubkeys".into(),
+                ));
+            }
+            (
+                response_pop_digest(
+                    resp.network,
+                    &resp.session_id,
+                    initiator_pubkey,
+                    &resp.cosigner_pubkey,
+                ),
+                PopMetadataAuth::UnauthenticatedLegacy,
             )
-        };
-        verify_signature(&resp.cosigner_pubkey, &legacy_digest, &resp.pop_sig).map_err(|_| {
-            ScrupleError::Crypto("proof-of-possession signature verification failed".into())
-        })?;
-        PopMetadataAuth::UnauthenticatedLegacy
+        }
+        other => {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "unsupported pairing response version {other}"
+            )));
+        }
     };
+    verify_signature(&resp.cosigner_pubkey, &expected_digest, &resp.pop_sig).map_err(|_| {
+        ScrupleError::Crypto("proof-of-possession signature verification failed".into())
+    })?;
 
     // 4. Curve-validate every extra keypool pubkey ONLY after PoP succeeded.
     for pk in &resp.extra_pubkeys {
@@ -695,6 +712,93 @@ mod tests {
         assert!(
             err.to_string().contains("proof-of-possession"),
             "expected PoP failure before extra curve check, got: {err}"
+        );
+    }
+
+    /// `W1-P1-15`: strict version dispatch (`v3 -> scruple-ms-pop-v3`, `v2 -> scruple-ms-pop-v2`
+    /// even when `pool_size == 1`, `v1 -> scruple-ms-pop-v1`) with zero cross-version downgrade.
+    #[test]
+    fn pairing_response_strict_version_dispatch_v1_v2_pool1_v3_zero_downgrade() {
+        let (init_pk, _) = generate_keypair_from_seed([0x31; 32]);
+        let (cos_pk, cos_sk) = generate_keypair_from_seed([0x32; 32]);
+        let session = [9, 8, 7, 6, 5, 4, 3, 2];
+
+        // 1. Legitimate v2 response with `pool_size == 1` (`extra_pubkeys` empty) uses `v2` domain.
+        let v2_digest = response_pop_digest_v2(
+            ProtoNetwork::Mainnet,
+            &session,
+            &init_pk,
+            &cos_pk,
+            &[],
+        );
+        let v2_sig = sign_message_checked(&cos_pk, &cos_sk, &v2_digest).unwrap();
+        let v2_pool1 = PairingResponse {
+            version: XSLMS_VERSION_POOL,
+            network: ProtoNetwork::Mainnet,
+            session_id: session,
+            cosigner_role: ProtoCosignerRole::Phone,
+            cosigner_label: "LegacyV2".into(),
+            cosigner_pubkey: cos_pk,
+            pop_sig: v2_sig,
+            extra_pubkeys: Vec::new(),
+        };
+        let v2_qr = v2_pool1.encode().unwrap();
+        let v2_decoded = match MultisigQrMessage::decode(&v2_qr).unwrap() {
+            MultisigQrMessage::Response(r) => r,
+            other => panic!("expected Response, got {other:?}"),
+        };
+        assert_eq!(v2_decoded.version, XSLMS_VERSION_POOL);
+        assert_eq!(
+            verify_pairing_response_compat(&v2_decoded, Network::Mainnet, &session, &init_pk)
+                .unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+
+        // 2. Legitimate v1 response uses `v1` domain.
+        let v1_digest = response_pop_digest(ProtoNetwork::Mainnet, &session, &init_pk, &cos_pk);
+        let v1_sig = sign_message_checked(&cos_pk, &cos_sk, &v1_digest).unwrap();
+        let v1_resp = PairingResponse {
+            version: XSLMS_VERSION,
+            network: ProtoNetwork::Mainnet,
+            session_id: session,
+            cosigner_role: ProtoCosignerRole::Phone,
+            cosigner_label: "LegacyV1".into(),
+            cosigner_pubkey: cos_pk,
+            pop_sig: v1_sig,
+            extra_pubkeys: Vec::new(),
+        };
+        let v1_qr = v1_resp.encode().unwrap();
+        let v1_decoded = match MultisigQrMessage::decode(&v1_qr).unwrap() {
+            MultisigQrMessage::Response(r) => r,
+            other => panic!("expected Response, got {other:?}"),
+        };
+        assert_eq!(v1_decoded.version, XSLMS_VERSION);
+        assert_eq!(
+            verify_pairing_response_compat(&v1_decoded, Network::Mainnet, &session, &init_pk)
+                .unwrap(),
+            PopMetadataAuth::UnauthenticatedLegacy
+        );
+
+        // 3. Zero downgrade: v3 header carrying a v2 or v1 signature MUST fail.
+        let mut v3_with_v2_sig = v2_decoded.clone();
+        v3_with_v2_sig.version = XSLMS_VERSION_POP_V3;
+        assert!(
+            verify_pairing_response_compat(&v3_with_v2_sig, Network::Mainnet, &session, &init_pk)
+                .is_err()
+        );
+        let mut v3_with_v1_sig = v1_decoded.clone();
+        v3_with_v1_sig.version = XSLMS_VERSION_POP_V3;
+        assert!(
+            verify_pairing_response_compat(&v3_with_v1_sig, Network::Mainnet, &session, &init_pk)
+                .is_err()
+        );
+
+        // 4. Zero downgrade: v2 header carrying a v1 signature MUST fail.
+        let mut v2_with_v1_sig = v1_decoded;
+        v2_with_v1_sig.version = XSLMS_VERSION_POOL;
+        assert!(
+            verify_pairing_response_compat(&v2_with_v1_sig, Network::Mainnet, &session, &init_pk)
+                .is_err()
         );
     }
 

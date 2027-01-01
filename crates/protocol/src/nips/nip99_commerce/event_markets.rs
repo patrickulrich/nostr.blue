@@ -311,7 +311,8 @@ pub fn calculate_organizer_fee_sats_at(
 }
 
 /// Calculate organizer fee in satoshis for a parsed roster at `now_secs`,
-/// failing closed on malformed fee tags or future-dated `roster.created_at > now_secs`.
+/// failing closed on malformed fee tags, future-dated `roster.created_at > now_secs`,
+/// or expired active organizer fee terms (`now_secs >= expires_at`).
 pub fn calculate_organizer_fee_sats_for_roster_at(
     subtotal_sats: u64,
     roster: &EventMarketRoster,
@@ -326,10 +327,13 @@ pub fn calculate_organizer_fee_sats_for_roster_at(
             roster.created_at
         ));
     }
-    Ok(roster
-        .organizer_fee
-        .as_ref()
-        .map_or(0, |fee| calculate_organizer_fee_sats_at(subtotal_sats, fee, now_secs)))
+    if let Some(ref fee) = roster.organizer_fee {
+        if fee.is_active() && fee.is_expired_at(now_secs) {
+            return Err("Event market organizer fee terms have expired".to_string());
+        }
+        return Ok(calculate_organizer_fee_sats_at(subtotal_sats, fee, now_secs));
+    }
+    Ok(0)
 }
 
 /// Compute mandatory NIP-52 `["D", "<utc_day>"]` day-bucket numbers covering
@@ -4097,6 +4101,35 @@ mod tests {
             calculate_organizer_fee_sats_for_roster_at(10_000, &parsed_future, 1_900_000_000)
                 .unwrap(),
             500
+        );
+
+        // Active organizer fee that has expired (`now_secs >= expires_at`) MUST fail closed (`Err`)
+        let exp_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("mkt-expiring"),
+                Tag::custom("a", [format!("31923:{org_pk}:sched-exp")]),
+                Tag::custom("event_market", ["2", "open"]),
+                Tag::custom(
+                    WIRE_TAG_EVENT_FEE,
+                    ["1", "active", "250", "500", "host@example.com", "1800000000"],
+                ),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let parsed_exp = parse_event_market_roster(&exp_ev).unwrap();
+        assert_eq!(
+            calculate_organizer_fee_sats_for_roster_at(100_000, &parsed_exp, 1_799_999_999)
+                .unwrap(),
+            2_500
+        );
+        assert!(
+            calculate_organizer_fee_sats_for_roster_at(100_000, &parsed_exp, 1_800_000_000)
+                .is_err()
+        );
+        assert!(
+            calculate_organizer_fee_sats_for_roster_at(100_000, &parsed_exp, 1_800_000_001)
+                .is_err()
         );
     }
 }

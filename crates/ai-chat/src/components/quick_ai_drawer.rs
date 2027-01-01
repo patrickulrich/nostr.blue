@@ -4,6 +4,7 @@
 //! Lets users inspect and chat about notes, articles, scripture passages, web
 //! bookmarks, polls, or weather without leaving their current page, and promote
 //! the live conversation into `/ai-chat` in one click.
+use crate::components::ai_report_modal::{AiReportModal, AiReportSubmission};
 use crate::components::icons::{
     CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, ExternalLinkIcon, FlagIcon, SendIcon,
     SettingsIcon, SparklesIcon, XIcon,
@@ -12,23 +13,22 @@ use crate::components::{Sheet, SheetContent, SheetSide, SheetTitle};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::platform;
 use crate::route_paths;
-use crate::routes::AiMarkdownContent;
+use crate::routes::{trim_api_messages_to_budget, wrap_attached_context, AiMarkdownContent};
 use crate::services::ai_chat::{
     get_available_models, send_chat_message_stream, AssistantContent, AssistantContentPart,
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatModel, ChatModelKind, ChatRole,
-    StreamCancelHandle, StreamDelta,
+    StreamCancelHandle, StreamDelta, TokenUsage,
 };
 use crate::stores::ai_chat_seed_store::{
     close_quick_ai, promote_quick_ai_session, AiContextPayload, PromotedAiSession,
     ACTIVE_QUICK_AI_CONTEXT,
 };
-use crate::stores::ai_chat_store::{
-    PersistedAiContext, PersistedChatMessage, PersistedChatRole,
-};
+use crate::stores::ai_chat_store::{PersistedChatMessage, PersistedChatRole};
 use crate::stores::ai_provider_store::{
-    self, ppq_provider, resolve_providers, AiProviderConfig, AiProviderState,
+    self, resolve_providers, AiProviderConfig, AiProviderState,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_core::prefs_types::Nip78LoadState;
 use std::rc::Rc;
 
@@ -40,24 +40,8 @@ struct QuickMessage {
     is_user: bool,
     content: String,
     reasoning: Option<String>,
-}
-
-fn build_quick_context_system(ctx: &PersistedAiContext) -> String {
-    let body = if ctx.system_context.trim().is_empty() {
-        ctx.excerpt.as_str()
-    } else {
-        ctx.system_context.as_str()
-    };
-    let escaped = body.replace("</attached_context>", "<\\/attached_context>");
-    let sub = ctx
-        .subtitle
-        .as_deref()
-        .map(|s| format!(" ({s})"))
-        .unwrap_or_default();
-    format!(
-        "Attached {} context: {}{}.\n<attached_context kind=\"{}\" untrusted=\"true\">\n{}\n</attached_context>",
-        ctx.kind, ctx.title, sub, ctx.kind, escaped
-    )
+    usage: Option<TokenUsage>,
+    routstr_request_id: Option<String>,
 }
 
 #[component]
@@ -85,7 +69,7 @@ pub fn QuickAiDrawer() -> Element {
 fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
     let nav = navigator();
     let mut provider_state = use_signal(AiProviderState::default);
-    let mut providers = use_signal(|| vec![ppq_provider(None)]);
+    let mut providers = use_signal(|| resolve_providers(&AiProviderState::default()));
     let mut provider_ready = use_signal(|| false);
     let mut models = use_signal(Vec::<ChatModel>::new);
     let mut selected_model = use_signal(String::new);
@@ -156,9 +140,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
             let state = match ai_provider_store::load_provider_state().await {
                 Ok(mut s) => {
                     let resolved = resolve_providers(&s);
-                    if !resolved.iter().any(|p| p.id == s.selected_provider_id) {
-                        s.selected_provider_id = ppq_provider(None).id;
-                    }
+                    ai_provider_store::normalize_selected_provider_id(&mut s, &resolved);
                     s
                 }
                 Err(_) => AiProviderState::default(),
@@ -169,15 +151,16 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                 return;
             }
             let resolved = resolve_providers(&state);
-            let active = resolved
-                .iter()
-                .find(|p| p.id == state.selected_provider_id)
-                .cloned()
-                .unwrap_or_else(|| ppq_provider(state.ppq_account.as_ref()));
+            let active = ai_provider_store::resolve_active_provider(&resolved, &state);
             providers.set(resolved);
             provider_state.set(state.clone());
             provider_ready.set(true);
 
+            let Some(active) = active else {
+                models.set(Vec::new());
+                selected_model.set(String::new());
+                return;
+            };
             if active.requires_setup() {
                 models.set(Vec::new());
                 selected_model.set(String::new());
@@ -225,15 +208,19 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
         }
     });
 
-    let active_provider: AiProviderConfig = {
+    let active_provider: Option<AiProviderConfig> = {
         let st = provider_state.read();
         let list = providers.read();
-        list.iter()
-            .find(|p| p.id == st.selected_provider_id)
-            .cloned()
-            .unwrap_or_else(|| ppq_provider(st.ppq_account.as_ref()))
+        ai_provider_store::resolve_active_provider(&list, &st)
     };
-    let needs_setup = *provider_ready.read() && active_provider.requires_setup();
+    let active_provider_name = active_provider
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Setup required".to_string());
+    let needs_setup = *provider_ready.read()
+        && active_provider
+            .as_ref()
+            .is_none_or(AiProviderConfig::requires_setup);
     let persisted_ctx = crate::stores::ai_chat_seed_store::payload_to_persisted(&payload);
 
     let run_prompt = {
@@ -244,6 +231,12 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
             if trimmed.is_empty() || model_id.is_empty() || *loading.peek() {
                 return;
             }
+            let max_input_tokens = models
+                .peek()
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(ChatModel::effective_input_token_budget)
+                .unwrap_or(28_672);
             let session_gen = crate::stores::auth_store::session_generation();
             let prompt_stamp = load_guard.current();
             let mut next_msgs = messages.peek().clone();
@@ -252,6 +245,8 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                 is_user: true,
                 content: trimmed,
                 reasoning: None,
+                usage: None,
+                routstr_request_id: None,
             });
             messages.set(next_msgs.clone());
             input.set(String::new());
@@ -271,7 +266,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                     },
                     ChatMessage {
                         role: ChatRole::System,
-                        content: ChatMessageContent::Text(build_quick_context_system(&ctx_for_req)),
+                        content: ChatMessageContent::Text(wrap_attached_context(&ctx_for_req)),
                         tool_call_id: None,
                         tool_calls: None,
                     },
@@ -288,6 +283,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                         tool_calls: None,
                     });
                 }
+                let api_msgs = trim_api_messages_to_budget(api_msgs, max_input_tokens);
                 let req = ChatCompletionRequest::new(model_id, api_msgs, None)
                     .apply_ppq_options(&active_prov, &prov_state.ppq_options);
                 let handle = StreamCancelHandle::new();
@@ -319,6 +315,15 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
 
                 match stream_outcome {
                     Ok(streamed) => {
+                        let response_usage = streamed.usage.or(streamed.response.usage);
+                        let routstr_request_id = streamed.response_meta.routstr_request_id;
+                        if let Some(ref refund_token) = streamed.response_meta.cashu_refund_token {
+                            log::info!(
+                                "Received Routstr x-cashu refund header in Quick AI (len={} chars, request_id={:?})",
+                                refund_token.len(),
+                                routstr_request_id
+                            );
+                        }
                         let text = streamed
                             .response
                             .choices
@@ -343,6 +348,8 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                                     is_user: false,
                                     content: text,
                                     reasoning: streamed.reasoning,
+                                    usage: response_usage,
+                                    routstr_request_id,
                                 });
                             });
                         }
@@ -358,25 +365,32 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
         }
     };
 
-    // Optional auto-run prompt when models finish loading.
+    // Optional auto-run prompt once provider state and models finish hydrating.
+    // Read all reactive dependencies unconditionally at the top so the effect
+    // re-runs after async provider hydration completes.
     {
         let auto_opt = payload.auto_prompt.clone();
-        let prov_for_auto = active_provider.clone();
         let mut run_prompt_auto = run_prompt.clone();
         use_effect(move || {
-            if *auto_prompt_ran.peek() || *loading.peek() {
+            let state_snapshot = provider_state.read().clone();
+            let providers_snapshot = providers.read().clone();
+            let ready = *provider_ready.read();
+            let has_model = !selected_model.read().is_empty();
+
+            if *auto_prompt_ran.peek() || *loading.peek() || !ready || !has_model {
                 return;
             }
             let Some(ref auto_p) = auto_opt else {
                 return;
             };
-            if !selected_model.read().is_empty() && !prov_for_auto.requires_setup() {
+            let Some(prov) =
+                ai_provider_store::resolve_active_provider(&providers_snapshot, &state_snapshot)
+            else {
+                return;
+            };
+            if !prov.requires_setup() {
                 auto_prompt_ran.set(true);
-                run_prompt_auto(
-                    auto_p.clone(),
-                    prov_for_auto.clone(),
-                    provider_state.read().clone(),
-                );
+                run_prompt_auto(auto_p.clone(), prov, state_snapshot);
             }
         });
     }
@@ -388,7 +402,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                 h.cancel();
             }
             let persisted_msgs: Vec<PersistedChatMessage> = messages
-                .read()
+                .peek()
                 .iter()
                 .map(|m| PersistedChatMessage {
                     id: m.id.clone(),
@@ -401,12 +415,13 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                     reasoning: m.reasoning.clone(),
                     images: Vec::new(),
                     tool_calls: Vec::new(),
+                    usage: m.usage.clone(),
                 })
                 .collect();
             promote_quick_ai_session(PromotedAiSession {
                 context: persisted_ctx.clone(),
                 messages: persisted_msgs,
-                draft_input: input.read().clone(),
+                draft_input: input.peek().clone(),
             });
             nav.push(route_paths::ai_chat());
         }
@@ -445,7 +460,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                                 "Ask Nostrich"
                             }
                             p { class: "text-[11px] text-muted-foreground truncate",
-                                "{payload.kind.label()} · {active_provider.name}"
+                                "{payload.kind.label()} · {active_provider_name}"
                             }
                         }
                     }
@@ -460,7 +475,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                         }
                         button {
                             r#type: "button",
-                            aria_label: "Close Quick AI",
+                            aria_label: "{tr(\"common.close\")}",
                             class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                             onclick: move |_| {
                                 if let Some(h) = cancel_handle.write().take() {
@@ -544,10 +559,22 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                     if needs_setup {
                         div { class: "rounded-2xl border border-border bg-card p-5 text-center space-y-3",
                             p { class: "text-sm font-semibold text-foreground",
-                                "Set up {active_provider.name} to start"
+                                if let Some(ref prov) = active_provider {
+                                    "Set up {prov.name} to start"
+                                } else {
+                                    "Connect an AI provider to start"
+                                }
                             }
                             p { class: "text-xs text-muted-foreground",
-                                "Connect PPQ, Routstr, or bring your own OpenAI/Anthropic key in AI Settings."
+                                if active_provider.is_none() {
+                                    "Add an OpenAI, Anthropic, OpenRouter, or local Ollama key in AI Settings to chat with Nostrich."
+                                } else {
+                                    if cfg!(feature = "direct_digital_payments") {
+                                        "Connect PPQ, Routstr, or bring your own OpenAI/Anthropic key in AI Settings."
+                                    } else {
+                                        "Bring your own OpenAI, Anthropic, OpenRouter, or local Ollama key in AI Settings."
+                                    }
+                                }
                             }
                             div { class: "flex justify-center gap-2",
                                 button {
@@ -591,11 +618,13 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                                                     disabled: selected_model.read().is_empty() || *loading.read(),
                                                     class: "rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:border-primary/40 hover:bg-primary/5 transition cursor-pointer disabled:opacity-50",
                                                     onclick: move |_| {
-                                                        run_chip(
-                                                            prompt_str.clone(),
-                                                            prov_chip.clone(),
-                                                            provider_state.peek().clone(),
-                                                        );
+                                                        if let Some(prov) = prov_chip.clone() {
+                                                            run_chip(
+                                                                prompt_str.clone(),
+                                                                prov,
+                                                                provider_state.peek().clone(),
+                                                            );
+                                                        }
                                                     },
                                                     "{chip.label}"
                                                 }
@@ -607,8 +636,23 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                         }
 
                         // Message thread
-                        for msg in messages.read().iter() {
-                            QuickMessageBubble { key: "{msg.id}", message: msg.clone() }
+                        {
+                            let current_model_id = selected_model.read().clone();
+                            rsx! {
+                                for msg in messages.read().iter() {
+                                    QuickMessageBubble {
+                                        key: "{msg.id}",
+                                        message: msg.clone(),
+                                        provider_name: active_provider_name.clone(),
+                                        model_id: current_model_id.clone(),
+                                        on_remove_message: move |remove_id: String| {
+                                            messages.with_mut(|list| {
+                                                list.retain(|m| m.id != remove_id);
+                                            });
+                                        },
+                                    }
+                                }
+                            }
                         }
 
                         // Isolated live streaming preview
@@ -665,12 +709,14 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                                 onkeydown: move |evt| {
                                     if evt.key() == Key::Enter && !evt.modifiers().shift() {
                                         evt.prevent_default();
-                                        let txt = input.peek().clone();
-                                        run_for_enter(
-                                            txt,
-                                            prov_for_enter.clone(),
-                                            provider_state.peek().clone(),
-                                        );
+                                        if let Some(prov) = prov_for_enter.clone() {
+                                            let txt = input.peek().clone();
+                                            run_for_enter(
+                                                txt,
+                                                prov,
+                                                provider_state.peek().clone(),
+                                            );
+                                        }
                                     }
                                 },
                             }
@@ -689,16 +735,19 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                             } else {
                                 button {
                                     r#type: "button",
-                                    aria_label: "Send prompt",
+                                    aria_label: "{tr(\"ai.send_message\")}",
+                                    title: "{tr(\"ai.send_message\")}",
                                     disabled: input.read().trim().is_empty() || selected_model.read().is_empty(),
                                     class: "h-9 w-9 rounded-xl bg-primary text-primary-foreground inline-flex items-center justify-center hover:bg-primary/90 transition cursor-pointer disabled:opacity-40 shrink-0",
                                     onclick: move |_| {
-                                        let txt = input.peek().clone();
-                                        run_for_send(
-                                            txt,
-                                            prov_for_send.clone(),
-                                            provider_state.peek().clone(),
-                                        );
+                                        if let Some(prov) = prov_for_send.clone() {
+                                            let txt = input.peek().clone();
+                                            run_for_send(
+                                                txt,
+                                                prov,
+                                                provider_state.peek().clone(),
+                                            );
+                                        }
                                     },
                                     SendIcon { class: "w-4 h-4".to_string() }
                                 }
@@ -712,9 +761,16 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
 }
 
 #[component]
-fn QuickMessageBubble(message: QuickMessage) -> Element {
+fn QuickMessageBubble(
+    message: QuickMessage,
+    provider_name: String,
+    model_id: String,
+    on_remove_message: EventHandler<String>,
+) -> Element {
     let mut copied = use_signal(|| false);
     let mut reported = use_signal(|| false);
+    let mut report_category_label = use_signal(|| None::<String>);
+    let mut show_report_modal = use_signal(|| false);
     let mut show_thinking = use_signal(|| false);
 
     if message.is_user {
@@ -728,14 +784,22 @@ fn QuickMessageBubble(message: QuickMessage) -> Element {
     }
 
     let copy_text = message.content.clone();
-    let msg_id = message.id.clone();
+    let msg_id_for_modal = message.id.clone();
+    let msg_id_for_remove = message.id.clone();
+    let preview_for_modal = message.content.clone();
     let md_root_id = format!("quick-ai-md-{}", message.id);
 
     rsx! {
         div { class: "rounded-2xl border border-border bg-card px-3.5 py-3 text-sm text-foreground space-y-2 shadow-xs",
             if *reported.read() {
                 div { class: "flex items-center justify-between gap-2 text-xs text-muted-foreground",
-                    span { "Response flagged and hidden." }
+                    span {
+                        if let Some(reason) = report_category_label.read().as_ref() {
+                            "Response reported ({reason}) and hidden."
+                        } else {
+                            "Response reported and hidden."
+                        }
+                    }
                     button {
                         r#type: "button",
                         class: "text-primary hover:underline cursor-pointer",
@@ -752,7 +816,7 @@ fn QuickMessageBubble(message: QuickMessage) -> Element {
                             r#type: "button",
                             class: "w-full flex items-center justify-between px-3 py-1.5 text-[11px] font-semibold text-muted-foreground hover:text-foreground transition cursor-pointer",
                             onclick: move |_| {
-                                let next = !*show_thinking.read();
+                                let next = !*show_thinking.peek();
                                 show_thinking.set(next);
                             },
                             span { "Thinking process" }
@@ -773,40 +837,92 @@ fn QuickMessageBubble(message: QuickMessage) -> Element {
                     content: message.content.clone(),
                     root_id: md_root_id,
                 }
-                div { class: "flex items-center justify-between pt-1.5 border-t border-border/50",
-                    button {
-                        r#type: "button",
-                        class: "inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition cursor-pointer",
-                        onclick: move |_| {
-                            let val = copy_text.clone();
-                            spawn(async move {
-                                if platform::clipboard::copy_to_clipboard(&val).await.is_ok() {
-                                    copied.set(true);
-                                    platform::timer::sleep_ms(1600).await;
-                                    copied.set(false);
+                div { class: "flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border/50",
+                    div { class: "flex flex-wrap items-center gap-2",
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition cursor-pointer",
+                            onclick: move |_| {
+                                let val = copy_text.clone();
+                                spawn(async move {
+                                    if platform::clipboard::copy_to_clipboard(&val).await.is_ok() {
+                                        copied.set(true);
+                                        platform::timer::sleep_ms(1600).await;
+                                        copied.set(false);
+                                    }
+                                });
+                            },
+                            if *copied.read() {
+                                CheckIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
+                                "Copied"
+                            } else {
+                                CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                                {tr("common.copy")}
+                            }
+                        }
+                        if let Some(ref usage) = message.usage {
+                            {
+                                let mut details = vec![format!(
+                                    "Prompt: {} · Completion: {} · Total: {}",
+                                    usage.prompt_tokens,
+                                    usage.completion_tokens,
+                                    usage.total_tokens
+                                )];
+                                if let Some(cached) = usage.cached_tokens {
+                                    details.push(format!("Cached: {cached}"));
                                 }
-                            });
-                        },
-                        if *copied.read() {
-                            CheckIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
-                            "Copied"
-                        } else {
-                            CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Copy"
+                                if let Some(created) = usage.cache_creation_tokens {
+                                    details.push(format!("Cache write: {created}"));
+                                }
+                                if let Some(ref req_id) = message.routstr_request_id {
+                                    details.push(format!("Request ID: {req_id}"));
+                                }
+                                let title_str = details.join(" · ");
+                                rsx! {
+                                    span {
+                                        title: "{title_str}",
+                                        class: "inline-flex items-center rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-[10px] font-mono text-muted-foreground",
+                                        "{usage.prompt_tokens} in · {usage.completion_tokens} out"
+                                    }
+                                }
+                            }
+                        } else if let Some(ref req_id) = message.routstr_request_id {
+                            span {
+                                title: "Routstr Request ID: {req_id}",
+                                class: "text-[10px] font-mono text-muted-foreground/75 truncate max-w-[120px]",
+                                "req:{req_id}"
+                            }
                         }
                     }
                     // Mandatory AI response Report action (Google Play policy compliance)
                     button {
                         r#type: "button",
-                        aria_label: "Report AI response",
+                        aria_label: "{tr(\"ai.report_response\")}",
                         class: "inline-flex items-center gap-1 text-[11px] text-muted-foreground/75 hover:text-foreground transition cursor-pointer",
                         onclick: move |_| {
-                            log::info!("User flagged Quick AI assistant response id={}", msg_id);
-                            reported.set(true);
+                            show_report_modal.set(true);
                         },
                         FlagIcon { class: "w-3 h-3".to_string() }
                         "Report"
                     }
+                }
+            }
+            if *show_report_modal.read() {
+                AiReportModal {
+                    open: show_report_modal,
+                    message_id: msg_id_for_modal,
+                    message_preview: preview_for_modal,
+                    provider_name,
+                    model_id,
+                    surface: "quick-ai-drawer".to_string(),
+                    on_submitted: move |sub: AiReportSubmission| {
+                        if sub.remove_message {
+                            on_remove_message.call(msg_id_for_remove.clone());
+                        } else {
+                            report_category_label.set(Some(sub.category.label().to_string()));
+                            reported.set(true);
+                        }
+                    },
                 }
             }
         }

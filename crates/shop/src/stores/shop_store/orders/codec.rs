@@ -7,7 +7,8 @@ use crate::utils::event::first_tag_value;
 use crate::utils::nip99::sanitize_commerce_http_url;
 use nostrblue_protocol::nip99_commerce::{
     is_valid_fee_lightning_address, is_valid_nostr_event_id_hex, normalize_coordinate,
-    parse_commerce_extension_tag, parse_event_order_tags, WIRE_TAG_COMMERCE_EXT,
+    parse_commerce_extension_tag, parse_event_order_tags, sanitize_public_https_commerce_url,
+    WIRE_TAG_COMMERCE_EXT,
 };
 
 /// Maximum serialized byte size permitted for the v1 structured commerce extension tag
@@ -49,7 +50,10 @@ pub(super) fn canonicalize_shipping_coord(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("naddr1")
+    if trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("naddr1"))
+        && trimmed.len() > 6
         && let Ok(nip19) = Nip19Coordinate::from_bech32(trimmed)
     {
         let k = nip19.coordinate.kind.as_u16();
@@ -166,7 +170,24 @@ pub(super) fn is_bolt11_string(raw: &str) -> bool {
         && stripped.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// Returns `true` if `raw` looks like a Bitcoin on-chain address or `bitcoin:` BIP-21 URI.
+/// Returns `true` if `raw` looks like a **mainnet** BOLT11 Lightning invoice string
+/// (`lnbc...`, explicitly excluding regtest `lnbcrt...` and testnet/signet prefixes).
+fn is_mainnet_bolt11_string(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("lightning:")
+        .or_else(|| trimmed.strip_prefix("LIGHTNING:"))
+        .unwrap_or(trimmed)
+        .trim();
+    let low = stripped.to_ascii_lowercase();
+    low.starts_with("lnbc")
+        && !low.starts_with("lnbcrt")
+        && stripped.len() >= 20
+        && stripped.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Returns `true` if `raw` looks like a **mainnet** Bitcoin on-chain address or `bitcoin:` BIP-21 URI
+/// (rejecting testnet `tb1` and regtest `bcrt1` addresses — `P0-20`).
 pub(super) fn looks_like_bitcoin_onchain_address(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -178,7 +199,7 @@ pub(super) fn looks_like_bitcoin_onchain_address(raw: &str) -> bool {
         .map(|rest| rest.split('?').next().unwrap_or(rest))
         .unwrap_or(trimmed);
     let low = addr.to_ascii_lowercase();
-    if low.starts_with("bc1") || low.starts_with("tb1") || low.starts_with("bcrt1") {
+    if low.starts_with("bc1") {
         return (14..=90).contains(&addr.len()) && addr.bytes().all(|b| b.is_ascii_alphanumeric());
     }
     if (addr.starts_with('1') || addr.starts_with('3')) && (25..=35).contains(&addr.len()) {
@@ -189,44 +210,174 @@ pub(super) fn looks_like_bitcoin_onchain_address(raw: &str) -> bool {
     false
 }
 
-/// Returns `true` if `reference` is a recognized Type-2 merchant payment request payload
-/// (BOLT11 including `lnbcrt`, BOLT12 `lno1`, LNURL `lnurl1`, LUD-16 `user@domain`,
-/// Bitcoin on-chain address/`bitcoin:`, Cashu `creq`/`cashu:`/mint URL, Scruple, or BCH).
-pub(super) fn looks_like_payment_request_reference(medium: Option<&str>, reference: &str) -> bool {
-    let trimmed = reference.trim();
-    if trimmed.is_empty() || is_placeholder_payment_reference(trimmed) {
+fn is_public_scruplepay_checkout_url(raw: &str) -> bool {
+    if sanitize_public_https_commerce_url(raw).is_none() {
         return false;
     }
+    matches!(
+        nostrblue_protocol::scruple_uri::parse_scruple_input(raw),
+        Ok(nostrblue_protocol::scruple_uri::ParsedScrupleInput::ScruplePayCheckoutUrl { .. })
+    )
+}
+
+fn is_legacy_scruple_fed_ref(raw: &str) -> bool {
+    let Some((fed, rest)) = raw.split_once(':') else {
+        return false;
+    };
+    let fed_trim = fed.trim();
+    if fed_trim.len() != 64 || !fed_trim.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let rest_trim = rest.trim();
+    rest_trim.is_empty() || sanitize_public_https_commerce_url(rest_trim).is_some()
+}
+
+fn is_valid_btc_lightning_or_ecash_ref(med_low: Option<&str>, trimmed: &str) -> bool {
     let low = trimmed.to_ascii_lowercase();
-    if is_bolt11_string(trimmed)
+    if is_mainnet_bolt11_string(trimmed)
         || low.starts_with("lno1")
         || low.starts_with("lnurl1")
-        || low.starts_with("lightning:")
         || low.starts_with("creq")
         || low.starts_with("cashu:")
-        || low.starts_with("xsl1")
-        || low.starts_with("scruple:")
-        || low.starts_with("scruple-ecash:")
-        || low.starts_with("bitcoincash:")
         || looks_like_bitcoin_onchain_address(trimmed)
         || is_valid_fee_lightning_address(trimmed)
-        || nostrblue_protocol::bch_tips::is_valid_cashaddr(trimmed)
     {
         return true;
     }
-    if low.starts_with("https://") {
-        return true;
-    }
-    if matches!(
-        medium.map(|m| m.trim().to_ascii_lowercase()).as_deref(),
-        Some("scruple") | Some("scruple_ecash")
-    ) && !trimmed.starts_with("scashA")
-        && !(trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
-        && trimmed.contains(':')
+    if let Some(rest) = trimmed
+        .strip_prefix("lightning:")
+        .or_else(|| trimmed.strip_prefix("LIGHTNING:"))
     {
-        return true;
+        let r = rest.trim();
+        let rl = r.to_ascii_lowercase();
+        return is_mainnet_bolt11_string(r)
+            || rl.starts_with("lno1")
+            || rl.starts_with("lnurl1")
+            || is_valid_fee_lightning_address(r);
     }
-    false
+    // Public `https://` URLs are permitted on BTC rails ONLY as Cashu eCash mint URLs
+    // with explicit `ecash`/`cashu` medium (never as a blanket wildcard — `P0-20`).
+    matches!(med_low, Some("ecash" | "cashu"))
+        && sanitize_public_https_commerce_url(trimmed).is_some()
+        && !is_public_scruplepay_checkout_url(trimmed)
+}
+
+/// Strictly validate that a Type-2 PaymentRequest `(medium, reference)` matches the
+/// order's settlement asset (`BtcSats`, `BchSats`, or `ScrupleGrains`), rejecting
+/// cross-asset references, arbitrary `https://` URLs, and non-mainnet Bitcoin addresses/invoices (`P0-20`).
+pub(super) fn validate_type2_payment_reference_for_asset(
+    order_asset: crate::services::payments::asset::PaymentAsset,
+    medium: Option<&str>,
+    reference: &str,
+) -> std::result::Result<(), String> {
+    use crate::services::payments::asset::PaymentAsset;
+    use nostrblue_protocol::scruple_uri::{parse_scruple_input, ParsedScrupleInput};
+
+    let trimmed = reference.trim();
+    if trimmed.is_empty() || is_placeholder_payment_reference(trimmed) {
+        return Err("Empty or placeholder payment reference".to_string());
+    }
+    let med_canon = medium
+        .map(canonical_payment_medium)
+        .filter(|s| !s.is_empty());
+    let med_str = med_canon.as_deref();
+
+    match order_asset {
+        PaymentAsset::BtcSats => {
+            if matches!(
+                med_str,
+                Some(
+                    "bch"
+                        | "bch_onchain"
+                        | "bitcoincash"
+                        | "scruple"
+                        | "scruple_ecash"
+                        | "scruple_onchain"
+                        | "scruplepay"
+                )
+            ) {
+                return Err(format!(
+                    "Cross-asset payment medium '{}' rejected for BTC order",
+                    med_str.unwrap_or("")
+                ));
+            }
+            if is_valid_btc_lightning_or_ecash_ref(med_str, trimmed) {
+                Ok(())
+            } else {
+                Err("Payment request reference is not a valid mainnet BTC/Lightning/eCash rail".to_string())
+            }
+        }
+        PaymentAsset::BchSats => {
+            if let Some(m) = med_str
+                && !matches!(m, "bch" | "bch_onchain" | "bitcoincash" | "onchain")
+            {
+                return Err(format!(
+                    "Cross-asset payment medium '{m}' rejected for BCH order"
+                ));
+            }
+            if nostrblue_protocol::bch_tips::is_valid_cashaddr(trimmed)
+                || matches!(
+                    nostrblue_protocol::bch_uri::parse_bch_input(trimmed),
+                    Ok(nostrblue_protocol::bch_uri::ParsedBchInput::PaymentRequest { .. })
+                )
+            {
+                Ok(())
+            } else {
+                Err("Payment request reference is not a valid mainnet Bitcoin Cash address or URI".to_string())
+            }
+        }
+        PaymentAsset::ScrupleGrains => {
+            if let Some(m) = med_str
+                && !matches!(
+                    m,
+                    "scruple" | "scruple_ecash" | "scruple_onchain" | "scruplepay" | "ecash" | "onchain"
+                )
+            {
+                return Err(format!(
+                    "Cross-asset payment medium '{m}' rejected for Scruple order"
+                ));
+            }
+            if is_public_scruplepay_checkout_url(trimmed) {
+                return Ok(());
+            }
+            if let Ok(parsed) = parse_scruple_input(trimmed) {
+                match parsed {
+                    ParsedScrupleInput::EcashPaymentRequest { .. }
+                    | ParsedScrupleInput::L1PaymentRequest { .. } => return Ok(()),
+                    ParsedScrupleInput::ScruplePayCheckoutUrl { .. } => {
+                        return Err("ScruplePay checkout URL must use a public https:// host".to_string());
+                    }
+                    ParsedScrupleInput::EcashToken { .. }
+                    | ParsedScrupleInput::MintGatewayUrl { .. } => {
+                        return Err("Unsupported Scruple payment request format".to_string());
+                    }
+                }
+            }
+            if matches!(med_str, None | Some("scruple" | "scruple_ecash" | "ecash"))
+                && is_legacy_scruple_fed_ref(trimmed)
+            {
+                return Ok(());
+            }
+            Err("Payment request reference is not a valid Scruple payment rail".to_string())
+        }
+    }
+}
+
+/// Returns `true` if `reference` is a recognized Type-2 merchant payment request payload
+/// across supported mainnet rails (NEVER accepting blanket `https://` wildcards or testnet
+/// Bitcoin addresses/invoices — `P0-20`).
+#[allow(dead_code)]
+pub(super) fn looks_like_payment_request_reference(medium: Option<&str>, reference: &str) -> bool {
+    use crate::services::payments::asset::PaymentAsset;
+    validate_type2_payment_reference_for_asset(PaymentAsset::BtcSats, medium, reference).is_ok()
+        || validate_type2_payment_reference_for_asset(PaymentAsset::BchSats, medium, reference)
+            .is_ok()
+        || validate_type2_payment_reference_for_asset(
+            PaymentAsset::ScrupleGrains,
+            medium,
+            reference,
+        )
+        .is_ok()
 }
 
 /// Validate a BOLT11 invoice received in a Kind-16 Type-2 PaymentRequest:
@@ -654,8 +805,8 @@ impl OrderMessageContent {
         }
     }
 
-    /// Construct a digital delivery ShippingUpdate carrying validated HTTP(S) download URL,
-    /// license key, and content hash.
+    /// Construct a digital delivery ShippingUpdate carrying validated public `https://`
+    /// download URL (`is_public_host`), license key, and SHA-256 content hash (`3.14-CRIT`).
     pub fn new_digital_delivery(
         order_id: &str,
         download_url: Option<String>,
@@ -667,7 +818,7 @@ impl OrderMessageContent {
         obj.insert("status".into(), "delivered".into());
         if let Some(safe_dl) = download_url
             .as_deref()
-            .and_then(sanitize_commerce_http_url)
+            .and_then(sanitize_public_https_commerce_url)
         {
             obj.insert("download_url".into(), safe_dl.into());
         }
@@ -708,10 +859,436 @@ impl OrderMessageContent {
             timestamp: now_secs(),
         }
     }
+
+    /// Construct a structured buyer Return / Refund / Exchange request (`3.14e`).
+    pub fn new_return_request(
+        order_id: &str,
+        request_kind: ReturnRequestKind,
+        reason: &str,
+    ) -> Self {
+        Self {
+            message_type: OrderMessageType::StatusUpdate.as_str().to_string(),
+            order_id: order_id.to_string(),
+            payload: serde_json::json!({
+                "status": "refund_requested",
+                "request_type": request_kind.as_str(),
+                "message": reason.trim(),
+            }),
+            timestamp: now_secs(),
+        }
+    }
+
+    /// Construct a merchant Accept / Decline decision for a pending return/refund/exchange request.
+    pub fn new_return_resolution(order_id: &str, accepted: bool, note: Option<&str>) -> Self {
+        let status = if accepted {
+            "refund_accepted"
+        } else {
+            "refund_declined"
+        };
+        let resolution = if accepted { "accepted" } else { "declined" };
+        Self {
+            message_type: OrderMessageType::StatusUpdate.as_str().to_string(),
+            order_id: order_id.to_string(),
+            payload: serde_json::json!({
+                "status": status,
+                "resolution": resolution,
+                "message": note.map(str::trim).filter(|s| !s.is_empty()),
+            }),
+            timestamp: now_secs(),
+        }
+    }
 }
 
-/// Build the market-spec tag set for a kind-16 order message from its structured content.
+/// Structured buyer after-sales request category (`3.14e`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReturnRequestKind {
+    Return,
+    Refund,
+    Exchange,
+}
+
+impl ReturnRequestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Return => "return",
+            Self::Refund => "refund",
+            Self::Exchange => "exchange",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Return => "Return",
+            Self::Refund => "Refund",
+            Self::Exchange => "Exchange",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "return" => Some(Self::Return),
+            "refund" => Some(Self::Refund),
+            "exchange" => Some(Self::Exchange),
+            _ => None,
+        }
+    }
+}
+
+/// Merchant review state for a buyer return/refund/exchange request (`3.14e`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReturnRequestResolution {
+    PendingReview,
+    Accepted {
+        note: Option<String>,
+        resolved_at: u64,
+        rumor_id: String,
+    },
+    Declined {
+        note: Option<String>,
+        resolved_at: u64,
+        rumor_id: String,
+    },
+}
+
+/// Projected structured return/refund/exchange review record for an order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderReturnRequestRecord {
+    pub order_id: String,
+    pub request_rumor_id: String,
+    pub request_kind: ReturnRequestKind,
+    pub reason: String,
+    pub requested_by: String,
+    pub requested_at: u64,
+    pub resolution: ReturnRequestResolution,
+}
+
+/// Maximum plaintext size allowed for NIP-17 `kind:15` encrypted order file delivery (25 MiB).
+pub const MAX_ORDER_ENCRYPTED_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Verified NIP-17 `kind:15` AES-256-GCM encrypted digital-goods file attachment delivered
+/// inside an order conversation (`3.14e`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderEncryptedFileDelivery {
+    pub rumor_id: String,
+    pub sender_pubkey: String,
+    pub created_at: u64,
+    /// Public `https://` Blossom URL of the encrypted ciphertext blob.
+    pub url: String,
+    /// Original MIME type (`file-type` tag).
+    pub file_type: String,
+    /// Must be `"aes-gcm"`.
+    pub encryption_algorithm: String,
+    /// Hex-encoded 32-byte AES-256 key (`decryption-key` tag).
+    pub decryption_key: String,
+    /// Hex-encoded 12-byte (or 16-byte) AES-GCM nonce (`decryption-nonce` tag).
+    pub decryption_nonce: String,
+    /// Required 64-hex SHA-256 of ciphertext (`x` tag), verified BEFORE decryption.
+    pub ciphertext_sha256: String,
+    /// Required 64-hex SHA-256 of plaintext (`ox` tag), verified AFTER decryption.
+    pub plaintext_sha256: String,
+    /// Optional plaintext byte size (`size` tag).
+    pub size: Option<u64>,
+    /// Sanitized download filename (`filename` / `name` tag).
+    pub filename: Option<String>,
+    /// Optional delivery summary/note (`summary` tag).
+    pub summary: Option<String>,
+}
+
+fn is_valid_hex_len(raw: &str, expected_len: usize) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == expected_len && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Build an unsigned NIP-17 `kind:15` AES-GCM encrypted file rumor bound to `order_id`
+/// for delivery inside a two-party order conversation.
+#[allow(clippy::too_many_arguments)]
+pub fn build_order_encrypted_file_rumor(
+    sender_pk: PublicKey,
+    recipient_pk: PublicKey,
+    order_id: &str,
+    uploaded_url: &str,
+    file_type: &str,
+    encrypted: &nostrblue_protocol::nip17_media::EncryptedNip17File,
+    filename: Option<&str>,
+    summary: Option<&str>,
+) -> Result<nostr::event::UnsignedEvent> {
+    use nostr::event::FinalizeUnsignedEvent;
+    use nostrblue_protocol::nip17_media::{
+        build_nip17_file_tags_with_options, Nip17FileTagOptions, KIND_ENCRYPTED_FILE_MESSAGE,
+    };
+
+    let clean_order_id = order_id.trim();
+    if clean_order_id.is_empty() {
+        return Err("Order ID is required for encrypted file delivery".to_string());
+    }
+    let safe_url = sanitize_public_https_commerce_url(uploaded_url).ok_or_else(|| {
+        "Encrypted file URL must be a valid public https:// address".to_string()
+    })?;
+    let clean_mime = {
+        let m = file_type.trim();
+        if m.is_empty() {
+            "application/octet-stream"
+        } else {
+            m
+        }
+    };
+    let clean_summary = summary.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut tags = vec![
+        Tag::public_key(recipient_pk),
+        Tag::custom("order", vec![clean_order_id.to_string()]),
+        Tag::custom("subject", vec![clean_order_id.to_string()]),
+        Tag::custom("alt", vec!["Encrypted digital order file".to_string()]),
+    ];
+    tags.extend(build_nip17_file_tags_with_options(
+        clean_mime,
+        encrypted,
+        &Nip17FileTagOptions {
+            filename,
+            summary: clean_summary,
+            ..Default::default()
+        },
+    ));
+
+    let mut rumor = EventBuilder::new(Kind::Custom(KIND_ENCRYPTED_FILE_MESSAGE), safe_url)
+        .tags(tags)
+        .finalize_unsigned(sender_pk);
+    rumor.ensure_id();
+    Ok(rumor)
+}
+
+/// Parse and strictly validate a NIP-17 `kind:15` encrypted order file rumor.
+///
+/// Fails closed (returns `None`) if:
+/// - `kind != 15`
+/// - `order`/`subject` order ID is missing
+/// - `content` URL is not a valid public `https://` URL
+/// - `encryption-algorithm != "aes-gcm"`
+/// - `decryption-key` is not 32 bytes (64 hex) or `decryption-nonce` is not 12/16 bytes
+/// - Either `x` (ciphertext SHA-256) or `ox` (plaintext SHA-256) is missing or not 64-hex.
+pub fn parse_order_encrypted_file_rumor(
+    rumor: &nostr::event::UnsignedEvent,
+) -> Option<(String, OrderEncryptedFileDelivery)> {
+    use nostrblue_protocol::nip17_media::{
+        parse_nip17_file_attachment, KIND_ENCRYPTED_FILE_MESSAGE,
+    };
+
+    if rumor.kind.as_u16() != KIND_ENCRYPTED_FILE_MESSAGE {
+        return None;
+    }
+    let order_id = first_tag_value(&rumor.tags, "order")
+        .or_else(|| first_tag_value(&rumor.tags, "subject"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let att = parse_nip17_file_attachment(&rumor.content, &rumor.tags)?;
+    let safe_url = sanitize_public_https_commerce_url(&att.url)?;
+    if !att.encryption_algorithm.eq_ignore_ascii_case("aes-gcm") {
+        return None;
+    }
+    if !is_valid_hex_len(&att.decryption_key, 64) {
+        return None;
+    }
+    if !(is_valid_hex_len(&att.decryption_nonce, 24) || is_valid_hex_len(&att.decryption_nonce, 32))
+    {
+        return None;
+    }
+    let ciphertext_sha256 = att
+        .ciphertext_sha256
+        .filter(|h| is_valid_hex_len(h, 64))?
+        .to_ascii_lowercase();
+    let plaintext_sha256 = att
+        .plaintext_sha256
+        .filter(|h| is_valid_hex_len(h, 64))?
+        .to_ascii_lowercase();
+
+    let mut cloned = rumor.clone();
+    cloned.ensure_id();
+    let rumor_id = cloned
+        .id
+        .map(|id| id.to_hex().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    Some((
+        order_id,
+        OrderEncryptedFileDelivery {
+            rumor_id,
+            sender_pubkey: rumor.pubkey.to_hex().to_ascii_lowercase(),
+            created_at: rumor.created_at.as_secs(),
+            url: safe_url,
+            file_type: att.file_type,
+            encryption_algorithm: "aes-gcm".to_string(),
+            decryption_key: att.decryption_key.trim().to_ascii_lowercase(),
+            decryption_nonce: att.decryption_nonce.trim().to_ascii_lowercase(),
+            ciphertext_sha256,
+            plaintext_sha256,
+            size: att.size,
+            filename: att.filename,
+            summary: att.summary,
+        },
+    ))
+}
+
+/// Strictly verify ciphertext SHA-256 == `x` BEFORE decrypting, decrypt AES-256-GCM, and
+/// verify plaintext SHA-256 == `ox` AFTER decrypting. Fails closed on any mismatch or
+/// non-public/non-HTTPS URL.
+pub fn verify_and_decrypt_order_file(
+    ciphertext: &[u8],
+    delivery: &OrderEncryptedFileDelivery,
+) -> Result<Vec<u8>> {
+    use bitcoin_hashes::sha256::Hash as Sha256;
+    use nostrblue_protocol::nip17_media::{decrypt_nip17_file, Nip17FileAttachment};
+
+    let safe_url = sanitize_public_https_commerce_url(&delivery.url).ok_or_else(|| {
+        "Refusing encrypted file with non-public or non-HTTPS URL".to_string()
+    })?;
+    if !delivery.encryption_algorithm.eq_ignore_ascii_case("aes-gcm") {
+        return Err(format!(
+            "Unsupported encryption algorithm: {}",
+            delivery.encryption_algorithm
+        ));
+    }
+    if !is_valid_hex_len(&delivery.ciphertext_sha256, 64)
+        || !is_valid_hex_len(&delivery.plaintext_sha256, 64)
+    {
+        return Err("Encrypted file delivery is missing required x/ox SHA-256 digests".to_string());
+    }
+    // 1. Verify ciphertext SHA-256 == `x` BEFORE decrypting.
+    let actual_ciphertext_sha256 = Sha256::hash(ciphertext).to_string();
+    if !actual_ciphertext_sha256.eq_ignore_ascii_case(&delivery.ciphertext_sha256) {
+        return Err(format!(
+            "Ciphertext integrity check failed (x mismatch: expected {}, got {})",
+            delivery.ciphertext_sha256, actual_ciphertext_sha256
+        ));
+    }
+    // 2. Decrypt via NIP-17 AES-256-GCM.
+    let meta = Nip17FileAttachment {
+        url: safe_url,
+        file_type: delivery.file_type.clone(),
+        encryption_algorithm: delivery.encryption_algorithm.clone(),
+        decryption_key: delivery.decryption_key.clone(),
+        decryption_nonce: delivery.decryption_nonce.clone(),
+        ciphertext_sha256: Some(delivery.ciphertext_sha256.clone()),
+        plaintext_sha256: Some(delivery.plaintext_sha256.clone()),
+        size: delivery.size,
+        filename: delivery.filename.clone(),
+        summary: delivery.summary.clone(),
+        ..Default::default()
+    };
+    let plaintext = decrypt_nip17_file(ciphertext, &meta)?;
+    // 3. Verify plaintext SHA-256 == `ox` AFTER decrypting.
+    let actual_plaintext_sha256 = Sha256::hash(&plaintext).to_string();
+    if !actual_plaintext_sha256.eq_ignore_ascii_case(&delivery.plaintext_sha256) {
+        return Err(format!(
+            "Decrypted file integrity check failed (ox mismatch: expected {}, got {})",
+            delivery.plaintext_sha256, actual_plaintext_sha256
+        ));
+    }
+    Ok(plaintext)
+}
+
+/// Download a NIP-17 `kind:15` encrypted digital-goods file over public HTTPS, strictly
+/// verifying `x` before decryption and `ox` after decryption.
+pub async fn download_and_decrypt_order_file(
+    delivery: &OrderEncryptedFileDelivery,
+) -> Result<Vec<u8>> {
+    let safe_url = sanitize_public_https_commerce_url(&delivery.url).ok_or_else(|| {
+        "Refusing to download encrypted order file from non-public or non-HTTPS URL".to_string()
+    })?;
+    let ciphertext = crate::stores::media::blossom_store::download_blob_checked(
+        &safe_url,
+        Some(&delivery.ciphertext_sha256),
+    )
+    .await?;
+    verify_and_decrypt_order_file(&ciphertext, delivery)
+}
+
+/// Build the market-spec tag set for a kind-16 order message (or kind-17 payment receipt)
+/// from its structured content.
 pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
+    if msg.get_type() == Some(OrderMessageType::PaymentReceipt) {
+        // Open Markets `kind:17` buyer PaymentReceipt framing: no `type` tag, no `expiration`
+        // tag, and strictly 4-element `["payment", medium, reference, proof]` tags (`P0-20`).
+        let mut tags = vec![
+            Tag::custom("alt", vec!["Payment receipt".to_string()]),
+            Tag::custom("subject", vec!["order-receipt".to_string()]),
+            Tag::custom("order", vec![msg.order_id.clone()]),
+        ];
+        let mut emitted_any_payment = false;
+        if let Some(opts) = msg
+            .payload
+            .get("payment_options")
+            .and_then(|v| serde_json::from_value::<Vec<OrderPaymentOption>>(v.clone()).ok())
+            && !opts.is_empty()
+        {
+            for opt in opts {
+                let cm = canonical_payment_medium(&opt.medium);
+                let ref_val = opt.reference.trim();
+                let proof_val = opt.detail.as_deref().map(str::trim).unwrap_or("");
+                if !cm.is_empty() && !proof_val.is_empty() {
+                    let eff_ref = if ref_val.is_empty() {
+                        cm.as_str()
+                    } else {
+                        ref_val
+                    };
+                    tags.push(Tag::custom(
+                        "payment",
+                        vec![cm.clone(), eff_ref.to_string(), proof_val.to_string()],
+                    ));
+                    emitted_any_payment = true;
+                }
+            }
+        }
+        if !emitted_any_payment
+            && let Some(m) = msg.payload.get("method").and_then(|v| v.as_str())
+        {
+            let cm = canonical_payment_medium(m);
+            let proof_val = msg
+                .payload
+                .get("proof")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !cm.is_empty()
+                && let Some(proof) = proof_val
+            {
+                let ref_val = msg
+                    .payload
+                    .get("reference")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(cm.as_str());
+                tags.push(Tag::custom(
+                    "payment",
+                    vec![cm.clone(), ref_val.to_string(), proof.to_string()],
+                ));
+            }
+        }
+        if msg
+            .payload
+            .get("currency")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c.eq_ignore_ascii_case("grains"))
+            && let Some(grains) = msg.payload.get("amount_grains").and_then(|v| v.as_u64())
+        {
+            tags.push(Tag::custom("amount", vec![grains.to_string()]));
+            tags.push(Tag::custom("currency", vec!["grains".to_string()]));
+        } else if msg
+            .payload
+            .get("currency")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c.eq_ignore_ascii_case("bch-sat") || c.eq_ignore_ascii_case("bch_sat"))
+            && let Some(bch_sats) = msg.payload.get("amount_bch_sats").and_then(|v| v.as_u64())
+        {
+            tags.push(Tag::custom("amount", vec![bch_sats.to_string()]));
+            tags.push(Tag::custom("currency", vec!["bch-sat".to_string()]));
+        } else if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
+            tags.push(Tag::custom("amount", vec![amt.to_string()]));
+        }
+        return tags;
+    }
+
     let type_tag_val = msg
         .get_type()
         .map(|t| t.wire_type_tag().to_string())
@@ -719,7 +1296,6 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
     let subject = match msg.get_type() {
         Some(OrderMessageType::OrderCreation) => Some("Order Created"),
         Some(OrderMessageType::PaymentRequest) => Some("Payment Request"),
-        Some(OrderMessageType::PaymentReceipt) => Some("Payment Receipt"),
         Some(OrderMessageType::StatusUpdate) => Some("Order Status Update"),
         Some(OrderMessageType::ShippingUpdate) => Some("Shipping Update"),
         _ => None,
@@ -848,7 +1424,7 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 tags.push(Tag::custom("organizer_fee", fee_vals));
             }
         }
-        Some(OrderMessageType::PaymentRequest) | Some(OrderMessageType::PaymentReceipt) => {
+        Some(OrderMessageType::PaymentRequest) => {
             // Strictly 3-element `["payment", canonical_medium, real_reference]` tags
             // (never placeholders like "lightning"/"ecash"/"bitcoin", and "ecash" instead of "cashu").
             let mut emitted_any_payment = false;
@@ -950,6 +1526,23 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
             {
                 tags.push(Tag::custom("eta", vec![eta.to_string()]));
             }
+            if let Some(rt) = msg
+                .payload
+                .get("request_type")
+                .and_then(|v| v.as_str())
+                .and_then(ReturnRequestKind::from_wire)
+            {
+                tags.push(Tag::custom("request_type", vec![rt.as_str().to_string()]));
+            }
+            if let Some(res) = msg
+                .payload
+                .get("resolution")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "accepted" | "declined"))
+            {
+                tags.push(Tag::custom("resolution", vec![res]));
+            }
         }
         Some(OrderMessageType::ShippingUpdate) => {
             if let Some(s) = msg.payload.get("status").and_then(|v| v.as_str()) {
@@ -986,7 +1579,7 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 .payload
                 .get("download_url")
                 .and_then(|v| v.as_str())
-                .and_then(sanitize_commerce_http_url)
+                .and_then(sanitize_public_https_commerce_url)
             {
                 tags.push(Tag::custom("download", vec![u]));
             }
@@ -1015,7 +1608,7 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 tags.push(Tag::custom("refund_request", vec!["true".to_string()]));
             }
         }
-        None => {}
+        Some(OrderMessageType::PaymentReceipt) | None => {}
     }
     tags
 }
@@ -1072,14 +1665,49 @@ pub(super) fn build_order_message_wire_parts(msg: &OrderMessageContent) -> (Vec<
             .map(str::trim)
             .unwrap_or("")
             .to_string(),
-        Some(OrderMessageType::ShippingUpdate) => msg
-            .payload
-            .get("note")
-            .or_else(|| msg.payload.get("message"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string(),
+        Some(OrderMessageType::ShippingUpdate) => {
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(note) = msg
+                .payload
+                .get("note")
+                .or_else(|| msg.payload.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                lines.push(note.to_string());
+            }
+            // Format private digital fulfillment details into encrypted Type-4 `rumor.content`
+            // so standard Open Markets clients displaying Type-4 `content` still receive the
+            // download URL, license key, and SHA-256 checksum (`3.14-CRIT`).
+            if let Some(dl) = msg
+                .payload
+                .get("download_url")
+                .and_then(|v| v.as_str())
+                .and_then(sanitize_public_https_commerce_url)
+            {
+                lines.push(format!("Download: {dl}"));
+            }
+            if let Some(lic) = msg
+                .payload
+                .get("license_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                lines.push(format!("License: {lic}"));
+            }
+            if let Some(hash) = msg
+                .payload
+                .get("content_hash")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                lines.push(format!("SHA-256: {hash}"));
+            }
+            lines.join("\n")
+        }
         Some(OrderMessageType::Message) => msg
             .payload
             .get("text")
@@ -1866,6 +2494,8 @@ pub(super) fn parse_order_message_from_rumor(
     for (payload_key, tag_name) in [
         ("status", "status"),
         ("reopens", "reopens"),
+        ("request_type", "request_type"),
+        ("resolution", "resolution"),
         ("carrier", "carrier"),
         ("tracking_number", "tracking"),
         ("tracking_url", "tracking_url"),
@@ -1907,6 +2537,12 @@ pub(super) fn parse_order_message_from_rumor(
             }
             payload.insert(payload_key.into(), v.into());
         }
+    }
+    if let Some(exp_ts) = first_tag_value(&rumor.tags, "expiration")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ts| ts > 0)
+    {
+        payload.insert("expiration".into(), exp_ts.into());
     }
     if let Some(hash_tag) = rumor.tags.iter().find(|t| {
         let s = t.as_slice();
@@ -2248,7 +2884,7 @@ fn parse_destination_from_shipping_address(
     })
 }
 
-fn build_seller_shipping_rates() -> nostrblue_protocol::nip99_commerce::ShippingPricingRates {
+pub(super) fn build_seller_shipping_rates() -> nostrblue_protocol::nip99_commerce::ShippingPricingRates {
     use crate::services::btc_price::{BCH_PRICES, BTC_PRICES, RateTableStoreExt};
     if dioxus::core::Runtime::try_current().is_none() {
         return nostrblue_protocol::nip99_commerce::ShippingPricingRates::default();
@@ -3921,7 +4557,7 @@ mod merchant_check_tests {
         use nostr::key::Keys;
         use nostr::types::Timestamp;
 
-        // Unsafe javascript: and lightning: schemes stripped on build
+        // Unsafe javascript:, http://, loopback/private IPs, and lightning: schemes stripped on build
         let bad_digital = OrderMessageContent::new_digital_delivery(
             "ord-dl",
             Some("javascript:alert(1)".into()),
@@ -3930,6 +4566,40 @@ mod merchant_check_tests {
             None,
         );
         assert!(bad_digital.payload.get("download_url").is_none());
+        for bad_url in [
+            "http://files.example.com/ebook.pdf",
+            "https://127.0.0.1/ebook.pdf",
+            "https://10.0.0.1/ebook.pdf",
+            "https://169.254.169.254/latest",
+            "https://user:pass@files.example.com/ebook.pdf",
+        ] {
+            let rej = OrderMessageContent::new_digital_delivery(
+                "ord-dl",
+                Some(bad_url.into()),
+                Some("LIC-1".into()),
+                None,
+                None,
+            );
+            assert!(
+                rej.payload.get("download_url").is_none(),
+                "expected '{bad_url}' to be rejected"
+            );
+        }
+        // Valid public https:// delivery formats URL, license key, and SHA-256 into Type-4 rumor.content
+        let good_digital = OrderMessageContent::new_digital_delivery(
+            "ord-dl",
+            Some("https://files.example.com/ebook.pdf".into()),
+            Some("LIC-ABCD-1234".into()),
+            Some("ab".repeat(32)),
+            Some("Thanks for your order!".into()),
+        );
+        let (dl_tags, dl_content) = build_order_message_wire_parts(&good_digital);
+        assert!(dl_tags.iter().any(|t| t.as_slice() == ["download", "https://files.example.com/ebook.pdf"]));
+        assert!(dl_tags.iter().any(|t| t.as_slice() == ["license", "LIC-ABCD-1234"]));
+        assert!(dl_content.contains("Thanks for your order!"));
+        assert!(dl_content.contains("Download: https://files.example.com/ebook.pdf"));
+        assert!(dl_content.contains("License: LIC-ABCD-1234"));
+        assert!(dl_content.contains(&format!("SHA-256: {}", "ab".repeat(32))));
         let bad_ship = OrderMessageContent::new_shipping_with_tracking_url(
             "ord-dl",
             "shipped",
@@ -4016,7 +4686,9 @@ mod merchant_check_tests {
     }
 
     #[test]
-    fn type2_recognizes_btc_onchain_lud16_lnurl_bolt12_and_lnbcrt() {
+    fn type2_recognizes_btc_onchain_lud16_lnurl_bolt12_and_rejects_wildcards_and_testnet() {
+        use crate::services::payments::asset::PaymentAsset;
+
         assert!(looks_like_payment_request_reference(
             Some("bitcoin"),
             "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
@@ -4037,14 +4709,113 @@ mod merchant_check_tests {
             Some("lightning"),
             "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrcgqgn3qz"
         ));
-        assert!(looks_like_payment_request_reference(
+        // Regtest / testnet BOLT11 are detected by `is_bolt11_string` (so validation rejects them)
+        // and MUST NOT pass `looks_like_payment_request_reference` or BTC asset checks (`P0-20`).
+        assert!(is_bolt11_string("lnbcrt100n1p0testinvoicevalue00000"));
+        assert!(!looks_like_payment_request_reference(
             Some("lightning"),
             "lnbcrt100n1p0testinvoicevalue00000"
+        ));
+        assert!(!looks_like_payment_request_reference(
+            Some("bitcoin"),
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+        ));
+        assert!(!looks_like_payment_request_reference(
+            Some("bitcoin"),
+            "bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
         ));
         assert!(!looks_like_payment_request_reference(
             Some("lightning"),
             "lightning"
         ));
+        // Blanket `https://` URLs MUST be rejected (`P0-20`)
+        assert!(!looks_like_payment_request_reference(
+            Some("lightning"),
+            "https://evil.example.com/phish"
+        ));
+        assert!(!looks_like_payment_request_reference(
+            None,
+            "https://evil.example.com/pay"
+        ));
+        // Public ScruplePay checkout URL accepted ONLY for Scruple orders, NEVER for BTC/BCH (`P0-20`)
+        let sp_url = "https://pay.example.com/i/inv_12345";
+        assert!(validate_type2_payment_reference_for_asset(
+            PaymentAsset::ScrupleGrains,
+            Some("scruple"),
+            sp_url
+        )
+        .is_ok());
+        assert!(validate_type2_payment_reference_for_asset(
+            PaymentAsset::BtcSats,
+            Some("lightning"),
+            sp_url
+        )
+        .is_err());
+        assert!(validate_type2_payment_reference_for_asset(
+            PaymentAsset::BchSats,
+            Some("bch"),
+            sp_url
+        )
+        .is_err());
+        // Private-host ScruplePay URL MUST be rejected even on Scruple orders
+        assert!(validate_type2_payment_reference_for_asset(
+            PaymentAsset::ScrupleGrains,
+            Some("scruple"),
+            "https://127.0.0.1/i/inv_12345"
+        )
+        .is_err());
+
+        // PaymentReceipt wire framing uses 4-element `["payment", medium, ref, proof]` (Kind-17),
+        // distinct from Type-2 PaymentRequest's 3-element `["payment", medium, ref]` + `expiration`.
+        let receipt_msg = OrderMessageContent {
+            message_type: OrderMessageType::PaymentReceipt.as_str().to_string(),
+            order_id: "ord-rcpt-1".into(),
+            payload: serde_json::json!({
+                "method": "lightning",
+                "reference": "lnbc100n1pexample",
+                "proof": "ab".repeat(32),
+                "amount_sats": 10_000,
+            }),
+            timestamp: 1_700_000_000,
+        };
+        let rcpt_tags = build_order_message_tags(&receipt_msg);
+        assert!(!rcpt_tags.iter().any(|t| t.kind() == "type"));
+        assert!(!rcpt_tags.iter().any(|t| t.kind() == "expiration"));
+        let pay_tag = rcpt_tags
+            .iter()
+            .find(|t| t.kind() == "payment")
+            .expect("payment tag emitted");
+        assert_eq!(pay_tag.as_slice().len(), 4);
+        assert_eq!(pay_tag.as_slice()[1], "lightning");
+        assert_eq!(pay_tag.as_slice()[2], "lnbc100n1pexample");
+        assert_eq!(pay_tag.as_slice()[3], "ab".repeat(32));
+
+        // Type-2 `expiration` tag round-trips through `parse_order_message_from_rumor`
+        let mut pr = OrderMessageContent::new_payment_request_with_amount(
+            "ord-exp-1",
+            "bitcoin",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            Some("sat"),
+            Some(10_000),
+        );
+        pr.payload
+            .as_object_mut()
+            .unwrap()
+            .insert("expiration".into(), 1_700_003_600u64.into());
+        let (pr_tags, pr_content) = build_order_message_wire_parts(&pr);
+        let keys = Keys::generate();
+        let pr_rumor = nostr::event::UnsignedEvent::new(
+            keys.public_key(),
+            nostr::types::Timestamp::from(1_700_000_000),
+            Kind::Custom(16),
+            pr_tags,
+            pr_content,
+        );
+        let parsed_pr = parse_order_message_from_rumor(&pr_rumor).expect("parses pr");
+        assert_eq!(
+            parsed_pr.payload.get("expiration").and_then(|v| v.as_u64()),
+            Some(1_700_003_600)
+        );
     }
 
     #[test]
@@ -4400,36 +5171,102 @@ mod merchant_check_tests {
         // 5. Embedded signed Event Market evidence event verification on Kind-16 Type-1
         use nostr::event::FinalizeEvent;
         use nostrblue_protocol::nip99_commerce::{
-            build_event_order_tags_v2, EventOrderTagsInput, KIND_EVENT_MARKET,
+            build_event_order_tags_v2, compute_event_assignment_d_tag, EventOrderAssignmentRef,
+            EventOrderTagsInput, KIND_EVENT_MARKET, KIND_EVENT_MARKET_ASSIGNMENT,
+            KIND_EVENT_MARKET_AUTH, WIRE_TAG_OPENMARKETS,
         };
         let org_keys = Keys::generate();
+        let merch_keys = Keys::generate();
         let org_pk = org_keys.public_key().to_hex();
+        let merch_pk = merch_keys.public_key().to_hex();
         let mkt_coord = format!("{KIND_EVENT_MARKET}:{org_pk}:spring-fair");
         let occ_coord = format!("31923:{org_pk}:spring-fair-day1");
+        let prod_coord = format!("{KIND_PRODUCT}:{merch_pk}:coffee");
+        let asg_d = compute_event_assignment_d_tag(&mkt_coord, &occ_coord, &prod_coord);
+        let asg_coord = format!("{KIND_EVENT_MARKET_ASSIGNMENT}:{merch_pk}:{asg_d}");
         let signed_ev = nostr::prelude::EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .custom_created_at(Timestamp::from(1_699_999_000))
             .tags([
                 Tag::identifier("spring-fair"),
                 Tag::custom("event_market", ["2", "open"]),
+                Tag::custom("a", [occ_coord.clone()]),
+                Tag::custom("merchant", [merch_pk.as_str(), "merchant_present", "Booth 1"]),
                 Tag::custom("title", ["Spring Fair"]),
             ])
             .finalize(&org_keys)
             .unwrap();
+        let occ_ev = nostr::prelude::EventBuilder::new(Kind::Custom(31923), "")
+            .custom_created_at(Timestamp::from(1_699_999_000))
+            .tags([
+                Tag::identifier("spring-fair-day1"),
+                Tag::custom("start", ["1700001000"]),
+                Tag::custom("end", ["1700010000"]),
+            ])
+            .finalize(&org_keys)
+            .unwrap();
+        let auth_ev = nostr::prelude::EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .custom_created_at(Timestamp::from(1_699_999_000))
+            .tags([
+                Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-auth", "1"]),
+                Tag::custom("a", [mkt_coord.clone()]),
+                Tag::custom("p", [merch_pk.clone()]),
+                Tag::custom("state", ["active"]),
+                Tag::custom("seq", ["0"]),
+            ])
+            .finalize(&org_keys)
+            .unwrap();
+        let prod_ev = nostr::prelude::EventBuilder::new(Kind::Custom(KIND_PRODUCT), "Coffee")
+            .custom_created_at(Timestamp::from(1_699_999_000))
+            .tags([
+                Tag::identifier("coffee"),
+                Tag::custom("title", ["Coffee"]),
+                Tag::custom("price", ["10000", "SATS"]),
+                Tag::custom("type", ["simple", "physical"]),
+            ])
+            .finalize(&merch_keys)
+            .unwrap();
+        let asg_ev =
+            nostr::prelude::EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_ASSIGNMENT), "")
+                .custom_created_at(Timestamp::from(1_699_999_000))
+                .tags([
+                    Tag::identifier(asg_d),
+                    Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-assignment", "1"]),
+                    Tag::custom("a", [mkt_coord.clone()]),
+                    Tag::custom("a", [occ_coord.clone()]),
+                    Tag::custom("a", [prod_coord.clone()]),
+                    Tag::custom("state", ["active"]),
+                    Tag::custom("inventory", ["tracked", "5"]),
+                    Tag::custom("fulfillment", ["pickup"]),
+                ])
+                .finalize(&merch_keys)
+                .unwrap();
         let mut evt_tags = build_event_order_tags_v2(&EventOrderTagsInput {
             market_coordinate: mkt_coord.clone(),
             market_event_id: signed_ev.id.to_hex(),
             occurrence_coordinate: occ_coord.clone(),
-            occurrence_event_id: "33".repeat(32),
+            occurrence_event_id: occ_ev.id.to_hex(),
             schedule_coordinate: None,
             schedule_event_id: None,
-            auth_grant_event_id: None,
-            assignments: Vec::new(),
+            auth_grant_event_id: Some(auth_ev.id.to_hex()),
+            assignments: vec![EventOrderAssignmentRef {
+                product_coordinate: prod_coord.clone(),
+                assignment_coordinate: asg_coord,
+                assignment_event_id: asg_ev.id.to_hex(),
+            }],
             fulfillment_mode: "pickup".into(),
             claim_ref: Some("aa".repeat(32)),
-            evidence_events: vec![signed_ev.clone()],
+            evidence_events: vec![
+                signed_ev.clone(),
+                occ_ev,
+                auth_ev,
+                asg_ev,
+                prod_ev,
+            ],
         })
         .expect("v2 event tags build");
         evt_tags.push(Tag::custom("type", ["1"]));
         evt_tags.push(Tag::custom("order", ["ord-evt-1"]));
+        evt_tags.push(Tag::custom("item", [prod_coord.as_str(), "1"]));
         let evt_rumor = make_rumor("", evt_tags);
         let parsed_evt =
             parse_order_message_from_rumor(&evt_rumor).expect("verified event order parses");
@@ -5015,5 +5852,205 @@ mod merchant_check_tests {
             &resolved,
             &bundle_pickup
         ));
+    }
+
+    #[test]
+    fn canonicalize_shipping_coord_handles_multibyte_utf8_without_panic() {
+        // Multi-byte char crossing byte index 6 must not panic.
+        assert_eq!(canonicalize_shipping_coord("naddr🦀test"), "naddr🦀test");
+        assert_eq!(canonicalize_shipping_coord("ééééééé"), "ééééééé");
+    }
+
+    #[test]
+    fn nip17_kind15_order_file_build_parse_and_verify_roundtrip() {
+        use nostr::key::Keys;
+        use nostrblue_protocol::nip17_media::encrypt_nip17_file;
+
+        let merchant = Keys::generate();
+        let buyer = Keys::generate();
+        let plaintext = b"Digital workbook PDF bytes for order-42";
+        let encrypted = encrypt_nip17_file(plaintext).expect("encrypt_nip17_file");
+
+        let rumor = build_order_encrypted_file_rumor(
+            merchant.public_key(),
+            buyer.public_key(),
+            "ord-digital-42",
+            "https://blossom.example.com/abcdef0123456789.bin",
+            "application/pdf",
+            &encrypted,
+            Some("../secret/guide.pdf"),
+            Some("Order #42 workbook"),
+        )
+        .expect("build kind:15 rumor");
+
+        let (parsed_oid, delivery) =
+            parse_order_encrypted_file_rumor(&rumor).expect("parse kind:15 rumor");
+        assert_eq!(parsed_oid, "ord-digital-42");
+        assert_eq!(delivery.file_type, "application/pdf");
+        assert_eq!(delivery.encryption_algorithm, "aes-gcm");
+        assert_eq!(delivery.ciphertext_sha256, encrypted.ciphertext_sha256_hex);
+        assert_eq!(delivery.plaintext_sha256, encrypted.plaintext_sha256_hex);
+        assert_eq!(delivery.size, Some(plaintext.len() as u64));
+        assert_eq!(delivery.filename.as_deref(), Some("guide.pdf"));
+        assert_eq!(delivery.summary.as_deref(), Some("Order #42 workbook"));
+
+        let decrypted = verify_and_decrypt_order_file(&encrypted.ciphertext, &delivery)
+            .expect("verify x + decrypt + verify ox succeeds");
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn nip17_kind15_order_file_rejects_non_https_and_missing_hashes() {
+        use nostr::event::FinalizeUnsignedEvent;
+        use nostr::key::Keys;
+        use nostrblue_protocol::nip17_media::{encrypt_nip17_file, KIND_ENCRYPTED_FILE_MESSAGE};
+
+        let merchant = Keys::generate();
+        let buyer = Keys::generate();
+        let encrypted = encrypt_nip17_file(b"payload").unwrap();
+
+        // Non-HTTPS and private/loopback URLs MUST fail closed on build.
+        assert!(build_order_encrypted_file_rumor(
+            merchant.public_key(),
+            buyer.public_key(),
+            "ord-1",
+            "http://blossom.example.com/file.bin",
+            "application/octet-stream",
+            &encrypted,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(build_order_encrypted_file_rumor(
+            merchant.public_key(),
+            buyer.public_key(),
+            "ord-1",
+            "https://127.0.0.1/file.bin",
+            "application/octet-stream",
+            &encrypted,
+            None,
+            None,
+        )
+        .is_err());
+
+        // Rumor missing `ox` tag MUST be rejected on parse.
+        let mut missing_ox = EventBuilder::new(
+            Kind::Custom(KIND_ENCRYPTED_FILE_MESSAGE),
+            "https://blossom.example.com/file.bin",
+        )
+        .tags([
+            Tag::public_key(buyer.public_key()),
+            Tag::custom("order", ["ord-1"]),
+            Tag::custom("file-type", ["application/pdf"]),
+            Tag::custom("encryption-algorithm", ["aes-gcm"]),
+            Tag::custom("decryption-key", [encrypted.decryption_key_hex.clone()]),
+            Tag::custom("decryption-nonce", [encrypted.decryption_nonce_hex.clone()]),
+            Tag::custom("x", [encrypted.ciphertext_sha256_hex.clone()]),
+        ])
+        .finalize_unsigned(merchant.public_key());
+        missing_ox.ensure_id();
+        assert!(parse_order_encrypted_file_rumor(&missing_ox).is_none());
+    }
+
+    #[test]
+    fn nip17_kind15_order_file_fails_closed_on_x_and_ox_mismatch() {
+        use nostr::key::Keys;
+        use nostrblue_protocol::nip17_media::encrypt_nip17_file;
+
+        let merchant = Keys::generate();
+        let buyer = Keys::generate();
+        let encrypted = encrypt_nip17_file(b"authentic license bundle").unwrap();
+        let rumor = build_order_encrypted_file_rumor(
+            merchant.public_key(),
+            buyer.public_key(),
+            "ord-verify-1",
+            "https://blossom.example.com/bundle.enc",
+            "application/zip",
+            &encrypted,
+            Some("bundle.zip"),
+            None,
+        )
+        .unwrap();
+        let (_, delivery) = parse_order_encrypted_file_rumor(&rumor).unwrap();
+
+        // Tampered ciphertext fails `x` verification BEFORE decryption.
+        let mut tampered_ct = encrypted.ciphertext.clone();
+        tampered_ct[0] ^= 0xff;
+        let x_err = verify_and_decrypt_order_file(&tampered_ct, &delivery)
+            .expect_err("x mismatch must fail closed");
+        assert!(x_err.contains("x mismatch"));
+
+        // Tampered `ox` digest fails AFTER decryption.
+        let mut bad_ox = delivery.clone();
+        bad_ox.plaintext_sha256 = "0".repeat(64);
+        let ox_err = verify_and_decrypt_order_file(&encrypted.ciphertext, &bad_ox)
+            .expect_err("ox mismatch must fail closed");
+        assert!(ox_err.to_ascii_lowercase().contains("ox") || ox_err.contains("mismatch"));
+
+        // Non-public URL fails closed even if ciphertext/keys are valid.
+        let mut bad_url = delivery;
+        bad_url.url = "https://192.168.1.5/evil.bin".to_string();
+        assert!(verify_and_decrypt_order_file(&encrypted.ciphertext, &bad_url).is_err());
+    }
+
+    #[test]
+    fn return_request_and_resolution_wire_roundtrip() {
+        use nostr::event::FinalizeUnsignedEvent;
+        use nostr::key::Keys;
+
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+
+        let req = OrderMessageContent::new_return_request(
+            "ord-ret-1",
+            ReturnRequestKind::Exchange,
+            "Wrong size delivered, requesting Large",
+        );
+        let (mut req_tags, req_content) = build_order_message_wire_parts(&req);
+        req_tags.push(Tag::public_key(merchant.public_key()));
+        let mut req_rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), req_content)
+            .tags(req_tags)
+            .finalize_unsigned(buyer.public_key());
+        req_rumor.ensure_id();
+
+        let parsed_req = parse_order_message_from_rumor(&req_rumor).expect("parse return request");
+        assert_eq!(parsed_req.get_type(), Some(OrderMessageType::StatusUpdate));
+        assert_eq!(
+            parsed_req.payload.get("status").and_then(|v| v.as_str()),
+            Some("refund_requested")
+        );
+        assert_eq!(
+            parsed_req
+                .payload
+                .get("request_type")
+                .and_then(|v| v.as_str()),
+            Some("exchange")
+        );
+
+        let res = OrderMessageContent::new_return_resolution(
+            "ord-ret-1",
+            true,
+            Some("Shipping replacement size Large tomorrow"),
+        );
+        let (mut res_tags, res_content) = build_order_message_wire_parts(&res);
+        res_tags.push(Tag::public_key(buyer.public_key()));
+        let mut res_rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), res_content)
+            .tags(res_tags)
+            .finalize_unsigned(merchant.public_key());
+        res_rumor.ensure_id();
+
+        let parsed_res =
+            parse_order_message_from_rumor(&res_rumor).expect("parse return resolution");
+        assert_eq!(
+            parsed_res.payload.get("status").and_then(|v| v.as_str()),
+            Some("refund_accepted")
+        );
+        assert_eq!(
+            parsed_res
+                .payload
+                .get("resolution")
+                .and_then(|v| v.as_str()),
+            Some("accepted")
+        );
     }
 }

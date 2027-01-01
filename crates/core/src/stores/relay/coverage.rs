@@ -1331,6 +1331,39 @@ struct InFlightConnectGuard {
     armed: bool,
 }
 
+/// Release a coalesced ephemeral waiter on cancellation or timeout (`W3-P1-05`).
+///
+/// Mirrors `InFlightConnectGuard::drop`:
+/// - If the leader is still connecting for `attempt_id`, decrement `entry.waiters`.
+/// - Otherwise, if the leader already settled with `ConnectedEphemeral` (and
+///   pre-credited `1 + waiters` in `state.in_use`), decrement `state.in_use` and
+///   record `url_str` in `to_force_remove` when the refcount reaches `0`.
+fn release_ephemeral_waiter(
+    state: &mut EphemeralState,
+    url_str: String,
+    normalized: &str,
+    attempt_id: u64,
+    rx: &tokio::sync::watch::Receiver<Option<EphemeralConnectOutcome>>,
+    to_force_remove: &mut Vec<String>,
+) {
+    if let Some(entry) = state.connecting.get_mut(normalized)
+        && entry.attempt_id == attempt_id
+    {
+        entry.waiters = entry.waiters.saturating_sub(1);
+    } else if *rx.borrow() == Some(EphemeralConnectOutcome::ConnectedEphemeral) {
+        match state.in_use.get_mut(normalized) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+            }
+            Some(_) => {
+                state.in_use.remove(normalized);
+                to_force_remove.push(url_str);
+            }
+            None => {}
+        }
+    }
+}
+
 impl Drop for InFlightConnectGuard {
     fn drop(&mut self) {
         if !self.armed {
@@ -1360,22 +1393,14 @@ impl Drop for InFlightConnectGuard {
                 }
             }
             for (url_str, normalized, attempt_id, rx) in self.waiting.drain(..) {
-                if let Some(entry) = state.connecting.get_mut(&normalized)
-                    && entry.attempt_id == attempt_id
-                {
-                    entry.waiters = entry.waiters.saturating_sub(1);
-                } else if *rx.borrow() == Some(EphemeralConnectOutcome::ConnectedEphemeral) {
-                    match state.in_use.get_mut(&normalized) {
-                        Some(count) if *count > 1 => {
-                            *count -= 1;
-                        }
-                        Some(_) => {
-                            state.in_use.remove(&normalized);
-                            to_force_remove.push(url_str);
-                        }
-                        None => {}
-                    }
-                }
+                release_ephemeral_waiter(
+                    &mut state,
+                    url_str,
+                    &normalized,
+                    attempt_id,
+                    &rx,
+                    &mut to_force_remove,
+                );
             }
         }
         if !to_force_remove.is_empty() && !std::thread::panicking() {
@@ -1636,14 +1661,13 @@ async fn connect_ephemeral_relays_owned(client: Client, urls: Vec<String>) -> Ep
                 (url, normalized, attempt_id, outcome)
             });
         let waiter_results = futures::future::join_all(waiter_futures).await;
+        let mut to_force_remove: Vec<String> = Vec::new();
         for (url, normalized, attempt_id, outcome) in waiter_results {
-            if let Some(pos) = guard
+            let removed_rx = guard
                 .waiting
                 .iter()
                 .position(|(_, n, aid, _)| n == &normalized && *aid == attempt_id)
-            {
-                guard.waiting.remove(pos);
-            }
+                .map(|pos| guard.waiting.remove(pos).3);
             match outcome {
                 Some(EphemeralConnectOutcome::ConnectedEphemeral) => {
                     guard.settled_claims.push((url.clone(), normalized));
@@ -1653,8 +1677,24 @@ async fn connect_ephemeral_relays_owned(client: Client, urls: Vec<String>) -> Ep
                 Some(EphemeralConnectOutcome::ConnectedPreExisting) => {
                     already_connected.push(url);
                 }
-                Some(EphemeralConnectOutcome::Failed) | None => {}
+                Some(EphemeralConnectOutcome::Failed) => {}
+                None => {
+                    if let Some(rx) = removed_rx {
+                        let mut state = lock_ephemeral_state();
+                        release_ephemeral_waiter(
+                            &mut state,
+                            url,
+                            &normalized,
+                            attempt_id,
+                            &rx,
+                            &mut to_force_remove,
+                        );
+                    }
+                }
             }
+        }
+        for url in to_force_remove {
+            let _ = client.remove_relay(url.as_str()).force().await;
         }
     }
 
@@ -1844,16 +1884,16 @@ pub async fn connect_ephemeral_relays_for_write_guarded(
     }
 }
 
-/// Ensure session-persistent `GOSSIP`-capability relays are present in the pool
-/// and connected (used by Marmot MLS group `0x8004` relays, DVM relays, etc.).
-///
-/// Honors `active_e2e_relay()`, filters blocked/invalid/unconnectable `.onion`
-/// URLs, adds missing relays with `RelayCapabilities::GOSSIP` + `reconnect(true)`
-/// (never promoting to `READ | WRITE`), wakes sleeping/disconnected pool members,
-/// and returns only canonical pool-verified `RelayUrl`s.
-pub async fn ensure_gossip_relays_connected(
-    client: &Client,
+/// Filter candidate gossip relay URLs according to connectability policy:
+/// - `allow_local == false`: strictly public relays (`is_connectable_public_relay_url`),
+///   preventing untrusted remote lists (e.g. Marmot `0x8004`, DVM hints) from dialing
+///   `LOCAL_RELAYS`, private/RFC1918/loopback hosts, embedded credentials, or `.onion`
+///   without an active proxy.
+/// - `allow_local == true`: allows explicitly user-configured `LOCAL_RELAYS` via
+///   `is_connectable_relay_url` for user-owned outbox lists.
+pub(crate) fn filter_connectable_gossip_relay_urls(
     urls: &[String],
+    allow_local: bool,
 ) -> Vec<nostr::types::url::RelayUrl> {
     if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
         return nostr::types::url::RelayUrl::parse(&e2e_url)
@@ -1863,15 +1903,24 @@ pub async fn ensure_gossip_relays_connected(
     let mut parsed_urls: Vec<nostr::types::url::RelayUrl> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw in urls {
-        let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(raw);
-        let Ok(url) = nostr::types::url::RelayUrl::parse(&upgraded) else {
-            continue;
-        };
-        if url.as_str().contains(".onion")
-            && !crate::stores::nostr_client::is_native_proxy_configured()
+        let candidate = if allow_local
+            && crate::services::admission_policy::is_configured_local_relay(raw.trim())
         {
+            raw.trim().to_string()
+        } else {
+            crate::utils::relay::upgrade_to_secure_relay_url(raw)
+        };
+        let allowed = if allow_local {
+            is_connectable_relay_url(&candidate)
+        } else {
+            is_connectable_public_relay_url(&candidate)
+        };
+        if !allowed {
             continue;
         }
+        let Ok(url) = nostr::types::url::RelayUrl::parse(&candidate) else {
+            continue;
+        };
         if crate::stores::relay::is_relay_blocked(url.as_str()) {
             continue;
         }
@@ -1879,6 +1928,38 @@ pub async fn ensure_gossip_relays_connected(
             parsed_urls.push(url);
         }
     }
+    parsed_urls
+}
+
+/// Ensure session-persistent `GOSSIP`-capability relays are present in the pool
+/// and connected (used by untrusted remote relay lists such as Marmot MLS group
+/// `0x8004` relays, DVM relays, etc.).
+///
+/// Enforces [`is_connectable_public_relay_url`] (never dialing `LOCAL_RELAYS`,
+/// private/loopback hosts, embedded credentials, or `.onion` without proxy).
+/// For user-owned outbox lists that should retain `LOCAL_RELAYS`, use
+/// [`ensure_gossip_relays_connected_with_policy`] with `allow_local = true`.
+pub async fn ensure_gossip_relays_connected(
+    client: &Client,
+    urls: &[String],
+) -> Vec<nostr::types::url::RelayUrl> {
+    ensure_gossip_relays_connected_with_policy(client, urls, false).await
+}
+
+/// Ensure session-persistent `GOSSIP`-capability relays are present in the pool
+/// and connected with explicit local-relay policy control.
+///
+/// Honors `active_e2e_relay()`, filters invalid/blocked/unconnectable URLs,
+/// adds missing relays with `RelayCapabilities::GOSSIP` + `reconnect(true)`
+/// (never promoting to `READ | WRITE`), disambiguates `add_relay`'s `Ok(false)`
+/// via `client.relay(...)`, wakes sleeping/disconnected pool members, and
+/// returns only canonical pool-verified `RelayUrl`s.
+pub async fn ensure_gossip_relays_connected_with_policy(
+    client: &Client,
+    urls: &[String],
+    allow_local: bool,
+) -> Vec<nostr::types::url::RelayUrl> {
+    let parsed_urls = filter_connectable_gossip_relay_urls(urls, allow_local);
     if parsed_urls.is_empty() {
         return Vec::new();
     }
@@ -1895,8 +1976,21 @@ pub async fn ensure_gossip_relays_connected(
                 .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
                 .reconnect(true)
                 .await;
-            if add_res.is_ok() {
-                to_connect.push((url.clone(), None));
+            match add_res {
+                Ok(true) => {
+                    to_connect.push((url.clone(), None));
+                }
+                Ok(false) => {
+                    // `add_relay` returns `Ok(false)` both when `admit_relay`
+                    // rejected the URL (absent from pool) and when another task
+                    // inserted the relay concurrently (present in pool).
+                    if let Ok(Some(relay)) = client.relay(url.clone()).await
+                        && !relay.status().is_connected()
+                    {
+                        to_connect.push((url.clone(), Some(relay)));
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
@@ -2698,5 +2792,70 @@ mod bound_tests {
         assert_eq!(e2e_plan.relay_authors[0].0, e2e);
         assert_eq!(e2e_plan.relay_authors[0].1.len(), 3);
         assert!(e2e_plan.uncovered_authors.is_empty());
+    }
+
+    #[test]
+    fn filter_connectable_gossip_relay_urls_rejects_ssrf_credentials_and_unproxied_onion() {
+        let candidates = vec![
+            "wss://relay.example.com".to_string(),
+            "ws://relay2.example.org".to_string(), // upgrades to wss:// public
+            "wss://127.0.0.1:8080".to_string(),
+            "wss://10.0.0.1/ws".to_string(),
+            "wss://169.254.169.254/latest/meta-data".to_string(),
+            "wss://localhost:7777".to_string(),
+            "wss://user:pass@relay.example.com".to_string(),
+            "ws://abcdef1234567890.onion".to_string(),
+            "wss://relay.example.com/path/with/.onion/segment".to_string(),
+        ];
+        let filtered = filter_connectable_gossip_relay_urls(&candidates, false);
+        let strs: Vec<String> = filtered.iter().map(ToString::to_string).collect();
+        assert!(strs.contains(&"wss://relay.example.com".to_string()));
+        assert!(strs.contains(&"wss://relay2.example.org".to_string()));
+        assert!(
+            strs.contains(&"wss://relay.example.com/path/with/.onion/segment".to_string()),
+            "non-onion host with .onion in path must not be falsely rejected"
+        );
+        assert!(!strs.iter().any(|u| u.contains("127.0.0.1")));
+        assert!(!strs.iter().any(|u| u.contains("10.0.0.1")));
+        assert!(!strs.iter().any(|u| u.contains("169.254.169.254")));
+        assert!(!strs.iter().any(|u| u.contains("localhost")));
+        assert!(!strs.iter().any(|u| u.contains("user:pass")));
+        assert!(!strs.iter().any(|u| u.contains("abcdef1234567890.onion")));
+    }
+
+    #[test]
+    fn release_ephemeral_waiter_cleans_connecting_and_raced_settled_refcounts() {
+        let mut state = EphemeralState::default();
+        let url = "wss://ephemeral.example.com".to_string();
+        let norm = crate::utils::relay::normalize_known_relay_url(&url);
+
+        // Case 1: Waiter times out while leader is still connecting -> decrements `entry.waiters`.
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        state.connecting.insert(
+            norm.clone(),
+            EphemeralConnectingEntry {
+                attempt_id: 7,
+                tx,
+                waiters: 2,
+            },
+        );
+        let mut to_remove = Vec::new();
+        release_ephemeral_waiter(&mut state, url.clone(), &norm, 7, &rx, &mut to_remove);
+        assert_eq!(state.connecting.get(&norm).unwrap().waiters, 1);
+        assert!(to_remove.is_empty());
+
+        // Case 2: Leader settled `ConnectedEphemeral` right after timeout fired ->
+        // decrements `in_use` and schedules force-remove once refcount reaches 0.
+        let entry = state.connecting.remove(&norm).unwrap();
+        state.in_use.insert(norm.clone(), 2);
+        let _ = entry.tx.send(Some(EphemeralConnectOutcome::ConnectedEphemeral));
+
+        release_ephemeral_waiter(&mut state, url.clone(), &norm, 7, &rx, &mut to_remove);
+        assert_eq!(state.in_use.get(&norm), Some(&1));
+        assert!(to_remove.is_empty());
+
+        release_ephemeral_waiter(&mut state, url.clone(), &norm, 7, &rx, &mut to_remove);
+        assert!(!state.in_use.contains_key(&norm));
+        assert_eq!(to_remove, vec![url]);
     }
 }

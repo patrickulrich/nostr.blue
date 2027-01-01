@@ -640,6 +640,8 @@ pub struct ScruplePayCheckoutModalProps {
     pub open: Signal<bool>,
     pub origin: String,
     pub invoice_id: String,
+    #[props(default)]
+    pub expected_grains: Option<u64>,
     pub on_close: EventHandler<()>,
     #[props(default)]
     pub on_settled: Option<EventHandler<(String, String)>>,

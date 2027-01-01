@@ -268,8 +268,14 @@ pub fn reset_account_state() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    TOPIC_PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     if dioxus::core::Runtime::try_current().is_some() {
         SUBSCRIBED_TOPICS.write().clear();
+        TOPIC_METADATA_CACHE.resolve().clear_entries();
+        *LOADING_SUBSCRIPTIONS.write() = false;
     }
 }
 
@@ -348,6 +354,88 @@ pub fn get_subscribed_topic_names() -> Vec<String> {
 
 // --- Parsing ---
 
+/// Extract a validated 64-hex parent event ID from NIP-22 / NIP-10 `e` / `E` tags.
+///
+/// Respects NIP-10 markers (`reply` > `root` > unmarked, explicitly ignoring
+/// `mention` markers) and rejects malformed non-64-hex event IDs.
+fn extract_validated_parent_id(tags: &Tags) -> Option<String> {
+    let mut reply_marked: Option<String> = None;
+    let mut root_marked: Option<String> = None;
+    let mut unmarked_lower: Vec<String> = Vec::new();
+    let mut upper_root: Option<String> = None;
+
+    for tag in tags.iter() {
+        let s = tag.as_slice();
+        let Some(name) = s.first().map(String::as_str) else {
+            continue;
+        };
+        if name != "e" && name != "E" {
+            continue;
+        }
+        let Some(raw_id) = s.get(1).map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let Ok(eid) = EventId::from_hex(raw_id) else {
+            continue;
+        };
+        let hex = eid.to_hex();
+        let marker = s.get(3).map(|m| m.trim().to_ascii_lowercase());
+        if marker.as_deref() == Some("mention") {
+            continue;
+        }
+        if name == "e" {
+            match marker.as_deref() {
+                Some("reply") => reply_marked = Some(hex),
+                Some("root") => {
+                    if root_marked.is_none() {
+                        root_marked = Some(hex);
+                    }
+                }
+                _ => unmarked_lower.push(hex),
+            }
+        } else if upper_root.is_none() {
+            upper_root = Some(hex);
+        }
+    }
+
+    reply_marked
+        .or(root_marked)
+        .or_else(|| unmarked_lower.into_iter().last())
+        .or(upper_root)
+}
+
+/// Extract a validated 64-hex parent author pubkey from `p`/`P` tags or `e[3]`/`E[3]`.
+fn extract_validated_parent_pubkey(tags: &Tags) -> Option<String> {
+    for tag in tags.iter().rev() {
+        let s = tag.as_slice();
+        if s.first().map(String::as_str) == Some("p")
+            && let Some(raw_pk) = s.get(1)
+            && let Ok(pk) = PublicKey::from_hex(raw_pk.trim())
+        {
+            return Some(pk.to_hex());
+        }
+    }
+    for tag in tags.iter().rev() {
+        let s = tag.as_slice();
+        if matches!(s.first().map(String::as_str), Some("e") | Some("E"))
+            && let Some(raw_pk) = s.get(3)
+            && let Ok(pk) = PublicKey::from_hex(raw_pk.trim())
+        {
+            return Some(pk.to_hex());
+        }
+    }
+    for tag in tags.iter().rev() {
+        let s = tag.as_slice();
+        if s.first().map(String::as_str) == Some("P")
+            && let Some(raw_pk) = s.get(1)
+            && let Ok(pk) = PublicKey::from_hex(raw_pk.trim())
+        {
+            return Some(pk.to_hex());
+        }
+    }
+    None
+}
+
 /// Parse a NIP-22 `kind 1111` topic post/reply OR a NIP-7D `kind 11` thread root into a `TopicPost`.
 pub fn parse_topic_post(event: &NostrEvent) -> Option<TopicPost> {
     let kind_u16 = event.kind.as_u16();
@@ -391,26 +479,9 @@ pub fn parse_topic_post(event: &NostrEvent) -> Option<TopicPost> {
         }
     })?;
 
-    let parent_id = event
-        .tags
-        .iter()
-        .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('e').unwrap()))
-        .or_else(|| {
-            event
-                .tags
-                .iter()
-                .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap()))
-        })
-        .and_then(|t| t.content())
-        .map(|s| s.to_string());
-
+    let parent_id = extract_validated_parent_id(&event.tags);
     let parent_pubkey = if parent_id.is_some() {
-        event
-            .tags
-            .iter()
-            .rfind(|t| t.kind() == "p")
-            .and_then(|t| t.content())
-            .map(|s| s.to_string())
+        extract_validated_parent_pubkey(&event.tags)
     } else {
         None
     };
@@ -495,7 +566,7 @@ pub fn parse_subscriptions(event: &NostrEvent) -> Vec<String> {
         .collect()
 }
 
-/// Parse a kind 7 reaction event for vote direction
+/// Parse a kind 7 reaction event for vote direction (NIP-25 last `e` tag, 64-hex validated).
 pub fn parse_vote(event: &NostrEvent) -> Option<(String, VoteDirection)> {
     if event.kind != Kind::Reaction {
         return None;
@@ -504,9 +575,15 @@ pub fn parse_vote(event: &NostrEvent) -> Option<(String, VoteDirection)> {
     let target_id = event
         .tags
         .iter()
-        .find(|t| t.kind() == "e")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string())?;
+        .rev()
+        .find_map(|t| {
+            if t.kind() == "e" {
+                let raw = t.content()?.trim();
+                EventId::from_hex(raw).ok().map(|eid| eid.to_hex())
+            } else {
+                None
+            }
+        })?;
 
     let direction = match event.content.as_str() {
         "+" => VoteDirection::Up,
@@ -676,6 +753,32 @@ pub fn topic_posts_filter(topic: &str, limit: usize, until: Option<u64>) -> Filt
     filter
 }
 
+/// Filter for NIP-7D `kind:11` threads in a specific topic (`#t` tag).
+pub fn nip7d_topic_posts_filter(topic: &str, limit: usize, until: Option<u64>) -> Filter {
+    let mut filter = Filter::new()
+        .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
+        .hashtag(topic.trim().trim_start_matches('#').to_ascii_lowercase())
+        .limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
+    }
+    filter
+}
+
+/// Filter for recent NIP-7D `kind:11` threads across all topics.
+pub fn recent_nip7d_posts_filter(limit: usize, until: Option<u64>, since: Option<u64>) -> Filter {
+    let mut filter = Filter::new()
+        .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
+        .limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
+    }
+    if let Some(ts) = since {
+        filter = filter.since(Timestamp::from(ts));
+    }
+    filter
+}
+
 /// Filter for recent topic posts across all topics (global feed via #K hashtag)
 pub fn recent_topic_posts_filter(limit: usize, until: Option<u64>, since: Option<u64>) -> Filter {
     let mut filter = Filter::new()
@@ -833,4 +936,91 @@ pub fn compute_hot_score(
         + (reply_count as f64 * 2.0);
     let hours_age = (now.saturating_sub(created_at)) as f64 / 3600.0;
     engagement / (hours_age + 2.0).powf(1.5)
+}
+
+#[cfg(test)]
+mod topic_parsing_tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::nips::nip73::ExternalContentId;
+
+    fn hashtag_root_tags(topic: &str) -> Vec<Tag> {
+        vec![
+            Tag::from(Nip22Tag::ExternalContent {
+                content: ExternalContentId::Hashtag(topic.to_string()),
+                hint: None,
+                uppercase: true,
+            }),
+            Tag::custom("K", vec!["#".to_string()]),
+        ]
+    }
+
+    #[test]
+    fn parse_topic_post_validates_hex_and_respects_nip10_markers() {
+        let keys = Keys::generate();
+        let root_id = EventId::from_byte_array([0x11; 32]);
+        let reply_id = EventId::from_byte_array([0x22; 32]);
+        let mention_id = EventId::from_byte_array([0x33; 32]);
+        let author_pk = Keys::generate().public_key();
+
+        // Mention-marked `e` tag and malformed `e`/`p` tags must not turn a root post into a reply.
+        let mut tags = hashtag_root_tags("rust");
+        tags.push(Tag::parse(["e", &mention_id.to_hex(), "", "mention"]).unwrap());
+        tags.push(Tag::parse(["e", "not-64-hex"]).unwrap());
+        tags.push(Tag::parse(["p", "invalid-pubkey"]).unwrap());
+        let root_ev = EventBuilder::new(Kind::Comment, "root thread")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap();
+        let parsed_root = parse_topic_post(&root_ev).expect("should parse root");
+        assert!(parsed_root.is_root);
+        assert_eq!(parsed_root.parent_id, None);
+        assert_eq!(parsed_root.parent_pubkey, None);
+
+        // Explicit `reply` marker takes precedence over `root`, ignoring `mention` and malformed `p`.
+        let mut reply_tags = hashtag_root_tags("rust");
+        reply_tags.push(Tag::parse(["e", &root_id.to_hex(), "", "root"]).unwrap());
+        reply_tags.push(Tag::parse(["e", &reply_id.to_hex(), "", "reply"]).unwrap());
+        reply_tags.push(Tag::parse(["e", &mention_id.to_hex(), "", "mention"]).unwrap());
+        reply_tags.push(Tag::parse(["p", &author_pk.to_hex()]).unwrap());
+        reply_tags.push(Tag::parse(["p", "bogus-not-hex"]).unwrap());
+        let reply_ev = EventBuilder::new(Kind::Comment, "nested reply")
+            .tags(reply_tags)
+            .finalize(&keys)
+            .unwrap();
+        let parsed_reply = parse_topic_post(&reply_ev).expect("should parse reply");
+        assert!(!parsed_reply.is_root);
+        assert_eq!(parsed_reply.parent_id.as_deref(), Some(reply_id.to_hex().as_str()));
+        assert_eq!(
+            parsed_reply.parent_pubkey.as_deref(),
+            Some(author_pk.to_hex().as_str())
+        );
+    }
+
+    #[test]
+    fn reset_account_state_clears_topic_metadata_cache_and_loading_flag() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            TOPIC_METADATA_CACHE.resolve().insert_entry(
+                "rust".to_string(),
+                TopicMetadata {
+                    name: "rust".to_string(),
+                    description: "desc".to_string(),
+                    rules: "rules".to_string(),
+                    created_at: 42,
+                    creator_pubkey: "aa".repeat(32),
+                },
+            );
+            *LOADING_SUBSCRIPTIONS.write() = true;
+            SUBSCRIBED_TOPICS.write().insert("rust".to_string());
+
+            reset_account_state();
+
+            assert!(TOPIC_METADATA_CACHE.resolve().peek_entry("rust").is_none());
+            assert!(!*LOADING_SUBSCRIPTIONS.peek());
+            assert!(SUBSCRIBED_TOPICS.peek().is_empty());
+        });
+    }
 }

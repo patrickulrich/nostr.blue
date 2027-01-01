@@ -86,6 +86,17 @@ pub fn is_following_cached(pubkey: &str) -> bool {
     last.as_ref()
         .is_some_and(|(owner, set)| owner == &target || set.contains(&target))
 }
+
+/// Snapshot the cached followed pubkeys for the active account without touching
+/// the network or holding internal locks across callers.
+pub fn get_cached_contact_pubkeys() -> Vec<String> {
+    let last = LAST_BROADCAST_SET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    last.as_ref()
+        .map(|(_, set)| set.iter().cloned().collect())
+        .unwrap_or_default()
+}
 /// Enriched contact with optional relay hint and petname (NIP-02)
 /// Follows nostr-sdk Contact pattern and CDK derive conventions
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +268,7 @@ async fn fetch_enriched_contacts_from_relay_impl(
             log::warn!("Contact list event failed verification: {}", e);
             return Err(format!("Invalid contact list event: {}", e));
         }
+        crate::stores::list_backup_guard::observe_inbound_event(&event, None);
         let contacts: Vec<EnrichedContact> = event
             .tags
             .iter()

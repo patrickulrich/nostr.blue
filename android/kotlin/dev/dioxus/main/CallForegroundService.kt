@@ -78,6 +78,7 @@ class CallForegroundService : Service() {
         private const val REQ_ACCEPT = 4202
         private const val REQ_DECLINE = 4203
         private const val REQ_HANGUP = 4204
+        private const val REQ_OPEN_TO_UNLOCK = 4205
 
         private const val RING_TIMEOUT_MS = 60_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L
@@ -110,7 +111,7 @@ class CallForegroundService : Service() {
                         setSound(null, null)
                         enableVibration(false)
                         setShowBadge(false)
-                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                        lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                     }
                     nm.createNotificationChannel(channel)
                 }
@@ -240,13 +241,7 @@ class CallForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startForegroundRinging(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL,
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -276,7 +271,22 @@ class CallForegroundService : Service() {
                     fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 }
             }
-            startForeground(NOTIFICATION_ID, notification, fgsType)
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (e: SecurityException) {
+                if (fgsType == ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL) {
+                    throw e
+                }
+                Log.w(
+                    TAG,
+                    "startForeground failed with fgsType=$fgsType (${e.message}); falling back to PHONE_CALL",
+                )
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL,
+                )
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -368,16 +378,12 @@ class CallForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun resolveDisplayName(rawName: String, fallback: String): String {
-        val lockedRedacted = try {
+    private fun isPrivacyLocked(): Boolean {
+        return try {
             BiometricLockHelper.isLockedForNotificationRedaction(this)
         } catch (_: Throwable) {
-            false
+            true
         }
-        if (lockedRedacted) {
-            return fallback
-        }
-        return rawName.trim().ifEmpty { fallback }
     }
 
     private fun handleRinging(intent: Intent) {
@@ -390,10 +396,9 @@ class CallForegroundService : Service() {
         activeIsVideo = isVideo
         currentState = CallState.RINGING
 
-        val displayName = resolveDisplayName(
-            rawCaller,
-            if (isVideo) "Incoming video call" else "Incoming call",
-        )
+        val locked = isPrivacyLocked()
+        val fallbackTitle = if (isVideo) "Incoming video call" else "Incoming call"
+        val displayName = if (locked) fallbackTitle else rawCaller.ifEmpty { fallbackTitle }
         val caller = Person.Builder()
             .setName(displayName)
             .setImportant(true)
@@ -404,19 +409,6 @@ class CallForegroundService : Service() {
             this,
             REQ_FULL_SCREEN,
             openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val acceptIntent = MainActivity.createCallActionIntent(
-            this,
-            ACTION_ACCEPT_CALL,
-            callId,
-            isVideo,
-        )
-        val acceptPi = PendingIntent.getActivity(
-            this,
-            REQ_ACCEPT,
-            acceptIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -431,10 +423,12 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        // P0-25: Redacted public version shown on the lockscreen even for previously
+        // created NotificationChannels whose channel-level lockscreenVisibility is immutable.
+        val publicVersion = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle(displayName)
-            .setContentText(if (isVideo) "Incoming video call" else "Incoming voice call")
+            .setContentTitle(fallbackTitle)
+            .setContentText("Unlock to answer")
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -442,12 +436,68 @@ class CallForegroundService : Service() {
             .setSilent(true)
             .setTimeoutAfter(RING_TIMEOUT_MS)
             .setContentIntent(fullScreenPi)
+            .build()
+
+        val notificationBuilder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setContentTitle(displayName)
+            .setContentText(
+                if (locked) {
+                    "Unlock to answer"
+                } else if (isVideo) {
+                    "Incoming video call"
+                } else {
+                    "Incoming voice call"
+                },
+            )
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(
+                if (locked) {
+                    NotificationCompat.VISIBILITY_PRIVATE
+                } else {
+                    NotificationCompat.VISIBILITY_PUBLIC
+                },
+            )
+            .setPublicVersion(publicVersion)
+            .setOngoing(true)
+            .setSilent(true)
+            .setTimeoutAfter(RING_TIMEOUT_MS)
+            .setContentIntent(fullScreenPi)
             .setFullScreenIntent(fullScreenPi, true)
-            .setStyle(
+
+        if (locked) {
+            // P0-25: Omit direct ACTION_ACCEPT_CALL acceptPi when Privacy Lock is
+            // active; route tapping to open the locked app so user must unlock first.
+            val openToUnlockPi = PendingIntent.getActivity(
+                this,
+                REQ_OPEN_TO_UNLOCK,
+                MainActivity.createInternalRouteIntent(this, "/dms"),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            notificationBuilder
+                .addAction(0, "Open to unlock", openToUnlockPi)
+                .addAction(0, "Decline", declinePi)
+        } else {
+            val acceptIntent = MainActivity.createCallActionIntent(
+                this,
+                ACTION_ACCEPT_CALL,
+                callId,
+                isVideo,
+            )
+            val acceptPi = PendingIntent.getActivity(
+                this,
+                REQ_ACCEPT,
+                acceptIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            notificationBuilder.setStyle(
                 NotificationCompat.CallStyle.forIncomingCall(caller, declinePi, acceptPi)
                     .setIsVideo(isVideo),
             )
-            .build()
+        }
+
+        val notification = notificationBuilder.build()
 
         try {
             startForegroundRinging(notification)
@@ -476,10 +526,9 @@ class CallForegroundService : Service() {
         activeIsVideo = isVideo
         currentState = CallState.CONNECTED
 
-        val displayName = resolveDisplayName(
-            activePeerName,
-            if (isVideo) "Active video call" else "Active call",
-        )
+        val locked = isPrivacyLocked()
+        val fallbackTitle = if (isVideo) "Active video call" else "Active call"
+        val displayName = if (locked) fallbackTitle else activePeerName.ifEmpty { fallbackTitle }
         val peerPerson = Person.Builder()
             .setName(displayName)
             .setImportant(true)
@@ -505,13 +554,32 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val publicVersion = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setContentTitle(fallbackTitle)
+            .setContentText(if (isVideo) "Video call in progress" else "Voice call in progress")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(contentPi)
+            .build()
+
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
             .setContentTitle(displayName)
             .setContentText(if (isVideo) "Video call in progress" else "Voice call in progress")
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(
+                if (locked) {
+                    NotificationCompat.VISIBILITY_PRIVATE
+                } else {
+                    NotificationCompat.VISIBILITY_PUBLIC
+                },
+            )
+            .setPublicVersion(publicVersion)
             .setOngoing(true)
             .setSilent(true)
             .setUsesChronometer(true)

@@ -56,8 +56,40 @@ const MOSTRO_RATES_FRESH_SECS: u64 = 15 * 60;
 /// Maximum acceptable event age for an incoming kind-30078 `mostro-rates` event.
 const MOSTRO_RATES_MAX_EVENT_AGE_SECS: u64 = 3600;
 
-/// Supported fiat currencies for CoinGecko
-const SUPPORTED_CURRENCIES: &str = "usd,eur,gbp,cad,jpy,chf,brl,try,ars,aud,mxn,cop";
+/// Supported fiat display currency metadata shared by FX price fetching and
+/// Settings currency dropdowns so they can never drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FiatCurrencyOption {
+    pub code: &'static str,
+    pub symbol: &'static str,
+    pub label: &'static str,
+}
+
+/// Canonical list of supported fiat display currencies.
+pub const SUPPORTED_FIAT_CURRENCIES: &[FiatCurrencyOption] = &[
+    FiatCurrencyOption { code: "USD", symbol: "$", label: "USD ($)" },
+    FiatCurrencyOption { code: "EUR", symbol: "€", label: "EUR (€)" },
+    FiatCurrencyOption { code: "GBP", symbol: "£", label: "GBP (£)" },
+    FiatCurrencyOption { code: "CAD", symbol: "CA$", label: "CAD (CA$)" },
+    FiatCurrencyOption { code: "AUD", symbol: "A$", label: "AUD (A$)" },
+    FiatCurrencyOption { code: "CHF", symbol: "CHF", label: "CHF" },
+    FiatCurrencyOption { code: "JPY", symbol: "¥", label: "JPY (¥)" },
+    FiatCurrencyOption { code: "BRL", symbol: "R$", label: "BRL (R$)" },
+    FiatCurrencyOption { code: "MXN", symbol: "MX$", label: "MXN (MX$)" },
+    FiatCurrencyOption { code: "TRY", symbol: "₺", label: "TRY (₺)" },
+    FiatCurrencyOption { code: "ARS", symbol: "ARS$", label: "ARS (ARS$)" },
+    FiatCurrencyOption { code: "COP", symbol: "COP$", label: "COP (COP$)" },
+];
+
+/// Comma-separated lowercase currency list for CoinGecko's `vs_currencies=` query parameter.
+pub fn supported_currencies_query_param() -> String {
+    SUPPORTED_FIAT_CURRENCIES
+        .iter()
+        .map(|c| c.code.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 static PRICE_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,8 +122,8 @@ async fn fetch_bch_prices_coinbase_fallback() -> Result<(), String> {
     {
         let mut bch_store = BCH_PRICES.resolve().data();
         let mut bch_prices = bch_store.write();
-        for cur in SUPPORTED_CURRENCIES.split(',') {
-            let upper = cur.to_ascii_uppercase();
+        for opt in SUPPORTED_FIAT_CURRENCIES {
+            let upper = opt.code.to_string();
             if let Some(raw) = env.data.rates.get(&upper)
                 && let Ok(val) = raw.parse::<f64>()
                 && val > 0.0
@@ -130,8 +162,8 @@ async fn fetch_btc_prices_coinbase_fallback() -> Result<(), String> {
     {
         let mut btc_store = BTC_PRICES.resolve().data();
         let mut btc_prices = btc_store.write();
-        for cur in SUPPORTED_CURRENCIES.split(',') {
-            let upper = cur.to_ascii_uppercase();
+        for opt in SUPPORTED_FIAT_CURRENCIES {
+            let upper = opt.code.to_string();
             if let Some(raw) = env.data.rates.get(&upper)
                 && let Ok(val) = raw.parse::<f64>()
                 && val > 0.0
@@ -154,7 +186,7 @@ async fn fetch_btc_prices_coinbase_fallback() -> Result<(), String> {
 pub async fn fetch_btc_prices() -> Result<(), String> {
     let url = format!(
         "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,bitcoin-cash&vs_currencies={}",
-        SUPPORTED_CURRENCIES,
+        supported_currencies_query_param(),
     );
     let cg_result: Result<CoinGeckoResponse, String> = async {
         let response = http_client()
@@ -621,5 +653,23 @@ mod tests {
             resolve_btc_price_cascade("ZERO", Some(&mostro), &yadio, &cg),
             None
         );
+    }
+
+    #[test]
+    fn supported_fiat_currencies_contains_all_twelve_and_drives_query_param() {
+        let codes: Vec<&str> = SUPPORTED_FIAT_CURRENCIES.iter().map(|c| c.code).collect();
+        for expected in ["USD", "EUR", "GBP", "CAD", "AUD", "CHF", "JPY", "BRL", "MXN", "TRY", "ARS", "COP"] {
+            assert!(codes.contains(&expected), "missing currency {expected}");
+        }
+        let unique: std::collections::HashSet<&str> = codes.iter().copied().collect();
+        assert_eq!(unique.len(), codes.len(), "duplicate currency codes");
+
+        let query = supported_currencies_query_param();
+        for code in &codes {
+            assert!(
+                query.split(',').any(|part| part == code.to_ascii_lowercase()),
+                "query missing {code}: {query}"
+            );
+        }
     }
 }

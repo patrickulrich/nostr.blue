@@ -213,39 +213,59 @@ fn is_indexable_dm_rumor_kind(kind: Kind) -> bool {
 /// Hydrate the per-account encrypted unwrap index into `GIFT_WRAP_CACHE` once
 /// per signed-in session so page reloads on NIP-07 / NIP-46 / NIP-55 signers
 /// avoid re-prompting for previously unwrapped DM gift wraps.
+///
+/// `Phase 0.2`: Only stamps `UNWRAP_INDEX_HYDRATED_OWNER` AFTER secure storage
+/// is unlocked and readable (so calling before vault unlock retries cleanly).
+/// `W2-P1-14`: Drops expired NIP-40 rumors on hydrate and rewrites/deletes the
+/// persisted index when any expired rumors were present.
 pub(super) fn hydrate_unwrap_index_for_owner(owner_hex: &str) {
     let owner = owner_hex.trim().to_ascii_lowercase();
     if owner.is_empty() {
         return;
     }
     {
-        let mut hydrated = UNWRAP_INDEX_HYDRATED_OWNER
+        let hydrated = UNWRAP_INDEX_HYDRATED_OWNER
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if hydrated.as_deref() == Some(owner.as_str()) {
             return;
         }
-        *hydrated = Some(owner.clone());
     }
     if !secure_storage::is_distinct_from_plain_storage() {
         return;
     }
-    let Some(key_hex) = secure_storage::get_secret(&unwrap_index_secret_key(&owner)) else {
+    let storage_key = unwrap_index_storage_key(&owner);
+    let blob_opt = storage::get_string(&storage_key);
+    let key_opt = secure_storage::get_secret(&unwrap_index_secret_key(&owner));
+    let Some(key_hex) = key_opt else {
+        // If an encrypted index blob exists on disk while the vault key is not
+        // yet readable (vault locked / not yet hydrated), leave
+        // `UNWRAP_INDEX_HYDRATED_OWNER` unset so we retry once unlocked.
+        if blob_opt.is_none() {
+            *UNWRAP_INDEX_HYDRATED_OWNER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(owner);
+        }
         return;
     };
-    let Some(blob) = storage::get_string(&unwrap_index_storage_key(&owner)) else {
+    *UNWRAP_INDEX_HYDRATED_OWNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(owner.clone());
+    let Some(blob) = blob_opt else {
         return;
     };
     let Ok(entries) = decode_encrypted_unwrap_index(&blob, &key_hex) else {
         log::debug!("Discarding unreadable encrypted DM unwrap index for {owner}");
-        let _ = storage::delete(&unwrap_index_storage_key(&owner));
+        let _ = storage::delete(&storage_key);
         return;
     };
 
+    let now = crate::platform::timestamp::now_secs();
     let mut cache = get_gift_wrap_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut restored = 0usize;
+    let mut skipped_expired = false;
     for entry in entries {
         let Ok(wrap_id) = EventId::from_hex(&entry.wrap_id) else {
             continue;
@@ -257,6 +277,10 @@ pub(super) fn hydrate_unwrap_index_for_owner(owner_hex: &str) {
             continue;
         };
         if !is_indexable_dm_rumor_kind(rumor.kind) {
+            continue;
+        }
+        if nostrblue_protocol::event::tags_expired_at(&rumor.tags, now) {
+            skipped_expired = true;
             continue;
         }
         let key = (owner.clone(), wrap_id);
@@ -272,14 +296,46 @@ pub(super) fn hydrate_unwrap_index_for_owner(owner_hex: &str) {
             restored += 1;
         }
     }
+    drop(cache);
+    if skipped_expired {
+        persist_unwrap_index_for_owner(&owner);
+    }
     if restored > 0 {
         log::debug!("Hydrated {restored} cached DM unwrap(s) from encrypted index");
     }
 }
 
-/// Persist the newest DM/reaction entries in `GIFT_WRAP_CACHE` for `owner_hex`
-/// to an AES-256-GCM encrypted per-account index (using a key held strictly in
-/// `platform::secure_storage`).
+/// Purge expired NIP-40 rumors from `GIFT_WRAP_CACHE` and rewrite (or delete if
+/// empty) the encrypted persisted unwrap index (`W2-P1-14`).
+pub(super) fn prune_expired_gift_wrap_cache(now_secs: u64) -> usize {
+    let mut expired_keys: Vec<(String, EventId)> = Vec::new();
+    let mut touched_owners: HashSet<String> = HashSet::new();
+    {
+        let mut cache = get_gift_wrap_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (k, val) in cache.iter() {
+            if let GiftWrapCacheEntry::Unwrapped(raw) = val
+                && nostrblue_protocol::event::tags_expired_at(&raw.unwrapped.rumor.tags, now_secs)
+            {
+                expired_keys.push(k.clone());
+                touched_owners.insert(k.0.clone());
+            }
+        }
+        for k in &expired_keys {
+            let _ = cache.pop(k);
+        }
+    }
+    for owner in touched_owners {
+        persist_unwrap_index_for_owner(&owner);
+    }
+    expired_keys.len()
+}
+
+/// Persist the newest non-expired DM/reaction entries in `GIFT_WRAP_CACHE` for
+/// `owner_hex` to an AES-256-GCM encrypted per-account index (using a key held
+/// strictly in `platform::secure_storage`), deleting the persisted index blob
+/// if no non-expired entries remain (`W2-P1-14`).
 pub(super) fn persist_unwrap_index_for_owner(owner_hex: &str) {
     let owner = owner_hex.trim().to_ascii_lowercase();
     if owner.is_empty() {
@@ -288,6 +344,7 @@ pub(super) fn persist_unwrap_index_for_owner(owner_hex: &str) {
     let Some(key_hex) = get_or_create_unwrap_index_key(&owner) else {
         return;
     };
+    let now = crate::platform::timestamp::now_secs();
     let entries: Vec<PersistedUnwrapEntry> = {
         let cache = get_gift_wrap_cache()
             .lock()
@@ -302,6 +359,9 @@ pub(super) fn persist_unwrap_index_for_owner(owner_hex: &str) {
                     return None;
                 };
                 if !is_indexable_dm_rumor_kind(raw.unwrapped.rumor.kind) {
+                    return None;
+                }
+                if nostrblue_protocol::event::tags_expired_at(&raw.unwrapped.rumor.tags, now) {
                     return None;
                 }
                 let rumor_json = if !raw.rumor_json.is_empty() {
@@ -322,6 +382,7 @@ pub(super) fn persist_unwrap_index_for_owner(owner_hex: &str) {
             .collect()
     };
     if entries.is_empty() {
+        let _ = storage::delete(&unwrap_index_storage_key(&owner));
         return;
     }
     match encode_encrypted_unwrap_index(&entries, &key_hex) {

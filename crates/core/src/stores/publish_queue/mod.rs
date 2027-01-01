@@ -108,6 +108,9 @@ async fn enqueue_inner(
     target_relays: Option<Vec<String>>,
     metadata: HashMap<String, String>,
 ) -> EnqueueOutcome {
+    if crate::stores::list_backup_guard::is_guarded_kind(event.kind) {
+        crate::stores::list_backup_guard::observe_outbound_event(&event, None);
+    }
     let event_id = event.id.to_hex();
     let pubkey = event.pubkey.to_hex();
     let owner_pubkey = active_account_pubkey();
@@ -257,12 +260,34 @@ pub async fn enqueue_builder(
     let session_gen = crate::stores::auth_store::session_generation();
     let expected_pk = crate::stores::auth_store::get_pubkey()
         .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    enqueue_builder_for_session(builder, event_type, expected_pk, session_gen, None).await
+}
+
+/// Sign `builder` strictly within `session_gen` (and matching `expected_pubkey`
+/// when provided) and [`enqueue`] it to `target_relays` (or default WRITE relays
+/// when `None`). Aborts before signing or enqueuing if the session changes.
+pub async fn enqueue_builder_for_session(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+    expected_pubkey: Option<nostr::key::PublicKey>,
+    session_gen: u64,
+    target_relays: Option<Vec<String>>,
+) -> StdResult<nostr::event::Event, String> {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before signing event".to_string());
+    }
     let event =
-        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+        signing::sign_event_builder_for_session(builder, expected_pubkey, Some(session_gen))
+            .await?;
     if !crate::stores::auth_store::session_current(session_gen) {
         return Err("Session changed before enqueueing signed event".to_string());
     }
-    enqueue(event.clone(), event_type, None, HashMap::new()).await;
+    if let Some(expected) = expected_pubkey
+        && event.pubkey != expected
+    {
+        return Err("Signed event pubkey mismatch".to_string());
+    }
+    enqueue(event.clone(), event_type, target_relays, HashMap::new()).await;
     Ok(event)
 }
 

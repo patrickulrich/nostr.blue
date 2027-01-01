@@ -54,6 +54,7 @@ pub mod followers_modal;
     feature = "mostro",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 pub mod funds_key_modal;
@@ -124,6 +125,7 @@ pub use new_items_notice::NewItemsNotice;
     feature = "mostro",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 pub mod terms_acceptance_modal;
@@ -284,6 +286,7 @@ pub use followers_modal::{FollowersModal, FollowersTab};
     feature = "mostro",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 pub use funds_key_modal::FundsKeyModal;
@@ -313,7 +316,14 @@ pub use global_toast_drainer::GlobalToastDrainer;
 pub use blossom_server_select::BlossomServerSelect;
 pub use zap_visibility_selector::ZapVisibilitySelector;
 pub use lightning_invoice_panel::LightningInvoicePanel;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
+#[cfg(any(
+    feature = "cashu",
+    feature = "mostro",
+    feature = "scruple",
+    feature = "bch",
+    feature = "btc",
+    feature = "spark"
+))]
 #[allow(unused_imports)]
 pub use terms_acceptance_modal::{Terms, TermsAcceptanceModal};
 #[allow(unused_imports)]

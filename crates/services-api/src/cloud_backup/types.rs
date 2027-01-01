@@ -12,8 +12,12 @@ use std::fmt;
 
 pub use nostrblue_protocol::zeroize_string::ZeroizeString;
 
-/// Version marker written in every current envelope.
+/// Version marker for V2 envelopes (passphrase-derived key, bound to `sub`).
 pub const BACKUP_FORMAT_VERSION: u8 = 2;
+
+/// Version marker for V3 envelopes (passphrase-derived key, bound to both
+/// `sub` and `npub` in AEAD associated data).
+pub const BACKUP_FORMAT_VERSION_V3: u8 = 3;
 
 /// scrypt cost parameters, recorded in each backup so the reader derives the
 /// key exactly the way the writer did.
@@ -44,6 +48,10 @@ impl KdfParams {
     pub const MAX_P: u32 = 16;
     /// 256 MiB ceiling on the scratch space a file may ask for.
     pub const MAX_MEMORY_BYTES: u64 = 1 << 28;
+    /// Ceiling on scrypt CPU work (`N * r * p`), set to 4x [`Self::DEFAULT`]
+    /// (`1_048_576`, matching a future bump up to `log_n = 17, r = 8, p = 1`)
+    /// so a tampered file cannot request high `r * p` CPU amplification.
+    pub const MAX_WORK: u64 = 1 << 20;
 
     /// Rejects parameters outside the bounds a reader will honour.
     pub fn validate(&self) -> Result<(), String> {
@@ -68,15 +76,29 @@ impl KdfParams {
         if self.memory_bytes() > Self::MAX_MEMORY_BYTES {
             return Err("Backup KDF cost exceeds the supported memory budget".to_string());
         }
+        if self.work_factor() > Self::MAX_WORK {
+            return Err("Backup KDF cost exceeds the supported CPU work budget".to_string());
+        }
         Ok(())
     }
 
     /// Scratch memory scrypt needs for these parameters: `128 · r · (N + p)`.
     pub fn memory_bytes(&self) -> u64 {
-        let n = 1u64 << self.log_n;
+        let Some(n) = 1u64.checked_shl(u32::from(self.log_n)) else {
+            return u64::MAX;
+        };
         128u64
             .saturating_mul(u64::from(self.r))
             .saturating_mul(n.saturating_add(u64::from(self.p)))
+    }
+
+    /// Approximate CPU work factor scrypt requires: `N · r · p`.
+    pub fn work_factor(&self) -> u64 {
+        let Some(n) = 1u64.checked_shl(u32::from(self.log_n)) else {
+            return u64::MAX;
+        };
+        n.saturating_mul(u64::from(self.r))
+            .saturating_mul(u64::from(self.p))
     }
 }
 
@@ -88,6 +110,10 @@ pub struct BackupBundle {
     pub nwc_uri: Option<ZeroizeString>,
     pub account_label: Option<String>,
     pub created_at: u64,
+    /// Bech32 `npub1...` bound to `nsec_hex` (written by V3+ backups, optional
+    /// so V1/V2 payloads deserialize cleanly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npub: Option<String>,
 }
 
 impl fmt::Debug for BackupBundle {
@@ -97,6 +123,7 @@ impl fmt::Debug for BackupBundle {
             .field("nwc_uri", &self.nwc_uri.as_ref().map(|_| "[REDACTED]"))
             .field("account_label", &self.account_label)
             .field("created_at", &self.created_at)
+            .field("npub", &self.npub)
             .finish()
     }
 }
@@ -131,6 +158,39 @@ impl fmt::Debug for BackupBundleV2 {
     }
 }
 
+/// Version 3 envelope: the payload is sealed with XChaCha20-Poly1305 under a
+/// key derived from the user's passphrase (scrypt, [`KdfParams`]) and a random
+/// per-backup `salt`. The AEAD associated data binds both `sub` AND `npub`,
+/// preventing Drive file-swapping between accounts under the same Google `sub`.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct BackupBundleV3 {
+    /// Always [`BACKUP_FORMAT_VERSION_V3`].
+    pub v: u8,
+    /// Google account id the backup belongs to (associated-data binding).
+    pub sub: String,
+    /// Bech32 `npub1...` the backup belongs to (associated-data binding).
+    pub npub: String,
+    pub kdf: KdfParams,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 24],
+    /// XChaCha20-Poly1305 ciphertext with the 16-byte tag appended.
+    pub ciphertext: Vec<u8>,
+}
+
+impl fmt::Debug for BackupBundleV3 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupBundleV3")
+            .field("v", &self.v)
+            .field("sub", &self.sub)
+            .field("npub", &self.npub)
+            .field("kdf", &self.kdf)
+            .field("salt", &format_args!("[{} bytes]", self.salt.len()))
+            .field("nonce", &format_args!("[{} bytes]", self.nonce.len()))
+            .field("ciphertext", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// A backup file as downloaded, parsed far enough to know its version.
 #[derive(Clone, PartialEq)]
 pub enum BackupEnvelope {
@@ -140,12 +200,23 @@ pub enum BackupEnvelope {
         ciphertext: Vec<u8>,
     },
     V2(BackupBundleV2),
+    V3(BackupBundleV3),
 }
 
 impl BackupEnvelope {
     /// `true` for files written before passphrases existed.
     pub fn is_legacy(&self) -> bool {
         matches!(self, Self::LegacyV1 { .. })
+    }
+
+    /// Monotonic security rank used to choose the best file when multiple
+    /// backups exist for the same `npub`.
+    pub fn format_rank(&self) -> u8 {
+        match self {
+            Self::LegacyV1 { .. } => 1,
+            Self::V2(_) => 2,
+            Self::V3(_) => 3,
+        }
     }
 }
 
@@ -160,8 +231,39 @@ impl fmt::Debug for BackupEnvelope {
                 )
                 .finish(),
             Self::V2(envelope) => f.debug_tuple("V2").field(envelope).finish(),
+            Self::V3(envelope) => f.debug_tuple("V3").field(envelope).finish(),
         }
     }
+}
+
+/// Preview of an unauthenticated LegacyV1 backup inspected after a passphrase
+/// restore detects a V1 file. `bundle.nwc_uri` is ALWAYS stripped to `None`.
+#[derive(Clone, PartialEq)]
+pub struct LegacyRestorePreview {
+    pub bundle: BackupBundle,
+    pub derived_npub: String,
+    pub had_nwc_uri: bool,
+}
+
+impl fmt::Debug for LegacyRestorePreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LegacyRestorePreview")
+            .field("bundle", &self.bundle)
+            .field("derived_npub", &self.derived_npub)
+            .field("had_nwc_uri", &self.had_nwc_uri)
+            .finish()
+    }
+}
+
+/// Result of a checked cloud backup restore that refuses silent V1 downgrade.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CloudRestoreOutcome {
+    /// Authenticated V2/V3 backup verified against passphrase, `sub`, and `npub`.
+    Restored(RestoredBackup),
+    /// Unauthenticated LegacyV1 file detected — caller must display an explicit
+    /// warning with `derived_npub` / `had_nwc_uri`, require confirmation, and
+    /// never auto-import `nwc_uri`.
+    LegacyConfirmationRequired(LegacyRestorePreview),
 }
 
 /// Outcome of a restore. `legacy` tells the UI the file must be re-encrypted
@@ -231,6 +333,16 @@ pub enum GoogleBackupState {
         nsec_hex: ZeroizeString,
         /// Encrypts the backup uploaded once the user confirms they saved their recovery key.
         passphrase: ZeroizeString,
+    },
+    /// Explicit user-confirmation step before restoring an unauthenticated
+    /// LegacyV1 backup (passphrase was NOT verified and `nwc_uri` is stripped).
+    ConfirmLegacyRestore {
+        file_id: String,
+        auth: GoogleAuthResult,
+        expected_npub: String,
+        derived_npub: String,
+        had_nwc_uri: bool,
+        bundle: BackupBundle,
     },
     Working,
     Done {
@@ -313,6 +425,23 @@ mod tests {
         }
         .validate()
         .is_err());
+        // Within the per-field bounds and memory budget, but 124x default CPU work (`N * r * p`).
+        let cpu_bomb = KdfParams {
+            log_n: 16,
+            r: 31,
+            p: 16,
+        };
+        assert!(cpu_bomb.memory_bytes() <= KdfParams::MAX_MEMORY_BYTES);
+        assert!(cpu_bomb.work_factor() > KdfParams::MAX_WORK);
+        assert!(cpu_bomb.validate().is_err());
+        // Parallelism inflation also rejected by CPU work ceiling.
+        assert!(KdfParams {
+            log_n: 15,
+            r: 8,
+            p: 16
+        }
+        .validate()
+        .is_err());
         // A modest future bump still reads.
         assert!(KdfParams {
             log_n: 17,
@@ -331,6 +460,14 @@ mod tests {
             p: u32::MAX,
         };
         assert_eq!(absurd.memory_bytes(), u64::MAX);
+        assert_eq!(absurd.work_factor(), u64::MAX);
+        let shift_overflow = KdfParams {
+            log_n: 64,
+            r: 8,
+            p: 1,
+        };
+        assert_eq!(shift_overflow.memory_bytes(), u64::MAX);
+        assert_eq!(shift_overflow.work_factor(), u64::MAX);
     }
 
     #[test]
@@ -340,6 +477,7 @@ mod tests {
             nwc_uri: Some(ZeroizeString::from("SECRET-NWC")),
             account_label: Some("alice".to_string()),
             created_at: 7,
+            npub: Some("npub1alice".to_string()),
         };
         let rendered = format!("{bundle:?}");
         assert!(!rendered.contains("SECRET-NSEC"));
@@ -355,6 +493,7 @@ mod tests {
             nwc_uri: None,
             account_label: None,
             created_at: 1234567890,
+            npub: None,
         };
         let json = serde_json::to_string(&bundle).unwrap();
         assert_eq!(
@@ -430,10 +569,24 @@ mod tests {
                 error: None,
             },
             GoogleBackupState::ShowRecoveryKey {
-                auth,
+                auth: auth.clone(),
                 ncryptsec: ZeroizeString::from("ncryptsec1SENSITIVE"),
                 nsec_hex: ZeroizeString::from("deadbeefSECRET"),
                 passphrase: ZeroizeString::from("PASSSECRET"),
+            },
+            GoogleBackupState::ConfirmLegacyRestore {
+                file_id: "file-1".to_string(),
+                auth,
+                expected_npub: "npub1example".to_string(),
+                derived_npub: "npub1example".to_string(),
+                had_nwc_uri: true,
+                bundle: BackupBundle {
+                    nsec_hex: ZeroizeString::from("deadbeefSECRET"),
+                    nwc_uri: None,
+                    account_label: Some("legacy".to_string()),
+                    created_at: 1,
+                    npub: None,
+                },
             },
         ];
         for state in states {

@@ -17,6 +17,7 @@ use crate::stores::draft_store::{
 };
 use crate::utils::format_time_ago;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use crate::hooks::use_stale_guard::use_stale_guard;
 /// Draft selection modal for when there are existing drafts
 #[derive(Clone, Copy, PartialEq)]
@@ -28,6 +29,27 @@ enum EditorState {
     /// Editing (new or loaded draft)
     Editing,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArticleComposerSession {
+    pubkey: Option<String>,
+    has_signer: bool,
+    session_gen: u64,
+}
+
+fn should_reset_article_composer_on_session_change(
+    prev: &ArticleComposerSession,
+    next: &ArticleComposerSession,
+) -> bool {
+    let pubkey_changed = match (&prev.pubkey, &next.pubkey) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        (None, None) => false,
+        _ => true,
+    };
+    let signer_detached = prev.has_signer && !next.has_signer;
+    let session_bumped = prev.session_gen != next.session_gen;
+    pubkey_changed || signer_detached || session_bumped
+}
+
 #[component]
 pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
     let navigator = navigator();
@@ -54,6 +76,11 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
     let mut show_publish_dialog = use_signal(|| false);
     let mut show_mention_dialog = use_signal(|| false);
     let mut show_inline_image_upload = use_signal(|| false);
+    let mut last_session = use_signal(|| ArticleComposerSession {
+        pubkey: auth_store::AUTH_STATE.peek().pubkey.clone(),
+        has_signer: *HAS_SIGNER.peek(),
+        session_gen: auth_store::session_generation(),
+    });
     let content_hash = use_memo(move || {
         let tags_str = hashtags.read().join(",");
         calculate_multi_hash(&[
@@ -68,6 +95,42 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
     let unsaved = use_unsaved_changes(content_hash);
     let mut is_dirty = unsaved.is_dirty;
     let mut last_saved_hash = unsaved.last_saved_hash;
+    // Reset decrypted NIP-37 drafts and editor state on logout, signer detach, or
+    // in-place account switch so Account A's drafts/body never leak into Account B.
+    use_effect(move || {
+        let next = ArticleComposerSession {
+            pubkey: auth_store::AUTH_STATE.read().pubkey.clone(),
+            has_signer: *HAS_SIGNER.read(),
+            session_gen: auth_store::session_generation(),
+        };
+        let prev = last_session.peek().clone();
+        if prev == next {
+            return;
+        }
+        last_session.set(next.clone());
+        if should_reset_article_composer_on_session_change(&prev, &next) {
+            edit_load_guard.bump();
+            auto_save_gen.bump();
+            available_drafts.set(Vec::new());
+            loaded_draft_id.set(None);
+            original_published_at.set(None);
+            title.set(String::new());
+            summary.set(String::new());
+            content.set(String::new());
+            identifier.set(String::new());
+            auto_identifier.set(!is_editing_published);
+            cover_image.set(String::new());
+            hashtags.set(Vec::new());
+            draft_status.set(DraftStatus::Clean);
+            last_auto_save.set(0);
+            last_saved_hash.set(None);
+            is_dirty.set(false);
+            is_publishing.set(false);
+            error_message.set(None);
+            show_publish_dialog.set(false);
+            editor_state.set(EditorState::Loading);
+        }
+    });
     use_effect(move || {
         let dirty = *is_dirty.read();
         let current_status = draft_status.read().clone();
@@ -85,13 +148,18 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         && *HAS_SIGNER.read();
     let edit_naddr_for_load = edit_naddr.clone();
     use_effect(move || {
-        if !*is_authenticated.read()
-            || !*crate::stores::nostr_client::CLIENT_INITIALIZED.read()
-        {
+        let _active_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
+        let authed = *is_authenticated.read();
+        let client_ready = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *HAS_SIGNER.read();
+        let relays_ready = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        if !authed || !client_ready {
+            edit_load_guard.bump();
             return;
         }
         if let Some(ref naddr_str) = edit_naddr_for_load {
             let naddr_owned = naddr_str.clone();
+            let session_gen = auth_store::session_generation();
             let stamp = edit_load_guard.bump();
             spawn(async move {
                 match crate::utils::nips::nip19::parse_naddr(&naddr_owned) {
@@ -105,7 +173,9 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                         .await
                         {
                             Ok(Some(event)) => {
-                                if edit_load_guard.is_stale(stamp) {
+                                if edit_load_guard.is_stale(stamp)
+                                    || !auth_store::session_current(session_gen)
+                                {
                                     return;
                                 }
                                 let t = crate::utils::article_meta::get_title(&event);
@@ -140,14 +210,18 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                                 editor_state.set(EditorState::Editing);
                             }
                             Ok(None) => {
-                                if !edit_load_guard.is_stale(stamp) {
+                                if !edit_load_guard.is_stale(stamp)
+                                    && auth_store::session_current(session_gen)
+                                {
                                     error_message
                                         .set(Some("Article to edit could not be found.".to_string()));
                                     editor_state.set(EditorState::Editing);
                                 }
                             }
                             Err(e) => {
-                                if !edit_load_guard.is_stale(stamp) {
+                                if !edit_load_guard.is_stale(stamp)
+                                    && auth_store::session_current(session_gen)
+                                {
                                     error_message
                                         .set(Some(format!("Failed to load article for editing: {e}")));
                                     editor_state.set(EditorState::Editing);
@@ -156,7 +230,9 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                         }
                     }
                     Err(e) => {
-                        if !edit_load_guard.is_stale(stamp) {
+                        if !edit_load_guard.is_stale(stamp)
+                            && auth_store::session_current(session_gen)
+                        {
                             error_message.set(Some(format!("Invalid article address: {e}")));
                             editor_state.set(EditorState::Editing);
                         }
@@ -167,17 +243,28 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         }
         // Gate NIP-37 encrypted draft loading on signer + user relays readiness so
         // cold page loads never skip cloud drafts before the signer attaches.
-        if !*HAS_SIGNER.read() || !*crate::stores::relay::USER_RELAYS_APPLIED.read() {
+        if !has_signer {
+            edit_load_guard.bump();
+            available_drafts.set(Vec::new());
+            loaded_draft_id.set(None);
             return;
         }
+        if !relays_ready {
+            return;
+        }
+        let session_gen = auth_store::session_generation();
         let stamp = edit_load_guard.bump();
         spawn(async move {
             match load_drafts().await {
                 Ok(drafts) => {
-                    if edit_load_guard.is_stale(stamp) {
+                    if edit_load_guard.is_stale(stamp)
+                        || !auth_store::session_current(session_gen)
+                        || !*HAS_SIGNER.peek()
+                    {
                         return;
                     }
                     if drafts.is_empty() {
+                        available_drafts.set(Vec::new());
                         editor_state.set(EditorState::Editing);
                     } else {
                         available_drafts.set(drafts);
@@ -185,7 +272,10 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                     }
                 }
                 Err(e) => {
-                    if edit_load_guard.is_stale(stamp) {
+                    if edit_load_guard.is_stale(stamp)
+                        || !auth_store::session_current(session_gen)
+                        || !*HAS_SIGNER.peek()
+                    {
                         return;
                     }
                     log::warn!("Failed to load drafts: {}", e);
@@ -213,6 +303,10 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         }
     });
     use_effect(move || {
+        let _active_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
+        if !*HAS_SIGNER.read() {
+            return;
+        }
         if *draft_status.read() == DraftStatus::Saving {
             return;
         }
@@ -220,7 +314,8 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
             return;
         }
         let title_val = title.read().clone();
-        if title_val.is_empty() {
+        let identifier_val = identifier.read().clone();
+        if title_val.is_empty() || identifier_val.is_empty() {
             return;
         }
         let now = crate::platform::timestamp::now_secs();
@@ -229,23 +324,29 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
             return;
         }
         let draft = ArticleDraft {
-            title: title.read().clone(),
+            title: title_val,
             summary: summary.read().clone(),
             content: content.read().clone(),
-            identifier: identifier.read().clone(),
+            identifier: identifier_val,
             cover_image: cover_image.read().clone(),
             hashtags: hashtags.read().clone(),
             created_at: 0,
             updated_at: 0,
         };
         let saved_hash = *content_hash.read();
+        let session_gen = auth_store::session_generation();
         last_auto_save.set(now);
         draft_status.set(DraftStatus::Saving);
         let save_gen = auto_save_gen.bump();
         spawn(async move {
+            if !auth_store::session_current(session_gen) || !*HAS_SIGNER.peek() {
+                return;
+            }
             match save_draft(&draft).await {
                 Ok(event_id) => {
-                    if auto_save_gen.current() != save_gen {
+                    if auto_save_gen.is_stale(save_gen)
+                        || !auth_store::session_current(session_gen)
+                    {
                         return;
                     }
                     loaded_draft_id.set(Some(draft.identifier.clone()));
@@ -258,7 +359,9 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                     log::info!("Draft auto-saved");
                 }
                 Err(e) => {
-                    if auto_save_gen.current() != save_gen {
+                    if auto_save_gen.is_stale(save_gen)
+                        || !auth_store::session_current(session_gen)
+                    {
                         return;
                     }
                     log::error!("Failed to auto-save draft: {}", e);
@@ -276,13 +379,17 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         navigator.go_back();
     };
     let handle_save_draft = move |_| {
+        if !*HAS_SIGNER.peek() {
+            error_message.set(Some("Sign in with a signer to save drafts".to_string()));
+            return;
+        }
         let draft = ArticleDraft {
-            title: title.read().clone(),
-            summary: summary.read().clone(),
-            content: content.read().clone(),
-            identifier: identifier.read().clone(),
-            cover_image: cover_image.read().clone(),
-            hashtags: hashtags.read().clone(),
+            title: title.peek().clone(),
+            summary: summary.peek().clone(),
+            content: content.peek().clone(),
+            identifier: identifier.peek().clone(),
+            cover_image: cover_image.peek().clone(),
+            hashtags: hashtags.peek().clone(),
             created_at: 0,
             updated_at: 0,
         };
@@ -292,14 +399,20 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
             ));
             return;
         }
-        let saved_hash = *content_hash.read();
+        let saved_hash = *content_hash.peek();
+        let session_gen = auth_store::session_generation();
         let save_gen = auto_save_gen.bump();
         draft_status.set(DraftStatus::Saving);
         spawn(async move {
+            if !auth_store::session_current(session_gen) || !*HAS_SIGNER.peek() {
+                return;
+            }
             let now = crate::platform::timestamp::now_secs();
             match save_draft(&draft).await {
                 Ok(event_id) => {
-                    if auto_save_gen.current() != save_gen {
+                    if auto_save_gen.is_stale(save_gen)
+                        || !auth_store::session_current(session_gen)
+                    {
                         return;
                     }
                     last_auto_save.set(now);
@@ -312,7 +425,9 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                     });
                 }
                 Err(e) => {
-                    if auto_save_gen.current() != save_gen {
+                    if auto_save_gen.is_stale(save_gen)
+                        || !auth_store::session_current(session_gen)
+                    {
                         return;
                     }
                     log::error!("Failed to save draft: {}", e);
@@ -323,19 +438,29 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         });
     };
     let handle_publish_confirm = move |config: PublishConfig| {
-        let title_val = title.read().clone();
-        let summary_val = summary.read().clone();
-        let content_val = content.read().clone();
-        let identifier_val = identifier.read().clone();
-        let cover_image_val = cover_image.read().clone();
-        let tags_vec = hashtags.read().clone();
-        let publish_opts = nostr_opts.read().to_publish_options();
-        let draft_id = loaded_draft_id.read().clone();
+        if !*HAS_SIGNER.peek() {
+            error_message.set(Some("No signer available to publish article".to_string()));
+            show_publish_dialog.set(false);
+            return;
+        }
+        let title_val = title.peek().clone();
+        let summary_val = summary.peek().clone();
+        let content_val = content.peek().clone();
+        let identifier_val = identifier.peek().clone();
+        let cover_image_val = cover_image.peek().clone();
+        let tags_vec = hashtags.peek().clone();
+        let publish_opts = nostr_opts.peek().to_publish_options();
+        let draft_id = loaded_draft_id.peek().clone();
+        let preserved_published_at = *original_published_at.peek();
+        let session_gen = auth_store::session_generation();
+        let expected_pk = crate::stores::nostr_client::get_cached_pubkey().ok();
         is_publishing.set(true);
         error_message.set(None);
         show_publish_dialog.set(false);
-        let preserved_published_at = *original_published_at.read();
         spawn(async move {
+            if !auth_store::session_current(session_gen) || !*HAS_SIGNER.peek() {
+                return;
+            }
             match crate::stores::nostr_client::publish_article_with_options_and_published_at(
                 title_val.clone(),
                 summary_val.clone(),
@@ -349,6 +474,9 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
             .await
             {
                 Ok(result) => {
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
                     let event_id = result.event_id.clone();
                     log::info!("Article published successfully: {}", event_id);
                     unsaved.mark_saved(*content_hash.peek());
@@ -357,22 +485,34 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                     {
                         port.push_optimistic_event(event);
                     }
-                    if let Some(ref id) = draft_id
-                        && let Err(e) = delete_draft(id).await {
+                    if let Some(ref id) = draft_id {
+                        if !auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        if let Err(e) = delete_draft(id).await {
                             log::warn!("Failed to delete draft after publish: {}", e);
                         }
+                        if !auth_store::session_current(session_gen) {
+                            return;
+                        }
+                    }
                     if config.promote_to_feed || publish_opts.promote_to_feed {
+                        if !auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        let Some(pubkey) = expected_pk else {
+                            return;
+                        };
+                        let current_pk = crate::stores::nostr_client::get_cached_pubkey().ok();
+                        if current_pk != Some(pubkey) {
+                            return;
+                        }
                         let naddr_str = {
                             use nostr::prelude::*;
-                            match crate::stores::nostr_client::get_cached_pubkey() {
-                                Ok(pubkey) => {
-                                    let coord = Coordinate::new(Kind::LongFormTextNote, pubkey)
-                                        .identifier(identifier_val.clone());
-                                    let nip19_coord = Nip19Coordinate::new(coord, vec![]);
-                                    nip19_coord.to_bech32().unwrap_or_else(|_| event_id.clone())
-                                }
-                                Err(_) => event_id.clone(),
-                            }
+                            let coord = Coordinate::new(Kind::LongFormTextNote, pubkey)
+                                .identifier(identifier_val.clone());
+                            let nip19_coord = Nip19Coordinate::new(coord, vec![]);
+                            nip19_coord.to_bech32().unwrap_or_else(|_| event_id.clone())
                         };
                         if let Err(e) = crate::stores::nostr_client::promote_event_to_feed(
                             &format!("New article: {title_val}"),
@@ -384,11 +524,17 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                         {
                             log::warn!("Failed to create promotion note: {}", e);
                         }
+                        if !auth_store::session_current(session_gen) {
+                            return;
+                        }
                     }
                     is_publishing.set(false);
                     navigator.push(crate::route_paths::articles());
                 }
                 Err(e) => {
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
                     log::error!("Failed to publish article: {}", e);
                     error_message.set(Some(format!("Failed to publish: {}", e)));
                     is_publishing.set(false);
@@ -526,7 +672,8 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
     };
     let is_saving_draft = matches!(*draft_status.read(), DraftStatus::Saving);
     let has_unsaved_draft = matches!(*draft_status.read(), DraftStatus::Dirty);
-    let can_save_draft = !title.read().is_empty() && !identifier.read().is_empty();
+    let can_save_draft =
+        !title.read().is_empty() && !identifier.read().is_empty() && *HAS_SIGNER.read();
     let preview_tags: Vec<Vec<String>> = {
         let mut t = Vec::new();
         if !identifier.read().trim().is_empty() {
@@ -562,7 +709,7 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
             submit_label: if is_editing_published {
                 "Save Changes".to_string()
             } else {
-                "Publish".to_string()
+                tr("common.publish")
             },
             submitting_label: if is_editing_published {
                 "Saving…".to_string()

@@ -1792,3 +1792,90 @@ fn test_cashu_escrow_settled_to_dispute_action_allowed_and_lightning_blocked() {
     assert_eq!(ln_status, None);
     assert!(ln.dispute_id.is_none());
 }
+
+#[test]
+fn test_fiat_sent_ok_preserves_armed_peer_cancel_initiator() {
+    use crate::stores::mostro::trade_store::CancelInitiator;
+
+    let mut trade = default_test_trade(TradeStatus::Active);
+    // Step 1: Seller initiates cooperative cancel while trade is Active.
+    let (st1, _) = apply_mostro_action_from(
+        &mut trade,
+        A::CooperativeCancelInitiatedByPeer,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(st1, Some(TradeStatus::CancelPending));
+    trade.status = TradeStatus::CancelPending;
+    assert_eq!(trade.cancel_initiator, Some(CancelInitiator::Peer));
+
+    // Step 2: Buyer ignores cancel and marks FiatSent -> daemon replies FiatSentOk.
+    // Because the daemon keeps `cancel_initiator_pubkey` armed in SQLite, `FiatSentOk`
+    // MUST preserve `trade.cancel_initiator == Some(CancelInitiator::Peer)`.
+    let (st2, _) = apply_mostro_action_from(
+        &mut trade,
+        A::FiatSentOk,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(st2, Some(TradeStatus::FiatSent));
+    assert!(trade.fiat_was_sent);
+    assert_eq!(
+        trade.cancel_initiator,
+        Some(CancelInitiator::Peer),
+        "FiatSentOk must preserve armed peer cancel_initiator"
+    );
+}
+
+#[test]
+fn test_cooperatively_canceled_blocks_dispute_and_actions_filter_untrusted_cashu_mints() {
+    let dispute_id = uuid::Uuid::new_v4();
+    let mut canceled = default_test_trade(TradeStatus::CooperativelyCanceled);
+    let (st, _) = apply_mostro_action_from(
+        &mut canceled,
+        A::DisputeInitiatedByPeer,
+        &Some(P::Dispute(dispute_id, None)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(st, None, "CooperativelyCanceled must not transition to Dispute");
+    assert!(canceled.dispute_id.is_none());
+
+    // Untrusted loopback/private cashu_mint_url in WaitingSellerToPay / NewOrder must be ignored.
+    let mut trade = default_test_trade(TradeStatus::Pending);
+    let bad_order = mostro_core::prelude::SmallOrder {
+        cashu_mint_url: Some("http://127.0.0.1:3338".to_string()),
+        ..Default::default()
+    };
+    let _ = apply_mostro_action_from(
+        &mut trade,
+        A::WaitingSellerToPay,
+        &Some(P::Order(bad_order)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(trade.cashu_mint_url, None);
+
+    let good_order = mostro_core::prelude::SmallOrder {
+        cashu_mint_url: Some("HTTPS://Mint.Example.com:443/".to_string()),
+        ..Default::default()
+    };
+    let _ = apply_mostro_action_from(
+        &mut trade,
+        A::WaitingSellerToPay,
+        &Some(P::Order(good_order)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(
+        trade.cashu_mint_url.as_deref(),
+        Some("https://mint.example.com")
+    );
+}

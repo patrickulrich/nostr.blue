@@ -13,10 +13,12 @@
 //! while preserving the pristine `RelayEditSnapshot` guard against background overwrites.
 
 use super::catalog::SettingsCategory;
+use super::devtools_drawer::DevToolsDrawer;
+use super::list_backup_section::ListConflictAlertBanner;
 use super::shell::SettingsShell;
 use crate::components::icons::{
-    AlertTriangleIcon, CheckCircleIcon, GlobeIcon, LockIcon, MailIcon, PlayIcon, RadioIcon,
-    RefreshIcon, SearchIcon, ShieldIcon, TrashIcon, XCircleIcon, XIcon,
+    AlertTriangleIcon, CheckCircleIcon, CodeBracketIcon, GlobeIcon, LockIcon, MailIcon, PlayIcon,
+    RadioIcon, RefreshIcon, SearchIcon, ShieldIcon, TrashIcon, XCircleIcon, XIcon,
 };
 use crate::components::{
     RelayDisplayName, RelayUrlInput, SettingsSectionCard, SettingsStatusPill, SettingsTone,
@@ -165,6 +167,7 @@ pub fn SettingsRelays() -> Element {
     let mut auth_decisions_tick = use_signal(|| 0u32);
     let mut pool_refresh_tick = use_signal(|| 0u32);
     let mut checkup_relay_url = use_signal(|| None::<String>);
+    let mut devtools_open = use_signal(|| false);
 
     let mut general_relays = use_signal(|| {
         relay::USER_RELAY_METADATA
@@ -620,13 +623,24 @@ pub fn SettingsRelays() -> Element {
             page_subtitle: Some("NIP-65 outbox/inbox, DM relays, NIP-42 auth rules, and live pool".to_string()),
             wide_content: true,
             header_right: Some(rsx! {
-                Link {
-                    to: Route::RelayExplorer {},
-                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 text-xs font-semibold transition",
-                    GlobeIcon { class: "w-3.5 h-3.5".to_string() }
-                    "Explore"
+                div { class: "flex items-center gap-2",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs font-semibold transition cursor-pointer",
+                        onclick: move |_| devtools_open.set(true),
+                        CodeBracketIcon { class: "w-3.5 h-3.5".to_string() }
+                        "DevTools"
+                    }
+                    Link {
+                        to: Route::RelayExplorer {},
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 text-xs font-semibold transition",
+                        GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Explore"
+                    }
                 }
             }),
+
+            ListConflictAlertBanner {}
 
             // Sub-navigation switch between Relays & Privacy
             div { class: "flex items-center justify-between gap-3 flex-wrap",
@@ -1779,6 +1793,8 @@ pub fn SettingsRelays() -> Element {
                     }
                 }
             }
+
+            DevToolsDrawer { open: devtools_open }
         }
     }
 }

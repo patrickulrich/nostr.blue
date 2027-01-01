@@ -39,6 +39,7 @@ use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, faith_store, nostr_client};
 use crate::utils::nip84;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -1024,7 +1025,7 @@ pub fn FaithBibleChapter(
                                     onclick: move |_| {
                                         retry.bump();
                                     },
-                                    "Try Again"
+                                    {tr("common.retry")}
                                 }
                             }
                         },

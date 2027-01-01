@@ -46,6 +46,10 @@ pub fn NoteViewer(
     let mut replies = use_signal(Vec::<NostrEvent>::new);
     let mut loading = use_signal(|| true);
     let mut loading_replies = use_signal(|| false);
+    let mut loading_earlier_parents = use_signal(|| false);
+    let mut exhausted_parent_ids: Signal<HashSet<EventId>> = use_signal(HashSet::new);
+    let mut reply_frontier: Signal<Vec<EventId>> = use_signal(Vec::new);
+    let mut loading_deeper_replies = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut interaction_counts: Signal<HashMap<String, InteractionCounts>> =
         use_signal(HashMap::new);
@@ -139,6 +143,10 @@ pub fn NoteViewer(
         // keeps a dying old stream from repopulating this after the clear.
         stream_deltas.lock().unwrap().clear();
         reply_ids.set(HashSet::new());
+        exhausted_parent_ids.set(HashSet::new());
+        loading_earlier_parents.set(false);
+        reply_frontier.set(Vec::new());
+        loading_deeper_replies.set(false);
         loading.set(initial_event.is_none());
         loading_replies.set(true);
         error.set(None);
@@ -240,7 +248,7 @@ pub fn NoteViewer(
             }
 
             let (parents_result, relay_replies_result, inbox_replies) = tokio::join!(
-                fetch_parents_with_hints(parent_ids, &clicked_note, 5),
+                fetch_parents_with_hints(parent_ids, &clicked_note, 8),
                 fetch_replies_from_relays(event_id, Some(root_author)),
                 fetch_replies_from_root_inbox(thread_root_id, &root_author)
             );
@@ -284,7 +292,11 @@ pub fn NoteViewer(
                 }
             }
 
-            let mut combined_replies = relay_replies_result.unwrap_or_default();
+            let (mut combined_replies, next_frontier) = match relay_replies_result {
+                Ok(res) => (res.replies, res.next_frontier),
+                Err(_) => (Vec::new(), Vec::new()),
+            };
+            reply_frontier.set(next_frontier);
             combined_replies.extend(inbox_replies);
             if !combined_replies.is_empty() {
                 let relay_count = combined_replies.len();
@@ -676,8 +688,9 @@ pub fn NoteViewer(
         });
     });
 
+    let note_id_for_drop = note_id.clone();
     use_drop(move || {
-        back_navigation::clear_active_note_back_context(&note_id);
+        back_navigation::clear_active_note_back_context(&note_id_for_drop);
         if let Some(handle) = interaction_stream_handle.write().take() {
             crate::platform::spawn::spawn_forever_catch_unwind("note_sub_cleanup", async move {
                 handle.unsubscribe().await;
@@ -750,6 +763,106 @@ pub fn NoteViewer(
                     }
                 }
             } else if let Some(event) = note_data.read().as_ref() {
+                {
+                    let parents_snapshot = parent_events.read();
+                    let oldest_node = parents_snapshot.first().unwrap_or(event);
+                    let next_unloaded_parent =
+                        crate::utils::thread_tree::get_parent_id(oldest_node).filter(|pid| {
+                            *pid != event.id
+                                && !parents_snapshot.iter().any(|p| p.id == *pid)
+                                && !exhausted_parent_ids.read().contains(pid)
+                        });
+                    let anchor_for_load = oldest_node.clone();
+                    drop(parents_snapshot);
+                    if let Some(target_pid) = next_unloaded_parent {
+                        let is_loading_more = *loading_earlier_parents.read();
+                        let note_id_for_back = note_id.clone();
+                        rsx! {
+                            div { class: "px-4 py-2 border-b border-border bg-muted/20 flex items-center justify-center",
+                                button {
+                                    r#type: "button",
+                                    disabled: is_loading_more,
+                                    class: "inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium text-primary hover:bg-accent border border-border transition cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        if *loading_earlier_parents.peek() {
+                                            return;
+                                        }
+                                        loading_earlier_parents.set(true);
+                                        let anchor = anchor_for_load.clone();
+                                        let load_gen = load_generation.current();
+                                        let back_id = note_id_for_back.clone();
+                                        spawn(async move {
+                                            let res = fetch_parents_with_hints(
+                                                vec![target_pid],
+                                                &anchor,
+                                                8,
+                                            )
+                                            .await;
+                                            if load_generation.current() != load_gen {
+                                                return;
+                                            }
+                                            match res {
+                                                Ok(pf) if !pf.parents.is_empty() => {
+                                                    let new_ids: Vec<EventId> =
+                                                        pf.parents.iter().map(|p| p.id).collect();
+                                                    let mut merged = parent_events.peek().clone();
+                                                    let before = merged.len();
+                                                    for p in pf.parents {
+                                                        if !merged.iter().any(|e| e.id == p.id) {
+                                                            merged.push(p);
+                                                        }
+                                                    }
+                                                    if merged.len() == before {
+                                                        exhausted_parent_ids.write().insert(target_pid);
+                                                    } else {
+                                                        merged.sort_compact_by_key(|a| a.created_at);
+                                                        back_navigation::set_active_note_back_context(
+                                                            back_id,
+                                                            merged.iter().map(|e| e.id.to_hex()).collect(),
+                                                            note_data.peek().as_ref().is_some_and(is_voice_message),
+                                                        );
+                                                        parent_events.set(merged);
+                                                        if !new_ids.is_empty()
+                                                            && let Ok(batch) =
+                                                                fetch_interaction_counts_batch_partitioned(
+                                                                    new_ids,
+                                                                    Duration::from_secs(5),
+                                                                    None,
+                                                                )
+                                                                .await
+                                                            && load_generation.current() == load_gen
+                                                        {
+                                                            let mut map = interaction_counts.write();
+                                                            for (id, c) in batch.counts {
+                                                                map.entry(id)
+                                                                    .and_modify(|e| e.merge_max(&c))
+                                                                    .or_insert(c);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                _ => {
+                                                    exhausted_parent_ids.write().insert(target_pid);
+                                                }
+                                            }
+                                            if load_generation.current() == load_gen {
+                                                loading_earlier_parents.set(false);
+                                            }
+                                        });
+                                    },
+                                    if is_loading_more {
+                                        SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                        "Loading earlier parents…"
+                                    } else {
+                                        "Load earlier parent"
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
                 if !parent_events.read().is_empty() {
                     div { class: "border-b-2 border-blue-500/20",
                         for parent in parent_events.read().iter() {
@@ -930,6 +1043,7 @@ pub fn NoteViewer(
                                         depth: 0,
                                         root_event: Some(event.clone()),
                                          precomputed_counts: interaction_counts.read().get(&node.event.id.to_hex()).cloned(),
+                                         counts_map: Some(interaction_counts),
                                          cached_muted_posts: cached_muted_posts.read().clone(),
                                          cached_blocked_users: cached_blocked_users.read().clone(),
                                          cached_muted_words: cached_muted_words.read().clone(),
@@ -942,6 +1056,83 @@ pub fn NoteViewer(
                                                 crate::utils::thread_tree::invalidate_thread_tree_cache(&root_event_id);
                                             }
                                         },
+                                    }
+                                }
+                            }
+                            if !reply_frontier.read().is_empty() && !*loading_replies.read() {
+                                div { class: "py-4 flex items-center justify-center",
+                                    button {
+                                        r#type: "button",
+                                        disabled: *loading_deeper_replies.read(),
+                                        class: "inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium text-primary hover:bg-accent border border-border transition cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| {
+                                            if *loading_deeper_replies.peek() {
+                                                return;
+                                            }
+                                            let frontier = reply_frontier.peek().clone();
+                                            if frontier.is_empty() {
+                                                return;
+                                            }
+                                            loading_deeper_replies.set(true);
+                                            let seen = reply_ids.peek().clone();
+                                            let load_gen = load_generation.current();
+                                            spawn(async move {
+                                                match fetch_deeper_replies_bfs(frontier, seen, 3).await {
+                                                    Ok(res) => {
+                                                        if load_generation.current() != load_gen {
+                                                            return;
+                                                        }
+                                                        let new_ids: Vec<EventId> =
+                                                            res.replies.iter().map(|e| e.id).collect();
+                                                        let new_events = res.replies.clone();
+                                                        reply_frontier.set(res.next_frontier);
+                                                        merge_new_replies(
+                                                            res.replies,
+                                                            replies,
+                                                            reply_ids,
+                                                            root_event_id,
+                                                        );
+                                                        if !new_events.is_empty() {
+                                                            spawn(async move {
+                                                                crate::utils::profile_prefetch::prefetch_event_authors(&new_events).await;
+                                                            });
+                                                        }
+                                                        if !new_ids.is_empty()
+                                                            && let Ok(batch) =
+                                                                fetch_interaction_counts_batch_partitioned(
+                                                                    new_ids,
+                                                                    Duration::from_secs(5),
+                                                                    None,
+                                                                )
+                                                                .await
+                                                            && load_generation.current() == load_gen
+                                                        {
+                                                            let mut map = interaction_counts.write();
+                                                            for (id, c) in batch.counts {
+                                                                map.entry(id)
+                                                                    .and_modify(|e| e.merge_max(&c))
+                                                                    .or_insert(c);
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        log::warn!("Load deeper replies failed: {}", e);
+                                                        if load_generation.current() == load_gen {
+                                                            reply_frontier.set(Vec::new());
+                                                        }
+                                                    }
+                                                }
+                                                if load_generation.current() == load_gen {
+                                                    loading_deeper_replies.set(false);
+                                                }
+                                            });
+                                        },
+                                        if *loading_deeper_replies.read() {
+                                            SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                            "Loading deeper replies…"
+                                        } else {
+                                            "Load deeper replies"
+                                        }
                                     }
                                 }
                             }

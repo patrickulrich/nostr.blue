@@ -148,7 +148,7 @@ pub fn ExpandedSeekBar() -> Element {
                     }
                     if duration > 0.0 && !markers.is_empty() {
                         for (idx, m) in markers.iter().enumerate() {
-                            if m.start_time > 0.5 && m.start_time < duration {
+                            if m.toc && m.start_time > 0.5 && m.start_time < duration {
                                 div {
                                     key: "tick-{idx}",
                                     class: if m.is_verse {

@@ -46,6 +46,7 @@ use crate::components::icons::{
     AlertTriangleIcon, ChevronDownIcon, ChevronUpIcon, EyeOffIcon, HeartIcon, PauseIcon, PlayIcon,
     RefreshIcon, SpinnerIcon, VideoIcon, VolumeIcon, VolumeXIcon, XIcon,
 };
+use crate::components::video::playback_surface::VertsStageSurfaceContext;
 use crate::components::video::{video_toggle_fullscreen, VideoPreloadMode};
 use crate::components::{Sheet, SheetContent, SheetSide};
 use crate::hooks::{
@@ -194,6 +195,24 @@ async fn load_webvtt_cues_from_tracks(tracks: &[CaptionTrack]) -> Vec<StageCapti
         .collect()
 }
 
+#[derive(Clone, PartialEq)]
+#[allow(dead_code)] // Fields participate in PartialEq change detection for use_reactive
+struct StageSyncKey {
+    bridge_ready: bool,
+    active_dom_id: String,
+    prev_dom_id: String,
+    next_dom_id: String,
+    active_is_hls: bool,
+    prev_is_hls: bool,
+    next_is_hls: bool,
+    active_override_url: Option<String>,
+    stage_remount_count: u64,
+    active_should_play: bool,
+    modal_blocks_playback: bool,
+    at_top: bool,
+    at_bottom: bool,
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub(crate) struct VertsPlayerProps {
     /// Optional 0ms handoff playlist seeded by `/videos`, `/profile`, or `VideoListViewer`.
@@ -235,12 +254,23 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     });
     let drop_instance_id = stage_instance_id.clone();
     use_drop(move || {
-        *VIDEO_CUSTOM_HEADER_ACTIVE.write() = false;
-        *VERTS_OVERLAY_OPEN.write() = false;
+        if dioxus::core::Runtime::try_current().is_some() {
+            if let Ok(mut w) = VIDEO_CUSTOM_HEADER_ACTIVE.resolve().try_write() {
+                *w = false;
+            }
+            if let Ok(mut w) = VERTS_OVERLAY_OPEN.resolve().try_write() {
+                *w = false;
+            }
+        }
         crate::platform::wake_lock::release_sync();
         verts_prefetch::cancel_in_flight_prefetch();
+        verts_prefetch::clear_ephemeral_blob_overrides();
         flush_seen_verts();
-        dispose_stage_bridge(&drop_instance_id);
+        if dioxus::core::try_consume_context::<std::rc::Rc<dyn dioxus::document::Document>>()
+            .is_some()
+        {
+            dispose_stage_bridge(&drop_instance_id);
+        }
     });
 
     // Determine initial source, events, index, and back route across Modes A, B, and C.
@@ -326,6 +356,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     let mut unattended_advances = use_signal(|| 0u32);
     let mut show_still_watching = use_signal(|| false);
     let mut consecutive_broken_skips = use_signal(|| 0u32);
+    let mut session_404_skipped_ids: Signal<HashSet<String>> = use_signal(HashSet::new);
     let broken_skip_guard = use_stale_guard();
 
     // Screen Wake Lock (`platform::wake_lock`: Web + Android AOSP, hidden on Desktop)
@@ -366,6 +397,12 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     let mut stage_hidden = use_signal(|| false);
     let mut stale_failover_by_dom: Signal<HashMap<String, u64>> = use_signal(HashMap::new);
     let mut detected_dims_by_dom: Signal<HashMap<String, (u32, u32)>> = use_signal(HashMap::new);
+    let stage_remount_count = use_signal(|| 0u64);
+    let slot_is_hls_by_dom: Signal<HashMap<String, bool>> = use_signal(HashMap::new);
+    use_context_provider(move || VertsStageSurfaceContext {
+        remount_count: stage_remount_count,
+        slot_is_hls: slot_is_hls_by_dom,
+    });
 
     // Captions & Top-Comment loop overlay state
     let mut active_caption_cue = use_signal(String::new);
@@ -390,12 +427,14 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     let mut just_followed_pk: Signal<Option<String>> = use_signal(|| None);
     let follow_badge_guard = use_stale_guard();
 
-    // Chrome overlays: source menu, settings menu, context menu, sheet, side panel, modals, undo hide
+    // Chrome overlays: source menu, settings menu, context menu, unified panel/sheet, modals, undo hide
     let mut source_menu_open = use_signal(|| false);
     let mut settings_menu_open = use_signal(|| false);
     let mut context_menu_pos: Signal<Option<(f64, f64)>> = use_signal(|| None);
-    let mut desktop_panel_open = use_signal(move || props.open_panel_by_default_on_desktop);
-    let mut mobile_sheet_open = use_signal(|| false);
+    let mut is_desktop_viewport = use_signal(|| !cfg!(feature = "mobile_platform"));
+    let mut panel_open =
+        use_signal(move || props.open_panel_by_default_on_desktop && !cfg!(feature = "mobile_platform"));
+    let mut panel_user_toggled = use_signal(|| false);
     let mut panel_tab = use_signal(|| SidePanelTab::Comments);
     let mut show_comment_composer = use_signal(|| false);
     let mut show_zap_modal = use_signal(|| false);
@@ -414,17 +453,18 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         }
     };
 
-    // Sync mobile sheet with `VERTS_OVERLAY_OPEN` so Escape / Android Back closes it first.
+    // Sync mobile bottom sheet with `VERTS_OVERLAY_OPEN` so Escape / Android Back closes it first.
     use_effect(move || {
-        let open = *mobile_sheet_open.read();
+        let open = *panel_open.read() && !*is_desktop_viewport.read();
         if *VERTS_OVERLAY_OPEN.peek() != open {
             *VERTS_OVERLAY_OPEN.write() = open;
         }
     });
     use_effect(move || {
         let global_open = *VERTS_OVERLAY_OPEN.read();
-        if !global_open && *mobile_sheet_open.peek() {
-            mobile_sheet_open.set(false);
+        if !global_open && *panel_open.peek() && !*is_desktop_viewport.peek() {
+            panel_user_toggled.set(true);
+            panel_open.set(false);
         }
     });
 
@@ -438,16 +478,30 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                 stage_hidden.set(!in_foreground);
                 if !in_foreground {
                     verts_prefetch::cancel_in_flight_prefetch();
-                    let dom = items
-                        .peek()
-                        .get(*current_index.peek())
-                        .map(|it| format!("verts-slot-{}", &it.event.id.to_hex()[..12]))
-                        .unwrap_or_default();
-                    if !dom.is_empty() {
+                    let active_info = items.peek().get(*current_index.peek()).map(|it| {
+                        let dom = format!("verts-slot-{}", &it.event.id.to_hex()[..12]);
+                        let is_hls = slot_is_hls_by_dom
+                            .peek()
+                            .get(&dom)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                parse_video_event_with_bandwidth(
+                                    &it.event,
+                                    PlaybackPreference::ShortLoop,
+                                    Some(*bandwidth_tier_sig.peek()),
+                                )
+                                .primary_is_hls
+                            });
+                        (dom, is_hls)
+                    });
+                    if let Some((dom, active_hls)) = active_info
+                        && !dom.is_empty()
+                    {
                         send_stage_cmd(StageCmd::ConfigureSlot {
                             dom_id: dom,
                             is_active: true,
-                            is_hls: false,
+                            is_hls: active_hls,
+                            preserve_hls: true,
                             muted: *is_muted.peek(),
                             playback_rate: speed_pct_to_rate(*playback_speed_pct.peek()),
                             resume_secs: None,
@@ -1175,7 +1229,11 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     };
 
     // Pause active playback whenever a modal or mobile bottom sheet opens.
-    let modal_blocks_playback = *mobile_sheet_open.read()
+    // Desktop side panel (`is_desktop_viewport == true`) never pauses playback.
+    let is_desktop_vp = *is_desktop_viewport.read();
+    let panel_open_val = *panel_open.read();
+    let mobile_sheet_active = panel_open_val && !is_desktop_vp;
+    let modal_blocks_playback = mobile_sheet_active
         || *show_comment_composer.read()
         || *show_zap_modal.read()
         || *show_share_modal.read()
@@ -1185,9 +1243,11 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         || *show_cw_details.read()
         || *show_still_watching.read();
 
-    // Suppress Auto-Advance whenever modals, desktop Comments, or Peek mode are active.
+    // Suppress Auto-Advance whenever modals, mobile sheet, desktop Comments, or Peek mode are active.
     let hold_auto_advance_now = move || {
-        *mobile_sheet_open.peek()
+        let open = *panel_open.peek();
+        let desktop = *is_desktop_viewport.peek();
+        (open && (!desktop || *panel_tab.peek() == SidePanelTab::Comments))
             || *show_comment_composer.peek()
             || *show_zap_modal.peek()
             || *show_share_modal.peek()
@@ -1196,13 +1256,13 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
             || pending_delete_event.peek().is_some()
             || *show_cw_details.peek()
             || *show_still_watching.peek()
-            || (*desktop_panel_open.peek() && *panel_tab.peek() == SidePanelTab::Comments)
             || *peek_mode.peek()
     };
 
     // Mount single streaming `document::Eval` bridge once when stage enters DOM.
     let bridge_inst_id = stage_instance_id.clone();
     let bridge_cont_id = stage_container_id.clone();
+    let open_panel_default_desktop = props.open_panel_by_default_on_desktop;
     use_effect(move || {
         let inst = bridge_inst_id.clone();
         let cont = bridge_cont_id.clone();
@@ -1245,8 +1305,22 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         web_save_data.set(save_data);
                         web_effective_type.set(effective_type);
                     }
+                    StageEvent::ViewportChange { is_desktop } => {
+                        if *is_desktop_viewport.peek() != is_desktop {
+                            is_desktop_viewport.set(is_desktop);
+                        }
+                        if !*panel_user_toggled.peek() {
+                            let want_default = open_panel_default_desktop && is_desktop;
+                            if *panel_open.peek() != want_default {
+                                panel_open.set(want_default);
+                            }
+                        }
+                    }
                     StageEvent::SlotObjectUrl { url, object_url } => {
                         verts_prefetch::set_slot_override_url(url, object_url);
+                    }
+                    StageEvent::SlotBlobRevoked { url, blob_url } => {
+                        verts_prefetch::remove_slot_override_if_matches(&url, &blob_url);
                     }
                     StageEvent::PrefetchMetric { bytes, elapsed_ms } => {
                         verts_prefetch::record_prefetch_sample(bytes, elapsed_ms);
@@ -1350,16 +1424,41 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         .as_ref()
         .map(|ev| format!("verts-slot-{}", &ev.id.to_hex()[..12]))
         .unwrap_or_default();
-    let prev_dom_id = active_idx_val
+    let prev_event = active_idx_val
         .checked_sub(1)
         .and_then(|i| items_rc.get(i))
-        .map(|it| format!("verts-slot-{}", &it.event.id.to_hex()[..12]))
-        .unwrap_or_default();
-    let next_dom_id = items_rc
+        .map(|it| it.event.clone());
+    let next_event = items_rc
         .get(active_idx_val + 1)
-        .map(|it| format!("verts-slot-{}", &it.event.id.to_hex()[..12]))
+        .map(|it| it.event.clone());
+    let prev_dom_id = prev_event
+        .as_ref()
+        .map(|ev| format!("verts-slot-{}", &ev.id.to_hex()[..12]))
         .unwrap_or_default();
-    let active_is_hls = active_parsed.as_ref().is_some_and(|p| p.primary_is_hls);
+    let next_dom_id = next_event
+        .as_ref()
+        .map(|ev| format!("verts-slot-{}", &ev.id.to_hex()[..12]))
+        .unwrap_or_default();
+    let prev_parsed = prev_event.as_ref().map(get_parsed);
+    let next_parsed = next_event.as_ref().map(get_parsed);
+    let slot_is_hls_snap = slot_is_hls_by_dom.read().clone();
+    let active_is_hls = slot_is_hls_snap
+        .get(&active_dom_id)
+        .copied()
+        .unwrap_or_else(|| active_parsed.as_ref().is_some_and(|p| p.primary_is_hls));
+    let prev_is_hls = slot_is_hls_snap
+        .get(&prev_dom_id)
+        .copied()
+        .unwrap_or_else(|| prev_parsed.as_ref().is_some_and(|p| p.primary_is_hls));
+    let next_is_hls = slot_is_hls_snap
+        .get(&next_dom_id)
+        .copied()
+        .unwrap_or_else(|| next_parsed.as_ref().is_some_and(|p| p.primary_is_hls));
+    let active_override_url = active_parsed
+        .as_ref()
+        .and_then(|p| p.primary_url.as_deref())
+        .and_then(verts_prefetch::lookup_slot_override_url);
+    let stage_remount_val = *stage_remount_count.read();
     let active_has_cw = active_parsed
         .as_ref()
         .is_some_and(|p| p.content_warning.is_some());
@@ -1399,66 +1498,70 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     // Push stage metadata & batched slot configuration in 1 IPC turn per change.
     let at_top = active_idx_val == 0;
     let at_bottom = active_idx_val + 1 >= items_rc.len() && !*has_more.read();
-    let stage_sync_key = (
-        bridge_ready_val,
-        active_dom_id.clone(),
-        prev_dom_id.clone(),
-        next_dom_id.clone(),
+    let stage_sync_key = StageSyncKey {
+        bridge_ready: bridge_ready_val,
+        active_dom_id: active_dom_id.clone(),
+        prev_dom_id: prev_dom_id.clone(),
+        next_dom_id: next_dom_id.clone(),
         active_is_hls,
+        prev_is_hls,
+        next_is_hls,
+        active_override_url,
+        stage_remount_count: stage_remount_val,
         active_should_play,
         modal_blocks_playback,
         at_top,
         at_bottom,
-    );
-    use_effect(use_reactive(
-        &stage_sync_key,
-        move |(ready, cur_dom, prev_dom, next_dom, is_hls, should_play, modal_open, top, bot)| {
-            if !ready {
-                return;
-            }
-            send_stage_cmd(StageCmd::SetStageMeta {
-                active_dom_id: cur_dom.clone(),
-                next_dom_id: next_dom.clone(),
-                prev_dom_id: prev_dom.clone(),
-                at_top: top,
-                at_bottom: bot,
-                modal_open,
+    };
+    use_effect(use_reactive(&stage_sync_key, move |key: StageSyncKey| {
+        if !key.bridge_ready {
+            return;
+        }
+        send_stage_cmd(StageCmd::SetStageMeta {
+            active_dom_id: key.active_dom_id.clone(),
+            next_dom_id: key.next_dom_id.clone(),
+            prev_dom_id: key.prev_dom_id.clone(),
+            at_top: key.at_top,
+            at_bottom: key.at_bottom,
+            modal_open: key.modal_blocks_playback,
+        });
+        if !key.prev_dom_id.is_empty() {
+            send_stage_cmd(StageCmd::ConfigureSlot {
+                dom_id: key.prev_dom_id,
+                is_active: false,
+                is_hls: key.prev_is_hls,
+                preserve_hls: key.prev_is_hls,
+                muted: true,
+                playback_rate: 1.0,
+                resume_secs: None,
+                should_play: false,
             });
-            if !prev_dom.is_empty() {
-                send_stage_cmd(StageCmd::ConfigureSlot {
-                    dom_id: prev_dom,
-                    is_active: false,
-                    is_hls: false,
-                    muted: true,
-                    playback_rate: 1.0,
-                    resume_secs: None,
-                    should_play: false,
-                });
-            }
-            if !next_dom.is_empty() {
-                send_stage_cmd(StageCmd::ConfigureSlot {
-                    dom_id: next_dom,
-                    is_active: false,
-                    is_hls: false,
-                    muted: true,
-                    playback_rate: 1.0,
-                    resume_secs: None,
-                    should_play: false,
-                });
-            }
-            if !cur_dom.is_empty() && !is_hls {
-                send_stage_cmd(StageCmd::ConfigureSlot {
-                    dom_id: cur_dom,
-                    is_active: true,
-                    is_hls: false,
-                    muted: *is_muted.peek(),
-                    playback_rate: speed_pct_to_rate(*playback_speed_pct.peek()),
-                    resume_secs: None,
-                    should_play,
-                });
-            }
-        },
-    ));
+        }
+        if !key.next_dom_id.is_empty() {
+            send_stage_cmd(StageCmd::ConfigureSlot {
+                dom_id: key.next_dom_id,
+                is_active: false,
+                is_hls: key.next_is_hls,
+                preserve_hls: key.next_is_hls,
+                muted: true,
+                playback_rate: 1.0,
+                resume_secs: None,
+                should_play: false,
+            });
+        }
+        if !key.active_dom_id.is_empty() && !key.active_is_hls {
+            send_stage_cmd(StageCmd::ConfigureSlot {
+                dom_id: key.active_dom_id,
+                is_active: true,
+                is_hls: false,
+                preserve_hls: false,
+                muted: *is_muted.peek(),
+                playback_rate: speed_pct_to_rate(*playback_speed_pct.peek()),
+                resume_secs: None,
+                should_play: key.active_should_play,
+            });
+        }
+    }));
 
     // Live mute & playback-rate sync over the single streaming bridge.
     use_effect(use_reactive(
@@ -2019,7 +2122,10 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         };
         items.set(Rc::new(cur));
         current_index.set(next_idx);
-        mobile_sheet_open.set(false);
+        if !*is_desktop_viewport.peek() {
+            panel_user_toggled.set(true);
+            panel_open.set(false);
+        }
         last_hidden_item.set(Some((pos, removed)));
         let tok = undo_hide_guard.bump();
         spawn(async move {
@@ -2078,7 +2184,10 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         current_index.set(next_idx);
                     }
                     pending_delete_event.set(None);
-                    mobile_sheet_open.set(false);
+                    if !*is_desktop_viewport.peek() {
+                        panel_user_toggled.set(true);
+                        panel_open.set(false);
+                    }
                     toast.success("Deletion request sent".to_string(), ToastOptions::new());
                 }
                 Err(e) => {
@@ -2240,6 +2349,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     rsx! {
         div {
             class: "fixed inset-x-0 top-0 bottom-verts-chrome sm:bottom-[var(--persistent-player-offset,0px)] z-40 bg-black text-white flex overflow-hidden select-none outline-none",
+            "data-verts-stage": "true",
             tabindex: "0",
             onkeydown: move |e: KeyboardEvent| {
                 if e.is_auto_repeating()
@@ -2252,14 +2362,17 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                 match e.key() {
                     Key::ArrowDown => {
                         e.prevent_default();
+                        e.stop_propagation();
                         step_next(true);
                     }
                     Key::ArrowUp => {
                         e.prevent_default();
+                        e.stop_propagation();
                         step_prev();
                     }
                     Key::ArrowLeft => {
                         e.prevent_default();
+                        e.stop_propagation();
                         if !active_dom_for_keys.is_empty() {
                             send_stage_cmd(StageCmd::Seek {
                                 dom_id: active_dom_for_keys.clone(),
@@ -2271,6 +2384,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                     }
                     Key::ArrowRight => {
                         e.prevent_default();
+                        e.stop_propagation();
                         if !active_dom_for_keys.is_empty() {
                             send_stage_cmd(StageCmd::Seek {
                                 dom_id: active_dom_for_keys.clone(),
@@ -2282,47 +2396,73 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("j") => {
                         e.prevent_default();
+                        e.stop_propagation();
                         step_next(true);
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("k") => {
                         e.prevent_default();
+                        e.stop_propagation();
                         step_prev();
                     }
                     Key::Character(ref s) if s == " " => {
                         e.prevent_default();
+                        e.stop_propagation();
                         toggle_play_pause_active();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("m") => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         toggle_mute_fn();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("l") => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         trigger_like(true);
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("r") => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         trigger_repost();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("z") && can_zap_active => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         show_zap_modal.set(true);
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("s") => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         show_share_modal.set(true);
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("b") => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         toggle_bm_keys();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("a") => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         toggle_auto_advance_fn();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("c") => {
-                        desktop_panel_open.with_mut(|v| *v = !*v);
+                        e.prevent_default();
+                        e.stop_propagation();
+                        panel_user_toggled.set(true);
+                        panel_open.with_mut(|v| *v = !*v);
                     }
                     Key::Character(ref s) if s == "[" => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         step_speed_fn(-1);
                     }
                     Key::Character(ref s) if s == "]" => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         step_speed_fn(1);
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("f") => {
+                        e.prevent_default();
+                        e.stop_propagation();
                         let cid = stage_cont_for_fs.clone();
                         let vid = active_dom_for_keys.clone();
                         spawn(async move {
@@ -2331,14 +2471,20 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                     }
                     Key::Escape => {
                         if context_menu_pos.peek().is_some() {
+                            e.stop_propagation();
                             context_menu_pos.set(None);
                         } else if *settings_menu_open.peek() {
+                            e.stop_propagation();
                             settings_menu_open.set(false);
                         } else if *source_menu_open.peek() {
+                            e.stop_propagation();
                             source_menu_open.set(false);
-                        } else if *mobile_sheet_open.peek() {
-                            mobile_sheet_open.set(false);
+                        } else if *panel_open.peek() {
+                            e.stop_propagation();
+                            panel_user_toggled.set(true);
+                            panel_open.set(false);
                         } else if *pinned_immersive.peek() {
+                            e.stop_propagation();
                             pinned_immersive.set(false);
                         }
                     }
@@ -2427,7 +2573,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                 // Quiet dismissible "All caught up" banner when entering already-seen shorts
                 if show_caught_up_banner {
                     div {
-                        class: "absolute top-[60px] inset-x-3 z-25 flex justify-center pointer-events-none",
+                        class: "absolute top-[calc(var(--safe-area-top,env(safe-area-inset-top,0px))+60px)] inset-x-3 z-25 flex justify-center pointer-events-none",
                         "data-verts-no-swipe": "",
                         div {
                             class: "pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-950/85 border border-white/15 text-xs text-white/90 backdrop-blur-md shadow-lg max-w-full",
@@ -2541,19 +2687,35 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                     }
                                 },
                                 on_all_failed: move |(is_cur, reason): (bool, String)| {
-                                    // Confirmed 404/410 auto-skip when Auto-Advance is active (max 3 consecutive).
+                                    // Session-only confirmed 404/410 auto-skip (never on 401/403),
+                                    // guarded one-shot per active video so duplicate errors never double-skip.
                                     if is_cur
                                         && *auto_advance.peek()
                                         && !hold_auto_advance_now()
                                         && reason.starts_with("404:")
                                     {
+                                        let Some(cur_id) = items
+                                            .peek()
+                                            .get(*current_index.peek())
+                                            .map(|it| it.event.id.to_hex())
+                                        else {
+                                            return;
+                                        };
+                                        if !session_404_skipped_ids.write().insert(cur_id.clone()) {
+                                            return;
+                                        }
                                         let count = *consecutive_broken_skips.peek();
                                         if count < MAX_CONSECUTIVE_BROKEN_SKIPS {
                                             consecutive_broken_skips.set(count + 1);
                                             let tok = broken_skip_guard.bump();
                                             spawn(async move {
                                                 sleep_ms(1500).await;
-                                                if !broken_skip_guard.is_stale(tok)
+                                                let still_same_active = items
+                                                    .peek()
+                                                    .get(*current_index.peek())
+                                                    .is_some_and(|it| it.event.id.to_hex() == cur_id);
+                                                if still_same_active
+                                                    && !broken_skip_guard.is_stale(tok)
                                                     && *auto_advance.peek()
                                                     && !hold_auto_advance_now()
                                                 {
@@ -2585,7 +2747,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                 button {
                                     r#type: "button",
                                     "data-verts-no-swipe": "",
-                                    class: "absolute top-16 left-3 z-25 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-200 text-[11px] font-semibold backdrop-blur-md transition cursor-pointer",
+                                    class: "absolute top-[calc(var(--safe-area-top,env(safe-area-inset-top,0px))+64px)] left-3 z-25 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-200 text-[11px] font-semibold backdrop-blur-md transition cursor-pointer",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         show_cw_details.set(true);
@@ -2603,8 +2765,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                     on_open_comments: move |_| {
                                         top_comment_visible.set(false);
                                         panel_tab.set(SidePanelTab::Comments);
-                                        desktop_panel_open.set(true);
-                                        mobile_sheet_open.set(true);
+                                        panel_user_toggled.set(true);
+                                        panel_open.set(true);
                                     },
                                     on_dismiss: {
                                         let dismiss_id = active_id_hex.clone();
@@ -2687,7 +2849,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                 button {
                                     r#type: "button",
                                     "data-verts-no-swipe": "",
-                                    class: "absolute top-16 left-1/2 -translate-x-1/2 z-25 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-black/70 hover:bg-black/85 border border-white/20 text-white text-xs font-medium backdrop-blur-md transition cursor-pointer",
+                                    class: "absolute top-[calc(var(--safe-area-top,env(safe-area-inset-top,0px))+64px)] left-1/2 -translate-x-1/2 z-25 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-black/70 hover:bg-black/85 border border-white/20 text-white text-xs font-medium backdrop-blur-md transition cursor-pointer",
                                     onclick: move |e| {
                                         e.stop_propagation();
                                         toggle_mute_fn();
@@ -2765,7 +2927,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                             },
                                             on_open_creator: move |_| {
                                                 panel_tab.set(SidePanelTab::Creator);
-                                                desktop_panel_open.set(true);
+                                                panel_user_toggled.set(true);
+                                                panel_open.set(true);
                                             },
                                             on_select_hashtag: move |tag| {
                                                 switch_source(VertsSessionSource::Hashtag { tag });
@@ -2801,8 +2964,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                             },
                                             on_open_details: move |_| {
                                                 panel_tab.set(SidePanelTab::Details);
-                                                desktop_panel_open.set(true);
-                                                mobile_sheet_open.set(true);
+                                                panel_user_toggled.set(true);
+                                                panel_open.set(true);
                                             },
                                         }
 
@@ -2821,8 +2984,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                                 on_like: move |_| trigger_like(true),
                                                 on_open_comments: move |_| {
                                                     panel_tab.set(SidePanelTab::Comments);
-                                                    desktop_panel_open.set(true);
-                                                    mobile_sheet_open.set(true);
+                                                    panel_user_toggled.set(true);
+                                                    panel_open.set(true);
                                                 },
                                                 on_repost: move |_| trigger_repost(),
                                                 on_open_zap: move |_| show_zap_modal.set(true),
@@ -2833,8 +2996,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                                 on_open_share: move |_| show_share_modal.set(true),
                                                 on_open_details: move |_| {
                                                     panel_tab.set(SidePanelTab::Details);
-                                                    desktop_panel_open.set(true);
-                                                    mobile_sheet_open.set(true);
+                                                    panel_user_toggled.set(true);
+                                                    panel_open.set(true);
                                                 },
                                             }
                                         }
@@ -2890,7 +3053,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                     on_like: move |_| trigger_like(true),
                                     on_open_comments: move |_| {
                                         panel_tab.set(SidePanelTab::Comments);
-                                        desktop_panel_open.set(true);
+                                        panel_user_toggled.set(true);
+                                        panel_open.set(true);
                                     },
                                     on_repost: move |_| trigger_repost(),
                                     on_open_zap: move |_| show_zap_modal.set(true),
@@ -2901,7 +3065,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                     on_open_share: move |_| show_share_modal.set(true),
                                     on_open_details: move |_| {
                                         panel_tab.set(SidePanelTab::Details);
-                                        desktop_panel_open.set(true);
+                                        panel_user_toggled.set(true);
+                                        panel_open.set(true);
                                     },
                                 }
                             }
@@ -3002,7 +3167,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
             }
 
             // Desktop Side-Docked 3-Tab Panel (`>= 1024px`)
-            if *desktop_panel_open.read() {
+            if panel_open_val && is_desktop_vp {
                 if let (Some(ev), Some(parsed)) = (&active_event, &active_parsed) {
                     aside {
                         class: "hidden lg:flex flex-col w-[380px] xl:w-[400px] h-full bg-background text-foreground border-l border-border shrink-0",
@@ -3019,7 +3184,10 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                             cached_blocked_users: cached_blocked_users.read().clone(),
                             cached_muted_words: cached_muted_words.read().clone(),
                             on_tab_change: move |t| panel_tab.set(t),
-                            on_close: move |_| desktop_panel_open.set(false),
+                            on_close: move |_| {
+                                panel_user_toggled.set(true);
+                                panel_open.set(false);
+                            },
                             on_open_composer: move |_| show_comment_composer.set(true),
                             on_open_save_list: move |_| show_save_list_modal.set(true),
                             on_open_report: move |_| show_report_modal.set(true),
@@ -3052,14 +3220,15 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
             }
 
             // Mobile & Tablet Bottom Sheet (`< 1024px`) synced with `VERTS_OVERLAY_OPEN`
-            if *mobile_sheet_open.read() {
+            if mobile_sheet_active {
                 if let (Some(ev), Some(parsed)) = (&active_event, &active_parsed) {
                     Sheet {
                         open: true,
                         class: "lg:hidden",
                         on_open_change: move |next: bool| {
                             if !next {
-                                mobile_sheet_open.set(false);
+                                panel_user_toggled.set(true);
+                                panel_open.set(false);
                             }
                         },
                         SheetContent {
@@ -3078,39 +3247,50 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                 cached_blocked_users: cached_blocked_users.read().clone(),
                                 cached_muted_words: cached_muted_words.read().clone(),
                                 on_tab_change: move |t| panel_tab.set(t),
-                                on_close: move |_| mobile_sheet_open.set(false),
+                                on_close: move |_| {
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
+                                },
                                 on_open_composer: move |_| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     show_comment_composer.set(true);
                                 },
                                 on_open_save_list: move |_| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     show_save_list_modal.set(true);
                                 },
                                 on_open_report: move |_| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     show_report_modal.set(true);
                                 },
                                 on_open_zap: move |_| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     show_zap_modal.set(true);
                                 },
                                 on_edit_short: move |edit_ev: Event| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     set_verts_edit_draft(edit_ev);
                                     nav.push(crate::route_paths::video_new_portrait());
                                 },
                                 on_request_delete_short: move |del_ev: Event| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     pending_delete_event.set(Some(del_ev));
                                 },
                                 on_hide_short: move |hide_ev: Event| hide_short_session(hide_ev),
                                 on_select_hashtag: move |tag| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     switch_source(VertsSessionSource::Hashtag { tag });
                                 },
                                 on_select_creator_video: move |(pk, name, list, idx)| {
-                                    mobile_sheet_open.set(false);
+                                    panel_user_toggled.set(true);
+                                    panel_open.set(false);
                                     skip_initial_fetch.set(true);
                                     source.set(VertsSessionSource::Author {
                                         pubkey: pk,

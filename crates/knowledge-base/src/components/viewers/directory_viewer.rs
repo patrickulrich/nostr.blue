@@ -12,7 +12,7 @@ use crate::components::icons::{
 };
 use crate::components::{ShareModal, ShareTarget, UserAvatar, WotAuthorCue};
 use crate::hooks::{use_stale_guard, use_viewer_event, ViewerEventRef};
-use crate::stores::{directory_store, nostr_client, profiles};
+use crate::stores::{auth_store, directory_store, nostr_client, profiles};
 use crate::utils::format::format_npub_short;
 use crate::utils::nkbip04::{
     parse_directory, Directory, DirectoryTreeNode, MAX_DIRECTORY_DEPTH,
@@ -46,31 +46,42 @@ pub fn DirectoryViewer(naddr: String) -> Element {
     let is_loading = *viewer.loading.read();
     let error_msg = viewer.error.read().clone();
     let has_signer = *nostr_client::HAS_SIGNER.read();
+    let active_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
 
     let ev_id_key = event_opt.as_ref().map(|e| e.id.to_hex());
-    use_effect(use_reactive((&ev_id_key, &has_signer), move |(_, _)| {
-        let Some(ev) = viewer.event.peek().clone() else {
-            hydrated_dir.set(None);
-            subtree.set(None);
+    use_effect(use_reactive(
+        (&ev_id_key, &has_signer, &active_pubkey),
+        move |(_, _, _)| {
+            let token = hydrate_guard.bump();
+            let session_gen = auth_store::session_generation();
+            // Clear any previously decrypted private entries/subtree immediately on
+            // event or account change so prior account state never flashes or persists.
             decrypted_private.set(false);
-            return;
-        };
-        let Ok(mut dir) = parse_directory(&ev) else {
-            return;
-        };
-        let token = hydrate_guard.bump();
-        hydrated_dir.set(Some(dir.clone()));
-        spawn(async move {
-            let did_decrypt = directory_store::try_decrypt_directory_entries(&mut dir).await;
-            let (tree_node, _all) =
-                directory_store::fetch_directory_subtree(&dir, MAX_DIRECTORY_DEPTH).await;
-            if !hydrate_guard.is_stale(token) {
-                decrypted_private.set(did_decrypt);
-                hydrated_dir.set(Some(dir));
-                subtree.set(Some(tree_node));
-            }
-        });
-    }));
+            subtree.set(None);
+            let Some(ev) = viewer.event.peek().clone() else {
+                hydrated_dir.set(None);
+                return;
+            };
+            let Ok(mut dir) = parse_directory(&ev) else {
+                hydrated_dir.set(None);
+                return;
+            };
+            hydrated_dir.set(Some(dir.clone()));
+            spawn(async move {
+                let did_decrypt = directory_store::try_decrypt_directory_entries(&mut dir).await;
+                if hydrate_guard.is_stale(token) || !auth_store::session_current(session_gen) {
+                    return;
+                }
+                let (tree_node, _all) =
+                    directory_store::fetch_directory_subtree(&dir, MAX_DIRECTORY_DEPTH).await;
+                if !hydrate_guard.is_stale(token) && auth_store::session_current(session_gen) {
+                    decrypted_private.set(did_decrypt);
+                    hydrated_dir.set(Some(dir));
+                    subtree.set(Some(tree_node));
+                }
+            });
+        },
+    ));
 
     let dir_opt = hydrated_dir.read().clone();
     let title = dir_opt

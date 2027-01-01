@@ -20,6 +20,7 @@
     const MAX_EARLY_CANDIDATES_PER_PEER = 128;
     const STATS_INTERVAL_MS = 4000;
     const DISCONNECT_RESTART_DELAY_MS = 2500;
+    const ICE_RESTART_TIMEOUT_MS = 12000;
 
     function formatError(err) {
         if (!err) return 'Unknown WebRTC error';
@@ -110,6 +111,8 @@
             this.audioMuted = false;
             this.videoEnabled = false;
             this.audioOutputDeviceId = null;
+            this.teardownEpoch = 0;
+            this.mediaRequestId = 0;
         }
 
         _pushEvent(ev) {
@@ -223,18 +226,32 @@
         }
 
         async _triggerRenegotiation(peerPubkey, peer, iceRestart) {
-            if (!peer || !peer.active) return;
+            if (!peer || !peer.active) return false;
             const pc = peer.pc;
-            if (pc.signalingState === 'closed') return;
-            if (peer.makingOffer) return;
-            if (!iceRestart && pc.signalingState !== 'stable') return;
+            if (pc.signalingState === 'closed') return false;
+            if (peer.makingOffer) return false;
+            if (!iceRestart && pc.signalingState !== 'stable') return false;
+            const epoch = this.teardownEpoch;
             peer.makingOffer = true;
             try {
                 const offer = await pc.createOffer(
                     iceRestart ? { iceRestart: true } : undefined
                 );
-                if (!peer.active || pc.signalingState === 'closed') return;
+                if (
+                    !peer.active ||
+                    this.teardownEpoch !== epoch ||
+                    pc.signalingState === 'closed'
+                ) {
+                    return false;
+                }
                 await pc.setLocalDescription(offer);
+                if (
+                    !peer.active ||
+                    this.teardownEpoch !== epoch ||
+                    pc.signalingState === 'closed'
+                ) {
+                    return false;
+                }
                 const desc = pc.localDescription;
                 if (desc && desc.sdp) {
                     this._pushEvent({
@@ -243,12 +260,15 @@
                         sdp: desc.sdp,
                         sdp_type: desc.type || 'offer',
                     });
+                    return true;
                 }
+                return false;
             } catch (err) {
                 this._pushEvent({
                     type: 'error',
                     message: `Renegotiation failed for ${peerPubkey}: ${formatError(err)}`,
                 });
+                return false;
             } finally {
                 peer.makingOffer = false;
             }
@@ -339,10 +359,108 @@
             }, STATS_INTERVAL_MS);
         }
 
+        _clearIceRestartTimer(peer) {
+            if (peer.iceRestartTimer) {
+                clearTimeout(peer.iceRestartTimer);
+                peer.iceRestartTimer = null;
+            }
+        }
+
+        _emitTerminalFailure(peerPubkey, peer) {
+            if (!peer.active) return;
+            this._clearIceRestartTimer(peer);
+            if (peer.disconnectTimer) {
+                clearTimeout(peer.disconnectTimer);
+                peer.disconnectTimer = null;
+            }
+            peer.iceRestartInProgress = false;
+            peer.iceRestartSawProgress = false;
+            if (peer.lastReportedState !== 'failed') {
+                peer.lastReportedState = 'failed';
+                this._pushEvent({
+                    type: 'connection_state',
+                    peer_pubkey: peerPubkey,
+                    state: 'failed',
+                });
+            }
+        }
+
+        _beginIceRestart(peerPubkey, peer) {
+            if (!peer.active || peer.iceRestarted) return;
+            if (peer.disconnectTimer) {
+                clearTimeout(peer.disconnectTimer);
+                peer.disconnectTimer = null;
+            }
+            this._clearIceRestartTimer(peer);
+            peer.iceRestarted = true;
+            peer.iceRestartInProgress = true;
+            peer.iceRestartSawProgress = false;
+            peer.lastReportedState = 'restarting';
+            this._pushEvent({
+                type: 'connection_state',
+                peer_pubkey: peerPubkey,
+                state: 'restarting',
+            });
+
+            const epoch = this.teardownEpoch;
+            peer.iceRestartTimer = setTimeout(() => {
+                peer.iceRestartTimer = null;
+                if (!peer.active || this.teardownEpoch !== epoch) return;
+                const cur = peer.pc.connectionState || peer.pc.iceConnectionState;
+                if (cur === 'connected' || cur === 'completed') {
+                    return;
+                }
+                this._emitTerminalFailure(peerPubkey, peer);
+            }, ICE_RESTART_TIMEOUT_MS);
+
+            this._triggerRenegotiation(peerPubkey, peer, true)
+                .then((started) => {
+                    if (!started && peer.active && this.teardownEpoch === epoch && peer.iceRestartInProgress) {
+                        const cur = peer.pc.connectionState || peer.pc.iceConnectionState;
+                        if (cur !== 'connected' && cur !== 'completed' && !peer.makingOffer) {
+                            this._emitTerminalFailure(peerPubkey, peer);
+                        }
+                    }
+                })
+                .catch(() => {
+                    if (peer.active && this.teardownEpoch === epoch && peer.iceRestartInProgress) {
+                        this._emitTerminalFailure(peerPubkey, peer);
+                    }
+                });
+        }
+
         _handleConnectionState(peerPubkey, peer, rawState) {
             if (!peer.active) return;
             const state = rawState === 'completed' ? 'connected' : rawState;
-            if (!state || state === peer.lastReportedState) return;
+            if (!state) return;
+
+            if (
+                peer.iceRestartInProgress &&
+                (state === 'checking' || state === 'connecting' || state === 'new')
+            ) {
+                peer.iceRestartSawProgress = true;
+                return;
+            }
+
+            if (state === 'failed') {
+                if (!peer.iceRestarted) {
+                    this._beginIceRestart(peerPubkey, peer);
+                    return;
+                }
+                if (peer.iceRestartInProgress && !peer.iceRestartSawProgress) {
+                    // Paired connectionState/iceConnectionState callback from the same
+                    // initial failure before ICE restart transitions back to checking.
+                    return;
+                }
+                this._emitTerminalFailure(peerPubkey, peer);
+                return;
+            }
+
+            if (state === 'disconnected' && peer.iceRestartInProgress) {
+                return;
+            }
+
+            if (state === peer.lastReportedState) return;
             peer.lastReportedState = state;
 
             this._pushEvent({
@@ -353,24 +471,24 @@
 
             if (state === 'connected') {
                 peer.iceRestarted = false;
+                peer.iceRestartInProgress = false;
+                peer.iceRestartSawProgress = false;
+                this._clearIceRestartTimer(peer);
                 if (peer.disconnectTimer) {
                     clearTimeout(peer.disconnectTimer);
                     peer.disconnectTimer = null;
                 }
             } else if (state === 'closed') {
-                this._pushEvent({
-                    type: 'peer_ended',
-                    peer_pubkey: peerPubkey,
-                });
-            } else if (state === 'failed') {
+                this._clearIceRestartTimer(peer);
                 if (peer.disconnectTimer) {
                     clearTimeout(peer.disconnectTimer);
                     peer.disconnectTimer = null;
                 }
-                if (peer.active && !peer.iceRestarted) {
-                    peer.iceRestarted = true;
-                    this._triggerRenegotiation(peerPubkey, peer, true);
-                }
+                peer.iceRestartInProgress = false;
+                this._pushEvent({
+                    type: 'peer_ended',
+                    peer_pubkey: peerPubkey,
+                });
             } else if (state === 'disconnected') {
                 if (!peer.disconnectTimer && peer.active && !peer.iceRestarted) {
                     peer.disconnectTimer = setTimeout(() => {
@@ -379,8 +497,7 @@
                         const cur =
                             peer.pc.connectionState || peer.pc.iceConnectionState;
                         if (cur === 'disconnected' || cur === 'failed') {
-                            peer.iceRestarted = true;
-                            this._triggerRenegotiation(peerPubkey, peer, true);
+                            this._beginIceRestart(peerPubkey, peer);
                         }
                     }, DISCONNECT_RESTART_DELAY_MS);
                 }
@@ -421,7 +538,10 @@
                 audioSender: null,
                 statsTimer: null,
                 disconnectTimer: null,
+                iceRestartTimer: null,
                 iceRestarted: false,
+                iceRestartInProgress: false,
+                iceRestartSawProgress: false,
                 active: true,
                 makingOffer: false,
                 lastReportedState: null,
@@ -458,7 +578,8 @@
                     iceState === 'completed' ||
                     iceState === 'disconnected' ||
                     iceState === 'failed' ||
-                    iceState === 'closed'
+                    iceState === 'closed' ||
+                    (peer.iceRestartInProgress && iceState === 'checking')
                 ) {
                     this._handleConnectionState(peerPubkey, peer, iceState);
                 }
@@ -547,6 +668,8 @@
                 clearTimeout(peer.disconnectTimer);
                 peer.disconnectTimer = null;
             }
+            this._clearIceRestartTimer(peer);
+            peer.iceRestartInProgress = false;
             this._clearPeerElement(peerPubkey);
             if (peer.pc) {
                 try {
@@ -581,6 +704,9 @@
                         error: 'Media capture (getUserMedia) is not supported in this browser or WebView.',
                     };
                 }
+
+                const reqId = ++this.mediaRequestId;
+                const epoch = this.teardownEpoch;
 
                 if (this.localStream) {
                     this.localStream.getTracks().forEach((t) => {
@@ -617,6 +743,18 @@
                     video: videoConstraints,
                 });
 
+                if (this.teardownEpoch !== epoch || this.mediaRequestId !== reqId) {
+                    stream.getTracks().forEach((t) => {
+                        try {
+                            t.stop();
+                        } catch (_) {}
+                    });
+                    return {
+                        ok: false,
+                        error: 'Media capture superseded by call teardown or newer request.',
+                    };
+                }
+
                 this.localStream = stream;
                 this.audioMuted = false;
                 this.videoEnabled = !!video;
@@ -629,6 +767,12 @@
                 });
 
                 for (const [peerPubkey, peer] of this.peers.entries()) {
+                    if (this.teardownEpoch !== epoch) {
+                        return {
+                            ok: false,
+                            error: 'Call torn down while attaching media tracks.',
+                        };
+                    }
                     const added = this._attachLocalTracksToPeer(peer);
                     if (added && peer.pc.signalingState === 'stable') {
                         await this._triggerRenegotiation(peerPubkey, peer, false);
@@ -644,6 +788,7 @@
 
         async createOffer(peerPubkey, iceServers, relayOnly) {
             try {
+                const epoch = this.teardownEpoch;
                 const { peer, error } = this._ensurePeer(
                     peerPubkey,
                     iceServers,
@@ -653,7 +798,13 @@
 
                 this._attachLocalTracksToPeer(peer);
                 const offer = await peer.pc.createOffer();
+                if (this.teardownEpoch !== epoch || !peer.active) {
+                    return { ok: false, error: 'Call torn down during createOffer.' };
+                }
                 await peer.pc.setLocalDescription(offer);
+                if (this.teardownEpoch !== epoch || !peer.active) {
+                    return { ok: false, error: 'Call torn down during setLocalDescription.' };
+                }
                 const sdp = peer.pc.localDescription
                     ? peer.pc.localDescription.sdp
                     : offer.sdp;
@@ -665,6 +816,7 @@
 
         async acceptOfferCreateAnswer(peerPubkey, remoteSdp, iceServers, relayOnly) {
             try {
+                const epoch = this.teardownEpoch;
                 const { peer, error } = this._ensurePeer(
                     peerPubkey,
                     iceServers,
@@ -676,11 +828,23 @@
                     type: 'offer',
                     sdp: remoteSdp,
                 });
+                if (this.teardownEpoch !== epoch || !peer.active) {
+                    return { ok: false, error: 'Call torn down during setRemoteDescription.' };
+                }
                 await this._flushEarlyCandidates(peerPubkey, peer);
+                if (this.teardownEpoch !== epoch || !peer.active) {
+                    return { ok: false, error: 'Call torn down while flushing ICE candidates.' };
+                }
                 this._attachLocalTracksToPeer(peer);
 
                 const answer = await peer.pc.createAnswer();
+                if (this.teardownEpoch !== epoch || !peer.active) {
+                    return { ok: false, error: 'Call torn down during createAnswer.' };
+                }
                 await peer.pc.setLocalDescription(answer);
+                if (this.teardownEpoch !== epoch || !peer.active) {
+                    return { ok: false, error: 'Call torn down during setLocalDescription.' };
+                }
                 const sdp = peer.pc.localDescription
                     ? peer.pc.localDescription.sdp
                     : answer.sdp;
@@ -710,15 +874,26 @@
             }
         }
 
-        async applyRenegotiate(peerPubkey, remoteSdp, sdpType, iceServers, relayOnly) {
+        async applyRenegotiate(
+            peerPubkey,
+            remoteSdp,
+            sdpType,
+            _iceServers,
+            _relayOnly,
+            polite
+        ) {
             try {
+                const epoch = this.teardownEpoch;
                 const normalizedType = (sdpType || 'offer').toLowerCase();
-                const { peer, error } = this._ensurePeer(
-                    peerPubkey,
-                    iceServers,
-                    relayOnly
-                );
-                if (error) return { ok: false, error };
+                // P0-21: Never create a brand-new RTCPeerConnection for an unknown peer
+                // from a renegotiate message.
+                const peer = this.peers.get(peerPubkey);
+                if (!peer || !peer.active || peer.pc.signalingState === 'closed') {
+                    return {
+                        ok: false,
+                        error: `Rejected renegotiation for unknown or inactive peer ${peerPubkey}`,
+                    };
+                }
 
                 if (normalizedType === 'rollback') {
                     if (peer.pc.signalingState !== 'stable') {
@@ -728,16 +903,48 @@
                 }
 
                 if (normalizedType === 'offer') {
-                    if (peer.pc.signalingState === 'have-local-offer') {
-                        await peer.pc.setLocalDescription({ type: 'rollback' });
+                    const isPolite = polite !== false;
+                    const hasCollision =
+                        peer.makingOffer ||
+                        peer.pc.signalingState === 'have-local-offer';
+                    if (hasCollision) {
+                        if (!isPolite) {
+                            // Impolite (higher pubkey) wins glare: ignore colliding remote offer.
+                            return { ok: true, ignored_glare: true, answer_sdp: null };
+                        }
+                        // Polite (lower pubkey) loses glare: drop any unsent local offer
+                        // queued for this peer before rolling back.
+                        this.pendingEvents = this.pendingEvents.filter(
+                            (ev) =>
+                                !(
+                                    ev &&
+                                    ev.type === 'renegotiation_needed' &&
+                                    ev.peer_pubkey === peerPubkey
+                                )
+                        );
+                        if (peer.pc.signalingState !== 'stable') {
+                            await peer.pc.setLocalDescription({ type: 'rollback' });
+                        }
+                    }
+                    if (this.teardownEpoch !== epoch || !peer.active) {
+                        return { ok: false, error: 'Call torn down during renegotiation.' };
                     }
                     await peer.pc.setRemoteDescription({
                         type: 'offer',
                         sdp: remoteSdp,
                     });
+                    if (this.teardownEpoch !== epoch || !peer.active) {
+                        return { ok: false, error: 'Call torn down during renegotiation.' };
+                    }
                     await this._flushEarlyCandidates(peerPubkey, peer);
+                    if (this.teardownEpoch !== epoch || !peer.active) {
+                        return { ok: false, error: 'Call torn down during renegotiation.' };
+                    }
                     this._attachLocalTracksToPeer(peer);
                     const answer = await peer.pc.createAnswer();
+                    if (this.teardownEpoch !== epoch || !peer.active) {
+                        return { ok: false, error: 'Call torn down during renegotiation.' };
+                    }
                     await peer.pc.setLocalDescription(answer);
                     const answerSdp = peer.pc.localDescription
                         ? peer.pc.localDescription.sdp
@@ -750,6 +957,9 @@
                         type: normalizedType,
                         sdp: remoteSdp,
                     });
+                    if (this.teardownEpoch !== epoch || !peer.active) {
+                        return { ok: false, error: 'Call torn down during renegotiation.' };
+                    }
                     await this._flushEarlyCandidates(peerPubkey, peer);
                     return { ok: true, answer_sdp: null };
                 }
@@ -852,6 +1062,7 @@
                         error: 'Camera capture is not supported in this environment.',
                     };
                 }
+                const epoch = this.teardownEpoch;
                 const videoStream = await navigator.mediaDevices.getUserMedia({
                     video: {
                         width: { ideal: 1280 },
@@ -860,6 +1071,14 @@
                     },
                     audio: false,
                 });
+                if (this.teardownEpoch !== epoch) {
+                    videoStream.getTracks().forEach((t) => {
+                        try {
+                            t.stop();
+                        } catch (_) {}
+                    });
+                    return { ok: false, error: 'Call torn down during camera capture.' };
+                }
                 const newTrack = videoStream.getVideoTracks()[0];
                 if (!newTrack) {
                     return { ok: false, error: 'No video track returned by camera.' };
@@ -920,10 +1139,19 @@
                         this.screenStream = null;
                     }
 
+                    const epoch = this.teardownEpoch;
                     const displayStream = await navigator.mediaDevices.getDisplayMedia({
                         video: true,
                         audio: false,
                     });
+                    if (this.teardownEpoch !== epoch) {
+                        displayStream.getTracks().forEach((t) => {
+                            try {
+                                t.stop();
+                            } catch (_) {}
+                        });
+                        return { ok: false, error: 'Call torn down during screen capture.' };
+                    }
                     const screenTrack = displayStream.getVideoTracks()[0];
                     if (!screenTrack) {
                         displayStream.getTracks().forEach((t) => t.stop());
@@ -962,6 +1190,7 @@
                 }
 
                 // Disable screen sharing and restore camera track if present.
+                const hadScreen = !!this.screenStream;
                 if (this.screenStream) {
                     this.screenStream.getTracks().forEach((t) => {
                         try {
@@ -991,6 +1220,12 @@
                 }
 
                 this._refreshLocalElement();
+                if (hadScreen) {
+                    this._pushEvent({
+                        type: 'screen_share_state',
+                        active: false,
+                    });
+                }
                 return { ok: true, active: false };
             } catch (err) {
                 return { ok: false, error: formatError(err) };
@@ -1001,9 +1236,21 @@
             try {
                 const normalizedKind = (kind || '').toLowerCase();
                 if (normalizedKind === 'audiooutput') {
+                    const supportsSinkId =
+                        typeof HTMLMediaElement !== 'undefined' &&
+                        typeof HTMLMediaElement.prototype.setSinkId === 'function';
+                    if (!supportsSinkId) {
+                        return {
+                            ok: false,
+                            error: 'Speaker selection (setSinkId) is not supported in this browser.',
+                        };
+                    }
                     this.audioOutputDeviceId = deviceId || null;
-                    for (const peerPubkey of this.peerBindings.keys()) {
-                        this._refreshPeerElement(peerPubkey);
+                    for (const elementId of this.peerBindings.values()) {
+                        const el = document.getElementById(elementId);
+                        if (el && typeof el.setSinkId === 'function') {
+                            await el.setSinkId(this.audioOutputDeviceId || '');
+                        }
                     }
                     return { ok: true };
                 }
@@ -1015,6 +1262,7 @@
                     };
                 }
 
+                const epoch = this.teardownEpoch;
                 if (normalizedKind === 'audioinput' || normalizedKind === 'audio') {
                     const stream = await navigator.mediaDevices.getUserMedia({
                         audio: {
@@ -1025,6 +1273,14 @@
                         },
                         video: false,
                     });
+                    if (this.teardownEpoch !== epoch) {
+                        stream.getTracks().forEach((t) => {
+                            try {
+                                t.stop();
+                            } catch (_) {}
+                        });
+                        return { ok: false, error: 'Call torn down during microphone switch.' };
+                    }
                     const newTrack = stream.getAudioTracks()[0];
                     if (!newTrack) {
                         return { ok: false, error: 'Selected microphone returned no audio track.' };
@@ -1073,6 +1329,14 @@
                         },
                         audio: false,
                     });
+                    if (this.teardownEpoch !== epoch) {
+                        stream.getTracks().forEach((t) => {
+                            try {
+                                t.stop();
+                            } catch (_) {}
+                        });
+                        return { ok: false, error: 'Call torn down during camera switch.' };
+                    }
                     const newTrack = stream.getVideoTracks()[0];
                     if (!newTrack) {
                         return { ok: false, error: 'Selected camera returned no video track.' };
@@ -1132,11 +1396,16 @@
                     return { ok: true, devices: [] };
                 }
                 const list = await navigator.mediaDevices.enumerateDevices();
-                const devices = list.map((d) => ({
-                    device_id: d.deviceId || '',
-                    kind: d.kind || '',
-                    label: d.label || '',
-                }));
+                const supportsSinkId =
+                    typeof HTMLMediaElement !== 'undefined' &&
+                    typeof HTMLMediaElement.prototype.setSinkId === 'function';
+                const devices = list
+                    .filter((d) => supportsSinkId || d.kind !== 'audiooutput')
+                    .map((d) => ({
+                        device_id: d.deviceId || '',
+                        kind: d.kind || '',
+                        label: d.label || '',
+                    }));
                 return { ok: true, devices };
             } catch (err) {
                 return { ok: false, error: formatError(err) };
@@ -1201,6 +1470,8 @@
 
         teardownAll() {
             try {
+                this.teardownEpoch += 1;
+                this.mediaRequestId += 1;
                 for (const [peerPubkey, peer] of Array.from(this.peers.entries())) {
                     this._disposePeerEntry(peerPubkey, peer);
                 }

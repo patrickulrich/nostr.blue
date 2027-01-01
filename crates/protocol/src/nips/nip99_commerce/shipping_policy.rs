@@ -571,7 +571,8 @@ fn usd_unit_ratio(currency: &str, rates: &ShippingPricingRates) -> Option<Ratio>
 }
 
 /// Convert `minor` integer units from `from_currency` to `to_currency` using exact
-/// `u128` rational arithmetic with half-up rounding `(num * 2 + den) / (den * 2)`.
+/// `u128` rational arithmetic with pairwise GCD cross-reduction and overflow-free
+/// half-up rounding (`quotient + (remainder >= denominator - remainder)`).
 pub fn convert_shipping_minor_exact(
     minor: u64,
     from_currency: &str,
@@ -604,24 +605,42 @@ pub fn convert_shipping_minor_exact(
         .checked_pow(currency_fraction_digits(&from))
         .ok_or(ShippingQuoteError::InvalidItems)?;
 
-    let numerator = (minor as u128)
-        .checked_mul(source.n)
-        .and_then(|v| v.checked_mul(target.d))
-        .and_then(|v| v.checked_mul(scale_to))
+    // Cross-cancel common factors across every numerator/denominator pair BEFORE
+    // multiplying so shared `10^8`/`10^10` scaling factors cancel out and high-value
+    // BTC<->BCH / fiat quotes with full-precision rates never overflow `u128`.
+    let mut num_factors = [minor as u128, source.n, target.d, scale_to];
+    let mut den_factors = [source.d, target.n, scale_from];
+    for nf in &mut num_factors {
+        for df in &mut den_factors {
+            let g = gcd_u128(*nf, *df);
+            if g > 1 {
+                *nf /= g;
+                *df /= g;
+            }
+        }
+    }
+
+    let numerator = num_factors[0]
+        .checked_mul(num_factors[1])
+        .and_then(|v| v.checked_mul(num_factors[2]))
+        .and_then(|v| v.checked_mul(num_factors[3]))
         .ok_or(ShippingQuoteError::InvalidItems)?;
-    let denominator = source
-        .d
-        .checked_mul(target.n)
-        .and_then(|v| v.checked_mul(scale_from))
+    let denominator = den_factors[0]
+        .checked_mul(den_factors[1])
+        .and_then(|v| v.checked_mul(den_factors[2]))
         .ok_or(ShippingQuoteError::InvalidItems)?;
     if denominator == 0 {
         return Err(ShippingQuoteError::InvalidItems);
     }
-    let rounded = numerator
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(denominator))
-        .and_then(|v| v.checked_div(denominator.checked_mul(2)?))
-        .ok_or(ShippingQuoteError::InvalidItems)?;
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let rounded = if remainder >= denominator - remainder {
+        quotient
+            .checked_add(1)
+            .ok_or(ShippingQuoteError::InvalidItems)?
+    } else {
+        quotient
+    };
     u64::try_from(rounded).map_err(|_| ShippingQuoteError::InvalidItems)
 }
 
@@ -1280,5 +1299,47 @@ mod tests {
     fn test_dimension_warnings() {
         let warns = shipping_dimension_warnings(Some(500), Some((120.0, 50.0, 20.0)));
         assert_eq!(warns.len(), 3);
+    }
+
+    #[test]
+    fn test_convert_shipping_minor_exact_high_value_btc_bch_does_not_overflow() {
+        // Worst-case non-round 10-decimal live rates (odd non-5 10th fractional digit)
+        // previously overflowed `u128` above ~$170 USD in `BCH-SAT <-> SATS` conversions.
+        let rates = ShippingPricingRates {
+            btc_usd: Some(97_123.1234567891),
+            bch_usd: Some(412.9876543213),
+            fiat_usd_rates: BTreeMap::from([("USD".to_string(), 1.0)]),
+        };
+
+        // ~$250 USD in SATS -> BCH-SAT (previously overflowed `u128`!)
+        let sats_250_usd = 257_405u64;
+        let bch_sats = convert_shipping_minor_exact(sats_250_usd, "SATS", "BCH-SAT", &rates)
+            .expect("$250 SATS -> BCH-SAT must not overflow");
+        let expected_bch_250 =
+            ((sats_250_usd as f64) * 97_123.1234567891 / 412.9876543213).round() as u64;
+        assert!(bch_sats.abs_diff(expected_bch_250) <= 1);
+
+        // ~$10,000 USD in BCH-SAT -> SATS (24.21+ BCH -> BTC sats)
+        let bch_10k_usd = 2_421_380_000u64;
+        let btc_sats = convert_shipping_minor_exact(bch_10k_usd, "BCH-SAT", "SATS", &rates)
+            .expect("$10,000 BCH-SAT -> SATS must not overflow");
+        let expected_btc_10k =
+            ((bch_10k_usd as f64) * 412.9876543213 / 97_123.1234567891).round() as u64;
+        assert!(btc_sats.abs_diff(expected_btc_10k) <= 1);
+
+        // Exact half-up tie check (5 / 2 = 2.5 -> 3)
+        let tie_rates = ShippingPricingRates {
+            btc_usd: Some(200_000.0),
+            bch_usd: Some(100_000.0),
+            fiat_usd_rates: BTreeMap::from([("USD".to_string(), 1.0)]),
+        };
+        assert_eq!(
+            convert_shipping_minor_exact(5, "BCH-SAT", "SATS", &tie_rates).unwrap(),
+            3
+        );
+        assert_eq!(
+            convert_shipping_minor_exact(4, "BCH-SAT", "SATS", &tie_rates).unwrap(),
+            2
+        );
     }
 }

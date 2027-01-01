@@ -33,6 +33,7 @@ fn author_in_wot(pk: &str) -> bool {
 }
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_protocol::nip99_commerce::format_market_price;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,7 +186,7 @@ pub fn ShopLegacy() -> Element {
                                 refresh_guard.bump();
                             },
                             RefreshIcon { class: "w-3.5 h-3.5" }
-                            "Refresh"
+                            {tr("common.refresh")}
                         }
                         Link {
                             to: crate::route_paths::shop_home(),

@@ -992,7 +992,11 @@ pub fn parse_cashu_p2pk_pubkey_hex(input: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Empty P2PK public key".into());
     }
-    if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("npub1") {
+    if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("npub1"))
+        && trimmed.len() > 5
+    {
         let pk = <nostr::key::PublicKey as nostr::nips::nip19::FromBech32>::from_bech32(trimmed)
             .map_err(|e| format!("Invalid npub public key: {e}"))?;
         let candidate = format!("02{}", pk.to_hex());
@@ -1334,16 +1338,212 @@ pub fn nut10_request_to_spending_conditions(
     })
 }
 
+/// Parse a raw Cashu proof secret JSON string (`["P2PK", {"nonce": "...", "data": "...", "tags": [...]}]`)
+/// into a validated NUT-10 / NUT-11 [`CashuSpendingConditionsSpec`].
+///
+/// Rejects arbitrary non-NUT-10 strings, non-P2PK kinds, malformed JSON, empty nonces,
+/// and invalid/duplicate pubkeys or locktime tags.
+pub fn parse_nut10_p2pk_secret(secret: &str) -> Result<CashuSpendingConditionsSpec, String> {
+    let val: serde_json::Value = serde_json::from_str(secret.trim())
+        .map_err(|e| format!("Proof secret is not a valid NUT-10 JSON tuple: {e}"))?;
+    let arr = val
+        .as_array()
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| "Proof secret must be a 2-element NUT-10 JSON array".to_string())?;
+    let kind = arr[0]
+        .as_str()
+        .ok_or_else(|| "NUT-10 secret kind must be a string".to_string())?;
+    let obj = arr[1]
+        .as_object()
+        .ok_or_else(|| "NUT-10 secret payload must be a JSON object".to_string())?;
+    let nonce = obj
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if nonce.is_empty() {
+        return Err("NUT-10 P2PK secret is missing a non-empty nonce".to_string());
+    }
+    let data = obj
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "NUT-10 P2PK secret is missing 'data' pubkey".to_string())?
+        .to_string();
+    let tags = match obj.get("tags") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(raw_tags)) => {
+            let mut out = Vec::with_capacity(raw_tags.len());
+            for raw_tag in raw_tags {
+                let items = raw_tag
+                    .as_array()
+                    .ok_or_else(|| "NUT-10 tag entry must be an array of strings".to_string())?;
+                let mut row = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "NUT-10 tag elements must be strings".to_string())?;
+                    row.push(s.to_string());
+                }
+                out.push(row);
+            }
+            out
+        }
+        Some(_) => return Err("NUT-10 'tags' field must be an array".to_string()),
+    };
+    nut10_request_to_spending_conditions(&CashuNut10SecretRequest {
+        kind: kind.to_string(),
+        data,
+        tags: (!tags.is_empty()).then_some(tags),
+    })
+}
+
+/// Extract canonical lowercase 64-hex x-only pubkey from any Cashu P2PK key format
+/// (`npub1…`, 64-char x-only hex, or 66-char compressed SEC1 hex).
+pub fn cashu_p2pk_xonly_hex(input: &str) -> Result<String, String> {
+    let compressed = parse_cashu_p2pk_pubkey_hex(input)?;
+    Ok(compressed[2..].to_string())
+}
+
+/// Validate a decoded Cashu escrow token's NUT-11 2-of-3 P2PK structure across ALL proofs:
+/// - Non-empty proof list with zero duplicate proof secrets (preventing oracle replay / inflation).
+/// - Currency unit is `Sat` (and explicit unit if present is `Sat`).
+/// - Every proof secret parses as a valid NUT-10 `["P2PK", ...]` secret with:
+///   - `sig_all == false` (`SIG_INPUTS`)
+///   - `num_sigs == Some(2)`
+///   - Exact 3 unique x-only spend pubkeys matching `{buyer_pk, seller_pk, node_pk}` (blocking
+///     `02||x` / `03||x` parity-twin spoofing)
+///   - Positive `locktime` (and `>= min_locktime_secs` when supplied)
+///   - Valid `refund` tag locked exclusively to `seller_pk` (by x-only pubkey).
+/// - Optional canonical mint URL and exact satoshi amount checks.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_escrow_token_2of3_structure(
+    decoded: &DecodedCashuTokenOffline,
+    buyer_pk: &str,
+    seller_pk: &str,
+    node_pk: &str,
+    expected_mint_url: Option<&str>,
+    expected_sats: Option<u64>,
+    min_locktime_secs: Option<u64>,
+) -> Result<(), String> {
+    if decoded.secrets.is_empty() {
+        return Err("Cashu escrow token contains no proofs.".to_string());
+    }
+    if decoded.unit != CashuCurrencyUnit::Sat {
+        return Err(format!(
+            "Cashu escrow token must be denominated in sat (got {}).",
+            decoded.unit.as_str()
+        ));
+    }
+    if let Some(exp_sats) = expected_sats
+        && decoded.total_amount != exp_sats
+    {
+        return Err(format!(
+            "Cashu escrow token amount ({} sats) does not match expected {} sats.",
+            decoded.total_amount, exp_sats
+        ));
+    }
+    if let Some(exp_mint) = expected_mint_url {
+        let exp_canon = canonicalize_escrow_mint_url(exp_mint)?;
+        let tok_canon = canonicalize_escrow_mint_url(&decoded.mint_url)?;
+        if tok_canon != exp_canon {
+            return Err(format!(
+                "Cashu escrow mint mismatch: token is from {tok_canon}, expected {exp_canon}."
+            ));
+        }
+    }
+
+    let buyer_x = cashu_p2pk_xonly_hex(buyer_pk)?;
+    let seller_x = cashu_p2pk_xonly_hex(seller_pk)?;
+    let node_x = cashu_p2pk_xonly_hex(node_pk)?;
+    let mut expected_set = std::collections::HashSet::with_capacity(3);
+    expected_set.insert(buyer_x);
+    expected_set.insert(seller_x.clone());
+    expected_set.insert(node_x);
+    if expected_set.len() != 3 {
+        return Err("Escrow 2-of-3 keys {buyer, seller, node} must be 3 distinct x-only pubkeys.".to_string());
+    }
+
+    let mut seen_secrets = std::collections::HashSet::with_capacity(decoded.secrets.len());
+    for (idx, secret) in decoded.secrets.iter().enumerate() {
+        if !seen_secrets.insert(secret.as_str()) {
+            return Err(format!(
+                "Cashu escrow token contains a duplicate proof secret at index {idx}."
+            ));
+        }
+        let cond = parse_nut10_p2pk_secret(secret)
+            .map_err(|e| format!("Proof {idx} is not a valid NUT-11 P2PK escrow secret: {e}"))?;
+        if cond.sig_all {
+            return Err(format!(
+                "Proof {idx} uses SIG_ALL; 2-of-3 escrow requires SIG_INPUTS."
+            ));
+        }
+        if cond.num_sigs != Some(2) {
+            return Err(format!(
+                "Proof {idx} must require n_sigs == 2 (got {:?}).",
+                cond.num_sigs
+            ));
+        }
+        let mut proof_keys = std::collections::HashSet::with_capacity(3);
+        let mut raw_key_count = 1usize;
+        proof_keys.insert(cond.data_pubkey_hex[2..].to_string());
+        if let Some(ref extra) = cond.pubkeys_hex {
+            raw_key_count += extra.len();
+            for pk in extra {
+                proof_keys.insert(pk[2..].to_string());
+            }
+        }
+        if raw_key_count != 3 || proof_keys != expected_set {
+            return Err(format!(
+                "Proof {idx} P2PK keys do not match the trade's exact 2-of-3 {{buyer, seller, node}} set."
+            ));
+        }
+        let locktime = cond
+            .locktime
+            .filter(|&lt| lt > 0)
+            .ok_or_else(|| format!("Proof {idx} is missing a positive NUT-11 locktime."))?;
+        if let Some(min_lt) = min_locktime_secs
+            && locktime < min_lt
+        {
+            return Err(format!(
+                "Proof {idx} locktime ({locktime}) is earlier than required minimum ({min_lt})."
+            ));
+        }
+        let refund_keys = cond
+            .refund_keys_hex
+            .as_ref()
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| format!("Proof {idx} is missing a seller refund key."))?;
+        if refund_keys.len() != 1 || refund_keys[0][2..] != seller_x {
+            return Err(format!(
+                "Proof {idx} refund key does not match the seller's trade pubkey."
+            ));
+        }
+    }
+    Ok(())
+}
+
+static SECP_SIGNING: std::sync::LazyLock<Secp256k1<secp256k1::SignOnly>> =
+    std::sync::LazyLock::new(Secp256k1::signing_only);
+
 /// Sign a Cashu NUT-11 message (`SHA256(msg)` + BIP-340 Schnorr) matching `cdk::nuts::SecretKey::sign`.
 pub fn sign_cashu_message_schnorr(privkey_hex: &str, msg: &[u8]) -> Result<String, String> {
     let bytes = hex::decode(privkey_hex.trim())
         .map_err(|e| format!("Invalid secret key hex: {e}"))?;
     let sk = SecretKey::from_slice(&bytes).map_err(|e| format!("Invalid secret key: {e}"))?;
-    let secp = Secp256k1::new();
-    let keypair = Keypair::from_secret_key(&secp, &sk);
+    let keypair = Keypair::from_secret_key(&SECP_SIGNING, &sk);
     let digest: [u8; 32] = Sha256::digest(msg).into();
-    let sig = secp.sign_schnorr_no_aux_rand(&digest, &keypair);
+    let sig = SECP_SIGNING.sign_schnorr_no_aux_rand(&digest, &keypair);
     Ok(sig.to_string())
+}
+
+/// Derive lowercase 64-hex x-only public key from a 32-byte hex secret key.
+pub fn secret_key_hex_to_xonly_pubkey_hex(privkey_hex: &str) -> Result<String, String> {
+    let bytes = hex::decode(privkey_hex.trim())
+        .map_err(|e| format!("Invalid secret key hex: {e}"))?;
+    let sk = SecretKey::from_slice(&bytes).map_err(|e| format!("Invalid secret key: {e}"))?;
+    let keypair = Keypair::from_secret_key(&SECP_SIGNING, &sk);
+    let (xonly, _parity) = keypair.x_only_public_key();
+    Ok(hex::encode(xonly.serialize()))
 }
 
 /// Maximum canonical byte length accepted for an escrow Cashu mint URL.
@@ -1351,9 +1551,10 @@ pub const MAX_ESCROW_MINT_URL_LEN: usize = 512;
 
 /// Parse and canonicalize a Cashu escrow mint URL strictly offline:
 /// - Rejects empty strings and URLs exceeding [`MAX_ESCROW_MINT_URL_LEN`] bytes.
-/// - Requires `https` (or `http` strictly on exact loopback `localhost` / `127.0.0.1` / `[::1]`).
+/// - Requires `https://` and a globally routable public host via [`crate::validation::is_public_host`]
+///   (rejecting loopback, RFC 1918 private, link-local/IMDS, CGNAT, ULA, and `.local`/`.localhost`).
 /// - Rejects missing host, embedded credentials (`user:pass@`), query strings, and fragments.
-/// - Normalizes scheme/host case, strips default ports (`:443` / `:80`), and drops trailing `/`.
+/// - Normalizes scheme/host case, strips default ports (`:443`), and drops trailing `/`.
 pub fn canonicalize_escrow_mint_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1366,19 +1567,20 @@ pub fn canonicalize_escrow_mint_url(raw: &str) -> Result<String, String> {
     }
     let parsed =
         url::Url::parse(trimmed).map_err(|e| format!("Invalid Cashu mint URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Cashu mint URL must use https:// (got scheme '{}').",
+            parsed.scheme()
+        ));
+    }
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "Cashu mint URL must include a host.".to_string())?;
-    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    match parsed.scheme() {
-        "https" => {}
-        "http" if is_loopback => {}
-        other => {
-            return Err(format!(
-                "Cashu mint URL must use https:// (got scheme '{other}')."
-            ));
-        }
+    if !crate::validation::is_public_host(&parsed) {
+        return Err(format!(
+            "Cashu mint URL host '{host}' must be a public routable host (private/loopback/local addresses are not allowed)."
+        ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Cashu mint URL must not contain credentials.".into());
@@ -2675,15 +2877,251 @@ mod tests {
             canonicalize_escrow_mint_url("HTTPS://Mint.Example.com:443/").unwrap(),
             "https://mint.example.com"
         );
-        assert_eq!(
-            canonicalize_escrow_mint_url("http://127.0.0.1:3338/").unwrap(),
-            "http://127.0.0.1:3338"
-        );
+        // SSRF protection: loopback, RFC 1918 private, link-local/IMDS, ULA, and local hosts must be rejected.
+        for ssrf_url in [
+            "http://127.0.0.1:3338/",
+            "http://localhost:3338/",
+            "http://[::1]:3338/",
+            "https://127.0.0.1:3338/",
+            "https://localhost/",
+            "https://[::1]/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://192.168.1.1/",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/",
+            "https://[fc00::1]/",
+            "https://[fe80::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://mint.local/",
+            "http://127.0.0.1.evil.com/",
+        ] {
+            assert!(
+                canonicalize_escrow_mint_url(ssrf_url).is_err(),
+                "expected SSRF rejection for {ssrf_url}"
+            );
+        }
         assert!(canonicalize_escrow_mint_url("https://user:pass@mint.example.com").is_err());
         assert!(canonicalize_escrow_mint_url("https://mint.example.com/?a=1").is_err());
         assert!(canonicalize_escrow_mint_url("https://mint.example.com/#frag").is_err());
         assert!(canonicalize_escrow_mint_url("http://mint.example.com").is_err());
         let too_long = format!("https://{}.example.com", "a".repeat(MAX_ESCROW_MINT_URL_LEN));
         assert!(canonicalize_escrow_mint_url(&too_long).is_err());
+    }
+
+    #[test]
+    fn validate_escrow_token_2of3_structure_enforces_p2pk_invariants() {
+        let mk_xonly = |byte: u8| -> String {
+            let sk_hex = format!("{byte:02x}{}", "cd".repeat(31));
+            secret_key_hex_to_xonly_pubkey_hex(&sk_hex).unwrap()
+        };
+        let buyer_x = mk_xonly(1);
+        let seller_x = mk_xonly(2);
+        let node_x = mk_xonly(3);
+        let attacker_x = mk_xonly(4);
+        let p_b = format!("02{buyer_x}");
+        let p_b_odd = format!("03{buyer_x}");
+        let p_s = format!("02{seller_x}");
+        let p_m = format!("02{node_x}");
+        let p_att = format!("02{attacker_x}");
+
+        let mk_decoded = |secrets: Vec<String>, total_amount: u64| DecodedCashuTokenOffline {
+            mint_url: "https://mint.example.com/".to_string(),
+            unit: CashuCurrencyUnit::Sat,
+            explicit_unit: Some(CashuCurrencyUnit::Sat),
+            memo: None,
+            total_amount,
+            proof_keyset_ids: vec!["009a1f293253e41e".to_string(); secrets.len()],
+            secrets,
+        };
+        let mk_secret = |nonce: &str, data: &str, tags: Vec<Vec<&str>>| -> String {
+            serde_json::json!([
+                "P2PK",
+                {
+                    "nonce": nonce,
+                    "data": data,
+                    "tags": tags
+                }
+            ])
+            .to_string()
+        };
+
+        let valid_s1 = mk_secret(
+            "n1",
+            &p_b,
+            vec![
+                vec!["pubkeys", &p_s, &p_m],
+                vec!["n_sigs", "2"],
+                vec!["locktime", "1800003600"],
+                vec!["refund", &p_s],
+                vec!["sigflag", "SIG_INPUTS"],
+            ],
+        );
+        let valid_s2 = mk_secret(
+            "n2",
+            &p_m,
+            vec![
+                vec!["pubkeys", &p_b, &p_s],
+                vec!["n_sigs", "2"],
+                vec!["locktime", "1800007200"],
+                vec!["refund", &p_s],
+            ],
+        );
+
+        // Valid 2-of-3 passes both Track B/C (min_locktime_secs = None) and Track A (Some floor).
+        let valid_decoded = mk_decoded(vec![valid_s1.clone(), valid_s2.clone()], 10_000);
+        assert!(validate_escrow_token_2of3_structure(
+            &valid_decoded,
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://MINT.example.com:443"),
+            Some(10_000),
+            None,
+        )
+        .is_ok());
+        assert!(validate_escrow_token_2of3_structure(
+            &valid_decoded,
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://mint.example.com"),
+            Some(10_000),
+            Some(1_800_000_000),
+        )
+        .is_ok());
+        // Track A min locktime floor rejects proofs earlier than required floor.
+        assert!(validate_escrow_token_2of3_structure(
+            &valid_decoded,
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://mint.example.com"),
+            Some(10_000),
+            Some(1_800_005_000),
+        )
+        .is_err());
+
+        // Parity-twin spoofing (`02||x_B` + `03||x_B` filling 2 of the 3 slots) rejected.
+        let parity_twin_in_pubkeys = mk_secret(
+            "n-twin-1",
+            &p_b,
+            vec![
+                vec!["pubkeys", &p_b_odd, &p_s],
+                vec!["n_sigs", "2"],
+                vec!["locktime", "1800003600"],
+                vec!["refund", &p_s],
+            ],
+        );
+        assert!(validate_escrow_token_2of3_structure(
+            &mk_decoded(vec![parity_twin_in_pubkeys], 10_000),
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://mint.example.com"),
+            Some(10_000),
+            None,
+        )
+        .is_err());
+        let parity_twin_extra_slot = mk_secret(
+            "n-twin-2",
+            &p_b,
+            vec![
+                vec!["pubkeys", &p_b_odd, &p_s, &p_m],
+                vec!["n_sigs", "2"],
+                vec!["locktime", "1800003600"],
+                vec!["refund", &p_s],
+            ],
+        );
+        assert!(validate_escrow_token_2of3_structure(
+            &mk_decoded(vec![parity_twin_extra_slot], 10_000),
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://mint.example.com"),
+            Some(10_000),
+            None,
+        )
+        .is_err());
+
+        // Duplicate proof secrets rejected (prevents oracle replay / inflation).
+        let dup_secret_err = validate_escrow_token_2of3_structure(
+            &mk_decoded(vec![valid_s1.clone(), valid_s1.clone()], 10_000),
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://mint.example.com"),
+            Some(10_000),
+            None,
+        )
+        .unwrap_err();
+        assert!(dup_secret_err.contains("duplicate proof secret"), "got: {dup_secret_err}");
+
+        // SIG_ALL rejected.
+        let sig_all = mk_secret(
+            "n-sigall",
+            &p_b,
+            vec![
+                vec!["pubkeys", &p_s, &p_m],
+                vec!["n_sigs", "2"],
+                vec!["locktime", "1800003600"],
+                vec!["refund", &p_s],
+                vec!["sigflag", "SIG_ALL"],
+            ],
+        );
+        assert!(validate_escrow_token_2of3_structure(
+            &mk_decoded(vec![sig_all], 10_000),
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://mint.example.com"),
+            Some(10_000),
+            None,
+        )
+        .is_err());
+
+        // Wrong refund key (buyer or attacker instead of seller) rejected.
+        for bad_refund in [&p_b, &p_att] {
+            let wrong_refund = mk_secret(
+                "n-badref",
+                &p_b,
+                vec![
+                    vec!["pubkeys", &p_s, &p_m],
+                    vec!["n_sigs", "2"],
+                    vec!["locktime", "1800003600"],
+                    vec!["refund", bad_refund],
+                ],
+            );
+            assert!(validate_escrow_token_2of3_structure(
+                &mk_decoded(vec![wrong_refund], 10_000),
+                &buyer_x,
+                &seller_x,
+                &node_x,
+                Some("https://mint.example.com"),
+                Some(10_000),
+                None,
+            )
+            .is_err());
+        }
+
+        // Arbitrary Nostr event preimage `[0, ...]` rejected (signing oracle blocked).
+        let nostr_preimage = format!("[0,\"{buyer_x}\",1700000000,1,[],\"forged\"]");
+        assert!(validate_escrow_token_2of3_structure(
+            &mk_decoded(vec![nostr_preimage], 10_000),
+            &buyer_x,
+            &seller_x,
+            &node_x,
+            Some("https://mint.example.com"),
+            Some(10_000),
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_cashu_p2pk_pubkey_hex_does_not_panic_on_multibyte_utf8() {
+        // Multi-byte char crossing byte index 5 must return Err rather than panicking.
+        assert!(parse_cashu_p2pk_pubkey_hex("éééééé").is_err());
+        assert!(parse_cashu_p2pk_pubkey_hex("abcd🦀efgh").is_err());
     }
 }

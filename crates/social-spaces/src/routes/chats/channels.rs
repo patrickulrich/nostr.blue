@@ -29,6 +29,7 @@ use crate::stores::social::wot_store;
 use crate::stores::profiles;
 use crate::utils::{is_valid_http_url, profile_prefetch, truncate_pubkey};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use std::collections::{BTreeMap, HashSet};
@@ -100,14 +101,17 @@ pub fn Chats() -> Element {
             let stamp = my_guard.bump();
             my_loading.set(true);
             spawn(async move {
-                let ids = match fetch_user_public_chats().await {
+                let (chats_res, ()) = futures::join!(
+                    fetch_user_public_chats(),
+                    channel_store::fetch_channel_moderation_lists(),
+                );
+                let ids = match chats_res {
                     Ok(v) => v,
                     Err(e) => {
                         log::warn!("Failed to fetch kind:10005 public chats: {e}");
                         USER_PUBLIC_CHATS.peek().clone()
                     }
                 };
-                channel_store::fetch_channel_moderation_lists().await;
                 if my_guard.is_stale(stamp) {
                     return;
                 }
@@ -153,14 +157,23 @@ pub fn Chats() -> Element {
             if joined_ids.is_empty() {
                 if !my_guard.is_stale(stamp) {
                     my_channels.set(Vec::new());
+                    my_loading.set(false);
                 }
                 return;
             }
-            if let Ok(chs) = fetch_channels_by_ids(&joined_ids).await
-                && !my_guard.is_stale(stamp)
-            {
-                my_channels.set(chs.clone());
-                batch_fetch_channel_metadata(&chs).await;
+            match fetch_channels_by_ids(&joined_ids).await {
+                Ok(chs) if !my_guard.is_stale(stamp) => {
+                    my_channels.set(chs.clone());
+                    my_loading.set(false);
+                    batch_fetch_channel_metadata(&chs).await;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("Failed to sync joined channels: {e}");
+                    if !my_guard.is_stale(stamp) {
+                        my_loading.set(false);
+                    }
+                }
             }
         });
     });
@@ -308,7 +321,7 @@ pub fn Chats() -> Element {
                                         "px-2.5 py-1 rounded-full text-muted-foreground hover:text-foreground transition cursor-pointer"
                                     },
                                     onclick: move |_| active_tab.set(ChatsTab::MyChats),
-                                    "My Chats"
+                                    {tr("spaces.my_chats")}
                                 }
                             }
                             button {
@@ -319,7 +332,7 @@ pub fn Chats() -> Element {
                                     "px-2.5 py-1 rounded-full text-muted-foreground hover:text-foreground transition cursor-pointer"
                                 },
                                 onclick: move |_| active_tab.set(ChatsTab::Discover),
-                                "Discover"
+                                {tr("spaces.discover")}
                             }
                         }
 

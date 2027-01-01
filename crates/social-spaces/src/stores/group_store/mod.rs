@@ -189,7 +189,8 @@ pub fn share_uri(group: &Group) -> Option<String> {
 /// Build an invite deep link (`nostr:naddr1…?invite=<code>`) for a group.
 pub fn share_invite_uri(group: &Group, invite_code: &str) -> Option<String> {
     let naddr = group_naddr(group)?;
-    Some(format!("nostr:{naddr}?invite={invite_code}"))
+    let encoded_code = urlencoding::encode(invite_code);
+    Some(format!("nostr:{naddr}?invite={encoded_code}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -281,7 +282,7 @@ pub enum GroupAdminPermission {
 impl GroupAdminPermission {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "add-user" | "put-user" => Some(Self::AddUser),
             "remove-user" => Some(Self::RemoveUser),
             "edit-metadata" => Some(Self::EditMetadata),
@@ -612,7 +613,7 @@ pub fn is_group_admin(relay_url: &str, group_id: &str, user_pubkey: &str) -> boo
 
 fn role_implies_permission(role: &str, perm: &GroupAdminPermission) -> bool {
     match role.trim().to_ascii_lowercase().as_str() {
-        "" | "admin" | "owner" | "founder" | "creator" | "superuser" => true,
+        "" | "admin" | "administrator" | "owner" | "founder" | "creator" | "superuser" => true,
         "moderator" | "mod" => matches!(
             perm,
             GroupAdminPermission::AddUser
@@ -626,9 +627,9 @@ fn role_implies_permission(role: &str, perm: &GroupAdminPermission) -> bool {
             GroupAdminPermission::CreateInvite | GroupAdminPermission::AddUser
         ),
         "editor" => matches!(perm, GroupAdminPermission::EditMetadata),
-        // Unknown custom relay-defined admin roles in `kind:39001` fall back to
-        // full admin authority when the relay does not emit explicit permissions.
-        _ => true,
+        // Unknown custom relay-defined roles without explicit permission tokens
+        // fail closed instead of escalating to destructive super-admin privileges.
+        _ => false,
     }
 }
 
@@ -978,14 +979,12 @@ pub fn parse_group_admins(event: &NostrEvent) -> Vec<GroupAdmin> {
         };
         let mut parsed_roles: Vec<String> = Vec::new();
         let mut parsed_permissions: Vec<GroupAdminPermission> = Vec::new();
-        for (offset, raw) in slice.iter().skip(2).enumerate() {
+        for raw in slice.iter().skip(2) {
             let token = raw.trim();
             if token.is_empty() {
                 continue;
             }
-            if offset >= 1
-                && let Some(perm) = GroupAdminPermission::from_str(token)
-            {
+            if let Some(perm) = GroupAdminPermission::from_str(token) {
                 if !parsed_permissions.contains(&perm) {
                     parsed_permissions.push(perm);
                 }
@@ -1271,6 +1270,102 @@ mod parse_group_admins_tests {
     }
 
     #[test]
+    fn roleless_single_permission_tag_does_not_escalate_to_super_admin() {
+        let event = admins_event(&[&["p", PK, "delete-event"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins.len(), 1);
+        assert!(admins[0].roles.is_empty());
+        assert_eq!(admins[0].permissions, vec![GroupAdminPermission::DeleteEvent]);
+        assert!(admin_entry_can(&admins, PK, GroupAdminPermission::DeleteEvent));
+        for forbidden in [
+            GroupAdminPermission::AddUser,
+            GroupAdminPermission::RemoveUser,
+            GroupAdminPermission::EditMetadata,
+            GroupAdminPermission::AddPermission,
+            GroupAdminPermission::RemovePermission,
+            GroupAdminPermission::EditGroupStatus,
+            GroupAdminPermission::DeleteGroup,
+            GroupAdminPermission::CreateInvite,
+        ] {
+            assert!(
+                !admin_entry_can(&admins, PK, forbidden.clone()),
+                "single-permission delete-event tag must not grant {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn roleless_multi_permission_tag_parses_all_permissions_from_index_two() {
+        let event = admins_event(&[&["p", PK, "put-user", "remove-user"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins.len(), 1);
+        assert!(admins[0].roles.is_empty());
+        assert_eq!(
+            admins[0].permissions,
+            vec![GroupAdminPermission::AddUser, GroupAdminPermission::RemoveUser]
+        );
+        assert!(admin_entry_can(&admins, PK, GroupAdminPermission::AddUser));
+        assert!(admin_entry_can(&admins, PK, GroupAdminPermission::RemoveUser));
+        assert!(!admin_entry_can(&admins, PK, GroupAdminPermission::DeleteEvent));
+        assert!(!admin_entry_can(&admins, PK, GroupAdminPermission::DeleteGroup));
+        assert!(!admin_entry_can(&admins, PK, GroupAdminPermission::EditMetadata));
+        assert!(!admin_entry_can(&admins, PK, GroupAdminPermission::AddPermission));
+        assert!(!admin_entry_can(&admins, PK, GroupAdminPermission::RemovePermission));
+    }
+
+    #[test]
+    fn custom_unknown_roles_fail_closed_without_explicit_permissions() {
+        let unknown_ev = admins_event(&[&["p", PK, "helper"]]);
+        let unknown_admins = parse_group_admins(&unknown_ev);
+        assert_eq!(unknown_admins[0].role, "helper");
+        for perm in [
+            GroupAdminPermission::AddUser,
+            GroupAdminPermission::RemoveUser,
+            GroupAdminPermission::EditMetadata,
+            GroupAdminPermission::AddPermission,
+            GroupAdminPermission::RemovePermission,
+            GroupAdminPermission::DeleteEvent,
+            GroupAdminPermission::EditGroupStatus,
+            GroupAdminPermission::DeleteGroup,
+            GroupAdminPermission::CreateInvite,
+        ] {
+            assert!(
+                !admin_entry_can(&unknown_admins, PK, perm.clone()),
+                "unknown custom role must not imply {perm:?}"
+            );
+        }
+
+        // Combining a standard role with a custom title must not escalate beyond the standard role.
+        let combined_ev = admins_event(&[&["p", PK, "moderator", "community-lead"]]);
+        let combined_admins = parse_group_admins(&combined_ev);
+        assert!(admin_entry_can(&combined_admins, PK, GroupAdminPermission::AddUser));
+        assert!(admin_entry_can(&combined_admins, PK, GroupAdminPermission::DeleteEvent));
+        assert!(!admin_entry_can(&combined_admins, PK, GroupAdminPermission::DeleteGroup));
+        assert!(!admin_entry_can(&combined_admins, PK, GroupAdminPermission::EditMetadata));
+        assert!(!admin_entry_can(&combined_admins, PK, GroupAdminPermission::AddPermission));
+        assert!(!admin_entry_can(&combined_admins, PK, GroupAdminPermission::RemovePermission));
+
+        // Custom role WITH explicit permissions honors only the explicit permissions.
+        let custom_explicit_ev = admins_event(&[&["p", PK, "helper", "delete-event"]]);
+        let custom_explicit = parse_group_admins(&custom_explicit_ev);
+        assert!(admin_entry_can(&custom_explicit, PK, GroupAdminPermission::DeleteEvent));
+        assert!(!admin_entry_can(&custom_explicit, PK, GroupAdminPermission::DeleteGroup));
+
+        // Standard full-admin roles and bare `["p", pk]` remain full admins.
+        for role_tag in [
+            &["p", PK][..],
+            &["p", PK, "admin"][..],
+            &["p", PK, "founder"][..],
+            &["p", PK, "owner"][..],
+        ] {
+            let ev = admins_event(&[role_tag]);
+            let adms = parse_group_admins(&ev);
+            assert!(admin_entry_can(&adms, PK, GroupAdminPermission::DeleteGroup));
+            assert!(admin_entry_can(&adms, PK, GroupAdminPermission::RemovePermission));
+        }
+    }
+
+    #[test]
     fn parses_group_metadata_subgroups_banner_and_pins() {
         let keys = nostr::key::Keys::generate();
         let meta_ev = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
@@ -1374,5 +1469,18 @@ mod parse_group_admins_tests {
             .unwrap();
         let presence = parse_group_live_presence(&ev);
         assert_eq!(presence.participants, vec![PK.to_string(), pk2.to_string()]);
+    }
+
+    #[test]
+    fn share_invite_uri_percent_encodes_invite_code() {
+        let keys = nostr::key::Keys::generate();
+        let meta_ev = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![Tag::parse(["d", "dev-rust"]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let group = parse_group_metadata(&meta_ev, "wss://groups.example").unwrap();
+        let uri = share_invite_uri(&group, "a+b&c=d/e?f#g h").expect("should build invite uri");
+        assert!(uri.starts_with("nostr:naddr1"));
+        assert!(uri.ends_with("?invite=a%2Bb%26c%3Dd%2Fe%3Ff%23g%20h"));
     }
 }

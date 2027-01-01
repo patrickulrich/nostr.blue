@@ -27,6 +27,7 @@ use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, faith_store, nostr_client};
 use crate::utils::nip84;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
@@ -618,7 +619,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                     onclick: move |_| {
                                         retry.bump();
                                     },
-                                    "Try Again"
+                                    {tr("common.retry")}
                                 }
                             }
                         },

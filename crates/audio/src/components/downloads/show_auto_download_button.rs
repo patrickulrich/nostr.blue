@@ -38,14 +38,31 @@ pub fn ShowAutoDownloadButton(props: ShowAutoDownloadButtonProps) -> Element {
                 }
             }
         });
+        let mut auto_queue = use_resource({
+            let feed_url = feed_url.clone();
+            move || {
+                let feed_url = feed_url.clone();
+                async move {
+                    crate::stores::downloads::sync::show_auto_queue_enabled(&feed_url).await
+                }
+            }
+        });
         let mut busy = use_signal(|| false);
+        let mut queue_busy = use_signal(|| false);
         let is_on = (*enabled.read()).unwrap_or(false);
+        let is_auto_queue = (*auto_queue.read()).unwrap_or(false);
         let title_text = if is_on {
             "Auto-download ON — tap to stop downloading new episodes"
         } else {
             "Auto-download OFF — tap to download new episodes automatically"
         };
+        let queue_title = if is_auto_queue {
+            "Auto-queue ON — new auto-downloaded episodes are added to Up Next"
+        } else {
+            "Auto-queue OFF — tap to add newly auto-downloaded episodes to Up Next"
+        };
         let is_busy = *busy.read();
+        let is_queue_busy = *queue_busy.read();
         let btn_class = if is_on {
             format!(
                 "p-2 rounded-full transition text-primary hover:bg-muted {}",
@@ -54,8 +71,17 @@ pub fn ShowAutoDownloadButton(props: ShowAutoDownloadButtonProps) -> Element {
         } else {
             format!("p-2 hover:bg-muted rounded-full transition {}", props.class)
         };
+        let queue_btn_class = if is_auto_queue {
+            format!(
+                "p-2 rounded-full transition text-primary hover:bg-muted {}",
+                props.class
+            )
+        } else {
+            format!("p-2 hover:bg-muted rounded-full transition text-muted-foreground {}", props.class)
+        };
         rsx! {
             button {
+                r#type: "button",
                 class: "{btn_class}",
                 title: "{title_text}",
                 disabled: is_busy,
@@ -64,7 +90,7 @@ pub fn ShowAutoDownloadButton(props: ShowAutoDownloadButtonProps) -> Element {
                     let title = props.title.clone();
                     let image = props.image.clone();
                     move |_| {
-                        if *busy.read() {
+                        if *busy.peek() {
                             return;
                         }
                         busy.set(true);
@@ -92,6 +118,38 @@ pub fn ShowAutoDownloadButton(props: ShowAutoDownloadButtonProps) -> Element {
                     icons::CheckCircleIcon { class: "w-5 h-5".to_string() }
                 } else {
                     icons::DownloadIcon { class: "w-5 h-5".to_string() }
+                }
+            }
+            if is_on {
+                button {
+                    r#type: "button",
+                    class: "{queue_btn_class}",
+                    title: "{queue_title}",
+                    disabled: is_queue_busy,
+                    onclick: {
+                        let feed_url = props.feed_url.clone();
+                        move |_| {
+                            if *queue_busy.peek() {
+                                return;
+                            }
+                            queue_busy.set(true);
+                            let feed_url = feed_url.clone();
+                            let next = !is_auto_queue;
+                            spawn(async move {
+                                if let Err(e) = crate::stores::downloads::sync::toggle_show_auto_queue(
+                                    &feed_url,
+                                    next,
+                                )
+                                .await
+                                {
+                                    log::error!("Failed to toggle auto-queue: {}", e);
+                                }
+                                auto_queue.restart();
+                                queue_busy.set(false);
+                            });
+                        }
+                    },
+                    icons::ListIcon { class: "w-5 h-5" }
                 }
             }
         }

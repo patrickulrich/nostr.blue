@@ -13,6 +13,7 @@ mkdir -p "$OUT_DIR"
 echo "==> Building nostrblue-scruple-wasm (wasm32-unknown-unknown, release, +simd128)..."
 RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128" \
   cargo build \
+    --locked \
     --manifest-path "$SCRUPLE_WASM_DIR/Cargo.toml" \
     --target wasm32-unknown-unknown \
     --release

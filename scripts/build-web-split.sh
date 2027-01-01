@@ -62,6 +62,22 @@ export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
 SPLIT_RUSTFLAGS="-C link-arg=-O0 --remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo"
 export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${SPLIT_RUSTFLAGS}"
 
+# Clean stale hashed main/split `.wasm` files from prior builds so duplicate
+# `module_*_render_<vertical>_chunk*.wasm` files cannot trip `check-wasm-size.sh`
+# while preserving Cargo's `target/wasm32-unknown-unknown` build cache.
+SPLIT_PUBLIC_DIR="${REPO_ROOT}/target/dx/nostrblue/release/web/public"
+if [ -d "$SPLIT_PUBLIC_DIR" ]; then
+  find "$SPLIT_PUBLIC_DIR" -type f -name '*.wasm' \
+    ! -path '*/scruple-sdk/*' \
+    ! -path '*/spark-sdk/*' \
+    ! -path '*/cashu-sdk/*' \
+    ! -path '*/marmot-sdk/*' \
+    ! -path '*/bch-sdk/*' \
+    ! -path '*/btc-sdk/*' \
+    ! -path '*/qr-sdk/*' \
+    -delete
+fi
+
 # --debug-symbols=false: dx 0.7.11+ defaults it to true, which passes --debuginfo to
 # wasm-opt; binaryen then aborts parsing rustc's DWARF ("compile unit size was incorrect",
 # SIGABRT) and dx silently ships an unoptimized WASM module.

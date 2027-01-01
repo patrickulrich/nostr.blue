@@ -260,6 +260,28 @@ pub(super) async fn init_relay_lists_for_pubkey(
                 log::debug!("init_relay_lists_for_pubkey: session changed during fetch, aborting");
                 return Ok(());
             }
+            // Archive inbound signed kind 10002 / 10050 events into BackupConflictGuard
+            // from the SDK database that `fetch_relay_list` just populated.
+            let backup_filter = Filter::new()
+                .author(user_pubkey)
+                .kinds([Kind::RelayList, Kind::InboxRelays])
+                .limit(10);
+            if let Ok(db_events) = client.database().query(backup_filter).await {
+                if let Some(ev_10002) = db_events
+                    .iter()
+                    .filter(|e| e.kind == Kind::RelayList)
+                    .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+                {
+                    crate::stores::list_backup_guard::observe_inbound_event(ev_10002, None);
+                }
+                if let Some(ev_10050) = db_events
+                    .iter()
+                    .filter(|e| e.kind == Kind::InboxRelays)
+                    .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+                {
+                    crate::stores::list_backup_guard::observe_inbound_event(ev_10050, None);
+                }
+            }
             let metadata = merge_relay_list_metadata(fetched, existing.as_ref());
             log::info!(
                 "Loaded {} general relays and {} DM relays",
@@ -725,6 +747,7 @@ pub async fn start_relay_list_subscription() {
             if event_ts <= current_ts {
                 return;
             }
+            crate::stores::list_backup_guard::observe_inbound_event(event, None);
             let new_relays = parse_relay_list_event(event);
             if new_relays.is_empty() {
                 return;

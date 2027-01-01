@@ -12,7 +12,7 @@ use url::form_urlencoded;
 use zeroize::Zeroizing;
 
 use crate::nips::bch_tips::{
-    format_bch_number_plain, normalize_cashaddr, parse_bch_to_sats, DEFAULT_BCH_EXPLORER_URL,
+    format_bch_number_plain, normalize_cashaddr, parse_bch_uri_amount, DEFAULT_BCH_EXPLORER_URL,
 };
 
 /// Result of classifying a pasted string or locally camera-scanned QR code.
@@ -183,21 +183,21 @@ pub fn parse_bch_input(raw: &str) -> Result<ParsedBchInput, String> {
         }
     }
 
-    // 3. BIP-21 `bitcoincash:<payload>[?amount=<bch>&message=<text>&label=<text>][#fragment]`
-    // or bare CashAddr.
-    // Strip optional RFC 3986 `#fragment` before splitting `?query` so fragments never corrupt
-    // query parameter values (such as `amount=0.01#inv1`).
-    let without_fragment = trimmed
-        .split_once('#')
-        .map_or(trimmed, |(before, _)| before.trim_end());
-    let (addr_part, query_part) = match without_fragment.split_once('?') {
+    // 3. BIP-21 `bitcoincash:<payload>[?amount=<bch>&message=<text>&label=<text>]`
+    // or bare CashAddr. Reject any `#fragment` rather than silently stripping it.
+    if trimmed.contains('#') {
+        return Err("Bitcoin Cash URI must not contain a #fragment".to_string());
+    }
+    let (addr_part, query_part) = match trimmed.split_once('?') {
         Some((a, q)) => (a.trim(), Some(q)),
-        None => (without_fragment, None),
+        None => (trimmed, None),
     };
 
     let mut amount_sats: Option<u64> = None;
     let mut message: Option<String> = None;
+    let mut saw_message = false;
     let mut label: Option<String> = None;
+    let mut saw_label = false;
     let mut has_bip70_r = false;
 
     if let Some(q) = query_part {
@@ -217,20 +217,32 @@ pub fn parse_bch_input(raw: &str) -> Result<ParsedBchInput, String> {
                     if amount_sats.is_some() {
                         return Err("Duplicate 'amount' parameter in Bitcoin Cash URI".to_string());
                     }
-                    if val.is_empty() {
+                    // Pass untrimmed `v` so URL `+` (decoded as space) or whitespace fails closed.
+                    if v.is_empty() {
                         return Err("Empty 'amount' parameter in Bitcoin Cash URI".to_string());
                     }
-                    let sats = parse_bch_to_sats(val)?;
-                    if sats == 0 {
-                        return Err("bitcoincash: URI amount must be greater than 0".to_string());
-                    }
+                    let sats = parse_bch_uri_amount(&v)?;
                     amount_sats = Some(sats);
                 }
-                "message" | "memo" if !val.is_empty() && message.is_none() => {
-                    message = Some(val.to_string());
+                "message" | "memo" => {
+                    if saw_message {
+                        return Err(
+                            "Duplicate 'message'/'memo' parameter in Bitcoin Cash URI".to_string(),
+                        );
+                    }
+                    saw_message = true;
+                    if !val.is_empty() {
+                        message = Some(val.to_string());
+                    }
                 }
-                "label" if !val.is_empty() && label.is_none() => {
-                    label = Some(val.to_string());
+                "label" => {
+                    if saw_label {
+                        return Err("Duplicate 'label' parameter in Bitcoin Cash URI".to_string());
+                    }
+                    saw_label = true;
+                    if !val.is_empty() {
+                        label = Some(val.to_string());
+                    }
                 }
                 _ => {}
             }
@@ -429,17 +441,28 @@ mod tests {
     fn bip21_compliance_fragments_case_req_duplicate_amount_and_bip70() {
         let addr = "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603";
 
-        // Fragment stripped cleanly without corrupting amount or message.
+        // `#fragment` MUST be rejected rather than silently stripped.
         let frag_uri = format!("{addr}?amount=0.01&message=Lunch#inv1");
-        assert_eq!(
-            parse_bch_input(&frag_uri).unwrap(),
-            ParsedBchInput::PaymentRequest {
-                address: addr.to_string(),
-                amount_sats: Some(1_000_000),
-                message: Some("Lunch".to_string()),
-                label: None,
-            }
+        assert!(
+            parse_bch_input(&frag_uri).is_err(),
+            "#fragment must be rejected in bitcoincash: URI"
         );
+        assert!(parse_bch_input(&format!("{addr}#frag")).is_err());
+
+        // Strict BIP-21 amount= rejects commas (prevents 10x-100x locale-decimal overpayments),
+        // signs, and unit suffixes.
+        for bad_amt in ["0,01", "1,5", "1,000", "+0.01", "0.01BCH", ".", "+."] {
+            assert!(
+                parse_bch_input(&format!("{addr}?amount={bad_amt}")).is_err(),
+                "bitcoincash: URI must reject amount={bad_amt:?}"
+            );
+        }
+
+        // Duplicate `message`/`memo` and `label` parameters MUST be rejected.
+        assert!(parse_bch_input(&format!("{addr}?message=One&message=Two")).is_err());
+        assert!(parse_bch_input(&format!("{addr}?message=One&memo=Two")).is_err());
+        assert!(parse_bch_input(&format!("{addr}?memo=One&MEMO=Two")).is_err());
+        assert!(parse_bch_input(&format!("{addr}?label=A&LABEL=B")).is_err());
 
         // Case-insensitive query parameter keys.
         let upper_keys = format!("{addr}?AMOUNT=0.025&Message=Coffee&LABEL=Cafe");

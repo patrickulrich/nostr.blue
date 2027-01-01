@@ -835,38 +835,43 @@ pub fn Home(list: String) -> Element {
     });
 
     // Track `count_flush_nonce` INSIDE the effect so bumps never re-render `Home`.
-    let scroll_y_for_rerank = Rc::clone(&last_scroll_y);
     use_effect(move || {
         let nonce = count_flush_nonce.track();
-        let sy = Rc::clone(&scroll_y_for_rerank);
         let rerank_cb: Rc<dyn Fn()> = Rc::new(move || {
             // Re-rank Engagement-sorted custom feeds once live counts arrive,
             // ONLY when near the top (`y <= 120px`) so mid-scroll readers never jump.
             if feed_type.peek().sort_order() != FeedSortOrder::Engagement {
                 return;
             }
-            if sy.get() > 120.0 {
+            if feed_epoch::current_scroll_y(scroll_y_sig) > 120.0 {
                 return;
             }
-            let reordered_update = {
-                if let DataState::Loaded(ref current) = *feed_state.peek() {
-                    let mut reordered = current.to_vec();
-                    crate::feeds::planner::sort_custom_feed_items(
-                        &mut reordered,
-                        FeedSortOrder::Engagement,
-                    );
-                    let order_changed = reordered
-                        .iter()
-                        .zip(current.iter())
-                        .any(|(a, b)| a.event().id != b.event().id);
-                    order_changed.then_some(reordered)
-                } else {
-                    None
-                }
+            let current = match &*feed_state.peek() {
+                DataState::Loaded(items) => items.to_vec(),
+                _ => return,
             };
-            if let Some(reordered) = reordered_update {
+            if current.is_empty() {
+                return;
+            }
+            let target_len = current.len();
+            let buffered = buffered_older.peek().clone();
+            let combined = feed_cache::merge_feed_items_ordered(
+                buffered,
+                current.clone(),
+                FeedSortOrder::Engagement,
+            );
+            let (next_visible, next_overflow) =
+                feed_epoch::split_initial_visible_and_buffer(combined, target_len, false);
+            let order_changed = next_visible.len() != current.len()
+                || next_visible
+                    .iter()
+                    .zip(current.iter())
+                    .any(|(a, b)| a.event().id != b.event().id);
+            let mut bo = buffered_older;
+            bo.set(next_overflow);
+            if order_changed {
                 let mut fs = feed_state;
-                fs.set(DataState::Loaded(Rc::new(reordered)));
+                fs.set(DataState::Loaded(Rc::new(next_visible)));
             }
         });
         spawn_count_flush_round(
@@ -1130,13 +1135,14 @@ pub fn Home(list: String) -> Element {
                         div { class: "px-3 py-2.5 border-b border-border bg-background",
                             button {
                                 r#type: "button",
+                                title: "{crate::stores::ui::i18n::tr(\"social.new_post\")}",
                                 class: "w-full flex items-center gap-2.5 px-3 py-2 rounded-full bg-card border border-border hover:border-blue-500/45 text-left transition cursor-pointer",
                                 onclick: move |_| mobile_composer_expanded.set(true),
                                 crate::routes::sidebar::CurrentUserAvatar { class: "w-6 h-6 rounded-full shrink-0".to_string() }
                                 span { class: "text-xs text-muted-foreground flex-1 truncate",
                                     "What's on your mind?"
                                 }
-                                span { class: "text-xs font-semibold text-blue-500 shrink-0",
+                                span { class: "text-xs font-semibold text-blue-700 dark:text-blue-400 shrink-0",
                                     "Quick note"
                                 }
                             }
@@ -1178,7 +1184,7 @@ pub fn Home(list: String) -> Element {
                                     class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
                                     onclick: move |_| refresh_and_scroll_to_top(),
                                     RefreshIcon { class: "w-3.5 h-3.5".to_string() }
-                                    span { "Retry" }
+                                    span { "{crate::stores::ui::i18n::tr(\"common.retry\")}" }
                                 }
                                 if active_feed != FeedType::Global {
                                     button {
@@ -1262,7 +1268,7 @@ pub fn Home(list: String) -> Element {
                                         class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-border hover:bg-accent text-xs font-medium transition cursor-pointer",
                                         onclick: move |_| refresh_and_scroll_to_top(),
                                         RefreshIcon { class: "w-3.5 h-3.5".to_string() }
-                                        span { "Refresh" }
+                                        span { "{crate::stores::ui::i18n::tr(\"common.refresh\")}" }
                                     }
                                 }
                             }

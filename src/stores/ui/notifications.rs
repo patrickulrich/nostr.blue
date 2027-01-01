@@ -313,20 +313,37 @@ pub fn dispatch_category_os_alert(
         .unwrap_or_else(|e| e.into_inner())
         .evaluate(&policy_cfg, &candidate, now_secs, local_hour);
 
+    let privacy_locked = crate::stores::privacy_lock::should_redact_notifications_sync();
     match decision {
         AlertDecision::Allow { redacted } => {
-            let (final_title, final_body) = if redacted {
+            let force_redacted = redacted || privacy_locked;
+            let (final_title, final_body) = if force_redacted {
                 redacted_banner(category)
             } else {
                 (title, body)
             };
-            crate::platform::os_notify::send(
-                notify_kind,
-                final_title,
-                final_body,
-                target_path,
-                force_when_visible,
-            );
+            if notify_kind == crate::platform::os_notify::NotifyKind::DirectMessage
+                && let Some(conv_id) = target_id.map(str::trim).filter(|s| !s.is_empty())
+            {
+                let is_marmot = target_path.is_some_and(|p| p.starts_with("/marmot"));
+                crate::platform::os_notify::send_conversation(
+                    is_marmot,
+                    conv_id,
+                    Some(event_id),
+                    final_title,
+                    final_body,
+                    target_path,
+                    force_when_visible,
+                );
+            } else {
+                crate::platform::os_notify::send(
+                    notify_kind,
+                    final_title,
+                    final_body,
+                    target_path,
+                    force_when_visible,
+                );
+            }
         }
         AlertDecision::Suppress(_) => {}
     }
@@ -429,6 +446,17 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
             else {
                 return;
             };
+            if nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(event) {
+                #[cfg(feature = "bch")]
+                dispatch_verified_bch_tip_os_alert(
+                    event,
+                    &my_pk,
+                    &event_id_hex,
+                    target_e,
+                    created_at,
+                );
+                return;
+            }
             let Some(z) = crate::services::aggregation::verified_zap_for_profile(event, &my_pk)
             else {
                 return;
@@ -465,7 +493,19 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
             let Ok(verified) = nostrblue_protocol::nips::nip_b1::verify_bolt12_zap_event(event) else {
                 return;
             };
-            if !verified.recipient_pubkey.eq_ignore_ascii_case(&my_pk_hex) {
+            if !verified.offer_crypto_bound
+                || !verified.recipient_pubkey.eq_ignore_ascii_case(&my_pk_hex)
+            {
+                return;
+            }
+            if crate::stores::bolt12_store::check_recipient_offer_binding(
+                &my_pk_hex,
+                &verified.offer,
+            ) != crate::stores::bolt12_store::Bolt12OfferBinding::Bound
+            {
+                if crate::stores::bolt12_store::fresh_cached_bolt12_offers(&my_pk_hex).is_none() {
+                    crate::stores::bolt12_store::request_bolt12_offers_resolution(&my_pk_hex);
+                }
                 return;
             }
             let sender_hex = verified.payer_pubkey.clone().unwrap_or_default();
@@ -608,8 +648,409 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
                 blocked_or_muted,
             );
         }
+        Kind::Custom(9802) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone highlighted your post"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "New highlight",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(818) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone proposed an edit to your wiki article"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Wiki merge request",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(20) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone tagged you in a photo"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Mentioned in a photo",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(21) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone tagged you in a video"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Mentioned in a video",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(22) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone tagged you in a short video"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Mentioned in a short video",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(1068) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone tagged you in a poll"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Mentioned in a poll",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(1222) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone tagged you in a voice note"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "New voice mention",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(1244) => {
+            let body = if event.content.trim().is_empty() {
+                "Someone replied with a voice note"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Reply,
+                NotifyKind::Reply,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "New voice reply",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::LongFormTextNote => {
+            let article_title = event
+                .tags
+                .iter()
+                .find(|t| t.kind() == "title")
+                .and_then(|t| t.content())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body = article_title.unwrap_or_else(|| {
+                let trimmed = event.content.trim();
+                if trimmed.is_empty() {
+                    "Someone tagged you in an article"
+                } else {
+                    trimmed
+                }
+            });
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::Mention,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Mentioned in an article",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST => {
+            let body = if event.content.trim().is_empty() {
+                "Someone requested an attestation from you"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::General,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Attestation request",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        #[cfg(feature = "cashu")]
+        Kind::Custom(9321) => {
+            let Some(my_pk) = crate::stores::auth_store::get_pubkey()
+                .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok())
+            else {
+                return;
+            };
+            if event.pubkey == my_pk || dioxus::core::Runtime::try_current().is_none() {
+                return;
+            }
+            let my_hex = my_pk.to_hex();
+            let targets_me = event.tags.iter().any(|t| {
+                t.kind() == "p"
+                    && t.content()
+                        .is_some_and(|pk| pk.trim().eq_ignore_ascii_case(&my_hex))
+            });
+            let has_proof_tag = event
+                .tags
+                .iter()
+                .any(|t| t.kind() == "proof" && t.content().is_some_and(|c| !c.trim().is_empty()));
+            if !targets_me || !has_proof_tag {
+                return;
+            }
+            // Fail closed: require loaded `kind 10019` nutzap info and a matching trusted mint.
+            let Some(info) = crate::stores::cashu::MY_NUTZAP_INFO.peek().clone() else {
+                return;
+            };
+            let Some(mint_url) = event
+                .tags
+                .iter()
+                .find(|t| t.kind() == "u")
+                .and_then(|t| t.content())
+                .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())
+            else {
+                return;
+            };
+            let mint_trusted = info.mints.iter().any(|m| {
+                m.url
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(&mint_url)
+            });
+            if !mint_trusted {
+                return;
+            }
+            // Never claim an unverified proof amount: state satoshis ONLY if already
+            // cryptographically redeemed in `PENDING_NUTZAPS`.
+            let redeemed_sats = {
+                use crate::stores::cashu::nutzap::NutzapStatus;
+                let pending = crate::stores::cashu::PENDING_NUTZAPS.peek();
+                pending
+                    .iter()
+                    .find(|p| p.event_id.eq_ignore_ascii_case(&event_id_hex))
+                    .filter(|p| matches!(p.status, NutzapStatus::Redeemed) && p.amount > 0)
+                    .map(|p| p.amount)
+            };
+            let body = match redeemed_sats {
+                Some(sats) => format!("You received {sats} sats via Nutzap"),
+                None => "You received a Cashu nutzap".to_string(),
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Zap,
+                NotifyKind::Zap,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                redeemed_sats,
+                "Nutzap received",
+                &body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        #[cfg(feature = "scruple")]
+        Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
+            let Some(my_pk) = crate::stores::auth_store::get_pubkey()
+                .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok())
+            else {
+                return;
+            };
+            if !is_verified_scruple_tip_for_user(event, &my_pk) {
+                return;
+            }
+            let body = "You received a verified Scruple tip";
+            dispatch_category_os_alert(
+                AlertCategory::Zap,
+                NotifyKind::Zap,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "Scruple tip received",
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        #[cfg(feature = "bch")]
+        Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+            let Some(my_pk) = crate::stores::auth_store::get_pubkey()
+                .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok())
+            else {
+                return;
+            };
+            dispatch_verified_bch_tip_os_alert(
+                event,
+                &my_pk,
+                &event_id_hex,
+                target_e,
+                created_at,
+            );
+        }
         _ => {}
     }
+}
+
+#[cfg(feature = "bch")]
+fn dispatch_verified_bch_tip_os_alert(
+    event: &nostr::event::Event,
+    my_pk: &PublicKey,
+    event_id_hex: &str,
+    target_e: Option<&str>,
+    created_at: u64,
+) {
+    use crate::platform::os_notify::NotifyKind;
+    use nostrblue_protocol::notification_policy::AlertCategory;
+
+    if event.pubkey == *my_pk || dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(event) else {
+        return;
+    };
+    let my_hex = my_pk.to_hex();
+    if !parsed.recipient_pubkey.eq_ignore_ascii_case(&my_hex) {
+        return;
+    }
+    let Some(verified) = crate::stores::bch::get_verified_bch_tip(
+        &parsed.txid,
+        &my_hex,
+        parsed.target_event_id.as_deref(),
+    ) else {
+        return;
+    };
+    let author_hex = event.pubkey.to_hex();
+    let blocked_or_muted = is_event_blocked_or_muted(event, &author_hex);
+    let sats = verified.paid_sats;
+    let body = if sats > 0 {
+        format!("You received {sats} sats via BCH tip")
+    } else {
+        "You received a verified BCH tip".to_string()
+    };
+    dispatch_category_os_alert(
+        AlertCategory::Zap,
+        NotifyKind::Zap,
+        event_id_hex,
+        Some(&author_hex),
+        target_e,
+        created_at,
+        (sats > 0).then_some(sats),
+        "BCH tip received",
+        &body,
+        Some("/notifications"),
+        false,
+        false,
+        blocked_or_muted,
+    );
 }
 /// Set the unread notification count
 pub fn set_unread_count(count: usize) {
@@ -877,6 +1318,49 @@ pub async fn start_realtime_subscription() {
         return;
     }
 
+    // Warm our own `kind:10058` BOLT12 offer list early so live `kind:9736` zaps
+    // pass strict fail-closed recipient-offer binding as soon as they arrive.
+    crate::stores::bolt12_store::request_bolt12_offers_resolution(&my_pubkey.to_hex());
+
+    // On Android, pump pending notification-shade actions (`RemoteInput` quick-reply,
+    // Mark Read) and silent push wakes for the lifetime of this subscription generation.
+    #[cfg(feature = "mobile_platform")]
+    {
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "android_push_action_pump",
+            async move {
+                let mut last_ver =
+                    crate::platform::android_push::pending_android_notification_signal_version();
+                let _ =
+                    crate::services::push_notifications::process_android_pending_notification_actions()
+                        .await;
+                let _ =
+                    crate::services::push_notifications::process_android_pending_push_wakes().await;
+                let mut ticks = 0u32;
+                loop {
+                    crate::platform::timer::sleep_ms(1_000).await;
+                    if !realtime_generation_is_live(generation)
+                        || !auth_store::session_current(session_gen)
+                    {
+                        return;
+                    }
+                    ticks = ticks.wrapping_add(1);
+                    let cur_ver =
+                        crate::platform::android_push::pending_android_notification_signal_version();
+                    if cur_ver != last_ver || ticks.is_multiple_of(30) {
+                        last_ver = cur_ver;
+                        let _ =
+                            crate::services::push_notifications::process_android_pending_notification_actions()
+                                .await;
+                        let _ =
+                            crate::services::push_notifications::process_android_pending_push_wakes()
+                                .await;
+                    }
+                }
+            },
+        );
+    }
+
     // Phase 6 first consumer (staged): DB-derived unread badge via observe.
     // Same event universe as the live counter below (mention kinds, p-tag =
     // me, own-author events excluded in the callback), but the count comes
@@ -1107,7 +1591,9 @@ fn should_count_live_notification(
                 return false;
             };
             let my_hex = my_pk.to_hex();
-            if !verified.recipient_pubkey.eq_ignore_ascii_case(&my_hex) {
+            if !verified.offer_crypto_bound
+                || !verified.recipient_pubkey.eq_ignore_ascii_case(&my_hex)
+            {
                 return false;
             }
             if verified
@@ -1115,6 +1601,14 @@ fn should_count_live_notification(
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(&my_hex))
             {
+                return false;
+            }
+            if crate::stores::bolt12_store::check_recipient_offer_binding(&my_hex, &verified.offer)
+                != crate::stores::bolt12_store::Bolt12OfferBinding::Bound
+            {
+                if crate::stores::bolt12_store::fresh_cached_bolt12_offers(&my_hex).is_none() {
+                    crate::stores::bolt12_store::request_bolt12_offers_resolution(&my_hex);
+                }
                 return false;
             }
             let sender_hex = verified.payer_pubkey.unwrap_or_default();
@@ -1845,5 +2339,216 @@ mod tests {
             &recipient.public_key(),
             checked_at
         ));
+    }
+
+    #[test]
+    fn bolt12_zap_live_notification_fails_closed_until_kind_10058_bound() {
+        use nostrblue_protocol::nips::bolt12::{
+            canonicalize_mainnet_bolt12_offer, BITCOIN_MAINNET_CHAIN_HASH,
+        };
+        use nostrblue_protocol::nips::nip_b1::{
+            bolts1346_constants::*, build_bolt12_zap_event_builder,
+            build_bolt12_zap_intent_builder, expected_payer_note, ln_branch, tagged_hash,
+            Bolt12ZapIntentParams, TAG_INVOICE_SIGNATURE, TAG_LN_LEAF, TAG_LN_NONCE,
+            TAG_PAYER_PROOF_SIGNATURE,
+        };
+        use secp256k1::{Keypair, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
+        use sha2::{Digest, Sha256};
+
+        const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        fn encode_bolt12_bech32(hrp: &str, payload: &[u8]) -> String {
+            let mut out = String::with_capacity(hrp.len() + 1 + (payload.len() * 8).div_ceil(5));
+            out.push_str(hrp);
+            out.push('1');
+            let mut acc: u32 = 0;
+            let mut bits: u32 = 0;
+            for &b in payload {
+                acc = (acc << 8) | u32::from(b);
+                bits += 8;
+                while bits >= 5 {
+                    bits -= 5;
+                    out.push(BECH32_CHARSET[((acc >> bits) & 0x1f) as usize] as char);
+                }
+            }
+            if bits > 0 {
+                out.push(BECH32_CHARSET[((acc << (5 - bits)) & 0x1f) as usize] as char);
+            }
+            out
+        }
+        fn write_bigsize(v: u64, out: &mut Vec<u8>) {
+            if v < 0xfd {
+                out.push(v as u8);
+            } else if v <= 0xffff {
+                out.push(0xfd);
+                out.extend_from_slice(&(v as u16).to_be_bytes());
+            } else if v <= 0xffff_ffff {
+                out.push(0xfe);
+                out.extend_from_slice(&(v as u32).to_be_bytes());
+            } else {
+                out.push(0xff);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        fn encode_tu64(val: u64) -> Vec<u8> {
+            if val == 0 {
+                return Vec::new();
+            }
+            let be = val.to_be_bytes();
+            let first = be.iter().position(|&b| b != 0).unwrap_or(8);
+            be[first..].to_vec()
+        }
+        fn make_tlv(t: u64, val: &[u8]) -> (u64, Vec<u8>) {
+            let mut out = Vec::new();
+            write_bigsize(t, &mut out);
+            write_bigsize(val.len() as u64, &mut out);
+            out.extend_from_slice(val);
+            (t, out)
+        }
+        fn reduce_merkle(nodes: &[[u8; 32]]) -> [u8; 32] {
+            if nodes.len() == 1 {
+                return nodes[0];
+            }
+            let k = 1usize << (usize::BITS - 1 - (nodes.len() - 1).leading_zeros());
+            ln_branch(reduce_merkle(&nodes[..k]), reduce_merkle(&nodes[k..]))
+        }
+        fn merkle_root(tlvs: &[(u64, Vec<u8>)]) -> [u8; 32] {
+            let first_bytes = &tlvs[0].1;
+            let nodes: Vec<[u8; 32]> = tlvs
+                .iter()
+                .map(|(t, raw)| {
+                    let leaf = tagged_hash(TAG_LN_LEAF, raw);
+                    let mut nonce_tag = Vec::with_capacity(TAG_LN_NONCE.len() + first_bytes.len());
+                    nonce_tag.extend_from_slice(TAG_LN_NONCE);
+                    nonce_tag.extend_from_slice(first_bytes);
+                    let mut type_bytes = Vec::new();
+                    write_bigsize(*t, &mut type_bytes);
+                    let nonce = tagged_hash(&nonce_tag, &type_bytes);
+                    ln_branch(leaf, nonce)
+                })
+                .collect();
+            reduce_merkle(&nodes)
+        }
+        fn make_kp(seed: u8) -> (Keypair, [u8; 33]) {
+            let secp = Secp256k1::new();
+            let sk = SecretKey::from_byte_array(&[seed; 32]).unwrap();
+            let kp = Keypair::from_secret_key(&secp, &sk);
+            let pk = SecpPublicKey::from_keypair(&kp).serialize();
+            (kp, pk)
+        }
+        type TestOfferParts = (String, Keypair, [u8; 33], Vec<(u64, Vec<u8>)>);
+        fn make_offer(seed: u8, desc: &[u8]) -> TestOfferParts {
+            let (kp, pk) = make_kp(seed);
+            let tlvs = vec![
+                make_tlv(TLV_OFFER_CHAINS, &BITCOIN_MAINNET_CHAIN_HASH),
+                make_tlv(10, desc),
+                make_tlv(22, &pk),
+            ];
+            let payload: Vec<u8> = tlvs.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+            let offer =
+                canonicalize_mainnet_bolt12_offer(&encode_bolt12_bech32("lno", &payload)).unwrap();
+            (offer, kp, pk, tlvs)
+        }
+
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+        use nostr::types::Timestamp;
+
+        let secp = Secp256k1::new();
+        let (offer, payee_kp, payee_pk, offer_tlvs) = make_offer(0x41, b"notif-test");
+        let (other_offer, _, _, _) = make_offer(0x42, b"other-offer");
+        let (payer_kp, payer_pk) = make_kp(0x43);
+
+        let recipient = Keys::generate();
+        let payer = Keys::generate();
+        let recipient_hex = recipient.public_key().to_hex();
+        let checked_at = 1_700_000_000i64;
+        let fresh_ts = Timestamp::from(1_700_000_120u64);
+        let amount_msats = 21_000u64;
+
+        let intent_ev = build_bolt12_zap_intent_builder(&Bolt12ZapIntentParams {
+            recipient_pubkey: recipient.public_key(),
+            amount_msats,
+            offer: offer.clone(),
+            zap_id: "0123456789abcdef0123456789abcdef".to_string(),
+            target_event_id: None,
+            target_coordinate: None,
+            target_kind: None,
+            comment: "self-signed attacker zap".to_string(),
+            relays: Vec::new(),
+        })
+        .expect("intent builder")
+        .custom_created_at(fresh_ts)
+        .finalize(&payer)
+        .expect("sign intent");
+
+        let preimage = [0x99u8; 32];
+        let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+        let payer_note = expected_payer_note(&intent_ev.id.to_hex());
+
+        let mut invoice_tlvs = vec![make_tlv(TLV_INVREQ_METADATA, &[0xde, 0xad, 0xbe, 0xef])];
+        invoice_tlvs.extend(offer_tlvs);
+        invoice_tlvs.push(make_tlv(TLV_INVREQ_CHAIN, &BITCOIN_MAINNET_CHAIN_HASH));
+        invoice_tlvs.push(make_tlv(TLV_INVREQ_PAYER_ID, &payer_pk));
+        invoice_tlvs.push(make_tlv(TLV_INVREQ_PAYER_NOTE, payer_note.as_bytes()));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_CREATED_AT, &encode_tu64(1_700_000_100)));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_PAYMENT_HASH, &payment_hash));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_AMOUNT, &encode_tu64(amount_msats)));
+        invoice_tlvs.push(make_tlv(TLV_INVOICE_NODE_ID, &payee_pk));
+        invoice_tlvs.sort_by_key(|(t, _)| *t);
+
+        let inv_root = merkle_root(&invoice_tlvs);
+        let inv_sig = secp
+            .sign_schnorr_no_aux_rand(&tagged_hash(TAG_INVOICE_SIGNATURE, &inv_root), &payee_kp)
+            .to_byte_array();
+
+        let mut proof_body_tlvs = invoice_tlvs.clone();
+        proof_body_tlvs.push(make_tlv(TLV_PROOF_PREIMAGE, &preimage));
+        let proof_root = merkle_root(&proof_body_tlvs);
+        let proof_sig = secp
+            .sign_schnorr_no_aux_rand(
+                &tagged_hash(TAG_PAYER_PROOF_SIGNATURE, &proof_root),
+                &payer_kp,
+            )
+            .to_byte_array();
+
+        let mut wire_tlvs = invoice_tlvs;
+        wire_tlvs.push(make_tlv(TLV_SIGNATURE, &inv_sig));
+        wire_tlvs.push(make_tlv(TLV_PROOF_SIGNATURE, &proof_sig));
+        wire_tlvs.push(make_tlv(TLV_PROOF_PREIMAGE, &preimage));
+        wire_tlvs.sort_by_key(|(t, _)| *t);
+        let wire_bytes: Vec<u8> = wire_tlvs
+            .into_iter()
+            .flat_map(|(_, b)| b.into_iter())
+            .collect();
+        let proof_lnp = encode_bolt12_bech32(HRP_PAYER_PROOF, &wire_bytes);
+
+        let ev = build_bolt12_zap_event_builder(&intent_ev, &proof_lnp, false)
+            .expect("build valid bolt12 zap")
+            .custom_created_at(fresh_ts)
+            .finalize(&payer)
+            .expect("sign bolt12 zap");
+
+        // 1. Missing kind:10058 cache -> fails closed.
+        assert!(
+            !should_count_live_notification(&ev, &recipient.public_key(), checked_at),
+            "pending kind:10058 offer list must fail closed"
+        );
+
+        // 2. Cached kind:10058 with a different offer -> fails closed.
+        crate::stores::bolt12_store::store_cached_bolt12_offers(
+            &recipient_hex,
+            vec![other_offer],
+        );
+        assert!(
+            !should_count_live_notification(&ev, &recipient.public_key(), checked_at),
+            "unrelated offer must not count as a live BOLT12 zap notification"
+        );
+
+        // 3. Cached kind:10058 binding the exact offer -> counts.
+        crate::stores::bolt12_store::store_cached_bolt12_offers(&recipient_hex, vec![offer]);
+        assert!(
+            should_count_live_notification(&ev, &recipient.public_key(), checked_at),
+            "bound kind:10058 offer must count as a live BOLT12 zap notification"
+        );
     }
 }

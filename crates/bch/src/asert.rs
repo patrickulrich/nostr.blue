@@ -22,6 +22,15 @@ pub const MAINNET_ASERT_ANCHOR_BITS: u32 = 0x1804_dafe;
 /// Mainnet `aserti3-2d` anchor parent timestamp (Unix timestamp of block `661_646`).
 pub const MAINNET_ASERT_ANCHOR_PARENT_TIME: u64 = 1_605_447_844;
 
+/// Chipnet `aserti3-2d` anchor block height (BCHN `src/chainparams.cpp` chipnet).
+pub const CHIPNET_ASERT_ANCHOR_HEIGHT: u64 = 16_844;
+
+/// Chipnet `aserti3-2d` anchor block compact target (`nBits`).
+pub const CHIPNET_ASERT_ANCHOR_BITS: u32 = POW_LIMIT_BITS;
+
+/// Chipnet `aserti3-2d` anchor parent timestamp (Unix timestamp of chipnet block `16_843`).
+pub const CHIPNET_ASERT_ANCHOR_PARENT_TIME: u64 = 1_605_451_779;
+
 /// Mainnet ASERT half-life in seconds (2 days = `172_800`s).
 pub const ASERT_HALF_LIFE: u64 = 172_800;
 
@@ -73,9 +82,9 @@ impl AsertParams {
         match network {
             BchNetwork::Mainnet => Self::mainnet(),
             BchNetwork::Chipnet => Self {
-                anchor_height: 16_844,
-                anchor_bits: POW_LIMIT_BITS,
-                anchor_parent_time: 1_605_447_844,
+                anchor_height: CHIPNET_ASERT_ANCHOR_HEIGHT,
+                anchor_bits: CHIPNET_ASERT_ANCHOR_BITS,
+                anchor_parent_time: CHIPNET_ASERT_ANCHOR_PARENT_TIME,
                 half_life_secs: CHIPNET_ASERT_HALF_LIFE,
                 target_spacing_secs: ASERT_IDEAL_SPACING,
                 pow_limit: U256::from_be_bytes(POW_LIMIT_BYTES_BE),
@@ -317,5 +326,64 @@ mod tests {
         let min_diff = next_bits_required(&chipnet, parent_h, pt, pt + 1_201).unwrap();
         assert_eq!(normal, 0x1c00_ffff);
         assert_eq!(min_diff, POW_LIMIT_BITS);
+    }
+
+    #[test]
+    fn chipnet_uses_canonical_bchn_asert_anchor_params() {
+        let chipnet = AsertParams::for_network(BchNetwork::Chipnet);
+        assert_eq!(chipnet.anchor_height, 16_844);
+        assert_eq!(chipnet.anchor_bits, 0x1d00_ffff);
+        assert_eq!(chipnet.anchor_parent_time, 1_605_451_779);
+        assert_eq!(chipnet.half_life_secs, 3_600);
+        assert_eq!(chipnet.target_spacing_secs, 600);
+        assert!(chipnet.allow_min_difficulty_blocks);
+
+        // Zero drift from the canonical Chipnet anchor schedule keeps anchor nBits (`0x1d00ffff`),
+        // while a block 1 Chipnet half-life (3,600s) ahead of schedule tightens target strictly below powLimit.
+        let ideal_parent_time = CHIPNET_ASERT_ANCHOR_PARENT_TIME + ASERT_IDEAL_SPACING;
+        let on_schedule = next_bits_required(
+            &chipnet,
+            CHIPNET_ASERT_ANCHOR_HEIGHT,
+            ideal_parent_time,
+            ideal_parent_time + 600,
+        )
+        .unwrap();
+        assert_eq!(on_schedule, POW_LIMIT_BITS);
+
+        let fast_bits = next_bits_required(
+            &chipnet,
+            CHIPNET_ASERT_ANCHOR_HEIGHT,
+            ideal_parent_time - CHIPNET_ASERT_HALF_LIFE,
+            ideal_parent_time - CHIPNET_ASERT_HALF_LIFE + 600,
+        )
+        .unwrap();
+        assert!(
+            U256::from_compact(fast_bits).unwrap() < U256::from_compact(POW_LIMIT_BITS).unwrap(),
+            "faster Chipnet block must tighten target below powLimit: 0x{fast_bits:08x}"
+        );
+
+        // Verify exact 1-hour Chipnet half-life doubling/halving against anchor_parent_time 1_605_451_779.
+        let mut stricter_chipnet = chipnet;
+        stricter_chipnet.anchor_bits = 0x1804_dafe;
+        assert_eq!(
+            next_bits_required(
+                &stricter_chipnet,
+                CHIPNET_ASERT_ANCHOR_HEIGHT,
+                ideal_parent_time + CHIPNET_ASERT_HALF_LIFE,
+                ideal_parent_time + CHIPNET_ASERT_HALF_LIFE + 600,
+            )
+            .unwrap(),
+            0x1809_b5fc
+        );
+        assert_eq!(
+            next_bits_required(
+                &stricter_chipnet,
+                CHIPNET_ASERT_ANCHOR_HEIGHT,
+                ideal_parent_time - CHIPNET_ASERT_HALF_LIFE,
+                ideal_parent_time - CHIPNET_ASERT_HALF_LIFE + 600,
+            )
+            .unwrap(),
+            0x1802_6d7f
+        );
     }
 }

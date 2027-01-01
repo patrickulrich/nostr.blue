@@ -2754,9 +2754,11 @@ where
                     .propose_multisig_partial_tx(&vault_id, &to_address, amount_grains, fee_rate)
                     .await
                     .map_err(|e| (to_proto_error(e), false))?;
+                let snapshot = self.project_active().expect("active");
                 Ok(Resp::ProposedPartialTx {
                     json,
                     inspection: to_proto_partial_inspection(inspection),
+                    snapshot,
                 })
             }
             Req::InspectMultisigPartialTx { json } => {

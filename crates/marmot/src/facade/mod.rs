@@ -37,7 +37,10 @@ use cgka_engine::private_key_packages::{
 use cgka_engine::push_v2::{
     GroupPushV2Context, PushRecordV2VerificationInput, SignedPushRecordV2, VerifiedPushRecordV2,
 };
-use cgka_engine::ratchet_tree_blob::{RatchetTreeBlobKey, decrypt_and_verify_ratchet_tree_blob};
+use cgka_engine::ratchet_tree_blob::{
+    RatchetTreeBlobError, RatchetTreeBlobKey, decrypt_and_verify_ratchet_tree_blob,
+};
+use cgka_engine::reinit::reinit_tombstone_encrypted_media_v2_blossom_endpoints;
 use cgka_engine::{RatchetTreeFetchInspection, is_post_quantum_ciphersuite_id};
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
@@ -55,10 +58,11 @@ use cgka_traits::app_components::{
     decode_device_roster_v1, decode_encrypted_media_policy_v1, decode_encrypted_media_policy_v2,
     decode_group_avatar_url_v1,
     decode_group_blossom_image_v1, decode_nostr_routing_v1, decode_quic_varint,
-    default_group_components, derive_suite_slot_hex, encode_device_roster_update_v1,
-    encode_device_roster_v1, encode_encrypted_media_policy_v2, encode_group_avatar_url_v1,
-    encode_group_blossom_image_v1, encode_nostr_routing_v1, encode_quic_varint,
-    pq_pubkey_hash, reject_unsafe_group_avatar_contact_url, valid_sibling_welcome_relays,
+    default_group_components, derive_suite_slot_hex, encode_component_vectors,
+    encode_device_roster_update_v1, encode_device_roster_v1, encode_encrypted_media_policy_v2,
+    encode_group_avatar_url_v1, encode_group_blossom_image_v1, encode_nostr_routing_v1,
+    encode_quic_varint, pq_pubkey_hash, reject_unsafe_group_avatar_contact_url,
+    valid_sibling_welcome_relays,
 };
 use cgka_traits::app_event::{
     AppMessageRetentionDecision, MarmotAppEvent, group_system_event_material,
@@ -76,8 +80,9 @@ use cgka_traits::ingest::{
     IngestOutcome, InputRejectionCategory, LocalIngestState, PeeledContent, PeeledMessage,
 };
 use cgka_traits::maintenance::{
-    GroupMaintenanceState, KeyPackageLifecycleState, MaintenancePhase, MaintenanceTrigger,
-    PeriodicMaintenancePolicy,
+    GroupMaintenanceState, KEY_PACKAGE_REPLACEMENT_GRACE_SECS, KeyPackageLifecycleState,
+    MaintenancePhase, MaintenanceTrigger, PeriodicMaintenancePolicy,
+    RetainedKeyPackagePrivateMaterial,
 };
 use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::peeler::{InboxSealer, WelcomeReceivePolicy};
@@ -122,16 +127,17 @@ use nostrblue_protocol::marmot_types::{
     KIND_REINIT_KP_REQUEST, KIND_SIBLING_WELCOME, KIND_WELCOME_RUMOR, LoadedMarmotPartitions,
     MarmotAppInvalidation, MarmotAutoProposalItem, MarmotAutoPublishItem,
     MarmotCondemnedRatchetTreeBlob, MarmotConvergenceRelease, MarmotConvergenceResult,
-    MarmotDeviceLinkResult, MarmotDiagnosticsSnapshot, MarmotDrainedEffects,
-    MarmotEncryptedAppResult, MarmotEpochPin, MarmotGroupAlert, MarmotGroupMutationResult,
-    MarmotGroupSummary, MarmotInboxIngestResult, MarmotInitResult, MarmotInspectedPeerKpSummary,
-    MarmotLinkedDeviceInfo, MarmotMaintenancePlan, MarmotMutationResult, MarmotOutboundWelcome,
-    MarmotOutstandingSentWelcome, MarmotOwnedKeyPackageHealth, MarmotPairingStatus,
-    MarmotPeerPqKeyAlert, MarmotPendingSiblingRatchetTreeJoin, MarmotPendingWelcomeInfo,
-    MarmotPreparedGroupAvatar, MarmotPreparedRatchetTreeBlob, MarmotProcessEventOutcome,
-    MarmotProcessedEvent, MarmotReinitPhase2Result, MarmotReinitReadiness, MarmotRejoinUnwrapped,
-    MarmotSasEmoji, MarmotSiblingWelcomeCarrierRef, MarmotStagedCommitResult,
-    MarmotSystemRowInvalidation, StagedKeyPackageData, StoragePartitionOp,
+    MarmotDeclinePendingResult, MarmotDeviceLinkResult, MarmotDiagnosticsSnapshot,
+    MarmotDrainedEffects, MarmotEncryptedAppResult, MarmotEpochPin, MarmotGroupAlert,
+    MarmotGroupMutationResult, MarmotGroupSummary, MarmotInboxIngestResult, MarmotInitResult,
+    MarmotInspectedPeerKpSummary, MarmotLinkedDeviceInfo, MarmotMaintenancePlan,
+    MarmotMutationResult, MarmotOutboundWelcome, MarmotOutstandingSentWelcome,
+    MarmotOwnedKeyPackageHealth, MarmotPairingStatus, MarmotPeerPqKeyAlert,
+    MarmotPendingSiblingRatchetTreeJoin, MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar,
+    MarmotPreparedRatchetTreeBlob, MarmotProcessEventOutcome, MarmotProcessedEvent,
+    MarmotReinitPhase2Result, MarmotReinitReadiness, MarmotRejoinUnwrapped, MarmotSasEmoji,
+    MarmotSiblingWelcomeCarrierRef, MarmotStagedCommitResult, MarmotSystemRowInvalidation,
+    MAX_RATCHET_TREE_BLOB_SIZE_BYTES, StagedKeyPackageData, StoragePartitionOp,
     validate_nostr_relay_url,
 };
 use openmls_basic_credential::SignatureKeyPair;
@@ -139,7 +145,7 @@ use openmls_traits::crypto::OpenMlsCrypto;
 use sha2::{Digest, Sha256};
 use transport_nostr_peeler::{
     AccountGiftWrap, MarmotNostrSigner, MarmotSignerError, NostrInboxSealer, NostrMlsPeeler,
-    NostrTransportEvent, SignerFuture,
+    NostrTransportEvent, SignerFuture, sealed_welcome_event_len,
 };
 use zeroize::{Zeroizing, Zeroize};
 
@@ -151,12 +157,14 @@ use crate::mdk_storage::partitions::{
 
 mod device_group;
 mod groups;
-mod key_packages;
+pub mod history;
+pub mod key_packages;
 mod maintenance;
 mod messages;
 mod pairing;
 mod reinit;
 mod welcomes;
+pub use history::KIND_HISTORY_DELIVERY;
 const OPERATED_CIPHERSUITE_IDS: [u16; 2] = [CIPHERSUITE_CLASSICAL_0X0001, CIPHERSUITE_PQ_0X0020];
 const GROUP_IMAGE_VERSION: &str = "marmot-group-image-v1";
 const MAX_GROUP_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -612,6 +620,19 @@ struct PendingRatchetTreeWelcome {
     tree_key: RatchetTreeBlobKey,
     reference: RatchetTreeReference,
     info: MarmotPendingWelcomeInfo,
+    reinit_predecessor_blossom_endpoints: Vec<String>,
+}
+
+/// Typed outcome of [`MdkAccountSession::accept_pending_welcome_with_outcome`].
+pub enum AcceptPendingWelcomeOutcome {
+    Joined(Box<MarmotGroupMutationResult>),
+    RejoinOfferCreated {
+        group_id_hex: String,
+        welcome_id_hex: String,
+        pending_welcomes: Vec<MarmotPendingWelcomeInfo>,
+        partition_ops: Vec<StoragePartitionOp>,
+        effects: Box<MarmotDrainedEffects>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,8 +1297,9 @@ impl MdkAccountSession {
         let pending_confirmation = if is_device_group {
             false
         } else {
-            conf.pending_confirmation
+            conf.pending_confirmation || (conf.declined && conf.decline_leave_pending)
         };
+        let is_removed = group.removed || (!is_device_group && conf.declined && !conf.decline_leave_pending);
         let welcomer_pubkey_hex = conf.welcomer_account_id_hex;
 
         Ok(MarmotGroupSummary {
@@ -1305,7 +1327,7 @@ impl MdkAccountSession {
             can_disband,
             can_reinit_to_pq,
             is_device_group,
-            is_removed: group.removed,
+            is_removed,
             is_unrecoverable: group.unrecoverable,
             pending_confirmation,
             welcomer_pubkey_hex,
@@ -1514,7 +1536,10 @@ impl MdkAccountSession {
                         }
                         if matches!(
                             inner_kind,
-                            KIND_PRIVATE_KP_REQUEST | KIND_PRIVATE_KP_HANDOFF | KIND_SIBLING_WELCOME
+                            KIND_PRIVATE_KP_REQUEST
+                                | KIND_PRIVATE_KP_HANDOFF
+                                | KIND_SIBLING_WELCOME
+                                | KIND_HISTORY_DELIVERY
                         ) {
                             let is_trusted_dg = self
                                 .storage
@@ -2065,18 +2090,56 @@ impl MdkAccountSession {
             .map_err(|e| format!("group_push_v2_context failed: {e}"))
     }
 
+    /// Check whether `gid` (or its resolved `ReInit` lineage head) is this
+    /// account's trusted `0x800e` Device Group.
+    pub(super) fn is_device_group_id(&self, gid: &GroupId) -> bool {
+        self.storage
+            .trusted_device_group_id()
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(gid)
+            || self.storage.get_group(gid).ok().is_some_and(|g| {
+                g.required_capabilities
+                    .app_components
+                    .contains(DEVICE_ROSTER_COMPONENT_ID)
+            })
+    }
+
+    /// Zero-fetch privacy wall (`P0-27`): refuse outbound MLS mutations or
+    /// network-triggering group operations while `gid` (or its resolved
+    /// `ReInit` lineage head) is awaiting invitation confirmation or declined.
+    pub(super) fn ensure_group_accepted(&self, gid: &GroupId, op: &str) -> Result<(), String> {
+        let head = self.resolve_reinit_head(gid);
+        if self.is_device_group_id(gid) || self.is_device_group_id(&head) {
+            return Ok(());
+        }
+        if self.storage.get_group_confirmation(gid).is_unaccepted()
+            || self.storage.get_group_confirmation(&head).is_unaccepted()
+        {
+            return Err(format!(
+                "Refusing {op}: group invitation is pending confirmation or declined"
+            ));
+        }
+        Ok(())
+    }
+
     /// Check whether MIP-05 push token gossip (`447–449`) is permitted for this
     /// group. Refuses groups awaiting invitation acceptance (`pending_confirmation`),
-    /// disbanded groups, or removed groups.
+    /// declined invitations, disbanded groups, or removed groups (resolved
+    /// through `ReInit` lineage head).
     pub fn can_gossip_push_tokens_for_group(&self, mls_group_id_hex: &str) -> Result<bool, String> {
         let gid = parse_group_id(mls_group_id_hex)?;
+        let head = self.resolve_reinit_head(&gid);
         let group = self
             .storage
-            .get_group(&gid)
+            .get_group(&head)
             .map_err(|e| format!("unknown group: {e}"))?;
-        let conf = self.storage.get_group_confirmation(&gid);
+        let unaccepted = !self.is_device_group_id(&head)
+            && (self.storage.get_group_confirmation(&gid).is_unaccepted()
+                || self.storage.get_group_confirmation(&head).is_unaccepted());
         Ok(crate::push_v2::ensure_gossip_allowed_for_group(
-            conf.pending_confirmation,
+            unaccepted,
             group.disbanded.is_some(),
             group.removed,
         )
@@ -2085,7 +2148,7 @@ impl MdkAccountSession {
 
     /// Sign a `PushSignedRecordV2` using the active own MLS leaf signature key
     /// via RFC 9420 §5.1.2 `SignWithLabel("MarmotPushRecordV2", ...)` (zero
-    /// Nostr signer prompts). Refuses while `pending_confirmation` is active.
+    /// Nostr signer prompts). Refuses while `pending_confirmation` or declined.
     pub fn sign_push_record_v2(
         &self,
         mls_group_id_hex: &str,
@@ -2096,19 +2159,22 @@ impl MdkAccountSession {
         payload: PushSignedRecordV2Payload<'_>,
     ) -> Result<SignedPushRecordV2, String> {
         let gid = parse_group_id(mls_group_id_hex)?;
+        let head = self.resolve_reinit_head(&gid);
         let group = self
             .storage
-            .get_group(&gid)
+            .get_group(&head)
             .map_err(|e| format!("unknown group: {e}"))?;
-        let conf = self.storage.get_group_confirmation(&gid);
+        let unaccepted = !self.is_device_group_id(&head)
+            && (self.storage.get_group_confirmation(&gid).is_unaccepted()
+                || self.storage.get_group_confirmation(&head).is_unaccepted());
         crate::push_v2::ensure_gossip_allowed_for_group(
-            conf.pending_confirmation,
+            unaccepted,
             group.disbanded.is_some(),
             group.removed,
         )?;
         let server_pubkey = parse_hex_32("server_pubkey_hex", server_pubkey_hex)?;
         self.engine()?
-            .sign_push_record_v2(&gid, platform, server_pubkey, token_fingerprint, owner_ts, payload)
+            .sign_push_record_v2(&head, platform, server_pubkey, token_fingerprint, owner_ts, payload)
             .map_err(|e| format!("Engine::sign_push_record_v2 failed: {e}"))
     }
 

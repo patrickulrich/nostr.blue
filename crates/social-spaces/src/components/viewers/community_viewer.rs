@@ -31,16 +31,17 @@ use crate::hooks::use_viewport_engagement::{
 };
 use crate::hooks::{
     get_global_interaction, use_infinite_scroll_with_generation, use_new_feed_items_for_list,
-    use_stale_guard, LiveSubscriptionFilter,
+    use_stale_guard, use_windowed_list_scoped, LiveSubscriptionFilter, WindowConfig,
 };
 use crate::stores::auth_store;
 use crate::stores::community_store::{
-    self, can_moderate, fetch_approved_members, fetch_banned_members, fetch_community_by_naddr,
-    fetch_community_join_requests, fetch_community_posts_page, fetch_community_reports,
-    fetch_declined_members, fetch_pending_posts, fetch_pinned_posts, get_cached_community_by_naddr,
-    get_membership_status, get_user_role, ApprovalStatus, CommunityPost,
-    APPROVED_MEMBERS_CACHE, COMMUNITY_REPORTS_CACHE, COMMUNITY_RULES_CACHE,
-    PENDING_JOIN_REQUESTS_CACHE, PINNED_POSTS_CACHE, SUPPORTED_COMMUNITY_POST_KINDS,
+    self, can_moderate, compute_approval_status, fetch_approved_members, fetch_banned_members,
+    fetch_community_by_naddr, fetch_community_join_requests, fetch_community_posts_page,
+    fetch_community_reports, fetch_declined_members, fetch_pending_posts, fetch_pinned_posts,
+    fetch_removed_posts, get_cached_community_by_naddr, get_membership_status, get_user_role,
+    ApprovalStatus, Community, CommunityPost, APPROVED_MEMBERS_CACHE, COMMUNITY_REPORTS_CACHE,
+    COMMUNITY_RULES_CACHE, PENDING_JOIN_REQUESTS_CACHE, PINNED_POSTS_CACHE,
+    SUPPORTED_COMMUNITY_POST_KINDS,
 };
 use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
@@ -52,6 +53,7 @@ use crate::stores::social::wot_store;
 use crate::utils::format::format_npub_short;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr_sdk::prelude::{EventId, Filter, Kind, SingleLetterTag};
 use nostrblue_ui::{Sheet, SheetContent, SheetSide};
 use std::collections::{HashMap, HashSet};
@@ -92,9 +94,12 @@ pub fn CommunityViewer(naddr: String) -> Element {
     let mut show_info_sheet = use_signal(|| false);
     let mut trust_sheet_target = use_signal(|| Option::<(String, String)>::None);
     let mut trust_sheet_open = use_signal(|| false);
+    let empty_ore = use_signal(|| None);
 
     let mut posts = use_signal(Vec::<CommunityPost>::new);
     let mut pending_posts = use_signal(Vec::<CommunityPost>::new);
+    let mut removed_posts = use_signal(Vec::<CommunityPost>::new);
+    let mut moderation_rev = use_signal(|| 0u64);
     let mut loading_posts = use_signal(|| true);
     let mut refreshing = use_signal(|| false);
     let mut has_more = use_signal(|| true);
@@ -256,18 +261,28 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             fetch_banned_members(&c_meta),
                             fetch_pinned_posts(&c_meta),
                         );
+                        if !comm_guard.is_stale(stamp) {
+                            let next_rev = moderation_rev.peek().wrapping_add(1);
+                            moderation_rev.set(next_rev);
+                        }
 
                         // Preload Mod Center queues if current user is Owner/Moderator
                         if is_mod && !comm_guard.is_stale(stamp) {
-                            let (pend_res, _, _) = futures::join!(
+                            let (pend_res, rem_res, _, _) = futures::join!(
                                 fetch_pending_posts(&c_meta),
+                                fetch_removed_posts(&c_meta),
                                 fetch_community_join_requests(&c_meta),
                                 fetch_community_reports(&c_meta),
                             );
-                            if !comm_guard.is_stale(stamp)
-                                && let Ok(pend) = pend_res
-                            {
-                                pending_posts.set(pend);
+                            if !comm_guard.is_stale(stamp) {
+                                if let Ok(pend) = pend_res {
+                                    pending_posts.set(pend);
+                                }
+                                if let Ok(rem) = rem_res {
+                                    removed_posts.set(rem);
+                                }
+                                let next_rev = moderation_rev.peek().wrapping_add(1);
+                                moderation_rev.set(next_rev);
                             }
                         }
                     }
@@ -306,6 +321,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                 loading_posts.set(true);
             }
             let include_pending = mode == CommunityApprovalFilter::All;
+            let session_gen = auth_store::session_generation();
             spawn(async move {
                 match fetch_community_posts_page(&comm, 60, include_pending, None, true).await {
                     Ok(page) => {
@@ -324,9 +340,21 @@ pub fn CommunityViewer(naddr: String) -> Element {
                                 let _ = fetch_profiles_batch(author_pks).await;
                             });
                         }
+                        let top_ids: Vec<EventId> = page
+                            .posts
+                            .iter()
+                            .filter(|p| p.is_top_level)
+                            .filter_map(|p| EventId::parse(&p.id).ok())
+                            .take(50)
+                            .collect();
+                        if !top_ids.is_empty() {
+                            spawn(hydrate_community_post_counts(top_ids, session_gen));
+                        }
                         oldest_raw_ts.set(page.oldest_raw_ts);
                         has_more.set(page.has_more);
                         posts.set(page.posts);
+                        let next_rev = moderation_rev.peek().wrapping_add(1);
+                        moderation_rev.set(next_rev);
                         settled.set(true);
                         list_generation.bump();
                         feed_reset_guard.bump();
@@ -387,6 +415,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
             return;
         };
         let include_pending = *approval_filter.peek() == CommunityApprovalFilter::All;
+        let session_gen = auth_store::session_generation();
         pagination_loading.set(true);
         pagination_error.set(false);
         spawn(async move {
@@ -414,6 +443,15 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             spawn(async move {
                                 let _ = fetch_profiles_batch(author_pks).await;
                             });
+                        }
+                        let fresh_top_ids: Vec<EventId> = fresh
+                            .iter()
+                            .filter(|p| p.is_top_level)
+                            .filter_map(|p| EventId::parse(&p.id).ok())
+                            .take(50)
+                            .collect();
+                        if !fresh_top_ids.is_empty() {
+                            spawn(hydrate_community_post_counts(fresh_top_ids, session_gen));
                         }
                         if !fresh.is_empty() {
                             posts.write().extend(fresh);
@@ -515,12 +553,24 @@ pub fn CommunityViewer(naddr: String) -> Element {
         .unwrap_or(0);
     let total_mod_badge = mod_pending_posts_count + mod_join_req_count + mod_open_reports_count;
 
-    // Derive visible top-level posts (with reply counts, sorting, search, and WoT filter)
+    // Derive visible top-level posts (recomputing approval status reactively from current
+    // moderation caches, hiding Removed posts even in "All posts", sorting, search, and WoT filter)
+    let _mod_rev = *moderation_rev.read();
     let now_secs = crate::platform::timestamp::now_secs();
-    let all_loaded = posts.read().clone();
+    let all_loaded: Vec<CommunityPost> = posts
+        .read()
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            p.approval_status = compute_approval_status(&p, &comm);
+            p
+        })
+        .collect();
     let mut reply_counts_local: HashMap<String, usize> = HashMap::new();
     for p in &all_loaded {
-        if let Some(ref pid) = p.parent_id {
+        if !matches!(p.approval_status, ApprovalStatus::Removed(_))
+            && let Some(ref pid) = p.parent_id
+        {
             *reply_counts_local.entry(pid.clone()).or_insert(0) += 1;
         }
     }
@@ -532,6 +582,11 @@ pub fn CommunityViewer(naddr: String) -> Element {
     let mut top_level_posts: Vec<CommunityPost> = all_loaded
         .into_iter()
         .filter(|p| p.is_top_level)
+        .filter(|p| match p.approval_status {
+            ApprovalStatus::Removed(_) => false,
+            ApprovalStatus::Pending => filter_mode == CommunityApprovalFilter::All,
+            ApprovalStatus::Approved(_) | ApprovalStatus::AutoApproved(_) => true,
+        })
         .filter(|p| {
             if !q_lower.is_empty() {
                 let hit = p.content.to_ascii_lowercase().contains(&q_lower)
@@ -910,7 +965,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                         }
                         button {
                             r#type: "button",
-                            aria_label: "Refresh",
+                            aria_label: "{tr(\"common.refresh\")}",
                             class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
                             disabled: *refreshing.read(),
                             onclick: trigger_refresh,
@@ -999,6 +1054,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             CommunityModCenter {
                                 community: comm.clone(),
                                 pending_posts: pending_posts.read().clone(),
+                                removed_posts: removed_posts.read().clone(),
                                 on_close: move |_| active_view.set(CommunityViewTab::Feed),
                                 on_updated: move |_| {
                                     refresh_nonce.bump();
@@ -1066,7 +1122,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                                         if filter_mode == CommunityApprovalFilter::ApprovedOnly {
                                             "Approved"
                                         } else {
-                                            "All posts"
+                                            {tr("spaces.all_posts")}
                                         }
                                     }
 
@@ -1160,21 +1216,16 @@ pub fn CommunityViewer(naddr: String) -> Element {
                                     }
                                 }
                             } else {
-                                div { class: "space-y-3",
-                                    for p in regular_posts.iter() {
-                                        CommunityPostCard {
-                                            key: "{p.id}",
-                                            post: p.clone(),
-                                            community: comm.clone(),
-                                            show_moderation: is_mod && matches!(p.approval_status, ApprovalStatus::Pending),
-                                            on_reply_success: move |_| {
-                                                refresh_nonce.bump();
-                                            },
-                                            on_moderation_complete: move |_| {
-                                                refresh_nonce.bump();
-                                            },
-                                        }
-                                    }
+                                CommunityPostFeedWindow {
+                                    posts: regular_posts,
+                                    community: comm.clone(),
+                                    is_mod,
+                                    on_reply_success: move |_| {
+                                        refresh_nonce.bump();
+                                    },
+                                    on_moderation_complete: move |_| {
+                                        refresh_nonce.bump();
+                                    },
                                 }
 
                                 if *pagination_loading.read() {
@@ -1237,16 +1288,93 @@ pub fn CommunityViewer(naddr: String) -> Element {
             if let Some((pk, name)) = trust_sheet_target.read().clone()
                 && *trust_sheet_open.read()
             {
-                {
-                    let empty_ore = use_signal(|| None);
-                    rsx! {
-                        ProfileTrustSheet {
-                            open: trust_sheet_open,
-                            pubkey_hex: pk,
-                            display_name: name,
-                            ore_stats: empty_ore,
-                        }
+                ProfileTrustSheet {
+                    open: trust_sheet_open,
+                    pubkey_hex: pk,
+                    display_name: name,
+                    ore_stats: empty_ore,
+                }
+            }
+        }
+    }
+}
+
+/// Batch-hydrate interaction counts (local DB first, then bounded micro-batches)
+/// for loaded NIP-72 page posts so Hot/Top/Zapped sort reactively as counts arrive.
+async fn hydrate_community_post_counts(event_ids: Vec<EventId>, session_gen: u64) {
+    if event_ids.is_empty() || !auth_store::session_current(session_gen) {
+        return;
+    }
+    let Some(port) = crate::lifecycle::engagement_port() else {
+        return;
+    };
+    let local = port.fetch_local_db_counts(event_ids.clone()).await;
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
+    if !local.is_empty() {
+        crate::hooks::merge_global_interactions_batch(&local);
+    }
+    for chunk in event_ids.chunks(25) {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        if let Ok(remote) = port
+            .fetch_interaction_counts_batch_micro(chunk.to_vec(), 5)
+            .await
+            && auth_store::session_current(session_gen)
+            && !remote.is_empty()
+        {
+            crate::hooks::merge_global_interactions_batch(&remote);
+        }
+    }
+}
+
+/// Windowed feed list keeping mounted DOM nodes bounded on deep NIP-72 feeds.
+#[component]
+fn CommunityPostFeedWindow(
+    posts: Vec<CommunityPost>,
+    community: Community,
+    is_mod: bool,
+    on_reply_success: EventHandler<String>,
+    on_moderation_complete: EventHandler<()>,
+) -> Element {
+    let list_container_id = use_hook(|| format!("community-posts-window-{}", uuid::Uuid::new_v4()));
+    let head_key = posts.first().map(|p| p.id.clone());
+    let slice = use_windowed_list_scoped(
+        posts.len(),
+        head_key,
+        Some(list_container_id.clone()),
+        WindowConfig::FEED,
+    );
+    let visible = &posts[slice.range()];
+
+    rsx! {
+        div { id: "{list_container_id}", class: "space-y-3",
+            if slice.top_spacer_px > 0.0 {
+                div {
+                    style: "height: {slice.top_spacer_px}px;",
+                    "aria-hidden": "true",
+                }
+            }
+            for (offset, p) in visible.iter().enumerate() {
+                div {
+                    key: "{p.id}",
+                    class: "nb-virtual-item",
+                    "data-virtual-index": "{slice.start + offset}",
+                    CommunityPostCard {
+                        post: p.clone(),
+                        community: community.clone(),
+                        show_moderation: is_mod && matches!(p.approval_status, ApprovalStatus::Pending),
+                        on_reply_success: move |id| on_reply_success.call(id),
+                        on_moderation_complete: move |_| on_moderation_complete.call(()),
                     }
+                }
+            }
+            if slice.bottom_spacer_px > 0.0 {
+                div {
+                    style: "height: {slice.bottom_spacer_px}px;",
+                    "aria-hidden": "true",
                 }
             }
         }

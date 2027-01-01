@@ -1,20 +1,53 @@
 use super::super::*;
-use super::fetch::fetch_zap_receipt_counts;
+use super::fetch::{fetch_zap_receipt_counts, resolve_anchor_recipients};
 use crate::stores::nostr_client::get_client;
 use crate::stores::relay::refusal::{self, CommandLane};
 use futures::{join, FutureExt, StreamExt};
 use nostr::message::{ClientMessage, RelayMessage, SubscriptionId};
-use nostr::prelude::{EventId, Filter, Kind};
+use nostr::prelude::{EventId, Filter, Kind, SingleLetterTag};
 use nostr_sdk::relay::{Relay, RelayNotification, RelayStatus};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use universal_time::Instant;
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+/// Combined zap & tip kinds probed via a single NIP-45 multi-kind `COUNT` filter.
+const ZAP_AND_TIP_COUNT_KINDS: [Kind; 5] = [
+    Kind::ZapReceipt,
+    Kind::Custom(nostrblue_protocol::nips::nip_b1::KIND_BOLT12_ZAP),
+    Kind::Custom(nostrblue_protocol::nips::nip_bc::KIND_ONCHAIN_ZAP),
+    Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
+    Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
+];
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Nip45CacheKey {
     relay_url: String,
-    kind: u16,
+    /// Canonical sorted, deduplicated kind group so multi-kind zap/tip COUNT
+    /// failures never poison single-kind cache entries (e.g., `Kind::Reaction`).
+    kinds: Vec<u16>,
+}
+
+fn canonical_kind_group(kinds: &[Kind]) -> Vec<u16> {
+    let mut out: Vec<u16> = kinds.iter().map(Kind::as_u16).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Build the canonical NIP-45 `COUNT` filter for `event_id` and `kinds`.
+///
+/// Per NIP-45, `Kind::Comment` (`1111`, NIP-22) MUST filter on uppercase `#E`
+/// (`SingleLetterTag::UPPERCASE_E`) rather than lowercase `#e` so nested replies
+/// and relay precomputed counts are accurate.
+fn build_nip45_count_filter(event_id: &EventId, kinds: &[Kind]) -> Filter {
+    let filter = Filter::new().kinds(kinds.iter().copied());
+    if kinds.len() == 1 && kinds[0] == Kind::Comment {
+        filter.custom_tag(SingleLetterTag::UPPERCASE_E, event_id.to_hex())
+    } else {
+        filter.event(*event_id)
+    }
 }
 
 /// NIP-45 support status for a relay
@@ -173,7 +206,7 @@ async fn count_events_with_auth_retry(
     loop {
         let next_notif = notifications.next().fuse();
         futures::pin_mut!(next_notif);
-        let notif = futures::select! {
+        let item = futures::select! {
             item = next_notif => item,
             _ = phase_deadline => {
                 let reason = match state {
@@ -183,7 +216,7 @@ async fn count_events_with_auth_retry(
                 return Err((reason, false));
             }
         };
-        let Some(notif) = notif else {
+        let Some(notif) = item else {
             return Err(("relay notification stream ended".to_string(), false));
         };
         match step_count_notification(&mut state, &sub_id, auth_available, &notif) {
@@ -213,37 +246,74 @@ async fn count_events_with_auth_retry(
     }
 }
 
-/// Attempt to get COUNT from relays that support NIP-45
-///
-/// This is a best-effort optimization - if no relays support COUNT or
-/// all COUNT requests fail, returns None and caller should fall back
-/// to full event fetch.
-///
-/// # Arguments
-/// * `event_id` - The event to count interactions for
-/// * `kind` - The interaction kind to count (Reaction, Repost, etc.)
-/// * `timeout` - Short timeout for COUNT request (should be quick)
-///
-/// # Returns
-/// * `Some(count)` - COUNT succeeded on at least one relay
-/// * `None` - COUNT not supported or failed on all relays
-async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration) -> Option<usize> {
+/// Result of a NIP-45 `COUNT` fan-out across candidate relays.
+struct CountRelayOutcome {
+    max_count: Option<usize>,
+    /// True if at least one write relay (connected WRITE relay, user write relay,
+    /// or anchor author coverage relay) did NOT answer this `COUNT` query.
+    has_unanswered_write_relays: bool,
+}
+
+/// Attempt to get a NIP-45 `COUNT` for one or more `kinds` using a single
+/// multi-kind `COUNT` filter, keyed by canonical kind-group in `NIP45_SUPPORT`.
+async fn try_count_kinds_from_relays_detailed(
+    event_id: &EventId,
+    kinds: &[Kind],
+    timeout: Duration,
+    extra_write_relays: &HashSet<String>,
+) -> CountRelayOutcome {
     use futures::future::join_all;
     use nostr_sdk::relay::RelayCapabilities;
 
-    let client = get_client()?;
-    let filter = Filter::new().kind(kind).event(*event_id);
-    let relays = client
-        .relays()
-        .with_capabilities(RelayCapabilities::READ)
-        .await;
+    if kinds.is_empty() {
+        return CountRelayOutcome {
+            max_count: None,
+            has_unanswered_write_relays: true,
+        };
+    }
+    let Some(client) = get_client() else {
+        return CountRelayOutcome {
+            max_count: None,
+            has_unanswered_write_relays: true,
+        };
+    };
+
+    let filter = build_nip45_count_filter(event_id, kinds);
+    let kind_group = canonical_kind_group(kinds);
+    let (read_relays, write_relays) = join!(
+        async {
+            client
+                .relays()
+                .with_capabilities(RelayCapabilities::READ)
+                .await
+        },
+        async {
+            client
+                .relays()
+                .with_capabilities(RelayCapabilities::WRITE)
+                .await
+        },
+    );
     let count_timeout = Duration::from_millis(timeout.as_millis().min(2000) as u64);
 
+    let mut required_write_relays: HashSet<String> = extra_write_relays.clone();
+    for (url, relay) in &write_relays {
+        if relay.status() == RelayStatus::Connected {
+            required_write_relays
+                .insert(crate::utils::relay::normalize_known_relay_url(url.as_str()));
+        }
+    }
+    for url in crate::stores::relay::get_write_relays() {
+        required_write_relays.insert(crate::utils::relay::normalize_known_relay_url(&url));
+    }
+
+    let mut connected_read_count = 0usize;
     let mut candidates = Vec::new();
-    for (url, relay) in relays.into_iter() {
+    for (url, relay) in read_relays.into_iter() {
         if relay.status() != RelayStatus::Connected {
             continue;
         }
+        connected_read_count += 1;
         if refusal::is_lane_rate_limited(&url, CommandLane::Count) {
             continue;
         }
@@ -254,7 +324,7 @@ async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration
         }
         let cache_key = Nip45CacheKey {
             relay_url: url_str,
-            kind: kind.as_u16(),
+            kinds: kind_group.clone(),
         };
         let should_try = {
             let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
@@ -270,16 +340,16 @@ async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration
                 None => true,
             }
         };
-        if should_try {
+        if should_try && candidates.len() < 5 {
             candidates.push((url, relay, cache_key));
-            if candidates.len() >= 5 {
-                break;
-            }
         }
     }
 
     if candidates.is_empty() {
-        return None;
+        return CountRelayOutcome {
+            max_count: None,
+            has_unanswered_write_relays: true,
+        };
     }
 
     // Fan out COUNT concurrently across candidate relays and take the maximum
@@ -294,6 +364,7 @@ async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration
     .await;
 
     let mut max_count: Option<usize> = None;
+    let mut answered_relays: HashSet<String> = HashSet::new();
     let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
         log::warn!("NIP-45 cache mutex was poisoned, recovering");
         poisoned.into_inner()
@@ -302,18 +373,50 @@ async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration
         match res {
             Ok(count) => {
                 cache.put(cache_key, Nip45SupportStatus::new(true));
+                answered_relays
+                    .insert(crate::utils::relay::normalize_known_relay_url(url.as_str()));
                 log::debug!("COUNT from {}: {} events", url, count);
                 max_count = Some(max_count.map_or(count, |cur| cur.max(count)));
             }
-            Err((e, is_rate_limited)) => {
-                if !is_rate_limited {
+            Err((e, is_transient)) => {
+                if !is_transient {
                     cache.put(cache_key, Nip45SupportStatus::new(false));
                 }
                 log::debug!("COUNT failed on {}: {}", url, e);
             }
         }
     }
-    max_count
+
+    let has_unanswered_write_relays = if required_write_relays.is_empty() {
+        connected_read_count > answered_relays.len()
+    } else {
+        required_write_relays
+            .iter()
+            .any(|u| !answered_relays.contains(u))
+    };
+
+    CountRelayOutcome {
+        max_count,
+        has_unanswered_write_relays,
+    }
+}
+
+/// Attempt to get COUNT from relays that support NIP-45 for one or more `kinds`
+/// in a single multi-kind `COUNT` request.
+async fn try_count_kinds_from_relays(
+    event_id: &EventId,
+    kinds: &[Kind],
+    timeout: Duration,
+) -> Option<usize> {
+    let empty = HashSet::new();
+    try_count_kinds_from_relays_detailed(event_id, kinds, timeout, &empty)
+        .await
+        .max_count
+}
+
+/// Attempt to get COUNT from relays that support NIP-45 for a single `kind`.
+async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration) -> Option<usize> {
+    try_count_kinds_from_relays(event_id, &[kind], timeout).await
 }
 
 /// Pure NIP-45 count reconciliation helper.
@@ -334,6 +437,7 @@ fn prepare_nip45_count_plan(
     reposts: Option<usize>,
     replies: Option<usize>,
     reported_zaps: Option<usize>,
+    has_unanswered_write_relays: bool,
 ) -> CountReconciliationPlan {
     let mut counts = InteractionCounts::default();
     let missing_reactions = match reactions {
@@ -357,9 +461,13 @@ fn prepare_nip45_count_plan(
         }
         None => true,
     };
-    let missing_zaps = reported_zaps.is_none();
+    // Do NOT let `Some(0)` from NIP-45 relays that may not index custom tip kinds
+    // (`9736`/`8333`/`9322`/`9323`) suppress `fetch_zap_receipt_counts` whenever
+    // any non-NIP-45 write relay exists.
+    let missing_zaps =
+        reported_zaps.is_none() || (reported_zaps == Some(0) && has_unanswered_write_relays);
     let has_reported_zaps = reported_zaps.is_some_and(|c| c > 0);
-    // Deliberately keep `counts.zaps == 0` until verified NIP-57 receipts are applied.
+    // Deliberately keep `counts.zaps == 0` until verified zap/tip receipts are applied.
     CountReconciliationPlan {
         counts,
         needs_fallback: missing_reactions || missing_reposts || missing_replies,
@@ -388,8 +496,34 @@ fn finalize_nip45_counts(
         plan.counts.bolt12_zap_sats = fetched.bolt12_zap_sats;
         plan.counts.onchain_zap_sats = fetched.onchain_zap_sats;
         plan.counts.user_zapped = fetched.user_zapped;
+        plan.counts.scruple_tips = fetched.scruple_tips;
+        plan.counts.scruple_tip_grains = fetched.scruple_tip_grains;
+        plan.counts.user_scruple_tipped = fetched.user_scruple_tipped;
+        plan.counts.bch_tips = fetched.bch_tips;
+        plan.counts.bch_tip_sats = fetched.bch_tip_sats;
+        plan.counts.user_bch_tipped = fetched.user_bch_tipped;
     }
     plan.counts
+}
+
+/// Resolve the anchor author's cached NIP-65 coverage relays (zero network fetches)
+/// so the multi-kind zap/tip `COUNT` probe knows if non-NIP-45 author write relays exist.
+async fn anchor_author_write_relays(event_id: &EventId) -> HashSet<String> {
+    let Some(client) = get_client() else {
+        return HashSet::new();
+    };
+    let anchor_recipients = resolve_anchor_recipients(&client, std::slice::from_ref(event_id)).await;
+    let authors: Vec<nostr::key::PublicKey> = anchor_recipients
+        .values()
+        .filter_map(|pks| pks.first().copied())
+        .collect();
+    if authors.is_empty() {
+        return HashSet::new();
+    }
+    crate::stores::relay::coverage::top_relays_by_author_coverage(&authors, 5)
+        .into_iter()
+        .map(|u| crate::utils::relay::normalize_known_relay_url(&u))
+        .collect()
 }
 
 /// Get interaction counts using COUNT when available, with fallback to full fetch
@@ -399,14 +533,15 @@ fn finalize_nip45_counts(
 /// 2. If COUNT unavailable, fall back to full event fetch
 ///
 /// Note: COUNT only returns totals, not user's own reaction state.
-/// Zap counts are NEVER populated from unverified NIP-45 `COUNT` responses —
-/// they are strictly derived from NIP-57 verified zap receipts (failing closed
-/// to `0` on verification fetch errors).
+/// Zap and tip counts are NEVER populated from unverified NIP-45 `COUNT` responses —
+/// they are strictly derived from verified receipts (`fetch_zap_receipt_counts` or
+/// full batch fetch), failing closed to `0` on verification fetch errors.
 pub async fn get_counts_with_count_fallback(
     event_id: &EventId,
     timeout: Duration,
 ) -> InteractionCounts {
-    let (reactions, reposts, replies, reported_zaps) = join!(
+    let author_write_relays = anchor_author_write_relays(event_id).await;
+    let (reactions, reposts, replies, zap_probe) = join!(
         try_count_from_relays(event_id, Kind::Reaction, timeout),
         async {
             let (kind6, kind16) = join!(
@@ -428,9 +563,20 @@ pub async fn get_counts_with_count_fallback(
                 _ => None,
             }
         },
-        try_count_from_relays(event_id, Kind::ZapReceipt, timeout),
+        try_count_kinds_from_relays_detailed(
+            event_id,
+            &ZAP_AND_TIP_COUNT_KINDS,
+            timeout,
+            &author_write_relays,
+        ),
     );
-    let plan = prepare_nip45_count_plan(reactions, reposts, replies, reported_zaps);
+    let plan = prepare_nip45_count_plan(
+        reactions,
+        reposts,
+        replies,
+        zap_probe.max_count,
+        zap_probe.has_unanswered_write_relays,
+    );
 
     let batch_fallback = if plan.needs_fallback {
         log::debug!(
@@ -462,33 +608,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nip45_support_cache_enforces_lru_bound() {
+    fn nip45_support_cache_enforces_lru_bound_and_isolates_kind_groups() {
         let mut cache = lru::LruCache::new(NonZeroUsize::new(2).unwrap());
         let k1 = Nip45CacheKey {
             relay_url: "wss://r1.example".to_string(),
-            kind: 7,
+            kinds: canonical_kind_group(&[Kind::Reaction]),
         };
-        let k2 = Nip45CacheKey {
-            relay_url: "wss://r2.example".to_string(),
-            kind: 7,
+        let k_zaps = Nip45CacheKey {
+            relay_url: "wss://r1.example".to_string(),
+            kinds: canonical_kind_group(&ZAP_AND_TIP_COUNT_KINDS),
         };
         let k3 = Nip45CacheKey {
             relay_url: "wss://r3.example".to_string(),
-            kind: 7,
+            kinds: canonical_kind_group(&[Kind::Reaction]),
         };
+        assert_ne!(
+            k1, k_zaps,
+            "multi-kind zap/tip group key must remain distinct from single-kind keys on the same relay"
+        );
         cache.put(k1.clone(), Nip45SupportStatus::new(true));
-        cache.put(k2.clone(), Nip45SupportStatus::new(false));
+        cache.put(k_zaps.clone(), Nip45SupportStatus::new(false));
         assert!(cache.get(&k1).is_some_and(|s| s.supported && s.is_valid()));
         cache.put(k3.clone(), Nip45SupportStatus::new(true));
         assert_eq!(cache.len(), 2);
         assert!(cache.get(&k1).is_some());
-        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k_zaps).is_none());
         assert!(cache.get(&k3).is_some());
     }
 
     #[test]
-    fn unverified_nip45_zap_count_fails_closed_when_receipt_verification_fails() {
-        let plan = prepare_nip45_count_plan(Some(10), Some(2), Some(5), Some(7));
+    fn nip45_count_filter_uses_uppercase_e_for_comments_and_multikind_for_zaps_tips() {
+        let event_id = EventId::from_byte_array([0xab; 32]);
+
+        let comment_filter = build_nip45_count_filter(&event_id, &[Kind::Comment]);
+        assert!(
+            comment_filter
+                .generic_tags
+                .get(&SingleLetterTag::UPPERCASE_E)
+                .is_some_and(|set| set.contains(&event_id.to_hex())),
+            "Kind::Comment (1111) COUNT filter must query uppercase #E per NIP-45"
+        );
+        assert!(
+            !comment_filter
+                .generic_tags
+                .contains_key(&SingleLetterTag::LOWERCASE_E),
+            "Kind::Comment (1111) COUNT filter must not query lowercase #e"
+        );
+
+        let reply_filter = build_nip45_count_filter(&event_id, &[Kind::TextNote]);
+        assert!(
+            reply_filter
+                .generic_tags
+                .get(&SingleLetterTag::LOWERCASE_E)
+                .is_some_and(|set| set.contains(&event_id.to_hex()))
+        );
+
+        let zap_tip_filter = build_nip45_count_filter(&event_id, &ZAP_AND_TIP_COUNT_KINDS);
+        let kinds = zap_tip_filter.kinds.expect("multi-kind zap/tip filter");
+        assert_eq!(kinds.len(), 5);
+        for expected in [9735u16, 9736, 8333, 9322, 9323] {
+            assert!(
+                kinds.contains(&Kind::from(expected)),
+                "multi-kind zap/tip COUNT filter missing kind {expected}"
+            );
+        }
+        assert!(
+            zap_tip_filter
+                .generic_tags
+                .get(&SingleLetterTag::LOWERCASE_E)
+                .is_some_and(|set| set.contains(&event_id.to_hex()))
+        );
+    }
+
+    #[test]
+    fn unverified_nip45_zap_count_fails_closed_copies_tip_fields_and_respects_write_relays() {
+        let plan = prepare_nip45_count_plan(Some(10), Some(2), Some(5), Some(7), false);
         assert!(!plan.needs_fallback);
         assert!(plan.has_reported_zaps);
         assert_eq!(plan.counts.zaps, 0);
@@ -504,28 +698,65 @@ mod tests {
         assert_eq!(failed.zap_amount_sats, 0);
         assert_eq!(failed.user_zapped, None);
 
-        // Verified zap receipts populate zaps, amount, and user_zapped accurately.
-        let plan_ok = prepare_nip45_count_plan(Some(10), Some(2), Some(5), Some(7));
+        // Verified zap & tip receipts populate zaps, BOLT12/onchain sats, AND all 6 Scruple/BCH tip fields.
+        let plan_ok = prepare_nip45_count_plan(Some(10), Some(2), Some(5), Some(7), false);
         let verified = finalize_nip45_counts(
             plan_ok,
             None,
             Some(Ok(InteractionCounts {
                 zaps: 3,
                 zap_amount_sats: 1_500,
+                bolt12_zap_sats: 500,
+                onchain_zap_sats: 250,
                 user_zapped: Some(true),
+                scruple_tips: 2,
+                scruple_tip_grains: 50_000,
+                user_scruple_tipped: Some(true),
+                bch_tips: 4,
+                bch_tip_sats: 12_000,
+                user_bch_tipped: Some(true),
                 ..Default::default()
             })),
         );
         assert_eq!(verified.zaps, 3);
         assert_eq!(verified.zap_amount_sats, 1_500);
+        assert_eq!(verified.bolt12_zap_sats, 500);
+        assert_eq!(verified.onchain_zap_sats, 250);
         assert_eq!(verified.user_zapped, Some(true));
+        assert_eq!(verified.scruple_tips, 2);
+        assert_eq!(verified.scruple_tip_grains, 50_000);
+        assert_eq!(verified.user_scruple_tipped, Some(true));
+        assert_eq!(verified.bch_tips, 4);
+        assert_eq!(verified.bch_tip_sats, 12_000);
+        assert_eq!(verified.user_bch_tipped, Some(true));
 
-        // Zero reported zaps needs no receipt fetch and stays 0.
-        let plan_zero = prepare_nip45_count_plan(Some(1), Some(0), Some(0), Some(0));
-        assert!(!plan_zero.has_reported_zaps);
-        assert!(!plan_zero.missing_zaps);
-        let zero = finalize_nip45_counts(plan_zero, None, None);
+        // Zero reported zaps skips receipt fetch ONLY when every write relay answered COUNT.
+        let plan_zero_complete =
+            prepare_nip45_count_plan(Some(1), Some(0), Some(0), Some(0), false);
+        assert!(!plan_zero_complete.has_reported_zaps);
+        assert!(!plan_zero_complete.missing_zaps);
+        let zero = finalize_nip45_counts(plan_zero_complete, None, None);
         assert_eq!(zero.zaps, 0);
+
+        // Zero reported zaps with unanswered non-NIP-45 write relays MUST NOT suppress
+        // `fetch_zap_receipt_counts` (prevents hiding 9736/8333/9322/9323 on non-NIP-45 relays).
+        let plan_zero_partial =
+            prepare_nip45_count_plan(Some(1), Some(0), Some(0), Some(0), true);
+        assert!(!plan_zero_partial.has_reported_zaps);
+        assert!(plan_zero_partial.missing_zaps);
+        let merged = finalize_nip45_counts(
+            plan_zero_partial,
+            None,
+            Some(Ok(InteractionCounts {
+                bch_tips: 1,
+                bch_tip_sats: 10_000,
+                user_bch_tipped: Some(true),
+                ..Default::default()
+            })),
+        );
+        assert_eq!(merged.bch_tips, 1);
+        assert_eq!(merged.bch_tip_sats, 10_000);
+        assert_eq!(merged.user_bch_tipped, Some(true));
     }
 
     #[test]

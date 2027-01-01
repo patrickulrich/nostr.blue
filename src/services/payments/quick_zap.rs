@@ -395,6 +395,17 @@ pub async fn execute_quick_zap(req: QuickZapRequest) -> QuickZapOutcome {
         });
     let visibility = req.visibility.unwrap_or(prefs.default_zap_visibility);
 
+    // Fail closed when the Wallet Privacy Lock scope is locked: route through
+    // `ZapModal` so the user gets the standard `PrivacyLockGate(Wallet)` prompt.
+    if crate::stores::privacy_lock::is_scope_locked_sync(
+        crate::stores::privacy_lock::LockScope::Wallet,
+    ) {
+        return QuickZapOutcome::OpenModal {
+            reason: "Wallet is locked; unlock Privacy Lock to send zaps".to_string(),
+            suggested_amount: amount_sats,
+        };
+    }
+
     // Multi-recipient splits or zap forwarding open `ZapModal` so the user can
     // inspect recipients and recover from any partial split leg failure.
     if splits_require_modal(&req.zap_splits, &req.recipient_pubkey) {
@@ -587,6 +598,16 @@ pub async fn execute_quick_zap(req: QuickZapRequest) -> QuickZapOutcome {
             inv
         }
     };
+
+    if crate::stores::privacy_lock::is_scope_locked_sync(
+        crate::stores::privacy_lock::LockScope::Wallet,
+    ) {
+        return QuickZapOutcome::OpenModal {
+            reason: "Wallet locked before payment could be sent; unlock Privacy Lock to continue"
+                .to_string(),
+            suggested_amount: amount_sats,
+        };
+    }
 
     match lightning_dispatch::pay_bolt11_by_priority(&invoice_pr, amount_sats, true).await {
         InstantLightningOutcome::Paid { rail_label, .. } => {

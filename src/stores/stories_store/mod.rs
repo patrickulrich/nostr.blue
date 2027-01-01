@@ -28,6 +28,8 @@ use crate::platform::timestamp::now_secs;
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoryMedia {
     pub url: String,
+    /// Optional validated public `imeta` `fallback` URLs for retry on load failure/timeout.
+    pub fallbacks: Vec<String>,
     pub mime: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -147,6 +149,7 @@ impl StoryPost {
             created_at: r.created_at,
             media: StoryMedia {
                 url: r.media.url.clone(),
+                fallbacks: r.media.fallbacks.clone(),
                 mime: Some(r.media.mime.clone()),
                 width: r.media.dim.map(|(w, _)| w),
                 height: r.media.dim.map(|(_, h)| h),
@@ -196,6 +199,7 @@ fn parse_media(event: &Event) -> Option<StoryMedia> {
     {
         return Some(StoryMedia {
             url: url.to_string(),
+            fallbacks: Vec::new(),
             mime: None,
             width: None,
             height: None,
@@ -216,6 +220,7 @@ fn parse_media(event: &Event) -> Option<StoryMedia> {
     });
     CONTENT_URL.find(&event.content).map(|m| StoryMedia {
         url: m.as_str().to_string(),
+        fallbacks: Vec::new(),
         mime: None,
         width: None,
         height: None,
@@ -236,6 +241,7 @@ fn parse_media(event: &Event) -> Option<StoryMedia> {
 /// renders. Returns `None` when the tag has no usable `url`.
 fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
     let mut url = None;
+    let mut fallbacks: Vec<String> = Vec::new();
     let mut mime = None;
     let mut width = None;
     let mut height = None;
@@ -251,6 +257,12 @@ fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
                 if !value.is_empty() {
                     url = Some(value.to_string());
                 }
+            }
+            "fallback"
+                if crate::utils::validation::is_public_media_url(value)
+                    && !fallbacks.iter().any(|existing| existing == value) =>
+            {
+                fallbacks.push(value.to_string());
             }
             "m" => mime = Some(value.to_string()),
             "dim" => {
@@ -273,11 +285,13 @@ fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
         }
     }
     let url = url.filter(|u| u.starts_with("http"))?;
+    fallbacks.retain(|fb| fb != &url);
     let is_video = StoryMedia::is_video(kind, &url, mime.as_deref());
     // A photo's poster is meaningless; a video without one is still fine.
     let preview = if is_video { preview } else { None };
     Some(StoryMedia {
         url,
+        fallbacks,
         mime,
         width,
         height,
@@ -491,6 +505,7 @@ mod tests {
             created_at,
             media: StoryMedia {
                 url: "https://cdn.example/x.jpg".to_string(),
+                fallbacks: Vec::new(),
                 mime: None,
                 width: Some(100),
                 height: Some(200),

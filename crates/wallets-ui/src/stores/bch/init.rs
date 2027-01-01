@@ -1,5 +1,7 @@
 //! Bitcoin Cash (`/bchwallet`) wallet lifecycle, engine bridge, and high-level operations.
 
+use std::sync::{LazyLock, Mutex as StdMutex};
+
 use dioxus::prelude::*;
 use nostr::event::{EventBuilder, Kind};
 use nostr::filter::Filter;
@@ -27,6 +29,9 @@ use super::storage::{bch_wallet_storage_key, legacy_bch_wallet_storage_key};
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::publish_queue::{self, types::QueueEventType};
 use crate::stores::{auth_store, onboarding};
+
+static ACTIVE_BCH_SEED_FP: LazyLock<StdMutex<Option<(String, String)>>> =
+    LazyLock::new(|| StdMutex::new(None));
 
 fn bch_seed_fingerprint_8hex(mnemonic: &str) -> String {
     let mut hasher = Sha256::new();
@@ -272,7 +277,7 @@ pub async fn init_wallet() -> Result<(), String> {
 
     let snapshot = match call_bch_engine(BchWorkerRequest::Init {
         owner_pubkey: pk.clone(),
-        seed_fingerprint: seed_fp,
+        seed_fingerprint: seed_fp.clone(),
         mnemonic: mnemonic.to_string(),
         storage_key,
         legacy_storage_key,
@@ -298,6 +303,10 @@ pub async fn init_wallet() -> Result<(), String> {
     if !auth_store::session_current(session_gen) {
         return Ok(());
     }
+
+    *ACTIVE_BCH_SEED_FP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((pk.clone(), seed_fp));
 
     apply_projected_snapshot(&snapshot);
     if dioxus::core::Runtime::try_current().is_some() {
@@ -893,7 +902,13 @@ pub async fn sweep_external_mnemonic(
     .map_err(|e| e.to_string())
 }
 
-fn format_sweep_remainder_notice(context: &str, rem: &BchSweepRemainder) -> String {
+/// Returns `true` if a sweep remainder contains any remaining clean, CashTokens,
+/// immature coinbase, or sub-dust / uneconomical UTXOs that should be surfaced to the user.
+pub fn has_any_sweep_remainder(rem: &BchSweepRemainder) -> bool {
+    rem.has_unrecovered_funds() || rem.skipped_uneconomical_utxos > 0
+}
+
+pub fn format_sweep_remainder_notice(context: &str, rem: &BchSweepRemainder) -> String {
     let mut parts = Vec::new();
     if rem.remaining_clean_utxos > 0 {
         parts.push(format!(
@@ -913,8 +928,19 @@ fn format_sweep_remainder_notice(context: &str, rem: &BchSweepRemainder) -> Stri
             rem.skipped_immature_coinbase_utxos
         ));
     }
+    if rem.skipped_uneconomical_utxos > 0 {
+        parts.push(format!(
+            "{} sub-dust / uneconomical UTXO(s) were skipped (spend fee exceeds output value)",
+            rem.skipped_uneconomical_utxos
+        ));
+    }
+    let tail = if rem.has_unrecovered_funds() {
+        "Backup/key was NOT dismissed — do NOT discard it yet."
+    } else {
+        "Only sub-dust uneconomical outputs remain on the source key."
+    };
     format!(
-        "Partial sweep ({context}): {}. Backup was NOT tombstoned or dismissed.",
+        "Partial sweep ({context}): {}. {tail}",
         parts.join("; ")
     )
 }
@@ -1417,8 +1443,84 @@ pub fn clear_error_banner() {
     }
 }
 
+/// Decide whether an active BCH wallet must tear down and re-initialize after a
+/// Unified Funding Key rotation/upgrade (`W1-P1-06`).
+pub(crate) fn bch_needs_rekey(
+    status: &BchWalletStatus,
+    active_owner_and_fp: Option<&(String, String)>,
+    current_owner: &str,
+    resolved_fp: Option<&str>,
+) -> bool {
+    if !matches!(status, BchWalletStatus::Ready | BchWalletStatus::Loading) {
+        return false;
+    }
+    match (active_owner_and_fp, resolved_fp) {
+        (Some((owner, fp)), Some(next_fp)) => {
+            !(owner.eq_ignore_ascii_case(current_owner) && fp == next_fp)
+        }
+        _ => true,
+    }
+}
+
+fn clear_connected_display_state_for_rekey() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let mut store = BCH_WALLET.resolve();
+    let terms = *store.terms_accepted().peek();
+    let prefs = store.prefs().peek().clone();
+    let legacy_count = onboarding::load_legacy_bch_mnemonics().len();
+    let fresh = super::signals::BchWalletStore {
+        terms_accepted: terms,
+        prefs,
+        legacy_bch_mnemonics_count: legacy_count,
+        ..Default::default()
+    };
+    *store.write() = fresh;
+}
+
+/// Tear down and re-initialize an active BCH wallet cleanly whenever the Unified Funding Key
+/// is replaced or upgraded (`W1-P1-06`). Leaves opted-out / uninitialized wallets untouched.
+pub async fn rekey_on_funds_key_change() {
+    let session_gen = auth_store::session_generation();
+    if dioxus::core::Runtime::try_current().is_some() {
+        BCH_WALLET
+            .resolve()
+            .legacy_bch_mnemonics_count()
+            .set(onboarding::load_legacy_bch_mnemonics().len());
+    }
+    let Some(pk) = active_pubkey_hex() else {
+        return;
+    };
+    let status = if dioxus::core::Runtime::try_current().is_some() {
+        BCH_WALLET.resolve().status().peek().clone()
+    } else {
+        BchWalletStatus::Uninitialized
+    };
+    let active_fp = ACTIVE_BCH_SEED_FP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let resolved_fp = onboarding::load_funds_mnemonic().map(|m| bch_seed_fingerprint_8hex(&m));
+    if !bch_needs_rekey(&status, active_fp.as_ref(), &pk, resolved_fp.as_deref()) {
+        return;
+    }
+    log::info!("BCH Funding Key changed; tearing down and re-initializing active BCH wallet");
+    shutdown_runtime();
+    clear_connected_display_state_for_rekey();
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
+    if let Err(e) = init_wallet().await {
+        log::warn!("BCH wallet re-initialization after Funding Key rotation failed: {e}");
+    }
+}
+
 /// Stop monitors & Fulcrum WSS cleanly (used by `reset_bch_state`).
 pub(crate) fn shutdown_runtime() {
+    *ACTIVE_BCH_SEED_FP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     stop_background_monitors();
     shutdown_sync();
 }
@@ -1515,5 +1617,80 @@ mod tests {
             s.len() >= 2 && s[0] == "alt" && s[1] == LEGACY_WALLET_DELETED_ALT
         }));
         assert!(is_legacy_wallet_event_tombstoned(&ev));
+    }
+
+    #[test]
+    fn bch_needs_rekey_detects_seed_rotation_and_skips_inactive_or_unchanged() {
+        let pk = "aa".repeat(32);
+        let active = (pk.clone(), "11223344".to_string());
+
+        // Inactive wallets must not be auto-initialized on Funding Key change.
+        assert!(!bch_needs_rekey(
+            &BchWalletStatus::Uninitialized,
+            Some(&active),
+            &pk,
+            Some("55667788"),
+        ));
+        assert!(!bch_needs_rekey(
+            &BchWalletStatus::NeedsFundingKey,
+            None,
+            &pk,
+            Some("55667788"),
+        ));
+
+        // Same owner + same seed fingerprint -> no-op.
+        assert!(!bch_needs_rekey(
+            &BchWalletStatus::Ready,
+            Some(&active),
+            &pk.to_uppercase(),
+            Some("11223344"),
+        ));
+
+        // Distinct seed fingerprint -> must rekey.
+        assert!(bch_needs_rekey(
+            &BchWalletStatus::Ready,
+            Some(&active),
+            &pk,
+            Some("55667788"),
+        ));
+        // Cleared key while Ready -> must tear down.
+        assert!(bch_needs_rekey(
+            &BchWalletStatus::Ready,
+            Some(&active),
+            &pk,
+            None,
+        ));
+    }
+
+    #[test]
+    fn sweep_remainder_notice_surfaces_cashtokens_immature_clean_and_sub_dust() {
+        let empty = BchSweepRemainder::default();
+        assert!(!has_any_sweep_remainder(&empty));
+
+        let sub_dust_only = BchSweepRemainder {
+            remaining_clean_utxos: 0,
+            skipped_cashtokens_utxos: 0,
+            skipped_immature_coinbase_utxos: 0,
+            skipped_uneconomical_utxos: 3,
+        };
+        assert!(has_any_sweep_remainder(&sub_dust_only));
+        assert!(!sub_dust_only.has_unrecovered_funds());
+        let dust_msg = format_sweep_remainder_notice("paper wallet WIF", &sub_dust_only);
+        assert!(dust_msg.contains("3 sub-dust / uneconomical UTXO(s)"));
+
+        let mixed = BchSweepRemainder {
+            remaining_clean_utxos: 2,
+            skipped_cashtokens_utxos: 1,
+            skipped_immature_coinbase_utxos: 1,
+            skipped_uneconomical_utxos: 4,
+        };
+        assert!(has_any_sweep_remainder(&mixed));
+        assert!(mixed.has_unrecovered_funds());
+        let msg = format_sweep_remainder_notice("external BCH seed", &mixed);
+        assert!(msg.contains("2 clean UTXO(s)"));
+        assert!(msg.contains("1 CashTokens UTXO(s)"));
+        assert!(msg.contains("1 immature coinbase UTXO(s)"));
+        assert!(msg.contains("4 sub-dust / uneconomical UTXO(s)"));
+        assert!(msg.contains("do NOT discard"));
     }
 }

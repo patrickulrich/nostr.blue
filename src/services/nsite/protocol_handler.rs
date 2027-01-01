@@ -373,6 +373,10 @@ pub fn handle_nsite_protocol_request(
             .header("Content-Type", content_type)
             .header("X-Content-Type-Options", "nosniff")
             .header("Content-Security-Policy", csp)
+            .header(
+                "Permissions-Policy",
+                "camera=(), microphone=(), display-capture=(), geolocation=()",
+            )
             .header("Cache-Control", cache_control);
         // On Android opaque-origin iframes, allow module scripts and same-site
         // fetches for non-HTML static assets (NEVER for nonce-bearing HTML).

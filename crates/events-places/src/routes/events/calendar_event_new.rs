@@ -903,7 +903,9 @@ pub fn CalendarEventNew(
             match start {
                 IcsDateTime::Date(date_str) => {
                     event_type.set(EventType::DateBased);
-                    start_date.set(date_str.clone());
+                    let canonical = ics::parse_canonical_ics_date(date_str)
+                        .unwrap_or_else(|| date_str.clone());
+                    start_date.set(canonical);
                 }
                 IcsDateTime::DateTime(ts) => {
                     event_type.set(EventType::TimeBased);
@@ -937,8 +939,10 @@ pub fn CalendarEventNew(
             match end_dt {
                 IcsDateTime::Date(date_str) => {
                     let sd = start_date.peek().clone();
-                    let inclusive = date_event_inclusive_end(&sd, Some(date_str))
+                    let canonical = ics::parse_canonical_ics_date(date_str)
                         .unwrap_or_else(|| date_str.clone());
+                    let inclusive = date_event_inclusive_end(&sd, Some(&canonical))
+                        .unwrap_or(canonical);
                     end_date.set(inclusive);
                 }
                 IcsDateTime::DateTime(ts) => {

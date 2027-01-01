@@ -191,7 +191,11 @@ pub fn GroupExplore(
             if let Some(ref relay_url) = cur_relay {
                 div { class: "bg-card border border-border/60 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3",
                     div { class: "flex items-center gap-2.5 min-w-0",
-                        if let Some(ref icon) = cur_nip11.as_ref().and_then(|i| i.icon.clone()) {
+                        if let Some(ref icon) = cur_nip11
+                            .as_ref()
+                            .and_then(|i| i.icon.as_deref())
+                            .filter(|u| crate::utils::is_valid_http_url(u))
+                        {
                             img {
                                 src: "{icon}",
                                 class: "w-9 h-9 rounded-xl object-cover bg-muted shrink-0",

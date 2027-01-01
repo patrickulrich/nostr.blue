@@ -21,6 +21,7 @@ use crate::stores::shop_store::AnalyticsRange;
 use crate::stores::{auth_store, nostr_client, profiles, relay, shop_store};
 use crate::utils::nip99::{ListingStatus, Product, ProductType};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostr::prelude::ToBech32;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
@@ -790,6 +791,7 @@ pub fn ShopMerchant() -> Element {
                             title,
                             message,
                             confirm_text: Some(if has_children { "Delete Family".to_string() } else { "Delete".to_string() }),
+                            cancel_text: Some(tr("common.cancel")),
                             on_cancel: move |_| pending_delete_product.set(None),
                             on_confirm: move |_| {
                                 let target = pending.clone();
@@ -817,6 +819,7 @@ pub fn ShopMerchant() -> Element {
                     title: "Delete Shipping Zone?".to_string(),
                     message: "This removes this Kind-30406 shipping zone from your storefront.".to_string(),
                     confirm_text: Some("Delete".to_string()),
+                    cancel_text: Some(tr("common.cancel")),
                     on_cancel: move |_| pending_delete_shipping.set(None),
                     on_confirm: move |_| {
                         let dt = d_tag.clone();
@@ -832,6 +835,7 @@ pub fn ShopMerchant() -> Element {
                     title: "Delete Collection?".to_string(),
                     message: "This publishes a NIP-09 deletion request for this collection.".to_string(),
                     confirm_text: Some("Delete".to_string()),
+                    cancel_text: Some(tr("common.cancel")),
                     on_cancel: move |_| pending_delete_collection.set(None),
                     on_confirm: move |_| {
                         let dt = d_tag.clone();
@@ -904,7 +908,7 @@ fn SellerAnalyticsCard(
             // Segregated KPI Strip
             div { class: "grid grid-cols-2 sm:grid-cols-4 gap-2.5",
                 div { class: "rounded-xl bg-muted/40 border border-border/60 p-3",
-                    p { class: "text-[11px] text-muted-foreground", "Orders" }
+                    p { class: "text-[11px] text-muted-foreground", {tr("marketplace.orders")} }
                     p { class: "text-lg font-bold text-foreground tabular-nums", "{summary.total_orders}" }
                     p { class: "text-[10px] text-muted-foreground",
                         "{summary.paid_orders} paid · {summary.fulfilled_orders} fulfilled"

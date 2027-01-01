@@ -5,11 +5,51 @@
 pub use crate::scripture_ref::{
     parse_quran_reference, pick_daily_ayah, DailyAyahRef, ParsedQuranRef, CURATED_DAILY_AYAHS,
 };
-use nostrblue_platform::http::get_with_timeout;
+use crate::bible_api::validate_path_segment;
+use nostrblue_platform::http::{get_with_timeout, read_response_json_bounded};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const QURAN_API_BASE: &str = "https://api.alquran.cloud/v1";
+const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SURAH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COMPLETE_QURAN_BYTES: usize = 16 * 1024 * 1024;
+
+fn validate_quran_edition_segment<'a>(segment: &'a str, label: &str) -> Result<&'a str, String> {
+    let valid = validate_path_segment(segment, label)?;
+    if valid.contains(',') {
+        return Err(format!("Invalid {label} path segment"));
+    }
+    Ok(valid)
+}
+
+fn validate_quran_surah_param(surah: &str) -> Result<&str, String> {
+    if surah == "all" {
+        return Ok(surah);
+    }
+    if surah.is_empty()
+        || surah.starts_with('0')
+        || !surah.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("Invalid Quran surah parameter".to_string());
+    }
+    match surah.parse::<u32>() {
+        Ok(1..=114) => Ok(surah),
+        _ => Err("Invalid Quran surah parameter (expected 'all' or 1..=114)".to_string()),
+    }
+}
+
+fn validate_quran_search_query(query: &str) -> Result<&str, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || query.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err("Invalid Quran search query".to_string());
+    }
+    Ok(trimmed)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Edition {
@@ -135,13 +175,13 @@ pub struct CompleteQuranData {
 async fn fetch_json<T: serde::de::DeserializeOwned>(
     url: &str,
     error_context: &str,
+    max_bytes: usize,
 ) -> Result<T, String> {
     let response = get_with_timeout(url, error_context).await?;
     if !response.status().is_success() {
         return Err(format!("API error: {}", response.status()));
     }
-    let wrapper: serde_json::Value = response
-        .json()
+    let wrapper: serde_json::Value = read_response_json_bounded(response, max_bytes)
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))?;
     let code = wrapper
@@ -164,6 +204,7 @@ pub async fn fetch_editions() -> Result<Vec<Edition>, String> {
     fetch_json(
         &format!("{}/edition?format=text", QURAN_API_BASE),
         "editions",
+        MAX_CATALOG_BYTES,
     )
     .await
 }
@@ -172,18 +213,33 @@ pub async fn fetch_audio_editions() -> Result<Vec<Edition>, String> {
     fetch_json(
         &format!("{}/edition?format=audio", QURAN_API_BASE),
         "audio editions",
+        MAX_CATALOG_BYTES,
     )
     .await
 }
 
 pub async fn fetch_surah_list() -> Result<Vec<SurahRef>, String> {
-    fetch_json(&format!("{}/surah", QURAN_API_BASE), "surah list").await
+    fetch_json(
+        &format!("{}/surah", QURAN_API_BASE),
+        "surah list",
+        MAX_CATALOG_BYTES,
+    )
+    .await
 }
 
 pub async fn fetch_surah_multi(
     number: u32,
     editions: &[&str],
 ) -> Result<Vec<SurahData>, String> {
+    if !(1..=114).contains(&number) {
+        return Err(format!("Invalid surah number: {number}"));
+    }
+    if editions.is_empty() {
+        return Err("At least one edition is required".to_string());
+    }
+    for edition in editions {
+        validate_quran_edition_segment(edition, "edition")?;
+    }
     let editions_str = editions.join(",");
     let url = format!(
         "{}/surah/{}/editions/{}",
@@ -191,7 +247,7 @@ pub async fn fetch_surah_multi(
         number,
         urlencoding::encode(&editions_str),
     );
-    fetch_json(&url, "surah multi-edition").await
+    fetch_json(&url, "surah multi-edition", MAX_SURAH_BYTES).await
 }
 
 pub async fn fetch_search(
@@ -199,6 +255,9 @@ pub async fn fetch_search(
     surah: &str,
     edition: &str,
 ) -> Result<SearchData, String> {
+    let query = validate_quran_search_query(query)?;
+    let surah = validate_quran_surah_param(surah)?;
+    let edition = validate_quran_edition_segment(edition, "edition")?;
     let url = format!(
         "{}/search/{}/{}/{}",
         QURAN_API_BASE,
@@ -206,23 +265,30 @@ pub async fn fetch_search(
         surah,
         urlencoding::encode(edition),
     );
-    fetch_json(&url, "search").await
+    fetch_json(&url, "search", MAX_SURAH_BYTES).await
 }
 
 pub async fn fetch_complete_quran(edition: &str) -> Result<CompleteQuranData, String> {
+    let edition = validate_quran_edition_segment(edition, "edition")?;
     let url = format!(
         "{}/quran/{}",
         QURAN_API_BASE,
         urlencoding::encode(edition),
     );
-    fetch_json(&url, "complete quran").await
+    fetch_json(&url, "complete quran", MAX_COMPLETE_QURAN_BYTES).await
+}
+
+pub fn try_get_audio_url(reciter: &str, ayah_number: u32) -> Result<String, String> {
+    let reciter = validate_quran_edition_segment(reciter, "reciter")?;
+    Ok(format!(
+        "https://cdn.islamic.network/quran/audio/128/{}/{}.mp3",
+        urlencoding::encode(reciter),
+        ayah_number
+    ))
 }
 
 pub fn get_audio_url(reciter: &str, ayah_number: u32) -> String {
-    format!(
-        "https://cdn.islamic.network/quran/audio/128/{}/{}.mp3",
-        reciter, ayah_number
-    )
+    try_get_audio_url(reciter, ayah_number).unwrap_or_default()
 }
 
 pub fn format_ayah_reference(
@@ -368,5 +434,37 @@ mod tests {
         let filtered = filter_translations(&editions);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].identifier, "en.asad");
+    }
+
+    #[test]
+    fn validates_surah_reciter_edition_and_search_query_segments() {
+        assert_eq!(validate_quran_surah_param("all").unwrap(), "all");
+        assert_eq!(validate_quran_surah_param("1").unwrap(), "1");
+        assert_eq!(validate_quran_surah_param("114").unwrap(), "114");
+        for bad_surah in ["", "0", "01", "115", "../1", "all/..", "1?x=2", "1#f", "-1"] {
+            assert!(
+                validate_quran_surah_param(bad_surah).is_err(),
+                "surah param must be rejected: {bad_surah:?}"
+            );
+        }
+
+        assert!(try_get_audio_url("ar.alafasy", 262).is_ok());
+        for bad_reciter in ["", ".", "..", "../evil", "ar/alafasy", "ar?x=1", "ar#1", "ar\n"] {
+            assert!(
+                try_get_audio_url(bad_reciter, 1).is_err(),
+                "reciter must be rejected: {bad_reciter:?}"
+            );
+            assert_eq!(get_audio_url(bad_reciter, 1), "");
+        }
+
+        assert!(validate_quran_edition_segment("en.asad", "edition").is_ok());
+        assert!(validate_quran_edition_segment("en.asad,en.sahih", "edition").is_err());
+        assert!(validate_quran_edition_segment("..", "edition").is_err());
+
+        assert!(validate_quran_search_query("mercy").is_ok());
+        assert!(validate_quran_search_query("..").is_err());
+        assert!(validate_quran_search_query(".").is_err());
+        assert!(validate_quran_search_query("").is_err());
+        assert!(validate_quran_search_query("a\x00b").is_err());
     }
 }

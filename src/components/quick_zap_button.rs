@@ -57,6 +57,12 @@ fn launch_quick_zap(
     if *is_zapping.peek() {
         return;
     }
+    if crate::stores::privacy_lock::is_scope_locked_sync(
+        crate::stores::privacy_lock::LockScope::Wallet,
+    ) {
+        on_open_modal.call(());
+        return;
+    }
     let token = zap_guard.bump();
     let session_gen = crate::stores::auth_store::session_generation();
     let recipient_label = target.recipient_name.clone();

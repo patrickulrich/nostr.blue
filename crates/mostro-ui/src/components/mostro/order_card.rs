@@ -8,6 +8,7 @@ use crate::components::{
 use crate::map_query::MapQuery;
 use crate::services::btc_price;
 use crate::stores::auth_store;
+use crate::stores::mostro::i18n;
 use crate::utils::duration::format_duration_compact;
 use crate::utils::format::format_sats_with_unit;
 use crate::utils::nip69::{OrderType, P2POrder};
@@ -211,7 +212,7 @@ pub fn P2POrderCard(
                 }
 
                 if is_expired {
-                    div { class: "text-xs text-destructive font-medium", "Expired" }
+                    div { class: "text-xs text-destructive font-medium", {i18n::tr("mostro.expired")} }
                 } else if let Some(remaining) = order.time_remaining() {
                     if remaining < 3600 {
                         div { class: "text-xs text-destructive inline-flex items-center gap-1 tabular-nums",

@@ -23,6 +23,12 @@ use nostrblue_ui::{use_stale_guard, PrivacyLockBackdrop};
 pub fn PrivacyLockGate(
     scope: LockScope,
     #[props(default)] label: Option<String>,
+    /// Optional cancel/dismiss callback for scoped gates (`Messages`, `Wallet`,
+    /// `KeyBackup`) mounted inside modals or sheets. Ignored for `LockScope::App`.
+    /// When omitted on a scoped route gate, the lock card offers a "Go Back"
+    /// button that navigates back or falls back to Home on cold-entry tabs.
+    #[props(default)]
+    on_cancel: Option<EventHandler<()>>,
     children: Element,
 ) -> Element {
     let locked = privacy_lock::is_scope_locked_tracked(scope);
@@ -69,12 +75,69 @@ pub fn PrivacyLockGate(
     }
 
     rsx! {
-        PrivacyLockOverlayCard { scope, label }
+        PrivacyLockOverlayCard { scope, label, on_cancel }
     }
 }
 
 #[component]
-fn PrivacyLockOverlayCard(scope: LockScope, label: Option<String>) -> Element {
+fn PrivacyLockOverlayCard(
+    scope: LockScope,
+    label: Option<String>,
+    on_cancel: Option<EventHandler<()>>,
+) -> Element {
+    let is_app_scope = scope == LockScope::App;
+    let router_ctx = try_use_context::<dioxus::router::RouterContext>();
+    let fallback_nav_cancel = use_callback(move |()| {
+        if let Some(router) = router_ctx {
+            if router.can_go_back() {
+                router.go_back();
+            } else {
+                let _ = router.replace(nostrblue_core::route_paths::home());
+            }
+        }
+    });
+    #[cfg(any(
+        feature = "cashu",
+        feature = "mostro",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
+    let fallback_funds_modal_cancel = use_callback(move |()| {
+        if *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.peek() {
+            *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = false;
+        }
+    });
+    let cancel_action: Option<(EventHandler<()>, &'static str)> = if is_app_scope {
+        None
+    } else if let Some(handler) = on_cancel {
+        Some((handler, "Cancel"))
+    } else if router_ctx.is_some() {
+        Some((fallback_nav_cancel, "Go Back"))
+    } else if scope == LockScope::KeyBackup {
+        #[cfg(any(
+            feature = "cashu",
+            feature = "mostro",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        {
+            Some((fallback_funds_modal_cancel, "Cancel"))
+        }
+        #[cfg(not(any(
+            feature = "cashu",
+            feature = "mostro",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        )))]
+        {
+            None
+        }
+    } else {
+        None
+    };
     let config = privacy_lock::PRIVACY_LOCK_CONFIG.read().clone();
     let locked_until = privacy_lock::PRIVACY_LOCK_STATE
         .read()
@@ -178,6 +241,8 @@ fn PrivacyLockOverlayCard(scope: LockScope, label: Option<String>) -> Element {
     rsx! {
         PrivacyLockBackdrop {
             aria_label: title_text.clone(),
+            blocks_dismissal: is_app_scope,
+            on_cancel: cancel_action.map(|(handler, _)| handler),
             div { class: "w-full max-w-md rounded-2xl border border-border bg-card text-card-foreground shadow-xl p-6 space-y-5",
                 // Header with lock icon & scope pill
                 div { class: "flex flex-col items-center text-center space-y-2.5",
@@ -276,6 +341,16 @@ fn PrivacyLockOverlayCard(scope: LockScope, label: Option<String>) -> Element {
                             onclick: trigger_biometrics,
                             ShieldIcon { class: "w-4 h-4 shrink-0".to_string() }
                             span { "Unlock with Biometrics" }
+                        }
+                    }
+
+                    if let Some((cancel_handler, cancel_label)) = cancel_action {
+                        button {
+                            r#type: "button",
+                            class: "w-full px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground font-medium text-xs transition disabled:opacity-50 cursor-pointer",
+                            disabled: is_busy,
+                            onclick: move |_| cancel_handler.call(()),
+                            "{cancel_label}"
                         }
                     }
                 }

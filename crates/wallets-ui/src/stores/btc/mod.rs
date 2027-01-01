@@ -19,8 +19,9 @@ pub use init::{
     is_valid_mainnet_silent_payment_address, is_wallet_ready, parse_btc_onchain_send_input,
     preview_rbf_bump, preview_send, preview_send_for_port, preview_sweep_nipbc_to_funding,
     psbt_base64_to_hex, publish_btc_address_to_nipa3, purge_account_blobs,
-    reset_btc_wallet_memory, set_active_mode, set_utxo_frozen, set_utxo_label,
-    sign_and_broadcast_preview, sync_wallet, terms_accepted_reactive,
+    release_ambiguous_spend_lock, reset_btc_wallet_memory, scan_archived_legacy_btc_mnemonics,
+    set_active_mode, set_utxo_frozen, set_utxo_label, sign_and_broadcast_preview,
+    sweep_archived_legacy_btc_mnemonics, sync_wallet, terms_accepted_reactive,
     verify_fee_within_approved_preview, BtcBroadcastSummary, ParsedBtcOnchainTarget,
 };
 pub use signals::{
@@ -28,6 +29,6 @@ pub use signals::{
     BTC_ONCHAIN_WALLET, CAP_EXTERNAL_NIP55, CAP_LOCAL_KEY, CAP_WATCH_ONLY,
 };
 pub use worker::{
-    WireBtcWorkerRequest, WireBtcWorkerResponse, WirePlannedOutput, WireSendPlanPreview,
-    WireWalletMode,
+    WireBtcWorkerRequest, WireBtcWorkerResponse, WireLegacyMnemonicSweepResult, WirePlannedOutput,
+    WireSendPlanPreview, WireWalletMode,
 };

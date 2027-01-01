@@ -310,6 +310,7 @@ impl DisplayEpisode {
                             fee: d.fee,
                         })
                         .collect(),
+                    time_splits: Vec::new(),
                 }
             }),
             transcripts,
@@ -337,7 +338,10 @@ impl DisplayEpisode {
                 })
                 .into_iter()
                 .collect(),
-            is_live: false,
+            is_live: episode
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("live")),
         }
     }
 
@@ -414,6 +418,7 @@ mod tests {
             language: None,
             categories: Vec::new(),
             episodes: Vec::new(),
+            live_items: Vec::new(),
             feed_url: "https://example.com/feed.xml".into(),
             funding: vec![FundingLink {
                 url: "https://example.com/show-donate".into(),

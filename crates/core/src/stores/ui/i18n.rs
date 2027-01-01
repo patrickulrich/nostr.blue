@@ -514,6 +514,19 @@ fn build_english_strings() -> HashMap<&'static str, &'static str> {
     m.insert("common.publish", "Publish");
     m.insert("common.retry", "Retry");
     m.insert("common.refresh", "Refresh");
+    m.insert("common.close", "Close");
+    m.insert("common.confirm", "Confirm");
+    m.insert("common.delete", "Delete");
+    m.insert("common.edit", "Edit");
+    m.insert("common.share", "Share");
+    m.insert("common.copy", "Copy");
+    m.insert("common.copied", "Copied");
+    m.insert("common.search", "Search");
+    m.insert("common.back", "Back");
+    m.insert("common.next", "Next");
+    m.insert("common.done", "Done");
+    m.insert("common.continue", "Continue");
+    m.insert("common.error", "Error");
     m.insert("common.preparing", "Preparing {item}");
     m.insert("common.initializing_desc",
         "nostr.blue is still initializing{subject}. This usually takes a moment after the app starts.",
@@ -521,6 +534,14 @@ fn build_english_strings() -> HashMap<&'static str, &'static str> {
     m.insert("common.sign_in_to_access",
         "Sign in with your Nostr identity to access {item}.",
     );
+
+    // --- Command Palette ---
+    m.insert("command.placeholder", "Jump to page, setting, or action...");
+    m.insert("command.quick_jump", "Quick jump...");
+    m.insert("command.no_results", "No matching commands");
+    m.insert("command.group_actions", "Quick Actions");
+    m.insert("command.group_navigation", "Navigation");
+    m.insert("command.group_settings", "Settings");
 
     // --- Settings ---
     m.insert("settings.title", "Settings");
@@ -557,6 +578,12 @@ fn build_english_strings() -> HashMap<&'static str, &'static str> {
     m.insert("settings.content_moderation", "Content Moderation");
     m.insert("settings.content_moderation_desc", "Manage blocked users and muted posts");
     m.insert("settings.blocked_users", "Blocked Users");
+    m.insert("settings.relays", "Relays");
+    m.insert("settings.payments", "Payments");
+    m.insert("settings.privacy", "Privacy & Lock");
+    m.insert("settings.notifications", "Notifications");
+    m.insert("settings.list_backups", "List Backups");
+    m.insert("settings.devtools", "Developer Tools");
 
     // --- Mostro P2P ---
     m.insert("mostro.actions", "Actions");
@@ -645,15 +672,69 @@ fn build_english_strings() -> HashMap<&'static str, &'static str> {
     m.insert("settings.color_mode", "Color Mode");
     m.insert("welcome.title", "Welcome to nostr.blue");
     m.insert("welcome.create_account", "Create Account");
+    m.insert("welcome.sign_in_existing", "Sign in with existing key");
+    m.insert("welcome.get_started", "Get Started");
+    m.insert("welcome.skip_for_now", "Skip for now");
     m.insert("social.reply", "Reply");
     m.insert("social.repost", "Repost");
     m.insert("social.like", "Like");
     m.insert("social.zap", "Zap");
+    m.insert("social.bookmark", "Bookmark");
+    m.insert("social.bookmarked", "Bookmarked");
+    m.insert("social.share_note", "Share note");
+    m.insert("social.edit_note", "Edit note");
+    m.insert("social.new_post", "New Post");
+    m.insert("social.replies_one", "1 reply");
+    m.insert("social.replies_many", "{count} replies");
     m.insert("dms.new_message", "New Message");
+    m.insert("dms.search_placeholder", "Search messages...");
+    m.insert("dms.type_message", "Type a message...");
+    m.insert("dms.send", "Send");
+    m.insert("dms.known", "Known");
+    m.insert("dms.requests", "Requests");
+    m.insert("dms.archived", "Archived");
+    m.insert("dms.call_history", "Call History");
     m.insert("wallets.send", "Send");
     m.insert("wallets.receive", "Receive");
+    m.insert("wallets.overview", "Overview");
+    m.insert("wallets.activity", "Activity");
+    m.insert("wallets.add_wallet", "Add Wallet");
+    m.insert("wallets.total_balance", "Total Balance");
+    m.insert("wallets.bitcoin", "Bitcoin");
+    m.insert("wallets.onchain", "On-Chain");
+    m.insert("wallets.lightning", "Lightning");
+    m.insert("wallets.transactions_one", "1 transaction");
+    m.insert("wallets.transactions_many", "{count} transactions");
     m.insert("marketplace.checkout", "Checkout");
+    m.insert("marketplace.cart", "Cart");
+    m.insert("marketplace.orders", "Orders");
+    m.insert("marketplace.sell", "Sell");
+    m.insert("marketplace.add_to_cart", "Add to Cart");
+    m.insert("marketplace.in_stock", "In Stock");
+    m.insert("marketplace.out_of_stock", "Out of Stock");
+    m.insert("marketplace.all_assets", "All Assets");
+    m.insert("marketplace.items_one", "1 item");
+    m.insert("marketplace.items_many", "{count} items");
     m.insert("faith.verse_of_the_day", "Verse of the Day");
+    m.insert("faith.bible", "Bible");
+    m.insert("faith.quran", "Quran");
+    m.insert("faith.study_notes", "Study Notes");
+    m.insert("faith.highlights", "Highlights");
+    m.insert("kb.recent_citations", "Recent");
+    m.insert("kb.my_citations", "My Citations");
+    m.insert("kb.view_diff", "View Diff");
+    m.insert("kb.merge_requests", "Merge Requests");
+    m.insert("audio.queue", "Queue");
+    m.insert("audio.chapters", "Chapters");
+    m.insert("audio.transcript", "Transcript");
+    m.insert("audio.inbox", "Inbox");
+    m.insert("audio.library", "Library");
+    m.insert("ai.new_chat", "New Chat");
+    m.insert("ai.send_message", "Send");
+    m.insert("ai.report_response", "Report Response");
+    m.insert("spaces.my_chats", "My Chats");
+    m.insert("spaces.discover", "Discover");
+    m.insert("spaces.all_posts", "All Posts");
 
     m
 }
@@ -763,7 +844,8 @@ pub fn is_rtl_language_code(tag: &str) -> bool {
 /// Sync `<html dir="ltr|rtl" lang="...">` across Web, Desktop, and Android whenever
 /// the active locale changes.
 pub fn apply_document_direction(locale: Locale) {
-    #[cfg(feature = "web")]
+    let _ = locale;
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         if let Some(doc) = web_sys::window().and_then(|w| w.document())
             && let Some(root) = doc.document_element()
@@ -772,9 +854,15 @@ pub fn apply_document_direction(locale: Locale) {
             let _ = root.set_attribute("lang", locale.code());
         }
     }
-    #[cfg(not(feature = "web"))]
+    #[cfg(feature = "native")]
     {
-        if dioxus::core::Runtime::try_current().is_some() {
+        if let Some(rt) = dioxus::core::Runtime::try_current()
+            && rt
+                .consume_context_from_scope::<std::rc::Rc<dyn dioxus::document::Document>>(
+                    dioxus::core::ScopeId::ROOT,
+                )
+                .is_some()
+        {
             let dir_json = serde_json::to_string(locale.text_dir())
                 .unwrap_or_else(|_| r#""ltr""#.to_string());
             let lang_json = serde_json::to_string(locale.code())

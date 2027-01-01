@@ -34,22 +34,12 @@ use crate::stores::{nostr_client, profiles, settings_store, shop_store};
 use crate::utils::format::format_npub_short;
 use crate::utils::nip99::{Product, ProductFormat, KIND_PRODUCT};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::{tr, tr_plural};
 use nostr::prelude::{Event as NostrEvent, Filter, Kind, ToBech32};
-use nostrblue_protocol::nip99_commerce::CheckoutAssetKey;
+use nostrblue_protocol::nip99_commerce::ISO_COUNTRIES;
 use std::collections::{HashMap, HashSet};
 
 const QUICK_CURRENCIES: &[&str] = &["USD", "EUR", "GBP", "CAD", "JPY", "BRL"];
-const QUICK_COUNTRIES: &[(&str, &str)] = &[
-    ("", "Any destination"),
-    ("US", "United States"),
-    ("CA", "Canada"),
-    ("GB", "United Kingdom"),
-    ("DE", "Germany"),
-    ("CH", "Switzerland"),
-    ("AU", "Australia"),
-    ("JP", "Japan"),
-    ("BR", "Brazil"),
-];
 
 const SHOP_WINDOW_CFG: WindowConfig = WindowConfig {
     activation_threshold: 48,
@@ -197,7 +187,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                 Err(e) => Err(e),
             }
         },
-        |p: &Product| p.coordinate.to_ascii_lowercase(),
+        |p: &Product| shop_store::normalize_shop_coord(&p.coordinate),
         PagingMode::Sentinel,
     );
 
@@ -208,10 +198,10 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
             Filter::new().kind(Kind::Custom(KIND_PRODUCT)).limit(20),
         )),
         "shop-home-live",
-        |p: &Product| p.coordinate.to_ascii_lowercase(),
+        |p: &Product| shop_store::normalize_shop_coord(&p.coordinate),
         |ev: &NostrEvent| {
             let d = ev.tags.identifier().unwrap_or_default();
-            format!("{}:{}:{}", KIND_PRODUCT, ev.pubkey.to_hex(), d).to_ascii_lowercase()
+            shop_store::normalize_shop_coord(&format!("{}:{}:{}", KIND_PRODUCT, ev.pubkey.to_hex(), d))
         },
         |ev: &NostrEvent| {
             shop_store::is_event_live_commerce(ev, crate::platform::timestamp::now_secs())
@@ -230,6 +220,13 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
         ShopFormatParam::Digital => Some(ProductFormat::Digital),
     };
     let active_asset = query.asset.unwrap_or(ShopAssetParam::All);
+    let active_asset_filter = match active_asset {
+        ShopAssetParam::All => None,
+        ShopAssetParam::Btc => Some(shop_store::ShopAssetFilter::Btc),
+        ShopAssetParam::Bch => Some(shop_store::ShopAssetFilter::Bch),
+        ShopAssetParam::Xsl => Some(shop_store::ShopAssetFilter::Xsl),
+        ShopAssetParam::Fiat => Some(shop_store::ShopAssetFilter::Fiat),
+    };
 
     let filter_state = shop_store::ShopFilterState {
         category: if query.cat.len() == 1 {
@@ -239,6 +236,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
         },
         min_price_sats: query.min_sats,
         max_price_sats: query.max_sats,
+        asset: active_asset_filter,
         format: active_format,
         visibility: None,
         merchant_pubkey: if query.merchant.len() == 1 {
@@ -285,19 +283,6 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                     .merchant
                     .iter()
                     .any(|m| p.pubkey.eq_ignore_ascii_case(m))
-            });
-        }
-
-        // Settlement asset filter (Play Store honors feature gating on asset chips)
-        if active_asset != ShopAssetParam::All {
-            filtered.retain(|p| {
-                let key = CheckoutAssetKey::from_currency(&p.price.currency);
-                match active_asset {
-                    ShopAssetParam::All => true,
-                    ShopAssetParam::Btc => key == CheckoutAssetKey::Btc,
-                    ShopAssetParam::Bch => key == CheckoutAssetKey::Bch,
-                    ShopAssetParam::Xsl => key == CheckoutAssetKey::Scruple,
-                }
             });
         }
 
@@ -446,9 +431,9 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
     let q_for_sheet_reset = query.clone();
 
     let on_card_visible = use_callback(move |(coord, pk): (String, String)| {
-        let lc_coord = coord.to_ascii_lowercase();
-        if !hydrated_review_coords.peek().contains(&lc_coord) {
-            hydrated_review_coords.write().insert(lc_coord.clone());
+        let norm_coord = shop_store::normalize_shop_coord(&coord);
+        if !hydrated_review_coords.peek().contains(&norm_coord) {
+            hydrated_review_coords.write().insert(norm_coord);
             pending_review_coords.write().push(coord);
         }
         if profiles::get_profile(&pk).is_none() && !hydrated_profile_pks.peek().contains(&pk) {
@@ -487,6 +472,8 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                     }
                     navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
                 },
+                geohash_precision: Some(*geohash_precision.read()),
+                on_select_precision: move |prec| geohash_precision.set(prec),
                 initial_search: query.q.clone().unwrap_or_default(),
                 on_search_change: move |val: String| {
                     let mut next = q_for_search.clone();
@@ -560,7 +547,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                         r#type: "button",
                                         class: "underline font-semibold ml-0.5 cursor-pointer",
                                         onclick: move |_| feed.refresh.call(()),
-                                        "Retry"
+                                        {tr("common.retry")}
                                     }
                                 }
                             }
@@ -619,7 +606,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                         }
                         button {
                             r#type: "button",
-                            title: "Refresh catalog",
+                            title: "{tr(\"common.refresh\")}",
                             class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                             onclick: move |_| feed.refresh.call(()),
                             RefreshIcon { class: "w-3.5 h-3.5" }
@@ -740,7 +727,9 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                                             }
                                                         }
                                                     }
-                                                    span { class: "text-[11px] text-muted-foreground", "{count} items" }
+                                                    span { class: "text-[11px] text-muted-foreground",
+                                                        {tr_plural("marketplace.items", *count as u64, &[("count", &count.to_string())])}
+                                                    }
                                                 }
                                             }
                                             div { class: "grid grid-cols-3 gap-1",
@@ -805,7 +794,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                             navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
                                         },
                                         "#{cat} "
-                                        span { class: "opacity-65 tabular-nums", "({count})" }
+                                        span { class: "tabular-nums", "({count})" }
                                     }
                                 }
                             }
@@ -858,7 +847,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                             r#type: "button",
                             class: "px-3 py-1 rounded-lg bg-destructive text-destructive-foreground font-semibold cursor-pointer",
                             onclick: move |_| feed.refresh.call(()),
-                            "Retry"
+                            {tr("common.retry")}
                         }
                     }
                 }
@@ -987,7 +976,12 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                     }
                                     div { class: "min-w-0 flex-1",
                                         h3 { class: "text-sm font-semibold text-foreground truncate", "{col.title}" }
-                                        p { class: "text-xs text-muted-foreground", "{col.products.len()} items" }
+                                        p { class: "text-xs text-muted-foreground",
+                                            {
+                                                let count = col.products.len();
+                                                tr_plural("marketplace.items", count as u64, &[("count", &count.to_string())])
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1025,60 +1019,54 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                 h2 { class: "text-sm font-bold text-foreground", "Filter Marketplace" }
                                 button {
                                     r#type: "button",
+                                    aria_label: "{tr(\"common.close\")}",
                                     class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer",
                                     onclick: move |_| filter_sheet_open.set(false),
                                     CloseIcon { class: "w-4 h-4" }
                                 }
                             }
                             div { class: "flex-1 overflow-y-auto scrollbar-minimal p-4 space-y-5 text-xs",
-                                // Settlement Asset chips (feature-gated so Play Store stays compliant)
+                                // Settlement Asset chips (`All / BTC / BCH / XSL / Fiat`; BCH & XSL feature-gated)
                                 {
-                                    #[cfg(any(feature = "bch", feature = "scruple"))]
-                                    {
-                                        let q_asset = q_for_sheet_asset.clone();
-                                        let mut asset_choices = vec![
-                                            (ShopAssetParam::All, "All Assets"),
-                                            (ShopAssetParam::Btc, "Bitcoin / Sats"),
-                                        ];
-                                        #[cfg(feature = "bch")]
-                                        asset_choices.push((ShopAssetParam::Bch, "Bitcoin Cash"));
-                                        #[cfg(feature = "scruple")]
-                                        asset_choices.push((ShopAssetParam::Xsl, "Scruple (XSL)"));
-                                        rsx! {
-                                            div { class: "space-y-2",
-                                                span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Settlement Asset" }
-                                                div { class: "flex flex-wrap gap-1.5",
-                                                    for (choice, lbl) in asset_choices {
-                                                        {
-                                                            let q_c = q_asset.clone();
-                                                            let is_sel = active_asset == choice;
-                                                            rsx! {
-                                                                button {
-                                                                    key: "asset-{lbl}",
-                                                                    r#type: "button",
-                                                                    class: if is_sel {
-                                                                        "px-2.5 py-1.5 rounded-xl font-semibold bg-primary text-primary-foreground cursor-pointer"
-                                                                    } else {
-                                                                        "px-2.5 py-1.5 rounded-xl font-medium border border-border bg-background hover:bg-accent cursor-pointer"
-                                                                    },
-                                                                    onclick: move |_| {
-                                                                        let mut next = q_c.clone();
-                                                                        next.asset = (choice != ShopAssetParam::All).then_some(choice);
-                                                                        navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
-                                                                    },
-                                                                    "{lbl}"
-                                                                }
+                                    let q_asset = q_for_sheet_asset.clone();
+                                    let mut asset_choices = vec![
+                                        (ShopAssetParam::All, tr("marketplace.all_assets")),
+                                        (ShopAssetParam::Btc, "BTC".to_string()),
+                                    ];
+                                    #[cfg(feature = "bch")]
+                                    asset_choices.push((ShopAssetParam::Bch, "BCH".to_string()));
+                                    #[cfg(feature = "scruple")]
+                                    asset_choices.push((ShopAssetParam::Xsl, "XSL".to_string()));
+                                    asset_choices.push((ShopAssetParam::Fiat, "Fiat".to_string()));
+                                    rsx! {
+                                        div { class: "space-y-2",
+                                            span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Settlement Asset" }
+                                            div { class: "flex flex-wrap gap-1.5",
+                                                for (choice, lbl) in asset_choices {
+                                                    {
+                                                        let q_c = q_asset.clone();
+                                                        let is_sel = active_asset == choice;
+                                                        rsx! {
+                                                            button {
+                                                                key: "asset-{choice.as_str()}",
+                                                                r#type: "button",
+                                                                class: if is_sel {
+                                                                    "px-2.5 py-1.5 rounded-xl font-semibold bg-primary text-primary-foreground cursor-pointer"
+                                                                } else {
+                                                                    "px-2.5 py-1.5 rounded-xl font-medium border border-border bg-background hover:bg-accent cursor-pointer"
+                                                                },
+                                                                onclick: move |_| {
+                                                                    let mut next = q_c.clone();
+                                                                    next.asset = (choice != ShopAssetParam::All).then_some(choice);
+                                                                    navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
+                                                                },
+                                                                "{lbl}"
                                                             }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-                                    #[cfg(not(any(feature = "bch", feature = "scruple")))]
-                                    {
-                                        let _ = &q_for_sheet_asset;
-                                        rsx! {}
                                     }
                                 }
 
@@ -1116,40 +1104,67 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                     }
                                 }
 
-                                // Price Range (sats)
-                                div { class: "space-y-2",
-                                    span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Price Range (sats)" }
-                                    div { class: "grid grid-cols-2 gap-2",
-                                        input {
-                                            r#type: "number",
-                                            class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
-                                            placeholder: "Min sats",
-                                            value: "{min_price_input}",
-                                            oninput: move |evt| {
-                                                let v = evt.value();
-                                                min_price_input.set(v.clone());
-                                                let mut next = q_for_sheet_price.clone();
-                                                next.min_sats = v.trim().parse::<u64>().ok();
-                                                navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
-                                            },
-                                        }
-                                        input {
-                                            r#type: "number",
-                                            class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
-                                            placeholder: "Max sats",
-                                            value: "{max_price_input}",
-                                            oninput: move |evt| {
-                                                let v = evt.value();
-                                                max_price_input.set(v.clone());
-                                                let mut next = q_for_sheet_max.clone();
-                                                next.max_sats = v.trim().parse::<u64>().ok();
-                                                navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
-                                            },
+                                // Price Range (unit-aware across BTC/Fiat sats, BCH sats, and Scruple grains)
+                                {
+                                    let (range_title, min_ph, max_ph) = match active_asset {
+                                        ShopAssetParam::Bch => ("Price Range (BCH sats)", "Min BCH sats", "Max BCH sats"),
+                                        ShopAssetParam::Xsl => ("Price Range (grains)", "Min grains", "Max grains"),
+                                        _ => ("Price Range (sats)", "Min sats", "Max sats"),
+                                    };
+                                    rsx! {
+                                        div { class: "space-y-2",
+                                            span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "{range_title}" }
+                                            div { class: "grid grid-cols-2 gap-2",
+                                                input {
+                                                    r#type: "number",
+                                                    class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                    placeholder: "{min_ph}",
+                                                    value: "{min_price_input}",
+                                                    oninput: move |evt| {
+                                                        let v = evt.value();
+                                                        min_price_input.set(v.clone());
+                                                        let mut next = q_for_sheet_price.clone();
+                                                        next.min_sats = v.trim().parse::<u64>().ok();
+                                                        navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
+                                                    },
+                                                }
+                                                input {
+                                                    r#type: "number",
+                                                    class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                    placeholder: "{max_ph}",
+                                                    value: "{max_price_input}",
+                                                    oninput: move |evt| {
+                                                        let v = evt.value();
+                                                        max_price_input.set(v.clone());
+                                                        let mut next = q_for_sheet_max.clone();
+                                                        next.max_sats = v.trim().parse::<u64>().ok();
+                                                        navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
+                                                    },
+                                                }
+                                            }
+                                            {
+                                                #[cfg(any(feature = "bch", feature = "scruple"))]
+                                                {
+                                                    if active_asset == ShopAssetParam::All {
+                                                        rsx! {
+                                                            p { class: "text-[11px] text-muted-foreground",
+                                                                "BCH listings convert via cached FX when available; unquoted BCH/XSL listings stay visible unless filtered by asset."
+                                                            }
+                                                        }
+                                                    } else {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                                #[cfg(not(any(feature = "bch", feature = "scruple")))]
+                                                {
+                                                    rsx! {}
+                                                }
+                                            }
                                         }
                                     }
                                 }
 
-                                // Preferred Shipping Destination
+                                // Preferred Shipping Destination (full ISO 3166-1 alpha-2 catalog)
                                 div { class: "space-y-2",
                                     span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Ships To (Prioritized)" }
                                     select {
@@ -1161,12 +1176,17 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                             next.country = (!val.is_empty()).then_some(val);
                                             navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
                                         },
-                                        for (code, label) in QUICK_COUNTRIES {
+                                        option {
+                                            value: "",
+                                            selected: query.country.as_deref().unwrap_or("").is_empty(),
+                                            "Any destination"
+                                        }
+                                        for (code, label) in ISO_COUNTRIES {
                                             option {
                                                 key: "ctry-{code}",
                                                 value: "{code}",
                                                 selected: query.country.as_deref().unwrap_or("") == *code,
-                                                "{label}"
+                                                "{label} ({code})"
                                             }
                                         }
                                     }
@@ -1233,7 +1253,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                                 // Boolean toggles
                                 div { class: "space-y-2.5 pt-2 border-t border-border/60",
                                     label { class: "flex items-center justify-between gap-2 cursor-pointer",
-                                        span { class: "font-medium text-foreground", "In Stock Only" }
+                                        span { class: "font-medium text-foreground", {tr("marketplace.in_stock")} }
                                         input {
                                             r#type: "checkbox",
                                             checked: query.instock,

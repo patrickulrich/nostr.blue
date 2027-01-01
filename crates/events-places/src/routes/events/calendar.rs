@@ -60,6 +60,8 @@ pub fn Calendar() -> Element {
     let mut public_preview_events = use_signal(Vec::<UnifiedEvent>::new);
     let mut nip29_events = use_signal(Vec::<UnifiedEvent>::new);
     let mut following_events = use_signal(Vec::<UnifiedEvent>::new);
+    let mut last_nip29_pk = use_signal(|| None::<String>);
+    let mut last_following_pk = use_signal(|| None::<String>);
     let mut my_calendars = use_signal(Vec::<Nip52Calendar>::new);
     let mut my_templates = use_signal(Vec::<AvailabilityTemplate>::new);
     let mut my_blocks = use_signal(Vec::<AvailabilityBlock>::new);
@@ -153,13 +155,34 @@ pub fn Calendar() -> Element {
     // Optional layer: NIP-29 Group Events (lazy-fetched ONLY when enabled).
     let nip29_enabled = cal_settings.layer_visibility.nip29_groups;
     use_effect(use_reactive(&nip29_enabled, move |enabled| {
-        if !enabled || !is_logged_in || !*nostr_client::CLIENT_INITIALIZED.read() {
+        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let pk_opt = auth_store::AUTH_STATE.read().pubkey.clone();
+        if !enabled || pk_opt.is_none() {
+            nip29_guard.bump();
+            if !nip29_events.peek().is_empty() {
+                nip29_events.set(Vec::new());
+            }
+            if last_nip29_pk.peek().is_some() {
+                last_nip29_pk.set(None);
+            }
+            return;
+        }
+        if *last_nip29_pk.peek() != pk_opt {
+            nip29_guard.bump();
+            nip29_events.set(Vec::new());
+            last_nip29_pk.set(pk_opt.clone());
+        }
+        if !client_initialized || !has_signer || !user_relays_applied {
             return;
         }
         let stamp = nip29_guard.bump();
+        let session_gen = auth_store::session_generation();
         spawn(async move {
             if let Ok(evs) = calendar_store::fetch_nip29_group_events().await
                 && !nip29_guard.is_stale(stamp)
+                && auth_store::session_current(session_gen)
             {
                 nip29_events.set(evs);
             }
@@ -169,13 +192,33 @@ pub fn Calendar() -> Element {
     // Optional layer: Following's Events (lazy-fetched ONLY when enabled).
     let following_enabled = cal_settings.layer_visibility.following;
     use_effect(use_reactive(&following_enabled, move |enabled| {
-        if !enabled || !is_logged_in || !*nostr_client::CLIENT_INITIALIZED.read() {
+        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let pk_opt = auth_store::AUTH_STATE.read().pubkey.clone();
+        if !enabled || pk_opt.is_none() {
+            following_guard.bump();
+            if !following_events.peek().is_empty() {
+                following_events.set(Vec::new());
+            }
+            if last_following_pk.peek().is_some() {
+                last_following_pk.set(None);
+            }
             return;
         }
-        let Some(pk) = auth_store::get_pubkey() else {
+        if *last_following_pk.peek() != pk_opt {
+            following_guard.bump();
+            following_events.set(Vec::new());
+            last_following_pk.set(pk_opt.clone());
+        }
+        if !client_initialized || (has_signer && !user_relays_applied) {
+            return;
+        }
+        let Some(pk) = pk_opt else {
             return;
         };
         let stamp = following_guard.bump();
+        let session_gen = auth_store::session_generation();
         spawn(async move {
             let follows: Vec<nostr::key::PublicKey> = nostr_client::fetch_contacts(pk)
                 .await
@@ -185,6 +228,7 @@ pub fn Calendar() -> Element {
                 .collect();
             if let Ok(evs) = calendar_store::fetch_events_from_follows(&follows, 120).await
                 && !following_guard.is_stale(stamp)
+                && auth_store::session_current(session_gen)
             {
                 following_events.set(evs);
             }
@@ -217,7 +261,11 @@ pub fn Calendar() -> Element {
 
     // Optional layer: Marmot MLS encrypted group events (pure local reactive collection).
     let marmot_collected = use_memo(move || {
-        if !SETTINGS.resolve().calendar().read().layer_visibility.marmot_groups || !is_logged_in {
+        let enabled = SETTINGS.resolve().calendar().read().layer_visibility.marmot_groups;
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let _user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let pk_opt = auth_store::AUTH_STATE.read().pubkey.clone();
+        if !enabled || !has_signer || pk_opt.is_none() {
             return (Vec::<UnifiedEvent>::new(), HashMap::<String, Vec<CalendarRsvp>>::new());
         }
         let _ver = *calendar_store::CALENDAR_DATA_VERSION.read();
@@ -490,7 +538,7 @@ pub fn Calendar() -> Element {
     };
 
     let on_slot_click = move |(date, time): (String, String)| {
-        if is_logged_in {
+        if auth_store::AUTH_STATE.peek().pubkey.is_some() {
             nav.push(crate::route_paths::calendar_event_new(None, None, Some(&(date)), ((!time.is_empty()).then_some(time)).as_deref(), None));
         }
     };

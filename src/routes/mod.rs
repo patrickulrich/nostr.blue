@@ -23,6 +23,7 @@ pub mod bookmarks;
     feature = "cashu",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 pub mod wallets_split;
@@ -93,6 +94,7 @@ use faith_split::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSear
     feature = "cashu",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 use wallets_split::WalletHub;
@@ -119,10 +121,10 @@ use explore::Explore;
 use extras_split::{
     About, AboutDonate, Attestations, BadgeNew, BadgesHome, BlossomPage, Bookmarks, Cookies, Csae,
     DVM, GameDetail, GameSubmit, GamesHub, HighlightNew, Highlights, ListDetail, Lists,
-    ListsQuietFollows, PackNew, PacksHome, PhotoNew, PinBoardEdit, PinBoardNew, PinBoardsHome,
-    PinNew, PollNew, Polls, Privacy, PublishQueue, RecipeChef, RecipeCookMode, RecipeFork,
-    RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag, RecipesHome, RelayDetail, RelayExplorer,
-    Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist,
+    ListsQuietFollows, Notifications, PackNew, PacksHome, PhotoNew, Photos, PinBoardEdit,
+    PinBoardNew, PinBoardsHome, PinNew, PollNew, Polls, Privacy, PublishQueue, RecipeChef,
+    RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag, RecipesHome,
+    RelayDetail, RelayExplorer, Search, Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist,
     SettingsMessages, SettingsMuted, SettingsNotifications, SettingsPrivacy, SettingsRelays,
     SettingsSafety, SettingsSystem, SettingsTrust, ShareIntake, SiteBrowser, SiteNew, SitesHome,
     StoryNew, Terms, UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, WorkoutDetail,
@@ -150,19 +152,17 @@ use audio_split::{
     PodcastTrending,
 };
 use note_new::NoteNew;
-use notifications::Notifications;
 #[cfg(feature = "mostro")]
 use mostro_split::{
     MostroAdminDisputeDetail, MostroAdminDisputes, MostroAdminSolvers, MostroCreateOrder,
     MostroHome, MostroMyTrades, MostroNodeInfo, MostroNotifications, MostroOrderDetail,
     MostroTradeDetail, SettingsMostro,
 };
-use photos::{Photos};
-use search::Search;
 #[cfg(any(
     feature = "cashu",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 ))]
 use wallets_split::SettingsPaymentsLazy as SettingsPayments;
@@ -170,6 +170,7 @@ use wallets_split::SettingsPaymentsLazy as SettingsPayments;
     feature = "cashu",
     feature = "scruple",
     feature = "bch",
+    feature = "btc",
     feature = "spark"
 )))]
 use settings::SettingsPayments;
@@ -191,6 +192,7 @@ use video_live_split::{
 use weather::{WeatherDetail, WeatherHome, WeatherSearch};
 
 mod app_directory;
+mod command_palette;
 mod layout;
 mod route_enum;
 pub(crate) mod sidebar;

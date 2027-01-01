@@ -10,6 +10,9 @@ pub const ROUTSTR_DEFAULT_ORIGIN: &str = "https://api.routstr.com";
 pub const ROUTSTR_BASE_URL: &str = "https://api.routstr.com/v1";
 /// Decentralized Routstr provider announcement kind (NIP-89-style listing).
 pub const ROUTSTR_PROVIDER_ANNOUNCEMENT_KIND: u16 = 38421;
+/// Upper bound for Routstr Lightning invoice creation requests (in satoshis).
+pub const MAX_ROUTSTR_INVOICE_AMOUNT_SATS: u64 = 1_000_000;
+const MAX_ROUTSTR_INVOICE_ID_LEN: usize = 128;
 
 /// Structured classification for common Routstr API error states so UI surfaces
 /// can render actionable recovery hints without ever exposing raw secrets.
@@ -133,13 +136,86 @@ pub fn routstr_v1_base_url(base_url: Option<&str>) -> String {
 }
 
 /// Validate a custom Routstr node URL against SSRF and scheme downgrade.
-/// Permits `http://*.onion` when a native Tor/SOCKS5 proxy is active.
+/// Permits `http(s)://*.onion` only when a native Tor/SOCKS5 proxy is active.
 pub fn validate_routstr_base_url(raw: &str) -> Result<String, String> {
     let parsed = validate_outbound_url(raw, true)?;
+    if parsed
+        .host_str()
+        .is_some_and(nostrblue_platform::http::is_onion_host)
+        && !nostrblue_platform::http::is_proxy_active()
+    {
+        return Err("Tor/SOCKS5 proxy is required for .onion Routstr nodes".to_string());
+    }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err("Routstr node URL must not include a query string or fragment".to_string());
     }
     Ok(normalize_routstr_root(Some(parsed.as_str())))
+}
+
+/// Validate a Routstr Lightning `invoice_id` (`1..=128` ASCII `[A-Za-z0-9_-]`,
+/// matching upstream `secrets.token_urlsafe(16)` base64url IDs as well as
+/// hex/UUID identifiers while rejecting path traversal, query/fragment
+/// delimiters, percent-escapes, whitespace, and control bytes).
+pub fn validate_invoice_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ROUTSTR_INVOICE_ID_LEN {
+        return Err(format!(
+            "Invalid Routstr invoice_id length (expected 1..={MAX_ROUTSTR_INVOICE_ID_LEN} ASCII characters)"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "Invalid Routstr invoice_id: must contain only ASCII [A-Za-z0-9_-]".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate Routstr Lightning invoice creation parameters (`amount_sats` in
+/// `1..=1_000_000` and `purpose` in `{"create", "topup"}`).
+fn validate_lightning_invoice_request(
+    amount_sats: u64,
+    purpose: &str,
+) -> Result<&'static str, String> {
+    if !(1..=MAX_ROUTSTR_INVOICE_AMOUNT_SATS).contains(&amount_sats) {
+        return Err(format!(
+            "Invalid Routstr Lightning invoice amount: expected 1..={MAX_ROUTSTR_INVOICE_AMOUNT_SATS} sats"
+        ));
+    }
+    match purpose.trim() {
+        "create" => Ok("create"),
+        "topup" => Ok("topup"),
+        _ => Err(
+            "Invalid Routstr Lightning invoice purpose: expected \"create\" or \"topup\""
+                .to_string(),
+        ),
+    }
+}
+
+/// Build the validated, percent-encoded `GET /lightning/invoice/{invoice_id}/status` URL.
+fn build_lightning_invoice_status_url(
+    base_url: Option<&str>,
+    invoice_id: &str,
+) -> Result<String, String> {
+    let valid_id = validate_invoice_id(invoice_id)?;
+    let root = normalize_routstr_root(base_url);
+    let validated_root = validate_routstr_base_url(&root)?;
+    let mut parsed =
+        Url::parse(&validated_root).map_err(|e| format!("Invalid Routstr base URL: {e}"))?;
+    {
+        let mut segments = parsed
+            .path_segments_mut()
+            .map_err(|_| "Routstr base URL cannot contain path segments".to_string())?;
+        segments.pop_if_empty();
+        segments.push("lightning");
+        segments.push("invoice");
+        segments.push(&urlencoding::encode(&valid_id));
+        segments.push("status");
+    }
+    Ok(parsed.to_string())
 }
 
 /// Classify a non-success Routstr HTTP response into a structured error kind
@@ -526,17 +602,19 @@ pub async fn create_lightning_invoice_with_base(
     purpose: &str,
     api_key: Option<&str>,
 ) -> Result<RoutstrLightningInvoice, String> {
+    let valid_purpose = validate_lightning_invoice_request(amount_sats, purpose)?;
     let root = normalize_routstr_root(base_url);
-    validate_routstr_base_url(&root)?;
-    let url = format!("{root}/lightning/invoice");
+    let validated_root = validate_routstr_base_url(&root)?;
+    let url = format!("{validated_root}/lightning/invoice");
     let mut headers = Vec::new();
     if let Some(key) = api_key {
         headers.push(("Authorization".to_string(), format!("Bearer {key}")));
     }
-    let body = json!({ "amount_sats": amount_sats, "purpose": purpose });
+    let body = json!({ "amount_sats": amount_sats, "purpose": valid_purpose });
     let value = send_request(Method::POST, &url, Some(headers), Some(body)).await?;
-    let invoice_id = string_field(&value, &["invoice_id"])
+    let raw_invoice_id = string_field(&value, &["invoice_id"])
         .ok_or_else(|| "Routstr invoice response missing invoice_id (<redacted response>)".to_string())?;
+    let invoice_id = validate_invoice_id(&raw_invoice_id)?;
     Ok(RoutstrLightningInvoice {
         invoice_id,
         bolt11: string_field(&value, &["bolt11", "payment_request"]),
@@ -551,9 +629,7 @@ pub async fn get_lightning_invoice_status_with_base(
     base_url: Option<&str>,
     invoice_id: &str,
 ) -> Result<RoutstrInvoiceStatus, String> {
-    let root = normalize_routstr_root(base_url);
-    validate_routstr_base_url(&root)?;
-    let url = format!("{root}/lightning/invoice/{invoice_id}/status");
+    let url = build_lightning_invoice_status_url(base_url, invoice_id)?;
     let value = send_request(Method::GET, &url, None, None).await?;
     Ok(parse_invoice_status(&value))
 }
@@ -1058,5 +1134,85 @@ mod tests {
             &json!({"detail": "Unauthorized. You are not the parent of this key."}),
         );
         assert_eq!(kind, RoutstrErrorKind::Unauthorized);
+    }
+
+    #[test]
+    fn validates_invoice_id_bounds_and_builds_safe_status_url() {
+        // Upstream `secrets.token_urlsafe(16)` 22-char base64url IDs (with `-` and `_`) MUST pass.
+        let token_urlsafe = "AbC123_-xyz9876543210A";
+        assert_eq!(validate_invoice_id(token_urlsafe).unwrap(), token_urlsafe);
+        assert_eq!(
+            build_lightning_invoice_status_url(Some("https://node.example.com/v1"), token_urlsafe)
+                .unwrap(),
+            format!("https://node.example.com/lightning/invoice/{token_urlsafe}/status")
+        );
+        // Hex / UUID / max 128-char IDs also pass.
+        let max_len = "a".repeat(128);
+        assert_eq!(validate_invoice_id(&max_len).unwrap(), max_len);
+        assert!(validate_invoice_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
+
+        // Path traversal, query/fragment injection, percent-encoding, whitespace,
+        // control chars, empty, and >128-char IDs MUST be rejected.
+        let over_max = "a".repeat(129);
+        for bad in [
+            "",
+            "   ",
+            over_max.as_str(),
+            "../../v1/balance/refund?x=",
+            "../status",
+            "abc/def",
+            "abc\\def",
+            "abc?foo=bar",
+            "abc#frag",
+            "abc%2fdef",
+            "abc.def",
+            "abc def",
+            "abc\r\ndef",
+            "abc=pad",
+        ] {
+            assert!(
+                validate_invoice_id(bad).is_err(),
+                "invalid invoice_id must be rejected: {bad:?}"
+            );
+            assert!(
+                poll_ready(get_lightning_invoice_status_with_base(
+                    Some("https://api.routstr.com"),
+                    bad,
+                ))
+                .is_err(),
+                "get_lightning_invoice_status_with_base must reject invalid invoice_id before network: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_lightning_invoice_amount_and_purpose_before_network() {
+        assert_eq!(validate_lightning_invoice_request(1, "create").unwrap(), "create");
+        assert_eq!(
+            validate_lightning_invoice_request(MAX_ROUTSTR_INVOICE_AMOUNT_SATS, "topup").unwrap(),
+            "topup"
+        );
+        for (amt, purpose) in [
+            (0, "create"),
+            (MAX_ROUTSTR_INVOICE_AMOUNT_SATS + 1, "create"),
+            (1000, ""),
+            (1000, "refund"),
+            (1000, "CREATE"),
+        ] {
+            assert!(
+                validate_lightning_invoice_request(amt, purpose).is_err(),
+                "invalid ({amt}, {purpose:?}) must be rejected"
+            );
+            assert!(
+                poll_ready(create_lightning_invoice_with_base(
+                    Some("https://api.routstr.com"),
+                    amt,
+                    purpose,
+                    None,
+                ))
+                .is_err(),
+                "create_lightning_invoice_with_base must reject ({amt}, {purpose:?}) before network"
+            );
+        }
     }
 }

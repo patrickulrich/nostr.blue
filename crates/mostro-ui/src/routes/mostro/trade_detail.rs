@@ -18,6 +18,7 @@ use crate::hooks::{use_mostro_chat_channel_with_visibility, ChatChannelMode};
 use crate::routes::mostro::header::MostroHeader;
 use crate::stores::mostro::chat_log::ChatHistory;
 use crate::stores::mostro::chat_read_state;
+use crate::stores::mostro::i18n;
 use crate::stores::mostro::trade_store::{PayoutProofRecord, Trade, TradeRole, TradeStatus};
 use crate::stores::mostro::{self, parse_node_pubkey};
 use dioxus::prelude::*;
@@ -859,27 +860,9 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     TradeAction::AddInvoice(input) => {
                         let trimmed = mostro::flow::normalize_payment_request(input);
                         let lower = trimmed.to_ascii_lowercase();
-                        // Per `mostro/src/lightning/invoice.rs:293-297`, Mostro accepts
-                        // Lightning Addresses (`user@domain`) and Bech32 LNURL (`lnurl1...`)
-                        // natively and resolves them at payout time for the exact net amount.
-                        // Never pre-resolve to a short-lived BOLT-11 with gross sats.
-                        if lower.contains('@')
-                            && lower.contains('.')
-                            && let Err(e) =
-                                crate::services::payments::lnurl::check_lud16_reachable(&trimmed)
-                                    .await
-                        {
-                            if !action_guard.is_stale(stamp) {
-                                action_error.set(Some(format!(
-                                    "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
-                                )));
-                                action_busy.set(false);
-                            }
-                            return;
-                        }
-                        if action_guard.is_stale(stamp) {
-                            return;
-                        }
+                        // Run offline validation FIRST (before any outbound network probe) so
+                        // malformed, private-IP, or SSRF Lightning Addresses never trigger HTTP
+                        // requests (`W1-P1-16` / `P0-04`).
                         let validation = if t.has_authoritative_buyer_net_sats() {
                             mostro::flow::validate_invoice_for_node_exact_net(
                                 &trimmed,
@@ -905,6 +888,27 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                             action_busy.set(false);
                             return;
                         }
+                        // Per `mostro/src/lightning/invoice.rs:293-297`, Mostro accepts
+                        // Lightning Addresses (`user@domain`) and Bech32 LNURL (`lnurl1...`)
+                        // natively and resolves them at payout time for the exact net amount.
+                        // Never pre-resolve to a short-lived BOLT-11 with gross sats.
+                        if lower.contains('@')
+                            && lower.contains('.')
+                            && let Err(e) =
+                                crate::services::payments::lnurl::check_lud16_reachable(&trimmed)
+                                    .await
+                        {
+                            if !action_guard.is_stale(stamp) {
+                                action_error.set(Some(format!(
+                                    "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
+                                )));
+                                action_busy.set(false);
+                            }
+                            return;
+                        }
+                        if action_guard.is_stale(stamp) {
+                            return;
+                        }
                         // Record our submitted payout invoice on the trade so `PayoutProofCard`
                         // can pin the receipt's payment hash. During `Settled` / `PaymentFailed`,
                         // stage it in `pending_payout_invoice` until `Action::InvoiceUpdated`
@@ -924,6 +928,23 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     TradeAction::AddBondInvoice(input) => {
                         let trimmed = mostro::flow::normalize_payment_request(input);
                         let lower = trimmed.to_ascii_lowercase();
+                        // Run offline validation FIRST (before `check_lud16_reachable`) to close
+                        // pre-validation SSRF. Per `mostro/src/lightning/invoice.rs:279-284`,
+                        // bond payout invoices have `min_amount_sats = 0` (payouts can be below
+                        // `min_payment_amount`) and must match `bond_payout_amount_sats` exactly
+                        // (no ±1 sat tolerance) or be amountless.
+                        if let Err(e) = mostro::flow::validate_invoice_for_node_exact_net(
+                            &trimmed,
+                            t.bond_payout_amount_sats.and_then(|s| u64::try_from(s).ok()),
+                            &node.lnd_networks,
+                            node.invoice_expiration_window,
+                            Some(0),
+                            now_secs,
+                        ) {
+                            action_error.set(Some(e));
+                            action_busy.set(false);
+                            return;
+                        }
                         if lower.contains('@')
                             && lower.contains('.')
                             && let Err(e) =
@@ -941,22 +962,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         if action_guard.is_stale(stamp) {
                             return;
                         }
-                        // Per `mostro/src/lightning/invoice.rs:279-284`, bond payout invoices
-                        // have `min_amount_sats = 0` (payouts can be below `min_payment_amount`)
-                        // and must match `bond_payout_amount_sats` exactly (no ±1 sat tolerance)
-                        // or be amountless.
-                        if let Err(e) = mostro::flow::validate_invoice_for_node_exact_net(
-                            &trimmed,
-                            t.bond_payout_amount_sats.and_then(|s| u64::try_from(s).ok()),
-                            &node.lnd_networks,
-                            node.invoice_expiration_window,
-                            Some(0),
-                            now_secs,
-                        ) {
-                            action_error.set(Some(e));
-                            action_busy.set(false);
-                            return;
-                        }
                         mostro::add_bond_invoice(trade_privacy, order_uuid, idx, trimmed)
                     }
                     TradeAction::FiatSent => {
@@ -965,18 +970,34 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     TradeAction::Release => {
                         mostro::release(trade_privacy, order_uuid, idx, next_trade)
                     }
-                    TradeAction::Cancel | TradeAction::AcceptCancel => {
+                    TradeAction::Cancel => {
+                        // CRITICAL FUND SAFETY (`P0-17`): If the counterparty initiated Cancel
+                        // before `FiatSent`, `mostrod` keeps `order.cancel_initiator_pubkey`
+                        // armed in SQLite. Sending `Cancel` as the buyer now would execute
+                        // cooperative cancel step 2 and refund the seller's escrow after fiat
+                        // was sent. Refuse and direct the buyer to Dispute instead.
+                        if crate::components::mostro::trade_action_panel::is_buyer_cancel_blocked_after_fiat_sent(&t) {
+                            action_error.set(Some(
+                                "Cannot send Cancel: counterparty's prior cancel request is still armed on the daemon after fiat was sent. Sending Cancel would immediately refund the seller's escrow — open a Dispute instead."
+                                    .to_string(),
+                            ));
+                            action_busy.set(false);
+                            return;
+                        }
+                        if t.cancel_initiator.is_none() {
+                            t.cancel_initiator =
+                                Some(crate::stores::mostro::trade_store::CancelInitiator::User);
+                        }
+                        mostro::cancel(trade_privacy, order_uuid, idx)
+                    }
+                    TradeAction::AcceptCancel => {
                         // Mutate `t` directly so the subsequent `t.last_request_id` upsert
                         // preserves `cancel_initiator = Some(User)` instead of clobbering it.
                         if t.cancel_initiator.is_none() {
                             t.cancel_initiator =
                                 Some(crate::stores::mostro::trade_store::CancelInitiator::User);
                         }
-                        if action == TradeAction::Cancel {
-                            mostro::cancel(trade_privacy, order_uuid, idx)
-                        } else {
-                            mostro::accept_cancel(trade_privacy, order_uuid, idx)
-                        }
+                        mostro::accept_cancel(trade_privacy, order_uuid, idx)
                     }
                     TradeAction::Dispute => mostro::dispute(trade_privacy, order_uuid, idx),
                     TradeAction::Rate(r) => {
@@ -1448,7 +1469,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                             rsx! {
                                                 div { class: "pt-2 border-t border-border/60 flex items-center justify-between gap-2 flex-wrap",
                                                     div { class: "text-xs",
-                                                        span { class: "text-muted-foreground", "Counterparty: " }
+                                                        span { class: "text-muted-foreground", {format!("{}: ", i18n::tr("mostro.counterparty"))} }
                                                         span { class: "font-medium", "{display_name}" }
                                                     }
                                                     if let Some(ref rep) = t.counterparty_reputation {
@@ -1683,37 +1704,70 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                 | TradeStatus::WaitingBond
                                         )
                                     {
-                                        HoldInvoicePanel {
-                                            invoice: invoice.clone(),
-                                            updated_at: Some(t.updated_at),
-                                            is_bond: t.is_bond_invoice.unwrap_or(matches!(
+                                        {
+                                            let is_bond = t.is_bond_invoice.unwrap_or(matches!(
                                                 t.status,
                                                 TradeStatus::WaitingMakerBond
                                                     | TradeStatus::WaitingTakerBond
                                                     | TradeStatus::WaitingBond
-                                            )),
-                                            expected_order_sats: t
-                                                .sats_amount
-                                                .or(t.seller_total_sats)
-                                                .and_then(|s| u64::try_from(s).ok())
-                                                .filter(|&s| s > 0),
-                                            max_order_notional_sats: t
-                                                .max_fiat
-                                                .filter(|&m| m.is_finite() && m > 0.0)
-                                                .or_else(|| {
-                                                    t.fiat_amount
-                                                        .trim()
-                                                        .parse::<f64>()
-                                                        .ok()
-                                                        .filter(|&v| v.is_finite() && v > 0.0)
-                                                })
-                                                .and_then(|max_f| {
-                                                    crate::services::btc_price::fiat_to_sats(
-                                                        max_f,
-                                                        &t.fiat_code,
-                                                    )
-                                                }),
-                                            daemon_config: trade_daemon_cfg.clone(),
+                                            ));
+                                            let is_maker_bond = match t.status {
+                                                TradeStatus::WaitingMakerBond => true,
+                                                TradeStatus::WaitingTakerBond => false,
+                                                _ => t.role == TradeRole::Maker,
+                                            };
+                                            let is_range = t.is_range_order()
+                                                || t.max_fiat
+                                                    .is_some_and(|m| m.is_finite() && m > 0.0);
+                                            let parsed_fiat = t
+                                                .fiat_amount
+                                                .trim()
+                                                .parse::<f64>()
+                                                .ok()
+                                                .filter(|&v| v.is_finite() && v > 0.0);
+                                            let spot_btc =
+                                                crate::services::btc_price::get_btc_price(&t.fiat_code);
+                                            let bond_notional_sats = if is_bond {
+                                                nostrblue_mostro::resolve_mostro_bond_notional_sats(
+                                                    nostrblue_mostro::BondNotionalInput {
+                                                        is_maker: is_maker_bond,
+                                                        is_range,
+                                                        fixed_price_sats: t
+                                                            .fixed_price_sats
+                                                            .and_then(|s| u64::try_from(s).ok())
+                                                            .filter(|&s| s > 0),
+                                                        sats_amount: t
+                                                            .sats_amount
+                                                            .and_then(|s| u64::try_from(s).ok())
+                                                            .filter(|&s| s > 0),
+                                                        fiat_amount: parsed_fiat,
+                                                        max_fiat: t
+                                                            .max_fiat
+                                                            .filter(|&m| m.is_finite() && m > 0.0),
+                                                        premium: t.premium,
+                                                        spot_btc_price: spot_btc,
+                                                    },
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            rsx! {
+                                                HoldInvoicePanel {
+                                                    invoice: invoice.clone(),
+                                                    updated_at: Some(t.updated_at),
+                                                    is_bond,
+                                                    expected_order_sats: if is_bond {
+                                                        None
+                                                    } else {
+                                                        t.sats_amount
+                                                            .or(t.seller_total_sats)
+                                                            .and_then(|s| u64::try_from(s).ok())
+                                                            .filter(|&s| s > 0)
+                                                    },
+                                                    bond_notional_sats,
+                                                    daemon_config: trade_daemon_cfg.clone(),
+                                                }
+                                            }
                                         }
                                     }
                                 }

@@ -257,6 +257,25 @@ pub struct WireOnchainZapVerification {
     pub spv_verified: bool,
 }
 
+/// Wire mirror of `nostrblue_btc::LegacyMnemonicSweepResult`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireLegacyMnemonicSweepResult {
+    pub master_fingerprint: String,
+    pub utxo_count: usize,
+    pub total_found_sats: u64,
+    pub sweepable_sats: u64,
+    pub fee_sats: u64,
+    pub destination_address: String,
+    #[serde(default)]
+    pub preview: Option<WireSendPlanPreview>,
+    #[serde(default)]
+    pub signed: Option<WireSignedBtcTx>,
+    #[serde(default)]
+    pub outcome: Option<WireBroadcastOutcome>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// Wire mirror of `nostrblue_btc_wasm::BtcWorkerRequest`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -309,6 +328,8 @@ pub enum WireBtcWorkerRequest {
         max_fee_sats: Option<u64>,
         #[serde(default)]
         max_fee_rate_sat_vb: Option<f64>,
+        #[serde(default)]
+        replaces_txid: Option<String>,
     },
     BuildUnsignedPsbt {
         wallet_mode: WireWalletMode,
@@ -321,6 +342,10 @@ pub enum WireBtcWorkerRequest {
         psbt_input: String,
         #[serde(default)]
         sign_locally: bool,
+        #[serde(default)]
+        expected_unsigned_psbt: Option<String>,
+        #[serde(default)]
+        replaces_txid: Option<String>,
         #[serde(default)]
         custom_esplora_url: Option<String>,
         #[serde(default)]
@@ -350,9 +375,30 @@ pub enum WireBtcWorkerRequest {
         #[serde(default)]
         change_index: Option<u32>,
         #[serde(default)]
+        uses_silent_payment: bool,
+        #[serde(default)]
         sign_and_broadcast: bool,
         #[serde(default)]
         custom_esplora_url: Option<String>,
+    },
+    ReleaseSpendLock {
+        txid: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        custom_esplora_url: Option<String>,
+    },
+    ScanAndSweepLegacyMnemonic {
+        mnemonic: String,
+        fee_rate_sat_vb: f64,
+        #[serde(default)]
+        execute: bool,
+        #[serde(default)]
+        gap_limit: Option<u32>,
+        #[serde(default)]
+        custom_esplora_url: Option<String>,
+        #[serde(default)]
+        max_fee_sats: Option<u64>,
     },
     SetUtxoFrozen {
         outpoint: String,
@@ -407,6 +453,10 @@ pub enum WireBtcWorkerResponse {
     ZapVerification {
         verification: WireOnchainZapVerification,
     },
+    LegacySweepResult {
+        result: Box<WireLegacyMnemonicSweepResult>,
+        snapshot: Box<WireWorkerStateSnapshot>,
+    },
     Wiped,
 }
 
@@ -428,7 +478,8 @@ const BTC_WORKER_SYNC_TIMEOUT_SECS: u64 = 180;
 )]
 fn worker_timeout_secs(req: &WireBtcWorkerRequest) -> u64 {
     match req {
-        WireBtcWorkerRequest::SyncWallet { .. } => BTC_WORKER_SYNC_TIMEOUT_SECS,
+        WireBtcWorkerRequest::SyncWallet { .. }
+        | WireBtcWorkerRequest::ScanAndSweepLegacyMnemonic { .. } => BTC_WORKER_SYNC_TIMEOUT_SECS,
         _ => BTC_WORKER_TIMEOUT_SECS,
     }
 }
@@ -440,7 +491,9 @@ fn worker_timeout_secs(req: &WireBtcWorkerRequest) -> u64 {
 fn is_non_fatal_timeout_request(req: &WireBtcWorkerRequest) -> bool {
     matches!(
         req,
-        WireBtcWorkerRequest::SyncWallet { .. } | WireBtcWorkerRequest::VerifyOnchainZapTx { .. }
+        WireBtcWorkerRequest::SyncWallet { .. }
+            | WireBtcWorkerRequest::VerifyOnchainZapTx { .. }
+            | WireBtcWorkerRequest::ScanAndSweepLegacyMnemonic { execute: false, .. }
     )
 }
 
@@ -577,6 +630,23 @@ mod imp {
                     .and_then(|v| v.as_string())
                     .unwrap_or_default();
                 if msg_type == "event" {
+                    let owner_matches = WORKER.with(|c| {
+                        c.borrow().as_ref().is_some_and(|st| {
+                            st.worker_gen == worker_gen
+                                && match (&st.owner_pubkey, active_owner_pubkey_hex()) {
+                                    (Some(a), Some(b)) => *a == b,
+                                    (None, _) => true,
+                                    (Some(_), None) => false,
+                                }
+                        })
+                    });
+                    if owner_matches
+                        && let Some(event_json) = Reflect::get(&data, &JsValue::from_str("eventJson"))
+                            .ok()
+                            .and_then(|v| v.as_string())
+                    {
+                        log::debug!("BTC worker event (handled via RPC snapshots): {event_json}");
+                    }
                     return;
                 }
                 let id = Reflect::get(&data, &JsValue::from_str("id"))
@@ -807,5 +877,26 @@ mod tests {
             }
         ));
         assert!(!is_non_fatal_timeout_request(&req));
+
+        let release_req = WireBtcWorkerRequest::ReleaseSpendLock {
+            txid: "aa".repeat(32),
+            force: false,
+            custom_esplora_url: None,
+        };
+        let rel_json = serde_json::to_string(&release_req).expect("serialize release");
+        assert!(rel_json.contains(r#""cmd":"release_spend_lock""#));
+
+        let legacy_req = WireBtcWorkerRequest::ScanAndSweepLegacyMnemonic {
+            mnemonic: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(),
+            fee_rate_sat_vb: 5.0,
+            execute: false,
+            gap_limit: Some(20),
+            custom_esplora_url: None,
+            max_fee_sats: None,
+        };
+        let leg_json = serde_json::to_string(&legacy_req).expect("serialize legacy sweep");
+        assert!(leg_json.contains(r#""cmd":"scan_and_sweep_legacy_mnemonic""#));
+        assert_eq!(worker_timeout_secs(&legacy_req), 180);
+        assert!(is_non_fatal_timeout_request(&legacy_req));
     }
 }

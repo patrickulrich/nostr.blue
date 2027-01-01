@@ -29,7 +29,7 @@ pub(super) async fn fetch_own_key_package_event_by_id(
     // 2. Query our NIP-65 write relays + pool by event ID.
     let write_relays = fallback_group_relays();
     let connected: Vec<String> =
-        relay::coverage::ensure_gossip_relays_connected(&client, &write_relays)
+        relay::coverage::ensure_gossip_relays_connected_with_policy(&client, &write_relays, true)
             .await
             .into_iter()
             .map(|u| u.to_string())
@@ -449,6 +449,42 @@ pub async fn update_linked_device_entry(
         _ => return Err("Unexpected response from UpdateLinkedDeviceEntry".to_string()),
     };
     let _ = finish_staged_commit_flow(&pubkey_hex, device_group_id_hex, staged, session_gen).await?;
+    drop(_guard);
+
+    // When `bring_history` is enabled for a linked sibling device, kick off a
+    // background canonical inner `kind 473` history sync for active chats.
+    if bring_history {
+        let dg_owned = device_group_id_hex.to_string();
+        let slot_owned = slot_id_hex.to_string();
+        platform_spawn::spawn_forever_catch_unwind("marmot_bring_history_sync", async move {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            let active_chats: Vec<String> = MARMOT_GROUPS
+                .peek()
+                .iter()
+                .filter(|g| {
+                    !g.is_device_group
+                        && !g.is_removed
+                        && !g.pending_confirmation
+                        && g.lifecycle == GroupLifecycle::Active
+                })
+                .map(|g| g.mls_group_id_hex.clone())
+                .collect();
+            for chat_gid in active_chats {
+                if !auth_store::session_current(session_gen) {
+                    break;
+                }
+                if let Err(e) =
+                    send_chat_history_to_device(&dg_owned, &slot_owned, &chat_gid).await
+                {
+                    log::debug!(
+                        "Marmot kind-473 history delivery skipped for chat {chat_gid}: {e}"
+                    );
+                }
+            }
+        });
+    }
     Ok(())
 }
 
@@ -678,4 +714,280 @@ pub async fn publish_pairing_message_to_self(kind: u16, content: String) -> Resu
     publish_queue::enqueue_targeted(wrapped, QueueEventType::Group, targets, HashMap::new())
         .await
         .map(|_| ())
+}
+
+const KIND_HISTORY_DELIVERY: u16 = 473;
+const HISTORY_INLINE_MAX_CLASSICAL: usize = 23_552;
+const HISTORY_INLINE_MAX_PQ: usize = 22_528;
+const HISTORY_MAX_INLINE_BUNDLES: usize = 8;
+
+/// Build and send canonical inner `kind 473` (`bring_history`) encrypted history
+/// bundles for `chat_group_id_hex` to `target_slot_hex` inside the trusted
+/// `0x800e` device group (`device_group_id_hex`).
+///
+/// Only non-expired, non-scrubbed messages are exported, carrying per-event
+/// `epoch`, `retention`, moderation `grant`, and per-file `keys` — NEVER raw
+/// epoch media exporter secrets.
+pub async fn send_chat_history_to_device(
+    device_group_id_hex: &str,
+    target_slot_hex: &str,
+    chat_group_id_hex: &str,
+) -> Result<usize, String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let pubkey_hex = active_pubkey_hex()?;
+    let now = timestamp::now_secs();
+
+    let (chat_epoch, dg_is_pq) = {
+        let groups = MARMOT_GROUPS.peek();
+        let epoch = groups
+            .iter()
+            .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(chat_group_id_hex))
+            .map(|g| g.epoch)
+            .unwrap_or(0);
+        let is_pq = groups
+            .iter()
+            .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(device_group_id_hex))
+            .map(|g| g.is_post_quantum)
+            .unwrap_or(false);
+        (epoch, is_pq)
+    };
+
+    let raw_msgs = peek_group_messages(chat_group_id_hex);
+    let mut bundled_events: Vec<serde_json::Value> = Vec::new();
+    for m in raw_msgs {
+        if m.is_content_scrubbed()
+            || m.invalidated
+            || m.kind == nostrblue_protocol::marmot_types::KIND_INNER_SYSTEM
+            || m.expires_at.is_some_and(|exp| exp <= now)
+        {
+            continue;
+        }
+        // Extract only explicit per-file keys (`marmot_file_key`), NEVER raw epoch `media_secret_hex`.
+        let mut clean_tags: Vec<Vec<String>> = Vec::with_capacity(m.tags.len());
+        let mut file_keys: Vec<serde_json::Value> = Vec::new();
+        for tag in &m.tags {
+            if tag.first().map(String::as_str) == Some("marmot_file_key")
+                && let (Some(sha), Some(k)) = (tag.get(1), tag.get(2))
+            {
+                file_keys.push(serde_json::json!({
+                    "ciphertext_sha256": sha,
+                    "key": k,
+                }));
+            } else {
+                clean_tags.push(tag.clone());
+            }
+        }
+        let mut ev_obj = serde_json::json!({
+            "event": {
+                "id": m.event_id,
+                "pubkey": m.sender_pubkey_hex,
+                "created_at": m.created_at,
+                "kind": m.kind,
+                "tags": clean_tags,
+                "content": m.content,
+            },
+            "epoch": m.epoch,
+        });
+        if let Some(map) = ev_obj.as_object_mut() {
+            if m.retention_seconds > 0 || m.expires_at.is_some() {
+                let mut ret = serde_json::Map::new();
+                if m.retention_seconds > 0 {
+                    ret.insert(
+                        "retention_seconds".to_string(),
+                        serde_json::json!(m.retention_seconds),
+                    );
+                }
+                if let Some(exp) = m.expires_at {
+                    ret.insert("expires_at".to_string(), serde_json::json!(exp));
+                }
+                map.insert("retention".to_string(), serde_json::Value::Object(ret));
+            }
+            if let Some(grant) = m.moderation_grant {
+                map.insert(
+                    "grant".to_string(),
+                    serde_json::json!(if grant { "true" } else { "false" }),
+                );
+            }
+            if !file_keys.is_empty() {
+                map.insert("keys".to_string(), serde_json::Value::Array(file_keys));
+            }
+        }
+        bundled_events.push(ev_obj);
+    }
+
+    if bundled_events.is_empty() {
+        return Ok(0);
+    }
+
+    let chat_lower = chat_group_id_hex.trim().to_ascii_lowercase();
+    let max_inline = if dg_is_pq {
+        HISTORY_INLINE_MAX_PQ
+    } else {
+        HISTORY_INLINE_MAX_CLASSICAL
+    };
+
+    // Pack events greedily into up to 8 inline bundles honoring the exact ciphersuite ceiling.
+    let mut chunks: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut cur: Vec<serde_json::Value> = Vec::new();
+    for ev in bundled_events {
+        cur.push(ev);
+        let probe = serde_json::json!({
+            "v": 1,
+            "chat": chat_lower,
+            "position": { "group_id": chat_lower, "epoch": chat_epoch },
+            "events": cur,
+        });
+        if serde_json::to_vec(&probe).map(|b| b.len()).unwrap_or(usize::MAX) <= max_inline {
+            continue;
+        }
+        let popped = cur.pop();
+        if !cur.is_empty() {
+            chunks.push(std::mem::take(&mut cur));
+            if chunks.len() >= HISTORY_MAX_INLINE_BUNDLES {
+                break;
+            }
+        }
+        if let Some(item) = popped {
+            let single = serde_json::json!({
+                "v": 1,
+                "chat": chat_lower,
+                "position": { "group_id": chat_lower, "epoch": chat_epoch },
+                "events": [item.clone()],
+            });
+            if serde_json::to_vec(&single).map(|b| b.len()).unwrap_or(usize::MAX) <= max_inline {
+                cur.push(item);
+            }
+        }
+    }
+    if !cur.is_empty() && chunks.len() < HISTORY_MAX_INLINE_BUNDLES {
+        chunks.push(cur);
+    }
+
+    let mut sent_bundles = 0usize;
+    for chunk in chunks {
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
+        let spec = serde_json::json!({
+            "to_slot_hex": target_slot_hex.trim().to_ascii_lowercase(),
+            "bundle": {
+                "v": 1,
+                "chat": chat_lower,
+                "position": { "group_id": chat_lower, "epoch": chat_epoch },
+                "events": chunk,
+            },
+        });
+        let lock = group_commit_lock(device_group_id_hex);
+        let _guard = lock.lock().await;
+        let enc = match call_marmot_engine(MarmotWorkerRequest::EncryptGroupAppEvent {
+            mls_group_id_hex: device_group_id_hex.to_string(),
+            inner_kind: KIND_HISTORY_DELIVERY,
+            content: spec.to_string(),
+            tags: vec![vec!["nb_history_build".to_string(), "inline".to_string()]],
+            now_secs: timestamp::now_secs(),
+            expected_epoch: None,
+            expected_epoch_identity_hex: None,
+            only_to_members: None,
+        })
+        .await?
+        {
+            MarmotWorkerResponse::EncryptedApp(e) => *e,
+            _ => return Err("Unexpected response building kind-473 history delivery".to_string()),
+        };
+        commit_partition_ops(&pubkey_hex, &enc.partition_ops).await?;
+        apply_drained_effects(&pubkey_hex, enc.effects, false, session_gen).await;
+        drop(_guard);
+
+        let mut relays = enc.group_relays;
+        if relays.is_empty() {
+            relays = fallback_group_relays();
+        }
+        if let Some(outer_ev) = enc.outer_event {
+            if let Ok(mut seen) = seen_events_lock().lock() {
+                seen.insert(outer_ev.id.to_hex());
+            }
+            publish_queue::enqueue_targeted(outer_ev, QueueEventType::Group, relays, HashMap::new())
+                .await?;
+            sent_bundles += 1;
+        }
+    }
+    Ok(sent_bundles)
+}
+
+/// Download a Blossom-hosted overflow `kind 473` history bundle, hand it to the
+/// engine/worker for SHA-256 verification and ChaCha20-Poly1305 decryption, and
+/// apply the resulting imported messages.
+pub(super) async fn fetch_and_open_blossom_history_delivery(
+    pubkey_hex: &str,
+    device_group_id_hex: &str,
+    descriptor_json: &str,
+    session_gen: u64,
+) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct Descriptor {
+        chat_hex: String,
+        key_b64: String,
+        ciphertext_sha256_hex: String,
+        blossom_servers: Vec<String>,
+    }
+    let desc: Descriptor = serde_json::from_str(descriptor_json)
+        .map_err(|e| format!("invalid Blossom history descriptor JSON: {e}"))?;
+    let mut downloaded: Option<Vec<u8>> = None;
+    let mut last_err = String::new();
+    for server in desc.blossom_servers.iter().take(4) {
+        if !auth_store::session_current(session_gen) {
+            return Ok(());
+        }
+        let base = server.trim_end_matches('/');
+        let url = format!("{base}/{}", desc.ciphertext_sha256_hex);
+        if !nostrblue_protocol::validation::is_public_media_url(&url) {
+            continue;
+        }
+        match crate::stores::blossom_store::download_public_blob_unauthenticated(
+            &url,
+            Some(&desc.ciphertext_sha256_hex),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                downloaded = Some(bytes);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let bytes = downloaded.ok_or_else(|| {
+        format!("Failed downloading Blossom history bundle from all servers: {last_err}")
+    })?;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
+    let open_spec = serde_json::json!({
+        "chat_hex": desc.chat_hex,
+        "key_b64": desc.key_b64,
+        "ciphertext_sha256_hex": desc.ciphertext_sha256_hex,
+        "ciphertext_b64": BASE64_STD.encode(&bytes),
+    });
+    let res = match call_marmot_engine(MarmotWorkerRequest::EncryptGroupAppEvent {
+        mls_group_id_hex: device_group_id_hex.to_string(),
+        inner_kind: KIND_HISTORY_DELIVERY,
+        content: open_spec.to_string(),
+        tags: vec![vec!["nb_history_open_blossom".to_string(), "1".to_string()]],
+        now_secs: timestamp::now_secs(),
+        expected_epoch: None,
+        expected_epoch_identity_hex: None,
+        only_to_members: None,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::EncryptedApp(e) => *e,
+        _ => return Err("Unexpected response opening Blossom history bundle".to_string()),
+    };
+    commit_partition_ops(pubkey_hex, &res.partition_ops).await?;
+    Box::pin(apply_drained_effects(pubkey_hex, res.effects, false, session_gen)).await;
+    Ok(())
 }

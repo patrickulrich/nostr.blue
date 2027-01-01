@@ -19,7 +19,7 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
     let Ok(pubkey_hex) = active_pubkey_hex() else {
         return;
     };
-    let _ = sweep_expired_messages().await;
+    let _ = sweep_expired_messages_with_cold_prune(true).await;
 
     let plan = match call_marmot_engine(MarmotWorkerRequest::RunMaintenancePass { now_secs: now })
         .await
@@ -46,6 +46,14 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
     for gid in plan.due_self_update_groups {
         if !auth_store::session_current(session_gen) {
             return;
+        }
+        // P0-27 defense-in-depth: never dial relays or publish commits for a
+        // group awaiting explicit invitation confirmation.
+        if is_group_pending_confirmation_resolved(&gid) {
+            log::debug!(
+                "Skipping scheduled PCS SelfUpdate for unaccepted Marmot invitation {gid}"
+            );
+            continue;
         }
         if rotate_group_keys(&gid).await.is_ok()
             && let Ok(MarmotWorkerResponse::Mutation(m)) =
@@ -101,6 +109,14 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
         {
             log::error!("Failed persisting MarkRatchetTreeBlobDeleted: {e}");
         }
+    }
+
+    // 3. Enforce canonical 6–7d KeyPackage periodic refresh, capability changes,
+    //    and post-forget immediate rotation.
+    if auth_store::session_current(session_gen)
+        && let Err(e) = ensure_key_package_published().await
+    {
+        log::debug!("Maintenance KeyPackage health refresh skipped: {e}");
     }
 }
 
@@ -317,8 +333,11 @@ pub async fn upgrade_group_to_post_quantum(mls_group_id_hex: &str) -> Result<Str
 }
 
 /// Complete Phase 2 of a settled `0x8010` `ReInit` as `primary_creator`:
-/// creates the Epoch-1 `0x0020` successor group `G_new`, persists partitions,
-/// updates `MARMOT_GROUPS`, and delivers Epoch-1 Welcomes to all members.
+/// creates the Epoch-1 `0x0020` successor group `G_new`, uploads an external
+/// `0xF2E1` ratchet-tree blob via Policy A (`64 KiB` sealed Welcome threshold,
+/// trying predecessor tombstone Blossom endpoints first, then user Blossom
+/// servers up to 2 locators) when required, persists partitions (even on
+/// `Commit`/`Abort` errors), updates `MARMOT_GROUPS`, and delivers Epoch-1 Welcomes.
 pub async fn complete_reinit_phase2(old_group_id_hex: &str) -> Result<MarmotGroupSummary, String> {
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
@@ -328,16 +347,135 @@ pub async fn complete_reinit_phase2(old_group_id_hex: &str) -> Result<MarmotGrou
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }
-    let res = match call_marmot_engine(MarmotWorkerRequest::CompleteReinitPhase2 {
-        old_group_id_hex: old_group_id_hex.to_string(),
-        now_secs: timestamp::now_secs(),
-    })
+
+    // W2-P1-15: Measure Policy A (`64 KiB` sealed Welcome size) before choosing
+    // inline vs external `0xF2E1` ratchet-tree upload.
+    let (needs_external_tree, predecessor_endpoints) = match call_marmot_engine(
+        MarmotWorkerRequest::MeasureReinitPhase2NeedsExternalTree {
+            old_group_id_hex: old_group_id_hex.to_string(),
+            inline_threshold_bytes: RATCHET_TREE_INLINE_THRESHOLD_BYTES,
+        },
+    )
     .await?
     {
-        MarmotWorkerResponse::ReinitPhase2(r) => *r,
-        _ => return Err("Unexpected response from Marmot CompleteReinitPhase2".to_string()),
+        MarmotWorkerResponse::ReinitPhase2ExternalTreeMeasure {
+            needs_external_tree,
+            predecessor_blossom_endpoints,
+            ..
+        } => (needs_external_tree, predecessor_blossom_endpoints),
+        _ => {
+            return Err(
+                "Unexpected response from Marmot MeasureReinitPhase2NeedsExternalTree".to_string(),
+            );
+        }
     };
-    commit_partition_ops(&pubkey_hex, &res.partition_ops).await?;
+
+    let res = if needs_external_tree {
+        // Tier 1: predecessor tombstone `encrypted-media.v2` Blossom endpoints.
+        // Tier 2: user/deployment Blossom servers (deduped).
+        let mut ordered_endpoints: Vec<String> = Vec::new();
+        for ep in predecessor_endpoints {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty()
+                && !ordered_endpoints.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+            {
+                ordered_endpoints.push(trimmed.to_string());
+            }
+        }
+        for ep in crate::stores::blossom_store::get_servers() {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty()
+                && !ordered_endpoints.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+            {
+                ordered_endpoints.push(trimmed.to_string());
+            }
+        }
+        let (blob, prep_ops) = match call_marmot_engine(
+            MarmotWorkerRequest::PrepareReinitPhase2ExternalTree {
+                old_group_id_hex: old_group_id_hex.to_string(),
+                blossom_endpoints: ordered_endpoints,
+                now_secs: timestamp::now_secs(),
+            },
+        )
+        .await?
+        {
+            MarmotWorkerResponse::PreparedReinitPhase2ExternalTree {
+                blob,
+                partition_ops,
+            } => (blob, partition_ops),
+            _ => {
+                return Err(
+                    "Unexpected response from Marmot PrepareReinitPhase2ExternalTree".to_string(),
+                );
+            }
+        };
+        commit_partition_ops(&pubkey_hex, &prep_ops).await?;
+
+        match upload_ratchet_tree_blob_to_blossom(&blob).await {
+            Ok(uploaded_locators) => {
+                let (result, commit_ops) = match call_marmot_engine(
+                    MarmotWorkerRequest::CommitReinitPhase2ExternalTree {
+                        blob_sha256_hex: blob.blob_sha256_hex.clone(),
+                        uploaded_locators,
+                        now_secs: timestamp::now_secs(),
+                    },
+                )
+                .await?
+                {
+                    MarmotWorkerResponse::ReinitPhase2CommitOutcome {
+                        result,
+                        partition_ops,
+                    } => (result, partition_ops),
+                    _ => {
+                        return Err(
+                            "Unexpected response from Marmot CommitReinitPhase2ExternalTree"
+                                .to_string(),
+                        );
+                    }
+                };
+                // Always persist dirty partitions even when Commit fails so blob
+                // condemnation and staged `G_new` cleanup survive reloads.
+                if let Err(e) = commit_partition_ops(&pubkey_hex, &commit_ops).await {
+                    log::error!(
+                        "Failed persisting CommitReinitPhase2ExternalTree partitions: {e}"
+                    );
+                }
+                match result {
+                    Ok(r) => *r,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(upload_err) => {
+                if let Ok(MarmotWorkerResponse::Mutation(m)) = call_marmot_engine(
+                    MarmotWorkerRequest::AbortReinitPhase2ExternalTree {
+                        blob_sha256_hex: blob.blob_sha256_hex,
+                        reason: "upload_failed".to_string(),
+                    },
+                )
+                .await
+                    && let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await
+                {
+                    log::error!(
+                        "Failed persisting AbortReinitPhase2ExternalTree rollback: {e}"
+                    );
+                }
+                return Err(upload_err);
+            }
+        }
+    } else {
+        let inline_res = match call_marmot_engine(MarmotWorkerRequest::CompleteReinitPhase2 {
+            old_group_id_hex: old_group_id_hex.to_string(),
+            now_secs: timestamp::now_secs(),
+        })
+        .await?
+        {
+            MarmotWorkerResponse::ReinitPhase2(r) => *r,
+            _ => return Err("Unexpected response from Marmot CompleteReinitPhase2".to_string()),
+        };
+        commit_partition_ops(&pubkey_hex, &inline_res.partition_ops).await?;
+        inline_res
+    };
+
     refresh_group_signal(res.groups);
     Box::pin(apply_drained_effects(
         &pubkey_hex,
@@ -356,4 +494,30 @@ pub async fn complete_reinit_phase2(old_group_id_hex: &str) -> Result<MarmotGrou
         .await?;
     }
     Ok(res.new_group)
+}
+
+/// Validate a MIP-05 push server configuration (including trial `XWingDraft06`
+/// HPKE `seal` verifying `enc.len() == 1,120` and derived `server_key_id`)
+/// through the native or Web Worker Marmot engine (`W2-P1-15` / `Phase 0.4`).
+pub async fn validate_mip05_server_config(
+    server_pubkey_hex: &str,
+    server_kem_pk_hex: &str,
+    server_key_id_hex: &str,
+    relay_hint: Option<String>,
+) -> Result<String, String> {
+    match call_marmot_engine(MarmotWorkerRequest::ValidateMip05ServerConfig {
+        server_pubkey_hex: server_pubkey_hex.trim().to_string(),
+        server_kem_pk_hex: server_kem_pk_hex.trim().to_string(),
+        server_key_id_hex: server_key_id_hex.trim().to_string(),
+        relay_hint: relay_hint
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty()),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mip05ServerConfigValidated {
+            server_key_id_hex, ..
+        } => Ok(server_key_id_hex),
+        _ => Err("Unexpected response from Marmot ValidateMip05ServerConfig".to_string()),
+    }
 }

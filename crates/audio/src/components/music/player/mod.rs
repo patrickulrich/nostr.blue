@@ -346,13 +346,14 @@ pub fn PersistentMusicPlayer() -> Element {
                     let markers: Vec<music_player::PlayerMarker> = chapters_file
                         .chapters
                         .into_iter()
-                        .filter(|c| !c.toc.is_some_and(|v| !v))
                         .map(|c| music_player::PlayerMarker {
                             start_time: c.start_time,
+                            end_time: c.end_time,
                             title: c.title.unwrap_or_else(|| format_time(c.start_time)),
                             img: c.img,
                             url: c.url,
                             is_verse: false,
+                            toc: c.toc.unwrap_or(true),
                         })
                         .collect();
                     if !markers.is_empty() {
@@ -1148,9 +1149,15 @@ pub fn PersistentMusicPlayer() -> Element {
                         let active = false;
                         const handler = function(e) {
                             if (!active) return;
+                            if (e.defaultPrevented) return;
                             if (e.ctrlKey || e.metaKey || e.altKey) return;
                             const t = e.target;
                             if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+                            const activeEl = document.activeElement;
+                            const inScopedMedia = function(el) {
+                                return !!(el && el.closest && (el.closest('[data-verts-stage]') || el.closest('[data-keyboard-scope="media"]')));
+                            };
+                            if (inScopedMedia(t) || inScopedMedia(activeEl)) return;
                             const k = e.key;
                             let cmd = null;
                             if (k === ' ') cmd = 'space';
@@ -1262,6 +1269,126 @@ pub fn PersistentMusicPlayer() -> Element {
         });
     }
 
+    // Web Media Session `mediaaction` event bridge: handles OS lockscreen,
+    // hardware media keys, and browser media controls dispatched by
+    // `platform::media_session::setup_action_handlers`.
+    #[cfg(feature = "web")]
+    {
+        #[derive(serde::Deserialize)]
+        struct WebMediaAction {
+            action: String,
+            #[serde(rename = "seekOffset")]
+            seek_offset: Option<f64>,
+            #[serde(rename = "seekTime")]
+            seek_time: Option<f64>,
+        }
+
+        type MediaEvalSlot = std::rc::Rc<std::cell::RefCell<Option<document::Eval>>>;
+        let media_eval_slot: MediaEvalSlot =
+            use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let media_eval_for_future = media_eval_slot.clone();
+        let media_eval_for_drop = media_eval_slot;
+
+        use_future(move || {
+            let slot = media_eval_for_future.clone();
+            async move {
+                let eval = document::eval(
+                    r#"
+                    (async function() {
+                        const handler = function(e) {
+                            const d = e && e.detail;
+                            if (!d) return;
+                            if (typeof d === 'string') {
+                                dioxus.send(JSON.stringify({ action: d }));
+                            } else if (typeof d === 'object' && typeof d.action === 'string') {
+                                dioxus.send(JSON.stringify(d));
+                            }
+                        };
+                        window.addEventListener('mediaaction', handler);
+                        try {
+                            while (true) {
+                                const msg = await dioxus.recv();
+                                if (msg === 'stop') break;
+                            }
+                        } finally {
+                            window.removeEventListener('mediaaction', handler);
+                        }
+                    })();
+                    "#,
+                );
+                *slot.borrow_mut() = Some(eval);
+
+                loop {
+                    let next_raw = {
+                        let mut eval_opt = *slot.borrow();
+                        let Some(ref mut handle) = eval_opt else {
+                            break;
+                        };
+                        handle.recv::<String>().await
+                    };
+                    let Ok(raw) = next_raw else {
+                        break;
+                    };
+                    let Ok(evt) = serde_json::from_str::<WebMediaAction>(&raw) else {
+                        continue;
+                    };
+                    let track_opt = MUSIC_PLAYER.peek().current_track.clone();
+                    let Some(track) = track_opt else { continue };
+                    let caps = track.capabilities();
+                    match evt.action.as_str() {
+                        "play" => music_player::play_if_paused(),
+                        "pause" => music_player::pause_if_playing(),
+                        "nexttrack" | "next" => music_player::next_track(),
+                        "previoustrack" | "previous" => music_player::previous_track(),
+                        "seekbackward" if caps.supports_seek => {
+                            let default_secs = if caps.supports_skip_buttons {
+                                caps.skip_back_secs
+                            } else {
+                                15.0
+                            };
+                            let secs = evt
+                                .seek_offset
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(default_secs);
+                            music_player::skip_backward(secs);
+                        }
+                        "seekforward" if caps.supports_seek => {
+                            let default_secs = if caps.supports_skip_buttons {
+                                caps.skip_forward_secs
+                            } else {
+                                30.0
+                            };
+                            let secs = evt
+                                .seek_offset
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(default_secs);
+                            music_player::skip_forward(secs);
+                        }
+                        "seekto" if caps.supports_seek => {
+                            if let Some(pos) = evt.seek_time.filter(|v| v.is_finite() && *v >= 0.0)
+                            {
+                                let dur = *MUSIC_PLAYER.resolve().duration().peek();
+                                let clamped = if dur.is_finite() && dur > 0.0 {
+                                    pos.min(dur)
+                                } else {
+                                    pos
+                                };
+                                music_player::seek_to(clamped);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        use_drop(move || {
+            if let Some(eval) = media_eval_for_drop.borrow_mut().take() {
+                let _ = eval.send("stop");
+            }
+        });
+    }
+
     {
         let track_for_session = store.current_track().cloned();
         let is_playing_for_session = store.is_playing().cloned();
@@ -1287,17 +1414,90 @@ pub fn PersistentMusicPlayer() -> Element {
             let mut published = (f64::NAN, f64::NAN);
             loop {
                 if let Some(event) = crate::platform::mpris::poll_event() {
-                    use music_player::TransportCommand;
+                    use crate::platform::mpris::MediaEvent;
+                    use music_player::{LoopMode, TransportCommand};
                     let command = match event {
-                        crate::platform::mpris::MediaEvent::Play => Some(TransportCommand::Play),
-                        crate::platform::mpris::MediaEvent::Pause => Some(TransportCommand::Pause),
-                        crate::platform::mpris::MediaEvent::Toggle => Some(TransportCommand::Toggle),
-                        crate::platform::mpris::MediaEvent::Next => {
+                        MediaEvent::Play => Some(TransportCommand::Play),
+                        MediaEvent::Pause => Some(TransportCommand::Pause),
+                        MediaEvent::Toggle => Some(TransportCommand::Toggle),
+                        MediaEvent::Next => {
                             music_player::next_track();
                             None
                         }
-                        crate::platform::mpris::MediaEvent::Prev => {
+                        MediaEvent::Prev => {
                             music_player::previous_track();
+                            None
+                        }
+                        MediaEvent::Seek(offset_us) => {
+                            let (can_seek, cur, dur) = {
+                                let s = MUSIC_PLAYER.peek();
+                                (
+                                    s.current_track
+                                        .as_ref()
+                                        .is_some_and(|t| t.capabilities().supports_seek),
+                                    s.current_time,
+                                    s.duration,
+                                )
+                            };
+                            if can_seek {
+                                let mut target = (cur + offset_us as f64 / 1_000_000.0).max(0.0);
+                                if dur.is_finite() && dur > 0.0 {
+                                    target = target.min(dur);
+                                }
+                                music_player::seek_to(target);
+                            }
+                            None
+                        }
+                        MediaEvent::SetPosition(pos_us) => {
+                            let (can_seek, dur) = {
+                                let s = MUSIC_PLAYER.peek();
+                                (
+                                    s.current_track
+                                        .as_ref()
+                                        .is_some_and(|t| t.capabilities().supports_seek),
+                                    s.duration,
+                                )
+                            };
+                            if can_seek {
+                                let mut target = (pos_us as f64 / 1_000_000.0).max(0.0);
+                                if dur.is_finite() && dur > 0.0 {
+                                    target = target.min(dur);
+                                }
+                                music_player::seek_to(target);
+                            }
+                            None
+                        }
+                        MediaEvent::SetLoopStatus(status) => {
+                            let mode = match status.as_str() {
+                                "Track" => LoopMode::Track,
+                                "Playlist" => LoopMode::Queue,
+                                _ => LoopMode::None,
+                            };
+                            music_player::set_loop_mode(mode);
+                            None
+                        }
+                        MediaEvent::SetShuffle(enabled) => {
+                            music_player::set_shuffle_enabled(enabled);
+                            None
+                        }
+                        MediaEvent::SetVolume(vol) => {
+                            if vol > 0.0 && MUSIC_PLAYER.peek().is_muted {
+                                music_player::toggle_mute();
+                            }
+                            music_player::set_volume(vol);
+                            None
+                        }
+                        MediaEvent::SetRate(rate) => {
+                            let supports_speed = MUSIC_PLAYER
+                                .peek()
+                                .current_track
+                                .as_ref()
+                                .is_some_and(|t| t.capabilities().supports_variable_speed);
+                            if supports_speed {
+                                music_player::set_playback_speed(rate);
+                            } else {
+                                music_player::sync_mpris_controls();
+                            }
                             None
                         }
                     };
@@ -1704,6 +1904,9 @@ pub fn PersistentMusicPlayer() -> Element {
                 onended: move |_| {
                     music_player::next_track();
                 },
+                onplay: move |_| {
+                    music_player::play_if_paused();
+                },
             }
         };
     }
@@ -1776,6 +1979,9 @@ pub fn PersistentMusicPlayer() -> Element {
                 onplaying: move |_| {
                     music_player::set_buffering(false);
                     music_player::set_playback_error(None);
+                },
+                onplay: move |_| {
+                    music_player::play_if_paused();
                 },
                         onpause: move |_| {
                             music_player::pause_if_playing();

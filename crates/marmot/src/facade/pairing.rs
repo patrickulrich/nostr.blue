@@ -655,6 +655,10 @@ impl MdkAccountSession {
             .ok()
             .flatten()
             .and_then(|l| l.current_key_package_ref);
+        let own_history_key = self
+            .engine()
+            .ok()
+            .and_then(|e| e.history_public_key_for_ciphersuite(suite).ok());
         let mut devices = BTreeMap::new();
         devices.insert(
             self.primary_kp_slot,
@@ -673,7 +677,7 @@ impl MdkAccountSession {
                 status: DeviceStatusV1::Active,
                 announced_key_package: own_announced_kp,
                 tag_signature_key: Some(own_sig_key),
-                history_key: None,
+                history_key: own_history_key,
             },
         );
         let initial_roster = DeviceRosterV1 {

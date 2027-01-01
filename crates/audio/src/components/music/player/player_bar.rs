@@ -12,6 +12,7 @@ use crate::stores::music_player::{
     SleepTimerState, MUSIC_PLAYER,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 
 use super::format_time;
 
@@ -215,7 +216,7 @@ fn BarScrubberRow(effective_speed: f64) -> Element {
                 }
                 if duration > 0.0 && !markers.is_empty() {
                     for (idx, m) in markers.iter().enumerate() {
-                        if m.start_time > 0.5 && m.start_time < duration {
+                        if m.toc && m.start_time > 0.5 && m.start_time < duration {
                             div {
                                 key: "bar-tick-{idx}",
                                 class: "absolute top-0 bottom-0 w-px bg-background/70 pointer-events-none",
@@ -641,7 +642,7 @@ pub fn PlayerBar() -> Element {
                     button {
                         r#type: "button",
                         class: "relative h-8 w-8 p-0 hidden md:inline-flex items-center justify-center rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition-colors",
-                        title: "Up next queue",
+                        title: "{tr(\"audio.queue\")}",
                         onclick: move |evt| {
                             evt.stop_propagation();
                             music_player::set_active_sheet(ActivePlayerSheet::Queue);
@@ -679,7 +680,7 @@ pub fn PlayerBar() -> Element {
                     button {
                         r#type: "button",
                         class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition-colors",
-                        title: "Close player",
+                        title: "{tr(\"common.close\")}",
                         onclick: move |evt| { evt.stop_propagation(); music_player::close_player(); },
                         icons::XIcon { class: "w-4 h-4" }
                     }

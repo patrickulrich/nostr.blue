@@ -249,10 +249,12 @@ pub fn validate_call_timestamp(
 /// Validate the outer `kind:21059` ephemeral gift wrap **before** calling NIP-44 decrypt:
 /// - `kind == 21059`
 /// - non-empty ciphertext and `content.len() <= MAX_WRAP_CIPHERTEXT_BYTES`
+/// - outer `p` tag(s) bind strictly to `expected_recipient`
 /// - strict freshness and `init_timestamp - 20s` replay cutoff
 /// - valid BIP-340 Schnorr signature and event ID (`outer.verify()`)
 pub fn validate_outer_call_wrap(
     outer: &Event,
+    expected_recipient: PublicKey,
     now_secs: u64,
     init_timestamp_secs: u64,
 ) -> Result<(), String> {
@@ -270,6 +272,15 @@ pub fn validate_outer_call_wrap(
             "Call wrap ciphertext exceeds maximum size ({} > {MAX_WRAP_CIPHERTEXT_BYTES} bytes)",
             outer.content.len()
         ));
+    }
+    let mut outer_p_tags = outer.tags.public_keys();
+    let Some(first_recipient) = outer_p_tags.next() else {
+        return Err("Outer call wrap missing recipient 'p' tag".to_string());
+    };
+    if first_recipient != expected_recipient
+        || outer_p_tags.any(|pk| pk != expected_recipient)
+    {
+        return Err("Outer call wrap 'p' tag does not match local recipient".to_string());
     }
     validate_call_timestamp(outer.created_at.as_secs(), now_secs, init_timestamp_secs)?;
     outer
@@ -468,10 +479,13 @@ pub fn build_and_wrap_call_signal(
 /// Enforces:
 /// - `inner.verify()` BIP-340 signature + event ID verification
 /// - `<= 20s` timestamp freshness and `init_timestamp - 20s` startup cutoff
+/// - inner `p` tags include `expected_recipient` (unless `inner.pubkey == expected_recipient`
+///   for multi-device self-copies)
 /// - valid `call-id` tag and kind-specific fields
 /// - `alt` tag is intentionally **never** required on receive
 pub fn parse_verified_inner_event(
     inner: &Event,
+    expected_recipient: PublicKey,
     now_secs: u64,
     init_timestamp_secs: u64,
 ) -> Result<VerifiedCallEnvelope, String> {
@@ -484,6 +498,14 @@ pub fn parse_verified_inner_event(
         .ok_or_else(|| "Inner call signaling event missing 'call-id' tag".to_string())
         .and_then(validate_call_id)?;
     let recipient_pubkeys = collect_recipient_pubkeys(inner);
+    let expected_hex = expected_recipient.to_hex();
+    let sender_hex = inner.pubkey.to_hex();
+    let is_self_copy = sender_hex == expected_hex;
+    if !is_self_copy && !recipient_pubkeys.contains(&expected_hex) {
+        return Err(
+            "Inner call signaling event 'p' tags do not include local recipient".to_string(),
+        );
+    }
 
     let signal = match inner.kind.as_u16() {
         KIND_CALL_OFFER => {
@@ -552,7 +574,7 @@ pub fn parse_verified_inner_event(
     };
 
     Ok(VerifiedCallEnvelope {
-        sender_pubkey: inner.pubkey.to_hex(),
+        sender_pubkey: sender_hex,
         recipient_pubkeys,
         created_at: inner.created_at.as_secs(),
         inner_event_id: inner.id.to_hex(),
@@ -564,6 +586,7 @@ pub fn parse_verified_inner_event(
 /// event JSON string (usable with any external signer's `nip44_decrypt` output).
 pub fn verify_and_parse_inner_call_json(
     inner_json: &str,
+    expected_recipient: PublicKey,
     now_secs: u64,
     init_timestamp_secs: u64,
 ) -> Result<VerifiedCallEnvelope, String> {
@@ -579,7 +602,7 @@ pub fn verify_and_parse_inner_call_json(
     }
     let inner = Event::from_json(trimmed)
         .map_err(|e| format!("Invalid inner call signaling event JSON: {e}"))?;
-    parse_verified_inner_event(&inner, now_secs, init_timestamp_secs)
+    parse_verified_inner_event(&inner, expected_recipient, now_secs, init_timestamp_secs)
 }
 
 /// Validate, decrypt (with local `recipient_keys`), and cryptographically verify
@@ -590,10 +613,11 @@ pub fn unwrap_and_verify_call_wrap(
     now_secs: u64,
     init_timestamp_secs: u64,
 ) -> Result<VerifiedCallEnvelope, String> {
-    validate_outer_call_wrap(outer, now_secs, init_timestamp_secs)?;
+    let local_pk = recipient_keys.public_key();
+    validate_outer_call_wrap(outer, local_pk, now_secs, init_timestamp_secs)?;
     let inner_json = nip44::decrypt(recipient_keys.secret_key(), &outer.pubkey, &outer.content)
         .map_err(|e| format!("Failed to NIP-44 decrypt call wrap: {e}"))?;
-    verify_and_parse_inner_call_json(&inner_json, now_secs, init_timestamp_secs)
+    verify_and_parse_inner_call_json(&inner_json, local_pk, now_secs, init_timestamp_secs)
 }
 
 #[cfg(test)]
@@ -961,5 +985,121 @@ mod tests {
         assert!(wins_renegotiation_glare(&higher_upper, &lower));
         assert!(!wins_renegotiation_glare(&lower, &higher));
         assert!(!wins_renegotiation_glare(&higher, &higher));
+    }
+
+    #[test]
+    fn outer_wrap_missing_or_mismatched_recipient_p_tag_rejected() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let carol = Keys::generate();
+
+        let inner = build_inner_call_event_builder(
+            &CallSignal::Hangup {
+                call_id: "call-p-check".to_string(),
+                reason: None,
+            },
+            &[bob.public_key()],
+            BASE_NOW,
+        )
+        .unwrap()
+        .finalize(&alice)
+        .unwrap();
+
+        let ephemeral = Keys::generate();
+        let ciphertext = nip44::encrypt(
+            ephemeral.secret_key(),
+            &bob.public_key(),
+            inner.as_json(),
+            Nip44Version::V2,
+        )
+        .unwrap();
+
+        // Missing outer p-tag must fail before decrypt.
+        let no_p = EventBuilder::new(Kind::Custom(KIND_CALL_WRAP), ciphertext.clone())
+            .custom_created_at(Timestamp::from(BASE_NOW))
+            .finalize(&ephemeral)
+            .unwrap();
+        let err = unwrap_and_verify_call_wrap(&bob, &no_p, BASE_NOW, 0)
+            .expect_err("outer wrap without p-tag must be rejected");
+        assert!(err.contains("missing recipient 'p' tag"), "{err}");
+
+        // Wrong outer p-tag (addressed to Carol, delivered to Bob) must fail.
+        let wrong_p = EventBuilder::new(Kind::Custom(KIND_CALL_WRAP), ciphertext.clone())
+            .tag(Tag::public_key(carol.public_key()))
+            .custom_created_at(Timestamp::from(BASE_NOW))
+            .finalize(&ephemeral)
+            .unwrap();
+        let err = unwrap_and_verify_call_wrap(&bob, &wrong_p, BASE_NOW, 0)
+            .expect_err("outer wrap with foreign p-tag must be rejected");
+        assert!(err.contains("does not match local recipient"), "{err}");
+
+        // Extra foreign outer p-tag alongside local recipient must also fail.
+        let multi_p = EventBuilder::new(Kind::Custom(KIND_CALL_WRAP), ciphertext)
+            .tag(Tag::public_key(bob.public_key()))
+            .tag(Tag::public_key(carol.public_key()))
+            .custom_created_at(Timestamp::from(BASE_NOW))
+            .finalize(&ephemeral)
+            .unwrap();
+        let err = unwrap_and_verify_call_wrap(&bob, &multi_p, BASE_NOW, 0)
+            .expect_err("outer wrap with additional foreign p-tag must be rejected");
+        assert!(err.contains("does not match local recipient"), "{err}");
+    }
+
+    #[test]
+    fn forwarded_inner_event_addressed_to_another_recipient_rejected() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let carol = Keys::generate();
+
+        // Alice validly signs a Hangup addressed ONLY to Carol.
+        let inner_for_carol = build_inner_call_event_builder(
+            &CallSignal::Hangup {
+                call_id: "call-forwarded".to_string(),
+                reason: Some("completed".to_string()),
+            },
+            &[carol.public_key()],
+            BASE_NOW,
+        )
+        .unwrap()
+        .finalize(&alice)
+        .unwrap();
+
+        // An attacker wraps Alice's signed inner event inside a fresh outer 21059
+        // addressed to Bob (`["p", bob]`).
+        let forwarded_wrap =
+            wrap_signed_inner_call_event(&inner_for_carol, bob.public_key(), BASE_NOW).unwrap();
+        let err = unwrap_and_verify_call_wrap(&bob, &forwarded_wrap, BASE_NOW, 0)
+            .expect_err("forwarded inner event not targeting Bob must be rejected");
+        assert!(
+            err.contains("do not include local recipient"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn self_copy_inner_event_without_local_p_tag_accepted() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        // Bob's other device signs an Answer targeting Alice (`p = [alice]`), and wraps
+        // a self-copy to Bob (`outer p = [bob]`).
+        let inner_self_copy = build_inner_call_event_builder(
+            &CallSignal::Answer {
+                call_id: "call-self-copy".to_string(),
+                sdp: "v=0\r\ns=other-device\r\n".to_string(),
+            },
+            &[alice.public_key()],
+            BASE_NOW,
+        )
+        .unwrap()
+        .finalize(&bob)
+        .unwrap();
+
+        let self_wrap =
+            wrap_signed_inner_call_event(&inner_self_copy, bob.public_key(), BASE_NOW).unwrap();
+        let verified = unwrap_and_verify_call_wrap(&bob, &self_wrap, BASE_NOW, 0)
+            .expect("self-copy signed by local pubkey should be accepted");
+        assert_eq!(verified.sender_pubkey, bob.public_key().to_hex());
+        assert_eq!(verified.recipient_pubkeys, vec![alice.public_key().to_hex()]);
     }
 }

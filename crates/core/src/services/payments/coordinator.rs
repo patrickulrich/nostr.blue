@@ -217,6 +217,15 @@ pub async fn pay_via_rail(
     target: &PaymentTarget,
     selected_mint: Option<&str>,
 ) -> CoordinatorPayOutcome {
+    if crate::stores::privacy_lock::is_scope_locked_sync(
+        crate::stores::privacy_lock::LockScope::Wallet,
+    ) {
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: "Wallet is locked. Unlock Privacy Lock to authorize payments.".to_string(),
+        };
+    }
     let backend = PAYMENT_COORDINATOR_BACKEND
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -277,6 +286,15 @@ pub async fn pay_lightning_melt_with_preview(
     target: &PaymentTarget,
     preview: &CashuMeltPreview,
 ) -> CoordinatorPayOutcome {
+    if crate::stores::privacy_lock::is_scope_locked_sync(
+        crate::stores::privacy_lock::LockScope::Wallet,
+    ) {
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_ids::CASHU_LIGHTNING.to_string(),
+            before_publish: true,
+            reason: "Wallet is locked. Unlock Privacy Lock to authorize payments.".to_string(),
+        };
+    }
     let backend = PAYMENT_COORDINATOR_BACKEND
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -288,5 +306,48 @@ pub async fn pay_lightning_melt_with_preview(
             before_publish: true,
             reason: "Payment coordinator backend is not initialized.".to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::privacy_lock::{
+        install_test_engine, PrivacyLockConfig, TEST_ENGINE_LOCK,
+    };
+
+    #[test]
+    fn pay_via_rail_fails_closed_when_wallet_scope_is_locked() {
+        let _lock = TEST_ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = install_test_engine(
+            PrivacyLockConfig {
+                enabled: true,
+                lock_wallet: true,
+                ..PrivacyLockConfig::default()
+            },
+            "4321",
+        );
+
+        let target = PaymentTarget {
+            amount_sats: 21,
+            bolt11: Some("lnbc210n1test".to_string()),
+            ..Default::default()
+        };
+        let outcome = futures::executor::block_on(pay_via_rail(rail_ids::NWC, &target, None));
+        match outcome {
+            CoordinatorPayOutcome::Failed {
+                rail_id,
+                before_publish,
+                reason,
+            } => {
+                assert_eq!(rail_id, rail_ids::NWC);
+                assert!(before_publish, "locked wallet must fail closed before publish");
+                assert!(
+                    reason.contains("Wallet is locked"),
+                    "unexpected error reason: {reason}"
+                );
+            }
+            other => panic!("expected Failed when Wallet scope is locked, got {other:?}"),
+        }
     }
 }

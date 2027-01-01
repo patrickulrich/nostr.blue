@@ -1,5 +1,5 @@
 use super::message_bubble::MessageBubble;
-use super::modals::DmDeliveryModal;
+use super::modals::{DmDeliveryModal, GroupParticipantsSheet};
 use super::{
     conversation_display_name, is_verified_subject_change_notice, subject_tag_value, ReportTarget,
     ZapTarget, DM_ATTACHMENT_SPEC,
@@ -7,17 +7,19 @@ use super::{
 use crate::components::chat::{format_chat_day_label, ChatDateDivider, ChatTimeline};
 use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon,
-    ClockIcon, EditSquareIcon, EyeOffIcon, FileIcon, FlagIcon, InfoIcon, LockIcon,
+    ClockIcon, EditSquareIcon, EyeOffIcon, FileIcon, FlagIcon, InfoIcon, LockIcon, MicrophoneIcon,
     MoreHorizontalIcon, PhoneCallIcon, PinIcon, RefreshIcon, SearchIcon, SendIcon, ShieldIcon,
     SpinnerIcon, TrashIcon, UsersIcon, VideoIcon, VolumeIcon, VolumeXIcon, XIcon, ZapOutlineIcon,
 };
 use crate::components::modal::ModalSize;
 use crate::components::{
-    EmojiPicker, Modal, Nip05Badge, PopoverBackdrop, UserAvatar, WotAuthorCue, ZapModal,
+    EmojiPicker, Modal, Nip05Badge, PopoverBackdrop, UserAvatar, VoiceRecorder, WotAuthorCue,
+    ZapModal,
 };
 use crate::hooks::{use_file_picker, use_stale_guard::use_stale_guard, FilePicked, PickedFile};
 use crate::routes::Route;
 use crate::stores::entity_store::EntityStoreExt;
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, dms, profiles};
 use crate::utils::custom_emoji::EmojiSelection;
 use crate::utils::format::format_npub_short;
@@ -62,7 +64,8 @@ pub(super) fn ConversationView(
     let mut reply_to = use_signal(|| Option::<(EventId, String)>::None);
     let mut editing_subject = use_signal(|| false);
     let mut subject_draft = use_signal(String::new);
-    let mut delivery_modal_record = use_signal(|| Option::<dms::DmDeliveryRecord>::None);
+    let mut delivery_modal_record = use_signal(|| Option::<(EventId, dms::DmDeliveryRecord)>::None);
+    let mut show_participants_sheet = use_signal(|| false);
     let mut show_thread_menu = use_signal(|| false);
     let mut zap_target = use_signal(|| None::<ZapTarget>);
     let mut decrypt_loading = use_signal(|| true);
@@ -83,6 +86,8 @@ pub(super) fn ConversationView(
     let mut active_highlight_msg_id = use_signal(|| initial_jump_msg_id);
     let mut delete_confirm_target = use_signal(|| Option::<(EventId, String)>::None);
     let mut deleting_ids = use_signal(HashSet::<EventId>::new);
+    let mut expiry_clock = use_signal(crate::platform::timestamp::now_secs);
+    let expiry_guard = use_stale_guard();
 
     let is_group = pubkey.contains(',');
     let pubkey_for_inbox = pubkey.clone();
@@ -101,27 +106,35 @@ pub(super) fn ConversationView(
     let _convo_rev = *dms::CONVERSATIONS_REVISION.read();
     let deferred_wrap_count = dms::deferred_remote_wrap_count();
 
-    use_effect(use_reactive(&pubkey_for_inbox, move |pk| {
-        let stamp = inbox_guard.bump();
-        missing_inbox_peers.set(Vec::new());
-        dms::mark_conversation_read(&pk);
-        spawn(async move {
-            let peers: Vec<String> = pk
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            if !peers.is_empty() {
-                profiles::prefetch_profiles(peers).await;
-            }
-            let missing = dms::check_recipients_missing_inbox_relays(&pk).await;
-            if inbox_guard.is_stale(stamp) {
-                return;
-            }
-            missing_inbox_peers.set(missing);
-        });
-    }));
+    use_effect(use_reactive(
+        (&pubkey_for_inbox, &is_request),
+        move |(pk, req)| {
+            let stamp = inbox_guard.bump();
+            missing_inbox_peers.set(Vec::new());
+            show_participants_sheet.set(false);
+            dms::mark_conversation_read(&pk);
+            spawn(async move {
+                // W2-P1-13: Never auto-prefetch stranger profiles while the
+                // thread is an unaccepted NIP-17 Message Request.
+                if !req {
+                    let peers: Vec<String> = pk
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !peers.is_empty() {
+                        profiles::prefetch_profiles(peers).await;
+                    }
+                }
+                let missing = dms::check_recipients_missing_inbox_relays(&pk).await;
+                if inbox_guard.is_stale(stamp) {
+                    return;
+                }
+                missing_inbox_peers.set(missing);
+            });
+        },
+    ));
 
     // Hydrate NIP-37 encrypted cloud DM drafts once per signed-in session.
     use_effect(use_reactive(
@@ -218,8 +231,35 @@ pub(super) fn ConversationView(
     ));
 
     let partner_messages = use_memo(use_reactive(&pubkey_for_memo, move |pk| {
+        let _tick = *expiry_clock.read();
         dms::get_decrypted_for_partner_tracked(&pk)
     }));
+
+    // W2-P1-14: Deadline-driven live expiry wake so open NIP-17 conversations
+    // vanish expired disappearing messages immediately and sweep caches/index.
+    use_effect(move || {
+        let _tick = *expiry_clock.read();
+        let msgs = partner_messages.read();
+        let now = crate::platform::timestamp::now_secs();
+        let next_exp = msgs
+            .iter()
+            .filter_map(|(m, _)| m.expiration_at())
+            .filter(|&exp| exp > now)
+            .min();
+        drop(msgs);
+        let stamp = expiry_guard.bump();
+        if let Some(earliest) = next_exp {
+            let wait_secs = earliest.saturating_sub(now).clamp(1, 3_600);
+            let wait_ms = (wait_secs as u32).saturating_mul(1_000);
+            spawn(async move {
+                crate::platform::timer::sleep_ms(wait_ms).await;
+                if !expiry_guard.is_stale(stamp) {
+                    let _ = dms::sweep_expired_messages();
+                    expiry_clock.set(crate::platform::timestamp::now_secs());
+                }
+            });
+        }
+    });
 
     // Jump & highlight a specific message requested by global sidebar search.
     use_effect(use_reactive(
@@ -306,6 +346,7 @@ pub(super) fn ConversationView(
         .unwrap_or_default();
     let latest_ev_for_req_report = latest_ev_for_report.clone();
 
+    let _expiry_now = *expiry_clock.read();
     let all_msgs_raw = partner_messages.read();
     let deleting_snapshot = deleting_ids.read().clone();
     let active_msgs: Vec<&(dms::ConversationMessage, dms::DecryptedMessageBody)> = all_msgs_raw
@@ -416,7 +457,8 @@ pub(super) fn ConversationView(
                     if let Some(back) = on_back {
                         button {
                             r#type: "button",
-                            aria_label: "Back to conversations",
+                            aria_label: "{tr(\"common.back\")}",
+                            title: "{tr(\"common.back\")}",
                             class: "sm:hidden p-1.5 -ml-1 rounded-full hover:bg-accent text-foreground transition shrink-0 cursor-pointer",
                             onclick: move |_| back.call(()),
                             ArrowLeftIcon { class: "w-5 h-5".to_string() }
@@ -427,11 +469,13 @@ pub(super) fn ConversationView(
                             UsersIcon { class: "w-4 h-4".to_string() }
                         }
                     } else {
+                        // W2-P1-13: Zero-fetch privacy wall — never trigger remote
+                        // avatar loads for unaccepted NIP-17 Message Requests.
                         UserAvatar {
-                            picture: avatar_picture,
+                            picture: (!is_request).then_some(avatar_picture).flatten(),
                             name: display_name.clone(),
                             class: "w-9 h-9 rounded-full shrink-0".to_string(),
-                            author_pubkey: Some(pubkey_for_display.clone()),
+                            author_pubkey: (!is_request).then_some(pubkey_for_display.clone()),
                         }
                     }
                     div { class: "flex-1 min-w-0",
@@ -461,13 +505,13 @@ pub(super) fn ConversationView(
                                             });
                                         }
                                     },
-                                    "Save"
+                                    "{tr(\"common.save\")}"
                                 }
                                 button {
                                     r#type: "button",
                                     class: "px-2 py-1 text-xs rounded-full border border-border text-muted-foreground hover:text-foreground cursor-pointer",
                                     onclick: move |_| editing_subject.set(false),
-                                    "Cancel"
+                                    "{tr(\"common.cancel\")}"
                                 }
                             }
                         } else {
@@ -478,7 +522,7 @@ pub(super) fn ConversationView(
                                     }
                                     button {
                                         r#type: "button",
-                                        aria_label: "Edit group name",
+                                        aria_label: "{tr(\"common.edit\")}",
                                         title: "Edit group name (NIP-14 subject)",
                                         class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer shrink-0",
                                         onclick: {
@@ -506,15 +550,27 @@ pub(super) fn ConversationView(
                             }
                             if let Some(ref nip05_id) = nip05 {
                                 div { class: "text-[11px] text-muted-foreground truncate",
-                                    Nip05Badge {
-                                        pubkey: pubkey_for_display.clone(),
-                                        nip05: nip05_id.clone(),
-                                        show_address: true,
+                                    if is_request {
+                                        // W2-P1-13: Suppress outbound NIP-05 HTTPS
+                                        // verification requests on unaccepted Message Requests.
+                                        span { "{nip05_id}" }
+                                    } else {
+                                        Nip05Badge {
+                                            pubkey: pubkey_for_display.clone(),
+                                            nip05: nip05_id.clone(),
+                                            show_address: true,
+                                        }
                                     }
                                 }
                             } else if is_group {
-                                p { class: "text-[11px] text-muted-foreground truncate",
-                                    "NIP-17 encrypted group · {convo_snapshot.as_ref().map(|c| c.participants.len() + 1).unwrap_or(2)} participants"
+                                button {
+                                    r#type: "button",
+                                    class: "text-[11px] text-muted-foreground hover:text-foreground inline-flex items-center gap-1 transition cursor-pointer truncate",
+                                    title: "View group participants & NIP-17 inbox readiness",
+                                    onclick: move |_| show_participants_sheet.set(true),
+                                    span {
+                                        "NIP-17 encrypted group · {convo_snapshot.as_ref().map(|c| c.participants.len() + 1).unwrap_or(2)} participants"
+                                    }
                                 }
                             }
                         }
@@ -597,8 +653,8 @@ pub(super) fn ConversationView(
                     }
                     button {
                         r#type: "button",
-                        aria_label: "Search in conversation",
-                        title: "Search messages in this conversation",
+                        aria_label: "{tr(\"common.search\")}",
+                        title: "{tr(\"common.search\")}",
                         class: if search_is_open {
                             "p-2 rounded-full bg-accent text-foreground transition cursor-pointer"
                         } else {
@@ -646,8 +702,8 @@ pub(super) fn ConversationView(
                     }
                     button {
                         r#type: "button",
-                        aria_label: "Thread options",
-                        title: "Thread options",
+                        aria_label: "{tr(\"nav.more\")}",
+                        title: "{tr(\"nav.more\")}",
                         class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                         onclick: move |_| {
                             let next = !*show_thread_menu.peek();
@@ -758,7 +814,7 @@ pub(super) fn ConversationView(
                         input {
                             r#type: "text",
                             aria_label: "Search messages in conversation",
-                            placeholder: "Search in conversation…",
+                            placeholder: "{tr(\"dms.search_placeholder\")}",
                             value: "{in_convo_search_query}",
                             class: "w-full pl-8 pr-3 py-1.5 text-xs sm:text-sm rounded-full border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
                             oninput: move |evt| {
@@ -865,8 +921,8 @@ pub(super) fn ConversationView(
                         }
                         button {
                             r#type: "button",
-                            aria_label: "Next match",
-                            title: "Next match",
+                            aria_label: "{tr(\"common.next\")}",
+                            title: "{tr(\"common.next\")}",
                             disabled: search_hit_ids.is_empty(),
                             class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition cursor-pointer",
                             onclick: move |_| {
@@ -891,8 +947,8 @@ pub(super) fn ConversationView(
                         }
                         button {
                             r#type: "button",
-                            aria_label: "Close search",
-                            title: "Close search",
+                            aria_label: "{tr(\"common.close\")}",
+                            title: "{tr(\"common.close\")}",
                             class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                             onclick: move |_| {
                                 in_convo_search_open.set(false);
@@ -1094,6 +1150,8 @@ pub(super) fn ConversationView(
                                         );
                                     let can_auto_decrypt =
                                         auto_decrypt_media && sender_trusted_for_auto;
+                                    let bubble_withhold_remote =
+                                        is_request || (!is_mine && is_group && !sender_trusted_for_auto);
 
                                     let enc_type = msg.encryption_type().to_string();
                                     let content_warning = nip36::get_content_warning(msg.tags());
@@ -1181,6 +1239,7 @@ pub(super) fn ConversationView(
                                                         is_mine,
                                                         is_group,
                                                         grouped_with_prev,
+                                                        withhold_remote: bubble_withhold_remote,
                                                         auto_decrypt_media: can_auto_decrypt,
                                                         our_pubkey: my_pubkey.clone(),
                                                         timestamp: msg.created_at(),
@@ -1268,7 +1327,7 @@ pub(super) fn ConversationView(
                                                         },
                                                         on_inspect_delivery: move |_| {
                                                             if let Some(ref rec) = delivery_rec {
-                                                                delivery_modal_record.set(Some(rec.clone()));
+                                                                delivery_modal_record.set(Some((msg_id, rec.clone())));
                                                             }
                                                         },
                                                         on_retry_delivery: move |_| {
@@ -1395,7 +1454,7 @@ pub(super) fn ConversationView(
                         onclick: move |_| {
                             let pk = pubkey_for_recheck.clone();
                             spawn(async move {
-                                let missing = dms::check_recipients_missing_inbox_relays(&pk).await;
+                                let missing = dms::recipients_missing_dm_relays(&pk).await;
                                 missing_inbox_peers.set(missing);
                             });
                         },
@@ -1413,10 +1472,29 @@ pub(super) fn ConversationView(
                 on_preview_update,
             }
 
-            if let Some(rec) = delivery_modal_record.read().clone() {
+            if let Some((modal_rumor_id, rec)) = delivery_modal_record.read().clone() {
                 DmDeliveryModal {
+                    rumor_id: Some(modal_rumor_id),
                     record: rec,
+                    on_retry: move |_| {
+                        spawn(async move {
+                            if let Err(e) = dms::retry_dm(modal_rumor_id).await {
+                                send_feedback.set(Some((false, format!("Retry failed: {e}"))));
+                            }
+                        });
+                    },
                     on_close: move |_| delivery_modal_record.set(None),
+                }
+            }
+
+            if *show_participants_sheet.read() && is_group {
+                GroupParticipantsSheet {
+                    participants: convo_snapshot
+                        .as_ref()
+                        .map(|c| c.participants.clone())
+                        .unwrap_or_default(),
+                    subject: convo_snapshot.as_ref().and_then(|c| c.subject.clone()),
+                    on_close: move |_| show_participants_sheet.set(false),
                 }
             }
 
@@ -1509,14 +1587,15 @@ fn DeleteDmConfirmModal(
                         r#type: "button",
                         class: "px-3.5 py-1.5 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
                         onclick: move |_| on_cancel.call(()),
-                        "Cancel"
+                        "{tr(\"common.cancel\")}"
                     }
                     button {
                         r#type: "button",
+                        title: "{tr(\"common.confirm\")}",
                         class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-destructive text-white hover:bg-destructive/90 text-xs font-semibold transition cursor-pointer",
                         onclick: move |_| on_confirm.call(()),
                         TrashIcon { class: "w-3.5 h-3.5".to_string() }
-                        "Delete"
+                        "{tr(\"common.delete\")}"
                     }
                 }
             }
@@ -1543,6 +1622,7 @@ fn DmComposer(
     let media_picker = use_file_picker();
     let mut expiration_secs = use_signal(|| Option::<u64>::None);
     let mut show_ttl_menu = use_signal(|| false);
+    let mut show_voice_recorder = use_signal(|| false);
     let mut cw_enabled = use_signal(|| false);
     let mut cw_reason = use_signal(String::new);
     let feedback_version = use_stale_guard();
@@ -1555,6 +1635,9 @@ fn DmComposer(
         draft_save_guard.bump();
         cloud_draft_note.set(None);
         message_input.set(dms::get_dm_draft_peek(&pk));
+        expiration_secs.set(None);
+        show_ttl_menu.set(false);
+        show_voice_recorder.set(false);
         cw_enabled.set(false);
         cw_reason.set(String::new());
     }));
@@ -1634,6 +1717,7 @@ fn DmComposer(
     let pubkey_for_draft_save = pubkey.clone();
     let pubkey_for_emoji = pubkey.clone();
     let pubkey_for_media = pubkey.clone();
+    let pubkey_for_voice = pubkey.clone();
     let pubkey_for_drop = pubkey.clone();
     let subject_for_drop = subject.clone();
 
@@ -1656,6 +1740,7 @@ fn DmComposer(
         let active_cw = (*cw_enabled.peek()).then(|| cw_reason.peek().clone());
         let current_subject = dms::get_conversation(&recipient).and_then(|c| c.subject);
         let had_staged_files = !files_to_send.is_empty();
+        let error_label = tr("common.error");
         spawn(async move {
             // Encrypt and send any staged OS-shared attachments first, popping
             // each succeeded file so partial failure preserves remaining items.
@@ -1771,7 +1856,7 @@ fn DmComposer(
                 Err(e) => {
                     sending.set(false);
                     let current_version = feedback_version.bump();
-                    send_feedback.set(Some((false, format!("Error: {e}"))));
+                    send_feedback.set(Some((false, format!("{error_label}: {e}"))));
                     crate::platform::timer::sleep_ms(5000).await;
                     if !feedback_version.is_stale(current_version) {
                         send_feedback.set(None);
@@ -2012,6 +2097,88 @@ fn DmComposer(
                 }
             }
 
+            if *show_voice_recorder.read() {
+                div { class: "mx-3 sm:mx-4 mt-2 space-y-1.5",
+                    div { class: "flex items-center justify-between text-[11px] text-muted-foreground px-1",
+                        span { class: "inline-flex items-center gap-1.5 font-medium text-foreground",
+                            LockIcon { class: "w-3 h-3 text-blue-500".to_string() }
+                            "Encrypted Voice Message (metadata scrubbed)"
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "Close voice recorder",
+                            class: "p-1 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer",
+                            onclick: move |_| show_voice_recorder.set(false),
+                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
+                    }
+                    VoiceRecorder {
+                        on_recording_complete: move |(bytes, _duration, _waveform, mime_type): (Vec<u8>, f64, Vec<u8>, String)| {
+                            if bytes.is_empty() || *sending.peek() || *uploading_media.peek() {
+                                return;
+                            }
+                            let recipient = pubkey_for_voice.clone();
+                            let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
+                            let active_ttl = *expiration_secs.peek();
+                            let active_cw = (*cw_enabled.peek()).then(|| cw_reason.peek().clone());
+                            let current_subject = dms::get_conversation(&recipient).and_then(|c| c.subject);
+                            let preview_cb = on_preview_update;
+                            let ext = if mime_type.contains("mp4") || mime_type.contains("m4a") {
+                                "m4a"
+                            } else if mime_type.contains("ogg") {
+                                "ogg"
+                            } else if mime_type.contains("wav") {
+                                "wav"
+                            } else {
+                                "webm"
+                            };
+                            let filename = format!("voice-note.{ext}");
+                            let clean_mime = mime_type
+                                .split(';')
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("audio/webm")
+                                .to_string();
+                            show_voice_recorder.set(false);
+                            sending.set(true);
+                            send_feedback.set(None);
+                            spawn(async move {
+                                match dms::send_dm_media_with_options(
+                                    recipient.clone(),
+                                    bytes,
+                                    filename,
+                                    clean_mime,
+                                    active_reply,
+                                    current_subject,
+                                    active_ttl,
+                                    active_cw,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        reply_to.set(None);
+                                        cw_enabled.set(false);
+                                        cw_reason.set(String::new());
+                                        sending.set(false);
+                                        if let Some(cb) = preview_cb {
+                                            cb.call((recipient, "[Encrypted Voice Message]".to_string()));
+                                        }
+                                        if let Some(warn) = dms::take_last_send_warning() {
+                                            send_feedback.set(Some((true, warn)));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        sending.set(false);
+                                        send_feedback.set(Some((false, format!("Voice note failed: {e}"))));
+                                    }
+                                }
+                            });
+                        },
+                    }
+                }
+            }
+
             if *cw_enabled.read() {
                 div { class: "mx-3 sm:mx-4 mt-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-center gap-2",
                     AlertTriangleIcon { class: "w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0".to_string() }
@@ -2058,6 +2225,23 @@ fn DmComposer(
                         } else {
                             FileIcon { class: "w-4 h-4".to_string() }
                         }
+                    }
+
+                    button {
+                        r#type: "button",
+                        class: if *show_voice_recorder.read() {
+                            "p-2 rounded-full border border-blue-500/50 bg-blue-500/12 text-blue-600 dark:text-blue-400 transition cursor-pointer"
+                        } else {
+                            "p-2 rounded-full border border-border/70 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 cursor-pointer"
+                        },
+                        disabled: *sending.read() || *uploading_media.read(),
+                        title: "Record encrypted voice message",
+                        aria_label: "Record encrypted voice message",
+                        onclick: move |_| {
+                            let next = !*show_voice_recorder.peek();
+                            show_voice_recorder.set(next);
+                        },
+                        MicrophoneIcon { class: "w-4 h-4".to_string() }
                     }
 
                     button {
@@ -2151,9 +2335,9 @@ fn DmComposer(
                     rows: "1",
                     class: "flex-1 min-w-0 max-h-36 min-h-[38px] px-3.5 py-2 text-sm rounded-2xl border border-border/80 bg-muted/40 focus:bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 resize-none scrollbar-minimal leading-snug",
                     placeholder: if *uploading_media.read() {
-                        "Encrypting & uploading attachment…"
+                        "Encrypting & uploading attachment…".to_string()
                     } else {
-                        "Write a message… (Shift+Enter for new line)"
+                        tr("dms.type_message")
                     },
                     disabled: *uploading_media.read(),
                     value: "{message_input.read()}",
@@ -2173,7 +2357,8 @@ fn DmComposer(
 
                 button {
                     r#type: "button",
-                    aria_label: "Send message",
+                    aria_label: "{tr(\"dms.send\")}",
+                    title: "{tr(\"dms.send\")}",
                     class: "p-2.5 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white shadow-sm shadow-blue-500/25 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0",
                     disabled: !can_send,
                     onclick: move |_| do_send(pubkey_for_send.clone()),

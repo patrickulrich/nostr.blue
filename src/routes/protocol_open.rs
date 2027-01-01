@@ -55,6 +55,7 @@ pub fn ProtocolOpen(uri: Option<String>) -> Element {
         feature = "cashu",
         feature = "scruple",
         feature = "bch",
+        feature = "btc",
         feature = "spark"
     ))]
     let clink_redirect: Option<String> = uri.as_deref().and_then(|raw| {
@@ -67,6 +68,7 @@ pub fn ProtocolOpen(uri: Option<String>) -> Element {
         feature = "cashu",
         feature = "scruple",
         feature = "bch",
+        feature = "btc",
         feature = "spark"
     )))]
     let clink_redirect: Option<String> = None;

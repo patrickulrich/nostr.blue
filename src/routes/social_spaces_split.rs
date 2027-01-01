@@ -121,7 +121,18 @@ fn render_social_spaces_chunk(args: SocialSpacesChunkArgs) -> Element {
             relay_url,
             group_id,
         } => {
-            rsx! { nostrblue_social_spaces::routes::groups::GroupWorkspace { relay_url, group_id, invite: None, embedded: true } }
+            let scope_key = format!("{relay_url}|{group_id}");
+            rsx! {
+                for (scope_key, relay_url, group_id) in std::iter::once((scope_key, relay_url, group_id)) {
+                    nostrblue_social_spaces::routes::groups::GroupWorkspace {
+                        key: "{scope_key}",
+                        relay_url,
+                        group_id,
+                        invite: None,
+                        embedded: true,
+                    }
+                }
+            }
         }
         SocialSpacesChunkArgs::TopicsHome => {
             rsx! { nostrblue_social_spaces::routes::topics::TopicsHome {} }

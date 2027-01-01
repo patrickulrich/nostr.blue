@@ -459,16 +459,72 @@ pub fn parse_community_post(event: &NostrEvent, community_a_tag: &str) -> Option
     })
 }
 
+/// Normalize a non-`34550:*` addressable/replaceable post target coordinate
+/// (`<kind>:<64-hex-pubkey>:<d>`), lowercasing the hex pubkey component.
+pub fn normalize_target_coordinate(coord: &str) -> Option<String> {
+    let mut parts = coord.trim().splitn(3, ':');
+    let kind_str = parts.next()?;
+    let pk_str = parts.next()?;
+    let d_tag = parts.next()?;
+    let kind_num: u16 = kind_str.parse().ok()?;
+    if kind_num == KIND_COMMUNITY_DEFINITION {
+        return None;
+    }
+    let pk = PublicKey::from_hex(pk_str).ok()?;
+    Some(format!("{}:{}:{}", kind_num, pk.to_hex(), d_tag))
+}
+
+/// Compute the canonical addressable/replaceable target coordinate for a post
+/// event (e.g. `30023:<pubkey>:<d>` for long-form articles), if applicable.
+pub fn post_target_coordinate(event: &NostrEvent) -> Option<String> {
+    if event.kind.is_addressable() {
+        let d_tag = event.tags.identifier()?;
+        Some(format!(
+            "{}:{}:{}",
+            event.kind.as_u16(),
+            event.pubkey.to_hex(),
+            d_tag
+        ))
+    } else if event.kind.is_replaceable() {
+        Some(format!("{}:{}:", event.kind.as_u16(), event.pubkey.to_hex()))
+    } else {
+        None
+    }
+}
+
+fn first_community_a_tag(tags: &Tags) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for tag in tags.iter() {
+        let s = tag.as_slice();
+        if s.first().map(|v| v.as_str()) == Some("a")
+            && let Some(raw) = s.get(1).map(|v| v.trim()).filter(|v| !v.is_empty())
+        {
+            if let Some(norm) = normalize_coordinate(raw) {
+                return Some(norm);
+            }
+            if fallback.is_none() {
+                fallback = Some(raw.to_string());
+            }
+        }
+    }
+    fallback
+}
+
 /// Parse approval event (kind 4550)
 pub fn parse_approval_event(event: &NostrEvent) -> Option<(String, Approval)> {
     let parsed = nip72::parse_approval(event)?;
+    let post_id = EventId::from_hex(parsed.post_id.trim())
+        .ok()
+        .map(|id| id.to_hex())
+        .unwrap_or_else(|| parsed.post_id.to_ascii_lowercase());
+    let community_a_tag = first_community_a_tag(&event.tags).or(parsed.community_a_tag);
     Some((
-        parsed.post_id,
+        post_id,
         Approval {
             event_id: parsed.event_id,
             moderator_pubkey: parsed.moderator_pubkey,
             approved_at: parsed.approved_at,
-            community_a_tag: parsed.community_a_tag,
+            community_a_tag,
         },
     ))
 }
@@ -476,16 +532,222 @@ pub fn parse_approval_event(event: &NostrEvent) -> Option<(String, Approval)> {
 /// Parse removal event (kind 4551)
 pub fn parse_removal_event(event: &NostrEvent) -> Option<(String, Removal)> {
     let parsed = nip72::parse_removal(event)?;
+    let post_id = EventId::from_hex(parsed.post_id.trim())
+        .ok()
+        .map(|id| id.to_hex())
+        .unwrap_or_else(|| parsed.post_id.to_ascii_lowercase());
+    let community_a_tag = first_community_a_tag(&event.tags).or(parsed.community_a_tag);
     Some((
-        parsed.post_id,
+        post_id,
         Removal {
             event_id: parsed.event_id,
             moderator_pubkey: parsed.moderator_pubkey,
             removed_at: parsed.removed_at,
             reason: parsed.reason,
-            community_a_tag: parsed.community_a_tag,
+            community_a_tag,
         },
     ))
+}
+
+/// Parse and validate a kind `4550` approval event specifically for `community`.
+///
+/// Supports multi-community `a` tags, non-`34550:*` addressable/replaceable post
+/// targets (`a` tags like `30023:<pk>:<d>`), and strict embedded `.content`
+/// verification (Schnorr signature + event ID + `p` author + `k` kind + coordinate).
+pub fn parse_approval_for_community(
+    event: &NostrEvent,
+    community: &Community,
+) -> Option<(Vec<String>, Approval, Option<NostrEvent>)> {
+    if event.kind.as_u16() != KIND_APPROVAL {
+        return None;
+    }
+    let mod_pk = event.pubkey.to_hex();
+    if !is_community_moderator(&mod_pk, community) {
+        return None;
+    }
+
+    let mut targets_this_community = false;
+    let mut target_coords: Vec<String> = Vec::new();
+    let mut e_post_id: Option<String> = None;
+    let mut p_author_hex: Option<String> = None;
+    let mut k_kind: Option<u16> = None;
+
+    for tag in event.tags.iter() {
+        let s = tag.as_slice();
+        let Some(name) = s.first().map(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(raw) = s.get(1).map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        match name {
+            "a" => {
+                if coordinates_match(raw, &community.a_tag) {
+                    targets_this_community = true;
+                } else if let Some(coord) = normalize_target_coordinate(raw)
+                    && !target_coords.contains(&coord)
+                {
+                    target_coords.push(coord);
+                }
+            }
+            "e" if e_post_id.is_none() => {
+                if let Ok(eid) = EventId::from_hex(raw) {
+                    e_post_id = Some(eid.to_hex());
+                }
+            }
+            "p" if p_author_hex.is_none() => {
+                if let Ok(pk) = PublicKey::from_hex(raw) {
+                    p_author_hex = Some(pk.to_hex());
+                }
+            }
+            "k" if k_kind.is_none() => {
+                if let Ok(k) = raw.parse::<u16>() {
+                    k_kind = Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !targets_this_community {
+        return None;
+    }
+
+    let embedded_event = if !event.content.trim().is_empty() {
+        serde_json::from_str::<NostrEvent>(event.content.trim())
+            .ok()
+            .filter(|embedded| {
+                if embedded.verify().is_err() {
+                    return false;
+                }
+                if let Some(ref expected_id) = e_post_id
+                    && !embedded.id.to_hex().eq_ignore_ascii_case(expected_id)
+                {
+                    return false;
+                }
+                if let Some(ref expected_pk) = p_author_hex
+                    && !embedded.pubkey.to_hex().eq_ignore_ascii_case(expected_pk)
+                {
+                    return false;
+                }
+                if let Some(expected_k) = k_kind
+                    && embedded.kind.as_u16() != expected_k
+                {
+                    return false;
+                }
+                if !target_coords.is_empty() {
+                    let Some(emb_coord) = post_target_coordinate(embedded) else {
+                        return false;
+                    };
+                    if !target_coords.iter().any(|c| c == &emb_coord) {
+                        return false;
+                    }
+                }
+                true
+            })
+    } else {
+        None
+    };
+
+    let mut target_keys: Vec<String> = Vec::new();
+    if let Some(pid) = e_post_id {
+        target_keys.push(pid);
+    } else if let Some(ref emb) = embedded_event {
+        target_keys.push(emb.id.to_hex());
+    }
+    for coord in target_coords {
+        if !target_keys.contains(&coord) {
+            target_keys.push(coord);
+        }
+    }
+    if target_keys.is_empty() {
+        return None;
+    }
+
+    let approval = Approval {
+        event_id: event.id.to_hex(),
+        moderator_pubkey: mod_pk,
+        approved_at: event.created_at.as_secs(),
+        community_a_tag: Some(community.a_tag.clone()),
+    };
+    Some((target_keys, approval, embedded_event))
+}
+
+/// Parse and validate a kind `4551` removal event specifically for `community`.
+///
+/// Supports multi-community `a` tags and non-`34550:*` addressable/replaceable targets.
+pub fn parse_removal_for_community(
+    event: &NostrEvent,
+    community: &Community,
+) -> Option<(Vec<String>, Removal)> {
+    if event.kind.as_u16() != KIND_REMOVAL {
+        return None;
+    }
+    let mod_pk = event.pubkey.to_hex();
+    if !is_community_moderator(&mod_pk, community) {
+        return None;
+    }
+
+    let mut targets_this_community = false;
+    let mut target_coords: Vec<String> = Vec::new();
+    let mut e_post_id: Option<String> = None;
+
+    for tag in event.tags.iter() {
+        let s = tag.as_slice();
+        let Some(name) = s.first().map(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(raw) = s.get(1).map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        match name {
+            "a" => {
+                if coordinates_match(raw, &community.a_tag) {
+                    targets_this_community = true;
+                } else if let Some(coord) = normalize_target_coordinate(raw)
+                    && !target_coords.contains(&coord)
+                {
+                    target_coords.push(coord);
+                }
+            }
+            "e" if e_post_id.is_none() => {
+                if let Ok(eid) = EventId::from_hex(raw) {
+                    e_post_id = Some(eid.to_hex());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !targets_this_community {
+        return None;
+    }
+
+    let mut target_keys: Vec<String> = Vec::new();
+    if let Some(pid) = e_post_id {
+        target_keys.push(pid);
+    }
+    for coord in target_coords {
+        if !target_keys.contains(&coord) {
+            target_keys.push(coord);
+        }
+    }
+    if target_keys.is_empty() {
+        return None;
+    }
+
+    let reason = {
+        let trimmed = event.content.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let removal = Removal {
+        event_id: event.id.to_hex(),
+        moderator_pubkey: mod_pk,
+        removed_at: event.created_at.as_secs(),
+        reason,
+        community_a_tag: Some(community.a_tag.clone()),
+    };
+    Some((target_keys, removal))
 }
 
 /// Whether `moderator_pubkey` may moderate `community`: its owner or one of
@@ -677,21 +939,44 @@ pub(super) fn cache_validated_approval(
     }
 }
 
+/// Reconcile valid non-deleted `4550` approvals against the newest valid `4551`
+/// removal for a post by moderator timestamp.
+///
+/// The newest moderator action wins; ties fail closed in favor of removal.
+pub fn reconcile_moderation_actions(
+    valid_approvals: Vec<Approval>,
+    newest_removal: Option<Removal>,
+) -> Option<ApprovalStatus> {
+    let newest_approval_ts = valid_approvals.iter().map(|a| a.approved_at).max();
+    match (newest_approval_ts, newest_removal) {
+        (Some(app_ts), Some(rem)) => {
+            if app_ts > rem.removed_at {
+                Some(ApprovalStatus::Approved(valid_approvals))
+            } else {
+                Some(ApprovalStatus::Removed(rem))
+            }
+        }
+        (Some(_), None) => Some(ApprovalStatus::Approved(valid_approvals)),
+        (None, Some(rem)) => Some(ApprovalStatus::Removed(rem)),
+        (None, None) => None,
+    }
+}
+
 /// Compute effective approval status for a post in `community`.
 ///
 /// Enforces moderator authenticity, community binding, ban lists (`34553`),
-/// and NIP-09 `kind 5` approval deletions.
+/// addressable/replaceable post coordinates, newest-timestamp reconciliation
+/// between `4551` removals and `4550` approvals, and NIP-09 `kind 5` approval deletions.
 pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> ApprovalStatus {
     let pk_lower = post.pubkey.to_ascii_lowercase();
     let role = get_user_role(&pk_lower, community);
-    let cache_key = (community.a_tag.clone(), post.id.clone());
 
     // Banned non-moderator authors are never auto-approved and are hidden from approved feeds.
     if !matches!(role, UserRole::Owner | UserRole::Moderator)
         && dioxus::core::Runtime::try_current().is_some()
         && BANNED_MEMBERS_CACHE
             .resolve()
-            .peek_entry(&community.a_tag)
+            .get_tracked(&community.a_tag)
             .is_some_and(|banned| banned.contains(&pk_lower))
     {
         return ApprovalStatus::Removed(Removal {
@@ -703,61 +988,80 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
         });
     }
 
-    match role {
-        UserRole::Owner => ApprovalStatus::AutoApproved(AutoApprovalReason::Owner),
-        UserRole::Moderator => {
-            let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(removal) = removals.peek(&cache_key).filter(|removal| {
-                removal_applies_to_community(removal, community)
-                    && community
-                        .pubkey
-                        .eq_ignore_ascii_case(&removal.moderator_pubkey)
-            }) {
-                return ApprovalStatus::Removed(removal.clone());
-            }
-            ApprovalStatus::AutoApproved(AutoApprovalReason::Moderator)
-        }
-        UserRole::ApprovedMember => {
-            let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(removal) = removals
-                .peek(&cache_key)
-                .filter(|removal| removal_applies_to_community(removal, community))
-            {
-                return ApprovalStatus::Removed(removal.clone());
-            }
-            ApprovalStatus::AutoApproved(AutoApprovalReason::ApprovedMember)
-        }
-        UserRole::Pending | UserRole::Declined | UserRole::Visitor => {
-            let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(removal) = removals
-                .peek(&cache_key)
-                .filter(|removal| removal_applies_to_community(removal, community))
-            {
-                return ApprovalStatus::Removed(removal.clone());
-            }
-            drop(removals);
+    if matches!(role, UserRole::Owner) {
+        return ApprovalStatus::AutoApproved(AutoApprovalReason::Owner);
+    }
 
-            let deleted = DELETED_APPROVALS_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let approvals = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(post_approvals) = approvals.peek(&cache_key) {
-                let valid_approvals: Vec<_> = post_approvals
-                    .iter()
-                    .filter(|a| {
-                        let del_key = (
-                            a.event_id.to_ascii_lowercase(),
-                            a.moderator_pubkey.to_ascii_lowercase(),
-                        );
-                        approval_applies_to_community(a, community) && deleted.peek(&del_key).is_none()
-                    })
-                    .cloned()
-                    .collect();
-                if !valid_approvals.is_empty() {
-                    return ApprovalStatus::Approved(valid_approvals);
+    let mut lookup_keys = vec![(community.a_tag.clone(), post.id.to_ascii_lowercase())];
+    if let Some(target_coord) = post_target_coordinate(&post.event) {
+        lookup_keys.push((community.a_tag.clone(), target_coord));
+    }
+
+    let owner_only = matches!(role, UserRole::Moderator);
+
+    let newest_removal = {
+        let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<Removal> = None;
+        for key in &lookup_keys {
+            if let Some(rem) = removals.peek(key).filter(|r| {
+                removal_applies_to_community(r, community)
+                    && (!owner_only || community.pubkey.eq_ignore_ascii_case(&r.moderator_pubkey))
+            }) {
+                let replace = best.as_ref().is_none_or(|cur| {
+                    rem.removed_at > cur.removed_at
+                        || (rem.removed_at == cur.removed_at && rem.event_id < cur.event_id)
+                });
+                if replace {
+                    best = Some(rem.clone());
                 }
             }
-            ApprovalStatus::Pending
+        }
+        best
+    };
+
+    let valid_approvals = {
+        let deleted = DELETED_APPROVALS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let approvals = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen_ids = HashSet::new();
+        let mut out = Vec::new();
+        for key in &lookup_keys {
+            if let Some(list) = approvals.peek(key) {
+                for a in list {
+                    let del_key = (
+                        a.event_id.to_ascii_lowercase(),
+                        a.moderator_pubkey.to_ascii_lowercase(),
+                    );
+                    if approval_applies_to_community(a, community)
+                        && (!owner_only
+                            || community.pubkey.eq_ignore_ascii_case(&a.moderator_pubkey))
+                        && deleted.peek(&del_key).is_none()
+                        && seen_ids.insert(a.event_id.clone())
+                    {
+                        out.push(a.clone());
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    match role {
+        UserRole::Owner => ApprovalStatus::AutoApproved(AutoApprovalReason::Owner),
+        UserRole::Moderator => match reconcile_moderation_actions(valid_approvals, newest_removal) {
+            Some(ApprovalStatus::Removed(rem)) => ApprovalStatus::Removed(rem),
+            _ => ApprovalStatus::AutoApproved(AutoApprovalReason::Moderator),
+        },
+        UserRole::ApprovedMember => {
+            match reconcile_moderation_actions(valid_approvals, newest_removal) {
+                Some(ApprovalStatus::Removed(rem)) => ApprovalStatus::Removed(rem),
+                _ => ApprovalStatus::AutoApproved(AutoApprovalReason::ApprovedMember),
+            }
+        }
+        UserRole::Pending | UserRole::Declined | UserRole::Visitor => {
+            reconcile_moderation_actions(valid_approvals, newest_removal)
+                .unwrap_or(ApprovalStatus::Pending)
         }
     }
 }
@@ -1244,5 +1548,105 @@ mod tests {
         assert_eq!(picked.map(|event| event.id), Some(older.id));
         assert!(newest_members_list_event(vec![foreign], owner.public_key()).is_none());
         assert!(newest_members_list_event(vec![], owner.public_key()).is_none());
+    }
+
+    #[test]
+    fn reconcile_moderation_actions_uses_newest_moderator_timestamp() {
+        let older_removal = Removal {
+            event_id: "11".repeat(32),
+            moderator_pubkey: "aa".repeat(32),
+            removed_at: 1_000,
+            reason: Some("spam".to_string()),
+            community_a_tag: Some("34550:aa:test".to_string()),
+        };
+        let newer_approval = Approval {
+            event_id: "22".repeat(32),
+            moderator_pubkey: "aa".repeat(32),
+            approved_at: 1_500,
+            community_a_tag: Some("34550:aa:test".to_string()),
+        };
+        let older_approval = Approval {
+            event_id: "33".repeat(32),
+            moderator_pubkey: "aa".repeat(32),
+            approved_at: 900,
+            community_a_tag: Some("34550:aa:test".to_string()),
+        };
+        let same_ts_approval = Approval {
+            event_id: "44".repeat(32),
+            moderator_pubkey: "aa".repeat(32),
+            approved_at: 1_000,
+            community_a_tag: Some("34550:aa:test".to_string()),
+        };
+
+        assert!(matches!(
+            reconcile_moderation_actions(vec![newer_approval], Some(older_removal.clone())),
+            Some(ApprovalStatus::Approved(_))
+        ));
+        assert!(matches!(
+            reconcile_moderation_actions(vec![older_approval], Some(older_removal.clone())),
+            Some(ApprovalStatus::Removed(_))
+        ));
+        // Ties fail closed in favor of removal.
+        assert!(matches!(
+            reconcile_moderation_actions(vec![same_ts_approval], Some(older_removal)),
+            Some(ApprovalStatus::Removed(_))
+        ));
+        assert!(reconcile_moderation_actions(vec![], None).is_none());
+    }
+
+    #[test]
+    fn parse_approval_for_community_supports_multi_community_replaceable_and_embedded_checks() {
+        let owner = nostr::key::Keys::generate();
+        let author = nostr::key::Keys::generate();
+        let impersonator = nostr::key::Keys::generate();
+        let community = make_community(&owner, &[]);
+        let other_comm = format!("34550:{}:other", owner.public_key().to_hex());
+
+        let article = EventBuilder::new(Kind::LongFormTextNote, "hello article")
+            .tags(vec![
+                Tag::identifier("slug-1"),
+                Tag::parse(["a", community.a_tag.as_str()]).unwrap(),
+            ])
+            .finalize(&author)
+            .unwrap();
+        let article_coord = format!("30023:{}:slug-1", author.public_key().to_hex());
+
+        // Multi-community `a` tags + non-34550 addressable target `a` tag first + verified embedded JSON
+        let multi_approval = EventBuilder::new(
+            Kind::Custom(KIND_APPROVAL),
+            serde_json::to_string(&article).unwrap(),
+        )
+        .tags(vec![
+            Tag::parse(["a", article_coord.as_str()]).unwrap(),
+            Tag::parse(["a", other_comm.as_str()]).unwrap(),
+            Tag::parse(["a", community.a_tag.as_str()]).unwrap(),
+            Tag::parse(["p", author.public_key().to_hex().as_str()]).unwrap(),
+            Tag::parse(["k", "30023"]).unwrap(),
+        ])
+        .finalize(&owner)
+        .unwrap();
+
+        let (keys, approval, embedded) =
+            parse_approval_for_community(&multi_approval, &community).expect("should parse");
+        assert_eq!(approval.community_a_tag.as_deref(), Some(community.a_tag.as_str()));
+        assert!(keys.contains(&article.id.to_hex()));
+        assert!(keys.contains(&article_coord));
+        assert_eq!(embedded.as_ref().map(|e| e.id), Some(article.id));
+
+        // Embedded event whose author does NOT match the `p` tag must be rejected as embedded recovery
+        let mismatched_p = EventBuilder::new(
+            Kind::Custom(KIND_APPROVAL),
+            serde_json::to_string(&article).unwrap(),
+        )
+        .tags(vec![
+            Tag::parse(["a", community.a_tag.as_str()]).unwrap(),
+            Tag::parse(["e", article.id.to_hex().as_str()]).unwrap(),
+            Tag::parse(["p", impersonator.public_key().to_hex().as_str()]).unwrap(),
+        ])
+        .finalize(&owner)
+        .unwrap();
+        let (_, _, bad_embedded) =
+            parse_approval_for_community(&mismatched_p, &community).expect("tag approval ok");
+        assert!(bad_embedded.is_none());
     }
 }

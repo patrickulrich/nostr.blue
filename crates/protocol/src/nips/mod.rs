@@ -4,6 +4,7 @@ pub mod bolt12;
 pub mod cashu_req;
 #[cfg(feature = "cashu")]
 pub mod cashu_ur;
+#[cfg(feature = "chess")]
 pub mod chess;
 pub mod clink;
 pub mod nip101e;

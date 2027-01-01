@@ -58,6 +58,8 @@ pub struct PersistedChatMessage {
     pub images: Vec<PersistedChatImage>,
     #[serde(default)]
     pub tool_calls: Vec<PersistedToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::services::ai_chat::TokenUsage>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -278,6 +280,7 @@ mod tests {
             reasoning: None,
             images: vec![],
             tool_calls: vec![],
+            usage: None,
         }]);
 
         assert_eq!(state.conversations.len(), 1);

@@ -536,7 +536,7 @@ pub fn SiteBrowser(address: String) -> Element {
                                         src: "{url}",
                                         title: "{title}",
                                         "sandbox": "{sandbox_attr}",
-                                        allow: "fullscreen; clipboard-write",
+                                        allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; fullscreen; clipboard-write",
                                         referrerpolicy: "no-referrer",
                                         class: "w-full h-full border-0 bg-white",
                                     }
@@ -550,7 +550,7 @@ pub fn SiteBrowser(address: String) -> Element {
                                         srcdoc: "{html}",
                                         title: "{title}",
                                         "sandbox": "allow-scripts allow-forms allow-pointer-lock",
-                                        allow: "fullscreen; clipboard-write",
+                                        allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; fullscreen; clipboard-write",
                                         referrerpolicy: "no-referrer",
                                         class: "w-full h-full border-0 bg-white",
                                     }

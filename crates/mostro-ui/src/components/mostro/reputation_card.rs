@@ -7,6 +7,7 @@
 //! take screen (before committing to a trade).
 
 use crate::components::icons::{ShieldIcon, StarFilledIcon};
+use crate::stores::mostro::i18n;
 use dioxus::prelude::*;
 
 /// Props for the reputation card.
@@ -59,7 +60,7 @@ pub fn ReputationCard(props: ReputationCardProps) -> Element {
     } else {
         rsx! {
             div { class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-muted/40 border border-border/60 rounded-xl",
-                span { class: "text-xs text-muted-foreground", "New trader (0 reviews)" }
+                span { class: "text-xs text-muted-foreground", {i18n::tr("mostro.no_reputation")} }
             }
         }
     }

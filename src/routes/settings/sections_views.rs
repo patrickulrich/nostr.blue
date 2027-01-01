@@ -9,6 +9,8 @@
 use super::account_section::render_account_info;
 use super::catalog::SettingsCategory;
 use super::cloud_backup_section::cloud_backup_section;
+use super::devtools_drawer::DevToolsLauncherCard;
+use super::list_backup_section::ListBackupGuardSection;
 use super::negentropy_section::NegentropySyncSection;
 use super::settings_media::SettingsMediaSection;
 use super::settings_sites::SettingsSitesSection;
@@ -145,7 +147,7 @@ pub(super) fn AccountCategoryContent() -> Element {
                                 }
                                 Link {
                                     to: Route::Welcome {},
-                                    class: "px-3.5 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition",
+                                    class: "px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition",
                                     "Guided Setup"
                                 }
                             }
@@ -316,7 +318,7 @@ pub fn SettingsAppearance() -> Element {
                 div { class: "flex flex-wrap gap-2.5",
                     button {
                         r#type: "button",
-                        class: "px-3.5 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition cursor-pointer",
+                        class: "px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer",
                         onclick: move |_| {
                             *crate::stores::back_navigation::CREATE_MENU_CUSTOMIZER_OPEN.write() = true;
                         },
@@ -347,7 +349,8 @@ pub fn SettingsAppearance() -> Element {
                 header_action: Some(rsx! {
                     button {
                         r#type: "button",
-                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition disabled:opacity-45 cursor-pointer",
+                        title: "{tr(\"common.edit\")}",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition disabled:opacity-45 cursor-pointer",
                         disabled: !auth.is_authenticated,
                         onclick: move |_| show_reactions_modal.set(true),
                         EditIcon { class: "w-3.5 h-3.5".to_string() }
@@ -381,7 +384,7 @@ pub fn SettingsAppearance() -> Element {
                         if reactions_store::REACTIONS_STATE.read().is_loading() {
                             "Syncing preferred reactions..."
                         } else if reactions_store::REACTIONS_STATE.read().is_ready() {
-                            "Synced encrypted via NIP-78"
+                            "{tr(\"settings.synced_nip78\")}"
                         }
                     }
                 }
@@ -490,7 +493,7 @@ pub fn SettingsAppearance() -> Element {
                                                                 key: "primary-{trad.id()}",
                                                                 r#type: "button",
                                                                 class: if is_primary {
-                                                                    "px-3 py-1 rounded-lg bg-blue-500 text-white text-xs font-semibold cursor-pointer"
+                                                                    "px-3 py-1 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer"
                                                                 } else {
                                                                     "px-3 py-1 rounded-lg border border-border text-xs text-muted-foreground hover:text-foreground cursor-pointer"
                                                                 },
@@ -707,7 +710,7 @@ pub fn SettingsPrivacy() -> Element {
     rsx! {
         SettingsShell {
             active_category: SettingsCategory::RelaysPrivacy,
-            page_title: "Privacy & Network".to_string(),
+            page_title: tr("settings.privacy"),
             page_subtitle: Some("Link previews, Tor/SOCKS5 proxy, client tags, and story receipts".to_string()),
 
             // Sub-navigation tabs between Relays & Privacy
@@ -715,12 +718,12 @@ pub fn SettingsPrivacy() -> Element {
                 Link {
                     to: Route::SettingsRelays {},
                     class: "px-3.5 py-1.5 rounded-lg text-muted-foreground hover:text-foreground text-xs font-medium transition",
-                    "Relay Management"
+                    "{tr(\"settings.relays\")}"
                 }
                 Link {
                     to: Route::SettingsPrivacy {},
                     class: "px-3.5 py-1.5 rounded-lg bg-background text-foreground shadow-2xs text-xs font-semibold transition",
-                    "Privacy & Network"
+                    "{tr(\"settings.privacy\")}"
                 }
             }
 
@@ -774,7 +777,7 @@ pub fn SettingsPrivacy() -> Element {
                             }
                             button {
                                 r#type: "button",
-                                class: "px-3.5 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition cursor-pointer",
+                                class: "px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer",
                                 onclick: move |_| {
                                     let val = proxy_input.read().trim().to_string();
                                     spawn(async move {
@@ -833,7 +836,7 @@ pub fn SettingsPrivacy() -> Element {
                                 if settings.link_preview_policy != settings_store::LinkPreviewPolicy::Never {
                                     button {
                                         r#type: "button",
-                                        class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition cursor-pointer",
+                                        class: "px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold transition cursor-pointer",
                                         onclick: move |_| {
                                             spawn(async move {
                                                 settings_store::update_link_preview_policy(
@@ -1019,8 +1022,14 @@ pub fn SettingsSystem() -> Element {
             page_title: "Storage, Sync & System".to_string(),
             page_subtitle: Some("Negentropy sync, offline downloads, build diagnostics, and account removal".to_string()),
 
-            // 1. Negentropy Background Sync (NIP-77)
+            // 1. Negentropy Background Sync (NIP-77), Relay Move, Local Sync & JSONL Export
             NegentropySyncSection {}
+
+            // 1b. BackupConflictGuard — Replaceable List Snapshots & Conflict Restore
+            ListBackupGuardSection {}
+
+            // 1c. Lightweight Protocol DevTools Drawer Launcher
+            DevToolsLauncherCard {}
 
             // 2. On-Device Downloads (native only)
             {

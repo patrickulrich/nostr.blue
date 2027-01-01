@@ -6,6 +6,17 @@ use super::types::{
 };
 use nostrblue_platform::http::http_client;
 
+fn build_forecast_url(lat: f64, lon: f64) -> String {
+    let current_params = "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,relative_humidity_2m,dew_point_2m,pressure_msl,cloud_cover,visibility,precipitation,rain,snowfall,is_day";
+    let hourly_params = "temperature_2m,apparent_temperature,precipitation_probability,precipitation,rain,showers,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day,relative_humidity_2m,dew_point_2m,pressure_msl,cloud_cover,visibility";
+    let daily_params = "weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,daylight_duration,sunshine_duration,uv_index_max,precipitation_sum,rain_sum,snowfall_sum,precipitation_probability_max,precipitation_hours,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant,relative_humidity_2m_mean,dew_point_2m_mean,pressure_msl_mean,cloud_cover_mean,visibility_mean";
+
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current={}&hourly={}&daily={}&minutely_15=precipitation&forecast_days=16&past_days=1&timezone=auto&wind_speed_unit=ms&models=best_match",
+        lat, lon, current_params, hourly_params, daily_params
+    )
+}
+
 pub async fn fetch_forecast(
     lat: f64,
     lon: f64,
@@ -17,14 +28,7 @@ pub async fn fetch_forecast(
     {
         return Err("Invalid coordinates".to_string());
     }
-    let current_params = "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,relative_humidity_2m,dew_point_2m,pressure_msl,cloud_cover,visibility,precipitation,rain,snowfall,is_day";
-    let hourly_params = "temperature_2m,apparent_temperature,precipitation_probability,precipitation,rain,showers,snowfall,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,is_day,relative_humidity_2m,dew_point_2m,pressure_msl,cloud_cover,visibility";
-    let daily_params = "weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,daylight_duration,sunshine_duration,uv_index_max,precipitation_sum,rain_sum,snowfall_sum,precipitation_probability_max,precipitation_hours,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant,relative_humidity_2m_mean,dew_point_2m_mean,pressure_msl_mean,cloud_cover_mean,visibility_mean";
-
-    let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current={}&hourly={}&daily={}&minutely_15=precipitation&forecast_days=16&past_days=1&timezone=auto&models=best_match",
-        lat, lon, current_params, hourly_params, daily_params
-    );
+    let url = build_forecast_url(lat, lon);
 
     let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
     let response = nostrblue_platform::http::send_with_timeout(client.get(&url), "Open-Meteo forecast")
@@ -384,4 +388,18 @@ struct OpenMeteoMinutely {
     time: Vec<String>,
     #[serde(default)]
     precipitation: Vec<Option<f64>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forecast_url_requests_wind_speed_in_meters_per_second() {
+        let url = build_forecast_url(40.7128, -74.006);
+        assert!(
+            url.contains("&wind_speed_unit=ms"),
+            "Open-Meteo forecast URL must request m/s wind units to match units.rs: {url}"
+        );
+    }
 }

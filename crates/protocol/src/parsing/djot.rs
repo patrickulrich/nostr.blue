@@ -93,6 +93,63 @@ pub fn extract_djot_wikilink_targets(source: &str) -> Vec<String> {
     targets
 }
 
+/// Extract prose-only text from a Djot document with fenced code blocks, inline
+/// verbatim spans, raw HTML, math, images, and links stripped so citation scanning
+/// never leaks code examples into footnotes/endnotes.
+pub fn djot_prose_for_citation_scan(source: &str) -> String {
+    let raw_events = coalesce_str_events(Parser::new(source));
+    let mut out = String::with_capacity(source.len());
+    let mut skip_depth = 0usize;
+    for ev in raw_events {
+        match ev {
+            Event::Start(
+                Container::CodeBlock { .. }
+                | Container::Verbatim
+                | Container::RawBlock { .. }
+                | Container::RawInline { .. }
+                | Container::Math { .. }
+                | Container::Image(..)
+                | Container::Link(..),
+                _,
+            ) => {
+                skip_depth += 1;
+            }
+            Event::End(
+                Container::CodeBlock { .. }
+                | Container::Verbatim
+                | Container::RawBlock { .. }
+                | Container::RawInline { .. }
+                | Container::Math { .. }
+                | Container::Image(..)
+                | Container::Link(..),
+            ) => {
+                skip_depth = skip_depth.saturating_sub(1);
+                out.push(' ');
+            }
+            Event::Str(text) if skip_depth == 0 => {
+                out.push_str(&text);
+            }
+            Event::Softbreak | Event::Hardbreak | Event::Blankline if skip_depth == 0 => {
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Render LaTeX to phrasing-content-safe MathML HTML (`<span>`) so display math
+/// emitted inside `<p>` paragraphs never injects a `<div>` that prematurely closes `<p>`.
+fn render_djot_mathml_html(tex: &str, display: bool) -> String {
+    let ast = crate::parsing::latex::parse_latex_to_mathml(tex, display);
+    let mathml = crate::parsing::latex::serialize_mathml_node(&ast);
+    if display {
+        format!(r#"<span class="nb-math-block">{mathml}</span>"#)
+    } else {
+        format!(r#"<span class="nb-math-inline">{mathml}</span>"#)
+    }
+}
+
 /// Extract plain text from a Djot document for cards, previews, and search snippets.
 pub fn djot_to_plain_text(source: &str) -> String {
     let mut out = String::new();
@@ -121,28 +178,65 @@ pub fn djot_to_plain_text(source: &str) -> String {
 }
 
 /// Merge adjacent `Event::Str` chunks emitted by `jotdown` across punctuation
-/// boundaries so `[[book::...]]`, `[[citation::...]]`, `[[wikilink]]`, and
-/// NIP-84 highlight quotes match reliably.
+/// boundaries in O(N) amortized time using a single reusable `String` buffer so
+/// `[[book::...]]`, `[[citation::...]]`, `[[wikilink]]`, and NIP-84 highlight
+/// quotes match reliably (`W2-P1-24`).
 fn coalesce_str_events<'s>(iter: impl Iterator<Item = Event<'s>>) -> Vec<Event<'s>> {
     let mut merged: Vec<Event<'s>> = Vec::new();
+    let mut pending_single: Option<Cow<'s, str>> = None;
+    let mut pending_buf = String::new();
+
+    let flush = |merged: &mut Vec<Event<'s>>,
+                 pending_single: &mut Option<Cow<'s, str>>,
+                 pending_buf: &mut String| {
+        if !pending_buf.is_empty() {
+            merged.push(Event::Str(Cow::Owned(std::mem::take(pending_buf))));
+        } else if let Some(single) = pending_single.take() {
+            merged.push(Event::Str(single));
+        }
+    };
+
     for ev in iter {
         // Djot parses `:word:` (such as `:bible:` in `book::bible:genesis` or `:end:` in
         // `citation::end::nevent1...`) as `Event::Symbol`. Since HTML rendering outputs
         // `:{sym}:` verbatim anyway, folding it back into `Event::Str` keeps NKBIP macros intact.
-        let normalized = match ev {
-            Event::Symbol(sym) => Event::Str(Cow::Owned(format!(":{sym}:"))),
-            other => other,
-        };
-        match (merged.last_mut(), normalized) {
-            (Some(Event::Str(prev)), Event::Str(next)) => {
-                let mut combined = String::with_capacity(prev.len() + next.len());
-                combined.push_str(prev);
-                combined.push_str(&next);
-                *prev = Cow::Owned(combined);
+        match ev {
+            Event::Str(next) => {
+                if !pending_buf.is_empty() {
+                    pending_buf.push_str(&next);
+                } else if let Some(prev) = pending_single.take() {
+                    pending_buf.reserve(prev.len() + next.len());
+                    pending_buf.push_str(&prev);
+                    pending_buf.push_str(&next);
+                } else {
+                    pending_single = Some(next);
+                }
             }
-            (_, other) => merged.push(other),
+            Event::Symbol(sym) => {
+                if !pending_buf.is_empty() {
+                    pending_buf.push(':');
+                    pending_buf.push_str(&sym);
+                    pending_buf.push(':');
+                } else if let Some(prev) = pending_single.take() {
+                    pending_buf.reserve(prev.len() + sym.len() + 2);
+                    pending_buf.push_str(&prev);
+                    pending_buf.push(':');
+                    pending_buf.push_str(&sym);
+                    pending_buf.push(':');
+                } else {
+                    pending_buf.reserve(sym.len() + 2);
+                    pending_buf.push(':');
+                    pending_buf.push_str(&sym);
+                    pending_buf.push(':');
+                }
+            }
+            other => {
+                flush(&mut merged, &mut pending_single, &mut pending_buf);
+                merged.push(other);
+            }
         }
     }
+    flush(&mut merged, &mut pending_single, &mut pending_buf);
     merged
 }
 
@@ -168,6 +262,8 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
     let mut slug_counts: HashMap<String, usize> = HashMap::new();
     let mut images: Vec<ArticleImage> = Vec::new();
     let mut inline_uris: Vec<String> = Vec::new();
+    let mut seen_inline_uris: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut word_count: usize = 0;
 
     let mut out: Vec<Event<'_>> = Vec::with_capacity(raw_events.len() + 32);
@@ -334,7 +430,8 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
             }
 
             // Djot native math (`$`...`` / `$$`...``): render directly to presentation MathML
-            // (sanitized strictly by `ammonia` as the final step).
+            // (sanitized strictly by `ammonia` as the final step). Inside an allowed image's
+            // alt text (`image_depth > 0`), preserve plain TeX text instead of injecting raw HTML.
             Event::Start(Container::Math { display }, _) => {
                 let is_display = *display;
                 let mut end_idx = i + 1;
@@ -349,20 +446,17 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                     }
                     end_idx += 1;
                 }
-                let math_html =
-                    crate::parsing::latex::render_latex_to_mathml_html(&tex, is_display);
-                let container = if is_display {
-                    Container::RawBlock {
+                if image_depth == 0 {
+                    let math_html = render_djot_mathml_html(&tex, is_display);
+                    let container = Container::RawInline {
                         format: Cow::Borrowed("html"),
-                    }
+                    };
+                    out.push(Event::Start(container.clone(), Attributes::new()));
+                    out.push(Event::Str(Cow::from(math_html)));
+                    out.push(Event::End(container));
                 } else {
-                    Container::RawInline {
-                        format: Cow::Borrowed("html"),
-                    }
-                };
-                out.push(Event::Start(container.clone(), Attributes::new()));
-                out.push(Event::Str(Cow::from(math_html)));
-                out.push(Event::End(container));
+                    out.push(Event::Str(Cow::from(tex)));
+                }
                 i = (end_idx + 1).min(raw_events.len());
                 continue;
             }
@@ -405,7 +499,7 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                 if let Some((uri, bech32)) = normalize_nostr_entity(dst_str)
                     && dst_str.to_ascii_lowercase().starts_with("nostr:")
                 {
-                    if !inline_uris.contains(&uri) {
+                    if seen_inline_uris.insert(uri.clone()) {
                         inline_uris.push(uri.clone());
                     }
                     let mut new_attrs = attrs.clone();
@@ -543,6 +637,7 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                         opts,
                         &sorted_highlights,
                         &mut inline_uris,
+                        &mut seen_inline_uris,
                         &mut footnote_counter,
                         &mut endnote_counter,
                     ) {
@@ -596,6 +691,7 @@ fn transform_prose_text(
     opts: &DjotRenderOptions<'_>,
     highlights: &[&ArticleHighlightSpan],
     inline_uris: &mut Vec<String>,
+    seen_inline_uris: &mut std::collections::HashSet<String>,
     footnote_counter: &mut usize,
     endnote_counter: &mut usize,
 ) -> Option<String> {
@@ -604,11 +700,18 @@ fn transform_prose_text(
     let has_legacy_wiki =
         opts.enable_wikilinks && (text.contains("[[") || text.contains("link:wikilink:"));
     let has_nostr = DJOT_NOSTR_INLINE_RE.is_match(text);
-    let has_math = text.contains('$') && !crate::parsing::latex::extract_math_spans(text).is_empty();
+    let initial_math_spans = if text.contains('$') {
+        crate::parsing::latex::extract_math_spans(text)
+    } else {
+        Vec::new()
+    };
+    let has_math = !initial_math_spans.is_empty();
 
     if !has_cit && !has_book && !has_legacy_wiki && !has_nostr && !has_math {
         return apply_highlights_to_plain_text(text, highlights);
     }
+
+    let had_prior_transforms = has_cit || has_book || has_legacy_wiki || has_nostr;
 
     // Segments: `(is_rendered_html, slice)` — macros ONLY scan `is_rendered_html == false`
     // plain slices and emit `is_rendered_html == true` HTML fragments once.
@@ -664,7 +767,7 @@ fn transform_prose_text(
             if is_html {
                 next.push((true, seg));
             } else if let Cow::Borrowed(plain) = seg {
-                split_inline_nostr_segments(plain, inline_uris, &mut next);
+                split_inline_nostr_segments(plain, inline_uris, seen_inline_uris, &mut next);
             }
         }
         segments = next;
@@ -672,28 +775,44 @@ fn transform_prose_text(
 
     if has_math {
         let mut next = Vec::with_capacity(segments.len() + 4);
-        for (is_html, seg) in segments {
-            if is_html {
-                next.push((true, seg));
-            } else {
-                let mut cursor = 0usize;
-                let spans = crate::parsing::latex::extract_math_spans(&seg);
-                if spans.is_empty() {
-                    next.push((false, seg));
+        if !had_prior_transforms {
+            // Reuse `initial_math_spans` directly without scanning a second time (`W2-P1-24`).
+            let mut cursor = 0usize;
+            for span in initial_math_spans {
+                if span.start > cursor {
+                    next.push((false, Cow::Borrowed(&text[cursor..span.start])));
+                }
+                let rendered = render_djot_mathml_html(&span.tex, span.display);
+                next.push((true, Cow::Owned(rendered)));
+                cursor = span.end;
+            }
+            if cursor < text.len() {
+                next.push((false, Cow::Borrowed(&text[cursor..])));
+            }
+        } else {
+            for (is_html, seg) in segments {
+                if is_html {
+                    next.push((true, seg));
                 } else {
-                    for span in spans {
-                        if span.start > cursor {
-                            next.push((false, Cow::Owned(seg[cursor..span.start].to_string())));
+                    let mut cursor = 0usize;
+                    let spans = crate::parsing::latex::extract_math_spans(&seg);
+                    if spans.is_empty() {
+                        next.push((false, seg));
+                    } else {
+                        for span in spans {
+                            if span.start > cursor {
+                                next.push((
+                                    false,
+                                    Cow::Owned(seg[cursor..span.start].to_string()),
+                                ));
+                            }
+                            let rendered = render_djot_mathml_html(&span.tex, span.display);
+                            next.push((true, Cow::Owned(rendered)));
+                            cursor = span.end;
                         }
-                        let rendered = crate::parsing::latex::render_latex_to_mathml_html(
-                            &span.tex,
-                            span.display,
-                        );
-                        next.push((true, Cow::Owned(rendered)));
-                        cursor = span.end;
-                    }
-                    if cursor < seg.len() {
-                        next.push((false, Cow::Owned(seg[cursor..].to_string())));
+                        if cursor < seg.len() {
+                            next.push((false, Cow::Owned(seg[cursor..].to_string())));
+                        }
                     }
                 }
             }
@@ -720,6 +839,7 @@ fn transform_prose_text(
 fn split_inline_nostr_segments<'a>(
     text: &'a str,
     inline_uris: &mut Vec<String>,
+    seen_inline_uris: &mut std::collections::HashSet<String>,
     out: &mut Vec<(bool, Cow<'a, str>)>,
 ) {
     let mut last = 0usize;
@@ -729,7 +849,7 @@ fn split_inline_nostr_segments<'a>(
         };
         let raw = m.as_str();
         if let Some((uri, bech32)) = normalize_nostr_entity(raw) {
-            if !inline_uris.contains(&uri) {
+            if seen_inline_uris.insert(uri.clone()) {
                 inline_uris.push(uri.clone());
             }
             let label = format_inline_nostr_label(&bech32);
@@ -885,5 +1005,53 @@ mod tests {
         assert!(doc.html.contains("<math display=\"inline\">"), "{}", doc.html);
         assert!(doc.html.contains("<msup>"), "{}", doc.html);
         assert!(doc.html.contains("<mfrac>"), "{}", doc.html);
+    }
+
+    #[test]
+    fn test_djot_display_math_in_paragraph_uses_span_and_math_in_image_alt_stays_plain() {
+        let src = "Before $$`x^2 + 1` and $$y^2$$ after.\n\n![Graph of $`x^2`](https://example.com/g.png)";
+        let doc = render_djot_document(src, &DjotRenderOptions::default());
+        assert!(
+            !doc.html.contains("<div class=\"nb-math-block\">"),
+            "display math inside <p> must not emit <div>: {}",
+            doc.html
+        );
+        assert!(
+            doc.html.contains("<span class=\"nb-math-block\">"),
+            "display math must use phrasing <span class=\"nb-math-block\">: {}",
+            doc.html
+        );
+        assert!(
+            doc.html.contains(r#"alt="Graph of x^2""#),
+            "math inside image alt must stay plain text: {}",
+            doc.html
+        );
+    }
+
+    #[test]
+    fn test_djot_prose_for_citation_scan_strips_code_and_verbatim() {
+        let src = concat!(
+            "Real [[citation::foot::nevent1real1234567890]] here.\n\n",
+            "Inline `[[citation::foot::nevent1inlinecode1234]]` ignored.\n\n",
+            "```djot\n",
+            "[[citation::end::nevent1fencedcode1234]]\n",
+            "```\n",
+        );
+        let prose = djot_prose_for_citation_scan(src);
+        assert!(prose.contains("nevent1real1234567890"), "{prose}");
+        assert!(!prose.contains("nevent1inlinecode1234"), "{prose}");
+        assert!(!prose.contains("nevent1fencedcode1234"), "{prose}");
+    }
+
+    #[test]
+    fn w2_p1_24_djot_coalesce_str_events_scales_linearly() {
+        let events = coalesce_str_events(
+            (0..10_000).map(|_| Event::Str(Cow::Borrowed("!"))),
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            Event::Str(s) => assert_eq!(s.len(), 10_000),
+            other => panic!("expected coalesced Str, got {other:?}"),
+        }
     }
 }

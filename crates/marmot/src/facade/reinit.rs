@@ -255,6 +255,7 @@ impl MdkAccountSession {
     ) -> Result<MarmotEncryptedAppResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "RequestReinitKeyPackages")?;
         let suite = Ciphersuite::try_from(target_ciphersuite)
             .map_err(|_| format!("unsupported target ciphersuite 0x{target_ciphersuite:04x}"))?;
         let send_res = self
@@ -300,6 +301,7 @@ impl MdkAccountSession {
     ) -> Result<MarmotStagedCommitResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "StageReinitCommit")?;
         let suite = Ciphersuite::try_from(target_ciphersuite)
             .map_err(|_| format!("unsupported target ciphersuite 0x{target_ciphersuite:04x}"))?;
         let transition = self
@@ -385,30 +387,67 @@ impl MdkAccountSession {
 
     /// Measure whether Phase 2 of a settled `0x8010` ReInit should use an
     /// external `0xF2E1` ratchet tree (`prepare_reinit_phase2_external_tree`)
-    /// based on inline Welcome size and full peer `0xF2E1` support.
-    pub fn measure_reinit_phase2_needs_external_tree(
+    /// based on estimated **sealed** Welcome event size (Policy A `64 KiB`
+    /// threshold, including base64 + NIP-59 wrap overhead) and full peer
+    /// `0xF2E1` support, returning `(needs_external, max_sealed_welcome_bytes,
+    /// predecessor_tombstone_blossom_endpoints)`.
+    pub fn measure_reinit_phase2_external_tree_details(
         &mut self,
         old_group_id_hex: &str,
         inline_threshold_bytes: usize,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, usize, Vec<String>), String> {
         let old_gid = parse_group_id(old_group_id_hex)?;
+        let predecessor_endpoints: Vec<String> = self
+            .engine()?
+            .reinit_tombstone(&old_gid)
+            .ok()
+            .flatten()
+            .map(|tomb| reinit_tombstone_encrypted_media_v2_blossom_endpoints(&tomb))
+            .unwrap_or_default();
         let Some(measurement) = self
             .engine_mut()?
             .measure_reinit_phase2_inline_welcomes(&old_gid)
             .map_err(|e| format!("measure_reinit_phase2_inline_welcomes failed: {e}"))?
         else {
-            return Ok(false);
+            return Ok((false, 0, predecessor_endpoints));
         };
-        if !measurement.all_support_ratchet_tree_ref {
-            return Ok(false);
-        }
-        let max_welcome_bytes = measurement
+        let max_sealed_welcome_bytes = measurement
             .welcomes
             .iter()
-            .map(|w| w.payload.ciphertext.len())
+            .map(|w| {
+                let sealed = sealed_welcome_event_len(w);
+                if sealed > 0 {
+                    // Add conservative 38-byte NIP-13 PoW nonce tag headroom so
+                    // boundary Welcomes don't exceed relay limits when mined.
+                    sealed.saturating_add(38)
+                } else {
+                    // Fallback estimate if metadata was absent: base64 + NIP-59
+                    // double-wrap overhead (~1.8x raw ciphertext + framing).
+                    w.payload
+                        .ciphertext
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(2_048)
+                }
+            })
             .max()
             .unwrap_or(0);
-        Ok(max_welcome_bytes >= inline_threshold_bytes)
+        let needs_external = measurement.all_support_ratchet_tree_ref
+            && max_sealed_welcome_bytes >= inline_threshold_bytes;
+        Ok((needs_external, max_sealed_welcome_bytes, predecessor_endpoints))
+    }
+
+    /// Measure whether Phase 2 of a settled `0x8010` ReInit should use an
+    /// external `0xF2E1` ratchet tree (`prepare_reinit_phase2_external_tree`)
+    /// based on estimated **sealed** Welcome size and full peer `0xF2E1` support.
+    pub fn measure_reinit_phase2_needs_external_tree(
+        &mut self,
+        old_group_id_hex: &str,
+        inline_threshold_bytes: usize,
+    ) -> Result<bool, String> {
+        let (needs, _, _) =
+            self.measure_reinit_phase2_external_tree_details(old_group_id_hex, inline_threshold_bytes)?;
+        Ok(needs)
     }
 
     /// Step 1 of external ratchet-tree (`0xF2E1`) PQ ReInit Phase 2: calls
@@ -467,11 +506,45 @@ impl MdkAccountSession {
         ))
     }
 
+    /// Step 2 of external ratchet-tree (`0xF2E1`) PQ ReInit Phase 2, always
+    /// returning dirty `StoragePartitionOp`s even on error paths so Web IndexedDB
+    /// persists blob condemnation and staged `G_new` cleanup (`W2-P1-15`).
+    pub fn commit_reinit_phase2_external_tree_with_ops(
+        &mut self,
+        blob_sha256_hex: &str,
+        uploaded_locators: Vec<String>,
+        now_secs: u64,
+    ) -> (Result<MarmotReinitPhase2Result, String>, Vec<StoragePartitionOp>) {
+        match self.commit_reinit_phase2_external_tree_inner(
+            blob_sha256_hex,
+            uploaded_locators,
+            now_secs,
+        ) {
+            Ok(res) => {
+                let ops = res.partition_ops.clone();
+                (Ok(res), ops)
+            }
+            Err(err) => {
+                let dirty_ops = self.storage.take_dirty_partition_ops().unwrap_or_default();
+                (Err(err), dirty_ops)
+            }
+        }
+    }
+
     /// Step 2 of external ratchet-tree (`0xF2E1`) PQ ReInit Phase 2: attaches
     /// uploaded Blossom locators, commits `G_new` via
     /// `Engine::commit_prepared_reinit_phase2`, stamps the `0xF2E1` reference
     /// onto Epoch-1 Welcomes, and synthesizes `GroupCreated` + PQ scan/forget.
     pub fn commit_reinit_phase2_external_tree(
+        &mut self,
+        blob_sha256_hex: &str,
+        uploaded_locators: Vec<String>,
+        now_secs: u64,
+    ) -> Result<MarmotReinitPhase2Result, String> {
+        self.commit_reinit_phase2_external_tree_inner(blob_sha256_hex, uploaded_locators, now_secs)
+    }
+
+    fn commit_reinit_phase2_external_tree_inner(
         &mut self,
         blob_sha256_hex: &str,
         uploaded_locators: Vec<String>,
@@ -578,20 +651,35 @@ impl MdkAccountSession {
     }
 
     /// Abort a prepared external ratchet-tree ReInit Phase 2 (condemning its
-    /// staged blob and preserving `G_old`'s owed Phase 2 state).
+    /// staged blob and preserving `G_old`'s owed Phase 2 state), always
+    /// exporting dirty `StoragePartitionOp`s even if engine abort returns an
+    /// error (`W2-P1-15`).
     pub fn abort_reinit_phase2_external_tree(
         &mut self,
         blob_sha256_hex: &str,
         reason: &str,
     ) -> Result<Vec<StoragePartitionOp>, String> {
         let normalized = blob_sha256_hex.trim().to_ascii_lowercase();
+        let mut abort_err: Option<String> = None;
         if let Some(prepared) = self.prepared_reinit_phase2.remove(&normalized) {
-            self.engine()?
-                .abort_prepared_reinit_phase2(prepared, reason)
-                .map_err(|e| format!("abort_prepared_reinit_phase2 failed: {e}"))?;
+            match self.engine() {
+                Ok(eng) => {
+                    if let Err(e) = eng.abort_prepared_reinit_phase2(prepared, reason) {
+                        abort_err = Some(format!("abort_prepared_reinit_phase2 failed: {e}"));
+                    }
+                }
+                Err(e) => abort_err = Some(e),
+            }
         }
-        self.storage
+        let ops = self
+            .storage
             .take_dirty_partition_ops()
-            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        if let Some(err) = abort_err
+            && ops.is_empty()
+        {
+            return Err(err);
+        }
+        Ok(ops)
     }
 }

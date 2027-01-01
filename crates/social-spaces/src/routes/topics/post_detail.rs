@@ -135,11 +135,16 @@ pub fn TopicPostDetail(topic: String, post_id: String) -> Element {
                 }
 
                 // Live subscription for newly arriving replies in this thread
+                // (covers both lowercase `#e` direct replies and uppercase `#E` NIP-7D/NIP-22 root-scoped replies)
                 if let Some(client) = nostr_client::get_client() {
                     let since = Timestamp::from_secs(crate::platform::timestamp::now_secs());
-                    let sub_filter = Filter::new()
+                    let sub_filter_e = Filter::new()
                         .kind(Kind::Comment)
-                        .custom_tag(SingleLetterTag::from_char('e').unwrap(), &hex_id)
+                        .custom_tag(SingleLetterTag::LOWERCASE_E, &hex_id)
+                        .since(since);
+                    let sub_filter_big_e = Filter::new()
+                        .kind(Kind::Comment)
+                        .custom_tag(SingleLetterTag::UPPERCASE_E, &hex_id)
                         .since(since);
                     let mut replies_sig = flat_replies;
                     let g_check = guard;
@@ -147,7 +152,7 @@ pub fn TopicPostDetail(topic: String, post_id: String) -> Element {
                     let on_event: subscription_manager::OnEvent = std::sync::Arc::new(
                         std::sync::Mutex::new(Box::new(move |ev: &nostr::event::Event| {
                             if let Some(parsed) = parse_topic_post(ev) {
-                                let already = replies_sig.read().iter().any(|r| r.id == parsed.id);
+                                let already = replies_sig.peek().iter().any(|r| r.id == parsed.id);
                                 if !already {
                                     let pk = parsed.pubkey.clone();
                                     spawn(async move {
@@ -164,7 +169,10 @@ pub fn TopicPostDetail(topic: String, post_id: String) -> Element {
                     );
                     if let Ok(sub) = subscription_manager::spawn_subscription(
                         client,
-                        subscription_manager::SubTarget::Auto(sub_filter),
+                        subscription_manager::SubTarget::AutoMulti(vec![
+                            sub_filter_e,
+                            sub_filter_big_e,
+                        ]),
                         None,
                         is_stale_cb,
                         on_event,

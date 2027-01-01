@@ -38,6 +38,32 @@ pub struct TradeActionPanelProps {
     pub requires_payer_declaration: bool,
 }
 
+/// True when the counterparty's prior cooperative-cancel request is still armed
+/// on the daemon after the buyer marked fiat sent (`mostrod` keeps
+/// `order.cancel_initiator_pubkey` intact across `FiatSent`). Sending `Cancel`
+/// as the buyer in this state would immediately execute cooperative cancel step
+/// 2 and refund the seller's hold invoice after fiat was sent.
+pub(crate) fn is_buyer_cancel_blocked_after_fiat_sent(trade: &Trade) -> bool {
+    trade.is_buyer()
+        && trade.fiat_was_sent
+        && trade.cancel_initiator == Some(CancelInitiator::Peer)
+}
+
+fn should_show_release(trade: &Trade, is_cashu_trade: bool, cashu_experimental: bool) -> bool {
+    (matches!(trade.status, TradeStatus::FiatSent)
+        || (matches!(trade.status, TradeStatus::CancelPending) && trade.fiat_was_sent)
+        || matches!(trade.status, TradeStatus::Dispute))
+        && trade.is_seller()
+        && !(is_cashu_trade && cashu_experimental)
+}
+
+fn should_show_dispute(trade: &Trade, is_cashu_trade: bool) -> bool {
+    matches!(
+        trade.status,
+        TradeStatus::Active | TradeStatus::FiatSent | TradeStatus::CancelPending
+    ) || (is_cashu_trade && matches!(trade.status, TradeStatus::Settled))
+}
+
 fn rating_word(r: u8) -> &'static str {
     match r {
         1 => "Poor",
@@ -209,6 +235,9 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         .map(|r| r.config)
         .or_else(crate::stores::mostro::node_config::try_get);
     let is_cashu_trade = crate::stores::mostro::cashu_escrow::is_cashu_trade(t, node_cfg.as_ref());
+    let cashu_experimental = node_cfg
+        .as_ref()
+        .is_some_and(crate::stores::mostro::node_config::MostroNodeConfig::is_cashu_experimental);
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code);
     let show_settled_payout_banner =
         matches!(t.status, TradeStatus::Settled) && t.is_buyer() && !is_cashu_trade;
@@ -224,23 +253,23 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
     // Deduplicate: ScrupleSettlementPanel already renders "Share TXID in E2E Chat & Mark XSL Sent"
     // on Active XSL trades, so hide the bare "I Sent Fiat" button on Active XSL trades.
     let show_fiat_sent = matches!(t.status, TradeStatus::Active) && t.is_buyer() && !is_xsl;
-    // Cashu 2-of-3 trades release P2P via `CashuEscrowPanel` (Track B), never via
-    // Lightning `Action::Release`.
-    let show_release = (matches!(t.status, TradeStatus::FiatSent)
-        || (matches!(t.status, TradeStatus::CancelPending) && t.fiat_was_sent)
-        || matches!(t.status, TradeStatus::Dispute))
-        && t.is_seller()
-        && !is_cashu_trade;
+    // Hide `Action::Release` on Cashu ONLY for experimental daemons (`mostrod < 0.21.0`).
+    // Daemons `>= 0.21.0` require `Action::Release` alongside the P2P release signature
+    // so the daemon's NUT-07 release watcher advances `SettledHoldInvoice -> Success`.
+    let show_release = should_show_release(t, is_cashu_trade, cashu_experimental);
 
-    // Per `mostro/src/app/dispute.rs:90`, ONLY `Active` and `FiatSent` (plus active
-    // `CancelPending`) can open a dispute — never `CooperativelyCanceled`.
-    let show_dispute = matches!(
-        t.status,
-        TradeStatus::Active | TradeStatus::FiatSent | TradeStatus::CancelPending
-    );
+    // Per `mostro/src/app/dispute.rs:90`, `Active`, `FiatSent` (and `CancelPending`)
+    // can open a dispute — never `CooperativelyCanceled`. On Cashu 2-of-3 escrow
+    // trades (Track B/D), `Settled` also stays disputable if the seller releases
+    // without delivering a valid P2P signature.
+    let show_dispute = should_show_dispute(t, is_cashu_trade);
+
+    let peer_cancel_armed_after_fiat_sent = is_buyer_cancel_blocked_after_fiat_sent(t)
+        && matches!(t.status, TradeStatus::FiatSent | TradeStatus::Dispute);
 
     // Cancel is NOT offered on `Settled` (hold invoice already settled; daemon
-    // rejects with `CantDo(NotAllowedByStatus)`).
+    // rejects with `CantDo(NotAllowedByStatus)`) and is blocked for buyers when
+    // a peer's prior cancel request remains armed after `FiatSent`.
     let show_cancel = matches!(
         t.status,
         TradeStatus::Pending
@@ -252,7 +281,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
             | TradeStatus::Active
             | TradeStatus::FiatSent
             | TradeStatus::Dispute
-    );
+    ) && !peer_cancel_armed_after_fiat_sent;
 
     let user_initiated_cancel = matches!(t.status, TradeStatus::CancelPending)
         && t.cancel_initiator == Some(CancelInitiator::User);
@@ -282,6 +311,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         || show_rated_receipt
         || show_dispute
         || show_cancel
+        || peer_cancel_armed_after_fiat_sent
         || props.action_error.is_some();
 
     if !any_action_visible {
@@ -398,7 +428,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                 div { class: "p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl space-y-3",
                     div { class: "flex items-center justify-between gap-2",
                         p { class: "text-xs font-semibold text-amber-700 dark:text-amber-300",
-                            "Claim Slashed Bond"
+                            {i18n::tr("mostro.claim_bond")}
                         }
                         if bond_payout_sats > 0 {
                             span { class: "text-xs font-mono font-semibold text-amber-700 dark:text-amber-300 tabular-nums",
@@ -440,7 +470,11 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                                 }
                             }
                         },
-                        if bond_claim_expired { "Claim Window Expired" } else { "Submit Payout Invoice" }
+                        if bond_claim_expired {
+                            "Claim Window Expired"
+                        } else {
+                            {i18n::tr("mostro.submit_invoice")}
+                        }
                     }
                 }
             }
@@ -458,7 +492,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                     class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
                     disabled: props.busy,
                     onclick: move |_| fiat_sent_confirm_open.set(true),
-                    if is_xsl { "I Sent XSL" } else { "I Sent Fiat" }
+                    if is_xsl { "I Sent XSL" } else { {i18n::tr("mostro.fiat_sent")} }
                 }
             }
 
@@ -504,7 +538,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         class: "w-full px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-medium disabled:opacity-50 cursor-pointer",
                         disabled: props.busy,
                         onclick: move |_| accept_cancel_confirm_open.set(true),
-                        "Accept Cancel"
+                        {i18n::tr("mostro.accept_cancel")}
                     }
                 }
             }
@@ -512,7 +546,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
             if show_rating {
                 div { class: "space-y-2.5 pt-1",
                     div { class: "flex items-center justify-between gap-2",
-                        p { class: "text-xs font-medium text-muted-foreground", "Rate your counterparty" }
+                        p { class: "text-xs font-medium text-muted-foreground", {i18n::tr("mostro.rate_counterpart")} }
                         if *rating.read() > 0 {
                             span { class: "text-xs font-semibold text-amber-600 dark:text-amber-400",
                                 "{rating()} / 5 · {rating_word(*rating.read())}"
@@ -556,7 +590,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                                 let r = *rating.peek();
                                 (props.on_action)(TradeAction::Rate(r));
                             },
-                            "Submit {rating()} / 5 ({rating_word(*rating.read())}) Rating"
+                            {format!("{} ({} / 5 · {})", i18n::tr("mostro.submit_rating"), rating(), rating_word(*rating.read()))}
                         }
                     }
                 }
@@ -569,6 +603,23 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         span { "You rated {r}/5 ({rating_word(r)})" }
                     } else {
                         span { "Counterparty rated" }
+                    }
+                }
+            }
+
+            if peer_cancel_armed_after_fiat_sent {
+                div {
+                    role: "alert",
+                    class: "p-3 rounded-xl bg-destructive/10 border border-destructive/30 text-xs text-destructive space-y-1",
+                    p { class: "font-semibold",
+                        "Cancel blocked — counterparty cancel request still armed"
+                    }
+                    p {
+                        if is_xsl {
+                            "The counterparty requested cancellation before you marked XSL sent. Sending Cancel now would immediately refund the seller's escrow without reversing your XSL transfer. Open a Dispute instead if there is an issue."
+                        } else {
+                            "The counterparty requested cancellation before you marked fiat sent. Sending Cancel now would immediately refund the seller's escrow without reversing your fiat transfer. Open a Dispute instead if there is an issue."
+                        }
                     }
                 }
             }
@@ -588,7 +639,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                             class: "flex-1 px-3 py-2 border border-destructive/40 text-destructive rounded-xl text-xs font-medium hover:bg-destructive/10 disabled:opacity-50 transition cursor-pointer",
                             disabled: props.busy,
                             onclick: move |_| dispute_confirm_open.set(true),
-                            "Open Dispute"
+                            {i18n::tr("mostro.open_dispute")}
                         }
                     }
                     if show_cancel && !show_accept_cancel && !user_initiated_cancel {
@@ -597,7 +648,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                             class: "flex-1 px-3 py-2 border border-border rounded-xl text-xs text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-50 transition cursor-pointer",
                             disabled: props.busy,
                             onclick: move |_| cancel_confirm_open.set(true),
-                            "Cancel Trade"
+                            {i18n::tr("mostro.cancel_trade")}
                         }
                     }
                 }
@@ -647,10 +698,10 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
 
         if *dispute_confirm_open.read() {
             ConfirmModal {
-                title: "Open Dispute".to_string(),
+                title: i18n::tr("mostro.open_dispute"),
                 message: "Are you sure you want to open a dispute? A Mostro solver will be assigned to review evidence and resolve the trade.".to_string(),
-                confirm_text: Some("Open Dispute".to_string()),
-                cancel_text: Some("Cancel".to_string()),
+                confirm_text: Some(i18n::tr("mostro.open_dispute")),
+                cancel_text: Some(i18n::tr("common.cancel")),
                 destructive: true,
                 on_confirm: move |_| {
                     dispute_confirm_open.set(false);
@@ -677,7 +728,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                 confirm_text: Some(if t.fiat_was_sent {
                     "I Understand — Accept Cancel".to_string()
                 } else {
-                    "Accept Cancel".to_string()
+                    i18n::tr("mostro.accept_cancel")
                 }),
                 cancel_text: Some("Keep Trade Open".to_string()),
                 destructive: t.fiat_was_sent,
@@ -692,9 +743,9 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         if *cancel_confirm_open.read() {
             ConfirmModal {
                 title: i18n::tr("mostro.confirm_cancel_title"),
-                message: "Are you sure you want to cancel this trade? The counterparty will be notified.".to_string(),
-                confirm_text: Some("Yes, Cancel".to_string()),
-                cancel_text: Some("Keep Trade".to_string()),
+                message: i18n::tr("mostro.confirm_cancel_body"),
+                confirm_text: Some(i18n::tr("mostro.yes_cancel")),
+                cancel_text: Some(i18n::tr("mostro.keep_trade")),
                 on_confirm: move |_| {
                     cancel_confirm_open.set(false);
                     (props.on_action)(TradeAction::Cancel);
@@ -705,14 +756,16 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
 
         if *release_confirm_open.read() {
             {
-                let base_msg = if is_xsl {
-                    "Releasing settles the BTC escrow and pays out the buyer. This action is irreversible — only release after verifying the Scruple (XSL) on-chain payment."
+                let base_msg = if is_cashu_trade {
+                    "Notifies the Mostro daemon to enter Track B release (NUT-07 spend watch and ratings). Remember to also send your 2-of-3 P2P release signature in the Cashu Escrow panel after confirming receipt of payment.".to_string()
+                } else if is_xsl {
+                    "Releasing settles the BTC escrow and pays out the buyer. This action is irreversible — only release after verifying the Scruple (XSL) on-chain payment.".to_string()
                 } else {
-                    "Releasing settles the Lightning escrow and pays out the buyer. This action is irreversible — only release after you have confirmed receipt of the fiat payment."
+                    i18n::tr("mostro.confirm_release_body")
                 };
                 let full_msg = match &props.scruple_release_warning {
                     Some(warn) => format!("{warn}\n\n{base_msg}"),
-                    None => base_msg.to_string(),
+                    None => base_msg,
                 };
                 let is_danger = props
                     .scruple_release_warning
@@ -729,9 +782,9 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         confirm_text: Some(if props.scruple_release_warning.is_some() {
                             "Release Anyway".to_string()
                         } else {
-                            "Release".to_string()
+                            i18n::tr("mostro.release")
                         }),
-                        cancel_text: Some("Don't Release".to_string()),
+                        cancel_text: Some(i18n::tr("mostro.dont_release")),
                         destructive: props.scruple_release_warning.is_some(),
                         on_confirm: move |_| {
                             release_confirm_open.set(false);
@@ -756,5 +809,53 @@ fn format_deadline_countdown(secs: i64) -> String {
     } else {
         let minutes = (secs % 3600) / 60;
         format!("{hours}h {minutes}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::mostro::trade_store::{tests::default_test_trade, TradeRole};
+
+    #[test]
+    fn buyer_cancel_blocked_when_peer_cancel_armed_after_fiat_sent() {
+        let mut buyer_trade = default_test_trade(TradeStatus::FiatSent);
+        buyer_trade.kind = "sell".to_string();
+        buyer_trade.role = TradeRole::Taker; // buyer
+        buyer_trade.fiat_was_sent = true;
+        buyer_trade.cancel_initiator = Some(CancelInitiator::Peer);
+        assert!(is_buyer_cancel_blocked_after_fiat_sent(&buyer_trade));
+
+        // Seller is not blocked by the buyer-specific guard.
+        let mut seller_trade = buyer_trade.clone();
+        seller_trade.role = TradeRole::Maker; // seller
+        assert!(!is_buyer_cancel_blocked_after_fiat_sent(&seller_trade));
+
+        // Not blocked if cancel_initiator is None or User, or fiat was not sent.
+        let mut no_peer = buyer_trade.clone();
+        no_peer.cancel_initiator = None;
+        assert!(!is_buyer_cancel_blocked_after_fiat_sent(&no_peer));
+        let mut no_fiat = buyer_trade.clone();
+        no_fiat.fiat_was_sent = false;
+        assert!(!is_buyer_cancel_blocked_after_fiat_sent(&no_fiat));
+    }
+
+    #[test]
+    fn dispute_and_release_gating_match_cashu_tracks_and_version() {
+        let settled = default_test_trade(TradeStatus::Settled);
+        assert!(should_show_dispute(&settled, true));
+        assert!(!should_show_dispute(&settled, false));
+        let coop_canceled = default_test_trade(TradeStatus::CooperativelyCanceled);
+        assert!(!should_show_dispute(&coop_canceled, true));
+        assert!(!should_show_dispute(&coop_canceled, false));
+
+        let mut seller_fiat_sent = default_test_trade(TradeStatus::FiatSent);
+        seller_fiat_sent.kind = "sell".to_string();
+        seller_fiat_sent.role = TradeRole::Maker; // seller
+        assert!(should_show_release(&seller_fiat_sent, false, false));
+        // Cashu >= 0.21.0 (not experimental) MUST show Action::Release for Track B.
+        assert!(should_show_release(&seller_fiat_sent, true, false));
+        // Experimental Cashu (< 0.21.0) hides Action::Release.
+        assert!(!should_show_release(&seller_fiat_sent, true, true));
     }
 }

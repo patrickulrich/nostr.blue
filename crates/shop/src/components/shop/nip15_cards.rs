@@ -17,6 +17,7 @@ use crate::stores::{dms, nostr_client, profiles, shop_store};
 use crate::stores::ui::settings_store;
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use dioxus::router::Navigator;
 use nostr::prelude::ToBech32;
 use nostrblue_protocol::nip15::{
@@ -204,7 +205,7 @@ pub fn Nip15ProductCard(product: Nip15Product, #[props(default = false)] compact
                     }
                     if !in_stock {
                         span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-destructive/90 text-destructive-foreground",
-                            "Out of Stock"
+                            {tr("marketplace.out_of_stock")}
                         }
                     }
                 }

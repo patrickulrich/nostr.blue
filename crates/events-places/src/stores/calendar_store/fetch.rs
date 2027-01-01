@@ -675,9 +675,13 @@ pub async fn fetch_external_ics_feeds(
     window_end: i64,
     force_refresh: bool,
 ) -> Vec<(String, Result<usize, String>)> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let now_secs = crate::platform::timestamp::now_secs();
     let mut statuses = Vec::new();
     for feed in feeds.iter().filter(|f| f.enabled && !f.url.trim().is_empty()) {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return statuses;
+        }
         if !force_refresh {
             let fresh = ICS_FEED_FETCHED_AT
                 .lock()
@@ -695,6 +699,9 @@ pub async fn fetch_external_ics_feeds(
             }
         }
         let res = fetch_single_ics_feed(feed, window_start, window_end).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return statuses;
+        }
         match &res {
             Ok(events) => {
                 cache_external_ics_events(&feed.id, events.clone());

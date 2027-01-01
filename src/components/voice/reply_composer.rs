@@ -34,24 +34,31 @@ pub fn VoiceReplyComposer(
         };
 
     let handle_publish = move |_| {
-        let Some((bytes, duration, waveform, mime_type)) = audio_data.read().clone() else {
+        let Some((bytes, duration, waveform, mime_type)) = audio_data.peek().clone() else {
             return;
         };
-        if !can_publish {
+        if *is_publishing.peek() || !*HAS_SIGNER.peek() {
             return;
         }
         is_publishing.set(true);
         error_message.set(None);
         let event_for_reply = reply_event.clone();
-        let server_url = selected_server.read().clone();
-        let parent_root = event_for_reply.tags.iter().find_map(|tag| {
-            let tag_vec = tag.clone().to_vec();
-            if tag_vec.len() >= 4 && tag_vec[0] == "e" && tag_vec[3] == "root" {
-                Some(tag_vec[1].clone())
-            } else {
-                None
-            }
-        });
+        let server_url = selected_server.peek().clone();
+        let parent_root = nostr::nips::nip22::extract_root(&event_for_reply)
+            .and_then(|target| match target {
+                nostr::nips::nip22::CommentTarget::Event { id, .. } => Some(id.to_hex()),
+                _ => None,
+            })
+            .or_else(|| {
+                event_for_reply.tags.iter().find_map(|tag| {
+                    let tag_vec = tag.clone().to_vec();
+                    if tag_vec.len() >= 4 && tag_vec[0] == "e" && tag_vec[3] == "root" {
+                        Some(tag_vec[1].clone())
+                    } else {
+                        None
+                    }
+                })
+            });
         let thread_root_id = parent_root.unwrap_or_else(|| event_for_reply.id.to_hex());
 
         spawn(async move {

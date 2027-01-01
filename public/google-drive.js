@@ -115,8 +115,11 @@ window.nostrBlueDrive = {
 
   async signIn() {
     const accessToken = await this._getAccessToken();
+    const body = new URLSearchParams({ access_token: accessToken });
     const resp = await fetch(this.TOKENINFO_URL, {
-      headers: { Authorization: `Bearer ${accessToken}` },
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
     });
     if (!resp.ok) throw new Error("Failed to get token info");
     const info = await resp.json();

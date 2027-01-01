@@ -8,14 +8,17 @@
 //! Preserves strict `utils::bolt11::validate_invoice` network + amount bounds
 //! verification and NEVER auto-retries on `CoordinatorPayOutcome::Ambiguous`.
 
+#[cfg(feature = "cashu")]
+use crate::components::icons::WalletIcon;
 use crate::components::icons::{
-    AlertTriangleIcon, BoltIcon, ClockIcon, RefreshIcon, ShieldIcon, WalletIcon,
+    AlertTriangleIcon, BoltIcon, ClockIcon, RefreshIcon, ShieldIcon,
 };
 use crate::components::{CopyButton, QrCodeSvg, WalletRailPicker};
 use crate::services::payments::asset::PaymentAsset;
 use crate::services::payments::coordinator::{
     self, AvailableRailOption, CoordinatorPayOutcome, PaymentTarget, RailReadiness,
 };
+use crate::stores::mostro::i18n;
 use crate::utils::format::format_sats_with_separator;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
@@ -33,9 +36,12 @@ pub struct HoldInvoicePanelProps {
     /// daemon `bond_amount_pct` / `bond_base_amount_sats` to sanity-bound the bond.
     #[props(default = None)]
     pub expected_order_sats: Option<u64>,
-    /// Optional range-order upper notional bound in sats for maker bond sanity-capping.
+    /// Role-aware bond notional in satoshis resolved via
+    /// `nostrblue_mostro::resolve_mostro_bond_notional_sats` (maker: range max_fiat
+    /// with premium=0 / fixed sats / market single with premium=0; taker: fixed sats
+    /// or taken fiat slice with premium).
     #[props(default = None)]
-    pub max_order_notional_sats: Option<u64>,
+    pub bond_notional_sats: Option<u64>,
     /// Optional hosting daemon config (resolved via `resolve_daemon_for_trade`) so
     /// network, fee, and bond checks stay pinned to the trade's daemon.
     #[props(default = None)]
@@ -97,6 +103,7 @@ fn currencies_for_lnd_networks(lnd_networks: &[String]) -> Vec<lightning_invoice
             "testnet" | "testnet3" | "testnet4" => Some(lightning_invoice::Currency::BitcoinTestnet),
             "signet" => Some(lightning_invoice::Currency::Signet),
             "regtest" => Some(lightning_invoice::Currency::Regtest),
+            "simnet" => Some(lightning_invoice::Currency::Simnet),
             _ => None,
         };
         if let Some(c) = mapped
@@ -119,7 +126,7 @@ fn validate_hold_invoice(
     allowed_currencies: &[lightning_invoice::Currency],
     is_bond: bool,
     expected_order_sats: Option<u64>,
-    max_order_notional_sats: Option<u64>,
+    bond_notional_sats: Option<u64>,
     daemon_fee_rate: Option<f64>,
     bond_amount_pct: Option<f64>,
     bond_base_amount_sats: Option<u64>,
@@ -142,9 +149,11 @@ fn validate_hold_invoice(
     }
     let sats = amount_msats / 1000;
     if is_bond {
-        // Bound bond invoices against the daemon's advertised formula:
-        // `max(bond_amount_pct * notional_sats, bond_base_amount_sats)` + 15% FX/rounding
-        // drift tolerance, capped by an absolute safety ceiling.
+        // Bound bond invoices against the daemon's exact formula
+        // (`mostro/src/app/bond/math.rs::compute_bond_amount`):
+        // `max((notional_sats * bond_amount_pct).round(), bond_base_amount_sats)`
+        // (never `.ceil()`, never adding `order.fee`) + 15% FX/rounding drift
+        // tolerance (min 50 sats), capped by an absolute safety ceiling.
         if sats > MAX_BOND_INVOICE_ABSOLUTE_SATS {
             return Err(format!(
                 "Bond invoice ({} sats) exceeds safety ceiling ({} sats)",
@@ -152,23 +161,32 @@ fn validate_hold_invoice(
                 format_sats_with_separator(MAX_BOND_INVOICE_ABSOLUTE_SATS),
             ));
         }
-        let notional = max_order_notional_sats
+        let valid_pct = match bond_amount_pct {
+            Some(raw) if raw.is_finite() && (0.0..=1.0).contains(&raw) => Some(raw),
+            Some(raw) => {
+                return Err(format!(
+                    "Invalid daemon bond_amount_pct ({raw}); refusing bond invoice"
+                ));
+            }
+            None => None,
+        };
+        let notional = bond_notional_sats
             .filter(|&s| s > 0)
             .or_else(|| expected_order_sats.filter(|&s| s > 0));
-        let valid_pct = bond_amount_pct.filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0);
         let pct_bond = match (valid_pct, notional) {
-            (Some(pct), Some(n)) => Some(((n as f64) * pct).ceil() as u64),
+            (Some(pct), Some(n)) if pct > 0.0 => Some(((n as f64) * pct).round() as u64),
             _ => None,
         };
         let base_bond = bond_base_amount_sats;
-        // When `notional` is unknown on a market-priced order while a percentage
-        // bond rate is active (`pct > 0`), `bond_base_amount_sats` is ONLY the
-        // minimum floor — never treat it as a ceiling or larger maker bonds will
-        // be hard-blocked. Only cap by `base_bond` when no percentage rate applies.
+        // Always enforce `bond_base_amount_sats` ceiling whenever no active
+        // positive percentage rate applies (including when `notional` is known
+        // and `bond_amount_pct` is `None` or `Some(0.0)` — `W1-P1-16`).
+        // Only leave `expected_bond` unbounded by `base_bond` when a positive
+        // percentage rate IS active (`valid_pct > 0`) AND `notional` is unknown.
         let expected_bond = match (pct_bond, base_bond) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
-            (None, Some(b)) if notional.is_none() && valid_pct.is_none_or(|p| p == 0.0) => Some(b),
+            (None, Some(b)) if valid_pct.is_none_or(|p| p == 0.0) => Some(b),
             _ => None,
         };
         if let Some(exp) = expected_bond
@@ -254,9 +272,9 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
     }
 
     let header = if props.is_bond {
-        "Anti-Abuse Bond Invoice"
+        i18n::tr("mostro.pay_bond")
     } else {
-        "Escrow Hold Invoice"
+        "Escrow Hold Invoice".to_string()
     };
     let help_text = if props.is_bond {
         "Anti-abuse collateral held during the trade. Released on success, slashed if you lose a dispute."
@@ -349,7 +367,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
         &allowed_currencies,
         props.is_bond,
         props.expected_order_sats,
-        props.max_order_notional_sats,
+        props.bond_notional_sats,
         daemon_fee_rate,
         bond_amount_pct,
         bond_base_amount_sats,
@@ -454,7 +472,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
         let allowed_for_click = allowed_currencies.clone();
         let is_bond = props.is_bond;
         let expected_order_sats = props.expected_order_sats;
-        let max_order_notional_sats = props.max_order_notional_sats;
+        let bond_notional_sats = props.bond_notional_sats;
         let fee_rate = daemon_fee_rate;
         let bond_pct = bond_amount_pct;
         let bond_base = bond_base_amount_sats;
@@ -474,7 +492,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                 &allowed_for_click,
                 is_bond,
                 expected_order_sats,
-                max_order_notional_sats,
+                bond_notional_sats,
                 fee_rate,
                 bond_pct,
                 bond_base,
@@ -619,7 +637,11 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                             });
                         },
                         RefreshIcon { class: "w-3 h-3".to_string() }
-                        if *refreshing_nwc.read() { "Refreshing…" } else { "Refresh" }
+                        if *refreshing_nwc.read() {
+                            "Refreshing…"
+                        } else {
+                            {i18n::tr("common.refresh")}
+                        }
                     }
                 }
             }
@@ -846,6 +868,8 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                         format!("Pay {fmt} sats via NWC")
                                     }
                                 }
+                            } else if props.is_bond {
+                                {i18n::tr("mostro.pay_bond")}
                             } else {
                                 "Pay Hold Invoice"
                             }
@@ -977,6 +1001,86 @@ mod tests {
                 Some(1_000),
             )
             .is_err()
+        );
+
+        // W1-P1-16: When notional is known AND bond_amount_pct is None (or Some(0.0)),
+        // `bond_base_amount_sats` ceiling MUST STILL be enforced (never skipped).
+        assert!(
+            validate_hold_invoice(
+                &oversized,
+                &[Currency::Bitcoin],
+                true,
+                None,
+                Some(100_000),
+                Some(0.006),
+                None,
+                Some(1_000),
+            )
+            .is_err(),
+            "bond_base_amount_sats ceiling must apply when notional is Some and bond_amount_pct is None"
+        );
+        assert!(
+            validate_hold_invoice(
+                &oversized,
+                &[Currency::Bitcoin],
+                true,
+                None,
+                Some(100_000),
+                Some(0.006),
+                Some(0.0),
+                Some(1_000),
+            )
+            .is_err(),
+            "bond_base_amount_sats ceiling must apply when bond_amount_pct is 0.0"
+        );
+        let within_base = make_bolt11(Currency::Bitcoin, 1_100_000);
+        assert_eq!(
+            validate_hold_invoice(
+                &within_base,
+                &[Currency::Bitcoin],
+                true,
+                None,
+                Some(100_000),
+                Some(0.006),
+                None,
+                Some(1_000),
+            )
+            .unwrap(),
+            1_100
+        );
+
+        // Malformed bond_amount_pct fails closed.
+        assert!(
+            validate_hold_invoice(
+                &within_base,
+                &[Currency::Bitcoin],
+                true,
+                None,
+                Some(100_000),
+                None,
+                Some(f64::NAN),
+                Some(1_000),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_hold_invoice(
+                &within_base,
+                &[Currency::Bitcoin],
+                true,
+                None,
+                Some(100_000),
+                None,
+                Some(1.5),
+                Some(1_000),
+            )
+            .is_err()
+        );
+
+        // Simnet currency mapping is recognized.
+        assert_eq!(
+            currencies_for_lnd_networks(&["simnet".to_string()]),
+            vec![Currency::Simnet]
         );
     }
 }

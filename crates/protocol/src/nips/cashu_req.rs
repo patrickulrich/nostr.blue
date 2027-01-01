@@ -25,7 +25,7 @@ pub const CREQ_B_HRP: &str = "creqb";
 // ============================================================================
 
 /// Minimal RFC 8949 CBOR value sufficient for NUT-18 payment requests and Cashu V4 tokens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CborValue {
     Unsigned(u64),
     Negative(i128),
@@ -101,11 +101,48 @@ impl CborValue {
 }
 
 const MAX_CBOR_DEPTH: usize = 32;
-const MAX_CBOR_ITEMS: usize = 65_536;
+const MAX_CBOR_NODES: usize = 4_096;
+const MAX_CBOR_BYTES: usize = 256 * 1024;
+const MAX_CBOR_ITEMS: usize = 4_096;
+const MAX_CREQ_ENCODED_LEN: usize = 64 * 1024;
+
+struct CborDecodeBudget {
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+}
+
+impl CborDecodeBudget {
+    fn new() -> Self {
+        Self {
+            remaining_nodes: MAX_CBOR_NODES,
+            remaining_bytes: MAX_CBOR_BYTES,
+        }
+    }
+
+    fn take_node(&mut self) -> Result<(), String> {
+        if self.remaining_nodes == 0 {
+            return Err("CBOR: maximum decoded node budget exceeded".into());
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+
+    fn take_bytes(&mut self, n: usize) -> Result<(), String> {
+        if n > self.remaining_bytes {
+            return Err("CBOR: maximum decoded byte budget exceeded".into());
+        }
+        self.remaining_bytes -= n;
+        Ok(())
+    }
+}
 
 pub fn cbor_decode(bytes: &[u8]) -> Result<CborValue, String> {
+    if bytes.len() > MAX_CBOR_BYTES {
+        return Err("CBOR: input exceeds maximum byte budget".into());
+    }
     let mut pos = 0usize;
-    let val = cbor_decode_value(bytes, &mut pos, 0)?;
+    let mut budget = CborDecodeBudget::new();
+    let val = cbor_decode_value(bytes, &mut pos, 0, &mut budget)?;
     if pos != bytes.len() {
         return Err("CBOR: trailing bytes after root value".into());
     }
@@ -162,10 +199,16 @@ fn read_cbor_arg(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, String> {
     }
 }
 
-fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue, String> {
+fn cbor_decode_value(
+    bytes: &[u8],
+    pos: &mut usize,
+    depth: usize,
+    budget: &mut CborDecodeBudget,
+) -> Result<CborValue, String> {
     if depth > MAX_CBOR_DEPTH {
         return Err("CBOR: maximum nesting depth exceeded".into());
     }
+    budget.take_node()?;
     let head = *bytes.get(*pos).ok_or("CBOR: unexpected EOF")?;
     *pos += 1;
     let major = head >> 5;
@@ -179,10 +222,14 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
         }
         2 => {
             if ai == 31 {
-                // Indefinite-length byte string
+                // Indefinite-length byte string (RFC 8949 §3.2.3: definite byte chunks only)
                 let mut out = Vec::new();
                 while *pos < bytes.len() && bytes[*pos] != 0xff {
-                    match cbor_decode_value(bytes, pos, depth + 1)? {
+                    let chunk_head = bytes[*pos];
+                    if (chunk_head >> 5) != 2 || (chunk_head & 0x1f) == 31 {
+                        return Err("CBOR: non-definite byte chunk in indefinite byte string".into());
+                    }
+                    match cbor_decode_value(bytes, pos, depth + 1, budget)? {
                         CborValue::Bytes(chunk) => out.extend_from_slice(&chunk),
                         _ => return Err("CBOR: non-byte chunk in indefinite byte string".into()),
                     }
@@ -195,6 +242,7 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
             } else {
                 let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
                     .map_err(|_| "CBOR: byte string length overflow")?;
+                budget.take_bytes(len)?;
                 let end = pos
                     .checked_add(len)
                     .filter(|&e| e <= bytes.len())
@@ -208,7 +256,11 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
             if ai == 31 {
                 let mut out = String::new();
                 while *pos < bytes.len() && bytes[*pos] != 0xff {
-                    match cbor_decode_value(bytes, pos, depth + 1)? {
+                    let chunk_head = bytes[*pos];
+                    if (chunk_head >> 5) != 3 || (chunk_head & 0x1f) == 31 {
+                        return Err("CBOR: non-definite text chunk in indefinite text string".into());
+                    }
+                    match cbor_decode_value(bytes, pos, depth + 1, budget)? {
                         CborValue::Text(chunk) => out.push_str(&chunk),
                         _ => return Err("CBOR: non-text chunk in indefinite text string".into()),
                     }
@@ -221,6 +273,7 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
             } else {
                 let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
                     .map_err(|_| "CBOR: text string length overflow")?;
+                budget.take_bytes(len)?;
                 let end = pos
                     .checked_add(len)
                     .filter(|&e| e <= bytes.len())
@@ -239,7 +292,7 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
                     if items.len() >= MAX_CBOR_ITEMS {
                         return Err("CBOR: array exceeds item limit".into());
                     }
-                    items.push(cbor_decode_value(bytes, pos, depth + 1)?);
+                    items.push(cbor_decode_value(bytes, pos, depth + 1, budget)?);
                 }
                 if bytes.get(*pos) != Some(&0xff) {
                     return Err("CBOR: unterminated indefinite array".into());
@@ -249,12 +302,12 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
             } else {
                 let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
                     .map_err(|_| "CBOR: array length overflow")?;
-                if len > MAX_CBOR_ITEMS {
+                if len > MAX_CBOR_ITEMS || len > budget.remaining_nodes {
                     return Err("CBOR: array exceeds item limit".into());
                 }
                 let mut items = Vec::with_capacity(len.min(256));
                 for _ in 0..len {
-                    items.push(cbor_decode_value(bytes, pos, depth + 1)?);
+                    items.push(cbor_decode_value(bytes, pos, depth + 1, budget)?);
                 }
                 Ok(CborValue::Array(items))
             }
@@ -262,15 +315,17 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
         5 => {
             if ai == 31 {
                 let mut pairs: Vec<(CborValue, CborValue)> = Vec::new();
+                let mut seen_keys: std::collections::HashSet<CborValue> =
+                    std::collections::HashSet::new();
                 while *pos < bytes.len() && bytes[*pos] != 0xff {
                     if pairs.len() >= MAX_CBOR_ITEMS {
                         return Err("CBOR: map exceeds item limit".into());
                     }
-                    let k = cbor_decode_value(bytes, pos, depth + 1)?;
-                    if pairs.iter().any(|(existing, _)| existing == &k) {
+                    let k = cbor_decode_value(bytes, pos, depth + 1, budget)?;
+                    if !seen_keys.insert(k.clone()) {
                         return Err("CBOR: duplicate map key".into());
                     }
-                    let v = cbor_decode_value(bytes, pos, depth + 1)?;
+                    let v = cbor_decode_value(bytes, pos, depth + 1, budget)?;
                     pairs.push((k, v));
                 }
                 if bytes.get(*pos) != Some(&0xff) {
@@ -281,25 +336,27 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
             } else {
                 let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
                     .map_err(|_| "CBOR: map length overflow")?;
-                if len > MAX_CBOR_ITEMS {
+                if len > MAX_CBOR_ITEMS || len.saturating_mul(2) > budget.remaining_nodes {
                     return Err("CBOR: map exceeds item limit".into());
                 }
                 let mut pairs: Vec<(CborValue, CborValue)> = Vec::with_capacity(len.min(64));
+                let mut seen_keys: std::collections::HashSet<CborValue> =
+                    std::collections::HashSet::with_capacity(len.min(64));
                 for _ in 0..len {
-                    let k = cbor_decode_value(bytes, pos, depth + 1)?;
-                    if pairs.iter().any(|(existing, _)| existing == &k) {
+                    let k = cbor_decode_value(bytes, pos, depth + 1, budget)?;
+                    if !seen_keys.insert(k.clone()) {
                         return Err("CBOR: duplicate map key".into());
                     }
-                    let v = cbor_decode_value(bytes, pos, depth + 1)?;
+                    let v = cbor_decode_value(bytes, pos, depth + 1, budget)?;
                     pairs.push((k, v));
                 }
                 Ok(CborValue::Map(pairs))
             }
         }
         6 => {
-            // Semantic tag: consume tag number and unwrap inner item
+            // Semantic tag: consume tag number and unwrap inner item under the same budget
             let _tag = read_cbor_arg(bytes, pos, ai)?;
-            cbor_decode_value(bytes, pos, depth + 1)
+            cbor_decode_value(bytes, pos, depth + 1, budget)
         }
         7 => match ai {
             20 => Ok(CborValue::Bool(false)),
@@ -672,6 +729,9 @@ impl CashuPaymentRequest {
     }
 
     fn from_creqa_str(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_CREQ_ENCODED_LEN {
+            return Err("creqA payment request exceeds maximum length".into());
+        }
         let payload = raw
             .strip_prefix(CREQ_A_PREFIX)
             .ok_or("Missing creqA prefix")?;
@@ -859,12 +919,18 @@ impl CashuPaymentRequest {
     }
 
     fn from_creqb_str(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_CREQ_ENCODED_LEN {
+            return Err("creqb payment request exceeds maximum length".into());
+        }
         let checked = CheckedHrpstring::new::<Bech32m>(raw)
             .map_err(|e| format!("Invalid bech32m creqb: {e}"))?;
         let hrp = checked.hrp();
         if !hrp.as_str().eq_ignore_ascii_case(CREQ_B_HRP) {
             return Err("Invalid creqb HRP".into());
         }
+        checked
+            .validate_segwit_padding()
+            .map_err(|e| format!("Invalid bech32m padding in creqb: {e}"))?;
         let data: Vec<u8> = checked.byte_iter().collect();
         let mut pos = 0usize;
         let mut req = Self::default();
@@ -1775,5 +1841,93 @@ mod tests {
         let parsed = CashuPaymentRequest::from_str(&creqa_null).expect("explicit null accepted");
         assert_eq!(parsed.amount, None);
         assert_eq!(parsed.nut10, None);
+    }
+
+    #[test]
+    fn w2_p1_23_cbor_budget_hashset_dedup_and_creqb_case_handling() {
+        // 1. Global node budget caps large maps/arrays and semantic tag chains.
+        let mut big_arr = Vec::new();
+        cbor_encode_head(&mut big_arr, 4, (MAX_CBOR_NODES + 1) as u64);
+        big_arr.extend(std::iter::repeat_n(0x00u8, MAX_CBOR_NODES + 1));
+        assert!(cbor_decode(&big_arr).is_err());
+
+        // Indefinite map exceeding MAX_CBOR_NODES fails promptly in O(N) via HashSet.
+        let mut big_map = vec![0xbf]; // indefinite map
+        for i in 0..(MAX_CBOR_NODES as u64) {
+            cbor_encode_head(&mut big_map, 0, i);
+            big_map.push(0x00);
+        }
+        big_map.push(0xff);
+        assert!(cbor_decode(&big_map).is_err());
+
+        // Duplicate map keys with different CBOR integer encodings (0x00 vs 0x18 0x00) still collide.
+        let dup_non_canonical = vec![0xa2, 0x00, 0x01, 0x18, 0x00, 0x02];
+        assert!(cbor_decode(&dup_non_canonical).is_err());
+
+        // Major-type 6 semantic tags consume node budget & depth.
+        let mut tag_chain = vec![0xc0; MAX_CBOR_DEPTH + 2];
+        tag_chain.push(0x00);
+        assert!(cbor_decode(&tag_chain).is_err());
+
+        // Input exceeding MAX_CBOR_BYTES fails immediately.
+        let huge = vec![0x00; MAX_CBOR_BYTES + 1];
+        assert!(cbor_decode(&huge).is_err());
+
+        // 2. NUT-26 creqb1 accepts all-uppercase AND all-lowercase, rejects mixed case.
+        let upper = "CREQB1QYQQWER9D4HNZV3NQGQQSQQQQQQQQQQRAQPSQQGQQSQQZQG9QQVXSAR5WPEN5TE0D45KUAPWV4UXZMTSD3JJUCM0D5RQQRJRDANXVET9YPCXZ7TDV4H8GXHR3TQ";
+        let lower = upper.to_ascii_lowercase();
+        let mut mixed = lower.clone();
+        mixed.replace_range(0..1, "C");
+        assert_eq!(CashuPaymentRequest::from_str(upper).unwrap().amount, Some(1000));
+        assert_eq!(CashuPaymentRequest::from_str(&lower).unwrap().amount, Some(1000));
+        assert!(CashuPaymentRequest::from_str(&mixed).is_err());
+    }
+
+    #[test]
+    fn p2_16_creqb_rejects_non_zero_and_excess_bech32m_padding() {
+        use bech32::primitives::iter::{ByteIterExt, Fe32IterExt};
+        use bech32::Fe32;
+
+        // 11-byte TLV (tag 0x02 + 2-byte len + 8-byte amount = 11 bytes):
+        // 11 * 8 = 88 bits -> 18 fe32s (90 bits, 2 padding bits).
+        let mut tlv = Vec::new();
+        write_tlv(&mut tlv, 0x02, &1000u64.to_be_bytes()).unwrap();
+        assert_eq!(tlv.len(), 11);
+        let hrp = Hrp::parse_unchecked(CREQ_B_HRP);
+
+        // Baseline valid creqb1 decodes cleanly.
+        let valid = bech32::encode::<Bech32m>(hrp, &tlv).unwrap();
+        assert_eq!(CashuPaymentRequest::from_str(&valid).unwrap().amount, Some(1000));
+
+        // Non-zero trailing padding bit (set low bit of 18th fe32) with valid Bech32m checksum -> rejected.
+        let mut non_zero_fes: Vec<Fe32> = tlv.iter().copied().bytes_to_fes().collect();
+        assert_eq!(non_zero_fes.len() * 5 % 8, 2);
+        let last = non_zero_fes.pop().unwrap();
+        non_zero_fes.push(Fe32::try_from(last.to_u8() | 0b0000_0001).unwrap());
+        let bad_nonzero: String = non_zero_fes
+            .iter()
+            .copied()
+            .with_checksum::<Bech32m>(&hrp)
+            .chars()
+            .collect();
+        assert!(
+            CashuPaymentRequest::from_str(&bad_nonzero).is_err(),
+            "creqb with non-zero trailing padding bits must be rejected"
+        );
+
+        // Excess padding bits (>= 5): append one Fe32::Q -> 19 * 5 = 95 bits, 95 % 8 = 7 >= 5 -> rejected.
+        let mut excess_fes: Vec<Fe32> = tlv.iter().copied().bytes_to_fes().collect();
+        excess_fes.push(Fe32::Q);
+        assert_eq!(excess_fes.len() * 5 % 8, 7);
+        let bad_excess: String = excess_fes
+            .iter()
+            .copied()
+            .with_checksum::<Bech32m>(&hrp)
+            .chars()
+            .collect();
+        assert!(
+            CashuPaymentRequest::from_str(&bad_excess).is_err(),
+            "creqb with excess padding bits (>= 5) must be rejected"
+        );
     }
 }

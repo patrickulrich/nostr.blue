@@ -15,13 +15,17 @@ use nostr::event::Event as NostrEvent;
 
 #[component]
 pub fn ExerciseTemplateCard(event: NostrEvent) -> Element {
-    let template = match nip101e::parse_exercise_template(&event) {
-        Ok(t) => t,
-        Err(_) => return rsx! {},
+    let parsed_template = nip101e::parse_exercise_template(&event);
+    let author_pubkey = if parsed_template.is_ok() {
+        event.pubkey.to_string()
+    } else {
+        String::new()
     };
-    let author_pubkey = event.pubkey.to_string();
     let author_pubkey_for_display = author_pubkey.clone();
     let author_metadata = use_author_metadata(author_pubkey);
+    let Ok(template) = parsed_template else {
+        return rsx! {};
+    };
     let title = template
         .title
         .clone()

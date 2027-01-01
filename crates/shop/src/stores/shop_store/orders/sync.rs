@@ -13,12 +13,15 @@
 
 use nostrblue_protocol::CompactSortExt;
 use super::codec::{
-    build_order_message_wire_parts, canonical_payment_medium, canonicalize_shipping_coord,
-    compute_authoritative_seller_total, has_oversized_commerce_ext_tag, has_v2_event_order_tags,
-    is_bolt11_string, is_placeholder_payment_reference, is_valid_scruplepay_settled_proof,
-    looks_like_payment_request_reference, order_verify_mutex, parse_order_message_from_rumor,
-    validate_type2_bolt11_invoice, verify_incoming_seller_payment, OrderMessageContent,
-    SellerPriceError, SellerTotalBreakdown, SellerTotalContext,
+    build_order_message_wire_parts, build_seller_shipping_rates, canonical_payment_medium,
+    canonicalize_shipping_coord, compute_authoritative_seller_total,
+    has_oversized_commerce_ext_tag, has_v2_event_order_tags, is_bolt11_string,
+    is_placeholder_payment_reference, is_valid_scruplepay_settled_proof, order_verify_mutex,
+    parse_order_encrypted_file_rumor, parse_order_message_from_rumor,
+    validate_type2_bolt11_invoice, validate_type2_payment_reference_for_asset,
+    verify_incoming_seller_payment, OrderEncryptedFileDelivery, OrderMessageContent,
+    OrderReturnRequestRecord, ReturnRequestKind, ReturnRequestResolution, SellerPriceError,
+    SellerTotalBreakdown, SellerTotalContext,
 };
 use super::*;
 use crate::stores::shop_database::{
@@ -53,9 +56,16 @@ pub struct SellerOrganizerFeeRecord {
     pub warning: Option<String>,
 }
 
+const MAX_SELLER_ORGANIZER_FEE_RECORDS: usize = 512;
+
 static SELLER_ORGANIZER_FEE_RECORDS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, SellerOrganizerFeeRecord>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    std::sync::Mutex<lru::LruCache<String, SellerOrganizerFeeRecord>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(MAX_SELLER_ORGANIZER_FEE_RECORDS)
+            .expect("non-zero organizer fee cache capacity"),
+    ))
+});
 
 /// Look up the seller-side organizer fee verification record for `order`, if any.
 pub fn get_order_organizer_fee_record(order: &ShopOrder) -> Option<SellerOrganizerFeeRecord> {
@@ -63,12 +73,98 @@ pub fn get_order_organizer_fee_record(order: &ShopOrder) -> Option<SellerOrganiz
     SELLER_ORGANIZER_FEE_RECORDS
         .lock()
         .ok()
-        .and_then(|map| map.get(&key).cloned())
+        .and_then(|mut map| map.get(&key).cloned())
 }
 
 fn record_seller_organizer_fee(order_key: &str, record: SellerOrganizerFeeRecord) {
     if let Ok(mut map) = SELLER_ORGANIZER_FEE_RECORDS.lock() {
-        map.insert(order_key.to_string(), record);
+        map.put(order_key.to_string(), record);
+    }
+}
+
+/// Clear all seller-side organizer fee verification records, encrypted file projections,
+/// and structured return/refund/exchange projections (called on logout via `shop_store::clear_caches`).
+pub(super) fn clear_organizer_fee_records() {
+    SELLER_ORGANIZER_FEE_RECORDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    ORDER_ENCRYPTED_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    ORDER_RETURN_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+static ORDER_ENCRYPTED_FILES: std::sync::LazyLock<
+    std::sync::Mutex<lru::LruCache<String, Vec<OrderEncryptedFileDelivery>>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(MAX_SELLER_ORGANIZER_FEE_RECORDS)
+            .expect("non-zero encrypted files cache capacity"),
+    ))
+});
+
+/// Look up projected NIP-17 `kind:15` encrypted digital-goods files delivered for `order`.
+pub fn get_order_encrypted_files(order: &ShopOrder) -> Vec<OrderEncryptedFileDelivery> {
+    let key = composite_order_key_for_order(order);
+    ORDER_ENCRYPTED_FILES
+        .lock()
+        .ok()
+        .and_then(|mut map| map.get(&key).cloned())
+        .unwrap_or_default()
+}
+
+pub(super) fn record_order_encrypted_file(
+    order_key: &str,
+    delivery: OrderEncryptedFileDelivery,
+) {
+    if let Ok(mut map) = ORDER_ENCRYPTED_FILES.lock() {
+        let mut list = map.get(order_key).cloned().unwrap_or_default();
+        if !list
+            .iter()
+            .any(|existing| existing.rumor_id == delivery.rumor_id)
+        {
+            list.push(delivery);
+        }
+        map.put(order_key.to_string(), list);
+    }
+}
+
+fn set_order_encrypted_files(order_key: &str, files: Vec<OrderEncryptedFileDelivery>) {
+    if let Ok(mut map) = ORDER_ENCRYPTED_FILES.lock() {
+        if files.is_empty() {
+            map.pop(order_key);
+        } else {
+            map.put(order_key.to_string(), files);
+        }
+    }
+}
+
+static ORDER_RETURN_REQUESTS: std::sync::LazyLock<
+    std::sync::Mutex<lru::LruCache<String, OrderReturnRequestRecord>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(MAX_SELLER_ORGANIZER_FEE_RECORDS)
+            .expect("non-zero return requests cache capacity"),
+    ))
+});
+
+/// Look up the structured return/refund/exchange request & merchant review status for `order`.
+pub fn get_order_return_request(order: &ShopOrder) -> Option<OrderReturnRequestRecord> {
+    let key = composite_order_key_for_order(order);
+    ORDER_RETURN_REQUESTS
+        .lock()
+        .ok()
+        .and_then(|mut map| map.get(&key).cloned())
+}
+
+pub(super) fn record_order_return_request(order_key: &str, record: OrderReturnRequestRecord) {
+    if let Ok(mut map) = ORDER_RETURN_REQUESTS.lock() {
+        map.put(order_key.to_string(), record);
     }
 }
 
@@ -106,6 +202,102 @@ pub(super) enum SellerOrganizerFeeCheck {
         expected_sats: u64,
         reason: String,
     },
+}
+
+/// Convert an Event Market order's authorized **product-plus-shipping** total (no fee-on-fee;
+/// pickup orders have `shipping == 0`) from its settlement asset into BTC satoshis (`W1-P1-17`).
+pub(super) fn convert_order_total_to_sats_for_organizer_fee(
+    order_asset: crate::services::payments::asset::PaymentAsset,
+    commerce_total_minor: u64,
+    rates: &nostrblue_protocol::nip99_commerce::ShippingPricingRates,
+) -> std::result::Result<u64, String> {
+    use crate::services::payments::asset::PaymentAsset;
+    match order_asset {
+        PaymentAsset::BtcSats => Ok(commerce_total_minor),
+        PaymentAsset::BchSats => nostrblue_protocol::nip99_commerce::convert_shipping_minor_exact(
+            commerce_total_minor,
+            "BCH-SAT",
+            "SATS",
+            rates,
+        )
+        .map_err(|_| {
+            "Live BTC/BCH FX rates unavailable to verify Event Market organizer fee".to_string()
+        }),
+        PaymentAsset::ScrupleGrains => {
+            nostrblue_protocol::nip99_commerce::convert_shipping_minor_exact(
+                commerce_total_minor,
+                "GRAINS",
+                "SATS",
+                rates,
+            )
+            .map_err(|_| {
+                "Live BTC/Scruple FX rates unavailable to verify Event Market organizer fee"
+                    .to_string()
+            })
+        }
+    }
+}
+
+/// Asset-aware seller-side Event Market organizer fee verifier (`W1-P1-17`):
+/// - Computes fees over the canonical **product-plus-shipping** total (no fee-on-fee).
+/// - Returns `NotRequired` cleanly for fee-free markets across ALL assets (even offline).
+/// - Fails closed (`Unverified`) on malformed fee metadata, future-dated rosters, expired
+///   active fees (`order_created_at >= expires_at`), or missing FX rates for BCH/Scruple
+///   orders on active-fee markets.
+pub(super) fn verify_seller_organizer_fee_for_asset(
+    order_asset: crate::services::payments::asset::PaymentAsset,
+    commerce_total_minor: u64,
+    roster: &nostrblue_protocol::nip99_commerce::EventMarketRoster,
+    order_created_at: u64,
+    claimed_fee_sats: Option<u64>,
+    claimed_fee_proof: Option<&str>,
+    rates: &nostrblue_protocol::nip99_commerce::ShippingPricingRates,
+) -> SellerOrganizerFeeCheck {
+    if roster.organizer_fee_malformed {
+        return SellerOrganizerFeeCheck::Unverified {
+            expected_sats: 0,
+            reason: "Event market declares malformed organizer fee terms".to_string(),
+        };
+    }
+    if roster.created_at > order_created_at {
+        return SellerOrganizerFeeCheck::Unverified {
+            expected_sats: 0,
+            reason: format!(
+                "Event market roster created_at ({}) is in the future (now={order_created_at})",
+                roster.created_at
+            ),
+        };
+    }
+    let Some(ref fee) = roster.organizer_fee else {
+        return SellerOrganizerFeeCheck::NotRequired;
+    };
+    if !fee.is_active() {
+        return SellerOrganizerFeeCheck::NotRequired;
+    }
+    if fee.is_expired_at(order_created_at) {
+        return SellerOrganizerFeeCheck::Unverified {
+            expected_sats: 0,
+            reason: "Event market organizer fee terms have expired".to_string(),
+        };
+    }
+    let commerce_total_sats =
+        match convert_order_total_to_sats_for_organizer_fee(order_asset, commerce_total_minor, rates)
+        {
+            Ok(sats) => sats,
+            Err(reason) => {
+                return SellerOrganizerFeeCheck::Unverified {
+                    expected_sats: 0,
+                    reason,
+                };
+            }
+        };
+    verify_seller_organizer_fee(
+        commerce_total_sats,
+        roster,
+        order_created_at,
+        claimed_fee_sats,
+        claimed_fee_proof,
+    )
 }
 
 /// Verify buyer-reported `organizer_fee_sats` and `organizer_fee_proof` against the
@@ -339,7 +531,10 @@ pub fn resolve_order_causal_status(order: &ShopOrder) -> Option<CausalOrderStatu
                     .map(|s| s.to_ascii_lowercase()),
                 OrderMessageKind::StatusUpdate => {
                     let st = entry.status.as_deref()?.trim().to_ascii_lowercase();
-                    if st == "refund_requested" {
+                    if matches!(
+                        st.as_str(),
+                        "refund_requested" | "refund_accepted" | "refund_declined"
+                    ) {
                         return None;
                     }
                     Some(st)
@@ -431,7 +626,7 @@ pub(super) async fn persist_local_order_rumor(
     rumor: &nostr::event::UnsignedEvent,
 ) {
     let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
+        super::ensure_shop_db_for_current_account().await.ok()
     } else {
         None
     };
@@ -886,6 +1081,8 @@ where
                     OrderMessageKind::StatusUpdate => {
                         if let Some(ref st) = entry.status
                             && !st.eq_ignore_ascii_case("refund_requested")
+                            && !st.eq_ignore_ascii_case("refund_accepted")
+                            && !st.eq_ignore_ascii_case("refund_declined")
                             && !st.starts_with("accepted_amount:")
                         {
                             transitions.push(StatusTransitionRecord {
@@ -1273,25 +1470,58 @@ where
                 }
             }
 
-            // Verify and store Event Market organizer fee sats/proof on seller sync (`P1-40`).
+            // Verify and store Event Market organizer fee sats/proof on seller sync (`P1-40`, `W1-P1-17`):
+            // - Uses live cached roster when available, falling back directly to the embedded
+            //   verified `kind:30409` roster snapshot from `verified_evidence` (eliminating cold-cache bypass).
+            // - Computes fees over the canonical product-plus-shipping total across BTC, BCH, and Scruple,
+            //   converting BCH/Scruple via exact rational FX and failing closed when FX is absent.
             let order_composite_key =
                 composite_order_key(&msg.order_id, &buyer_pubkey, &merchant_pubkey);
-            let cached_bundle = event_market_coord.as_deref().and_then(|mkt| {
+            let cached_roster = event_market_coord.as_deref().and_then(|mkt| {
                 if dioxus::core::Runtime::try_current().is_some() {
                     let key = normalize_shop_coord(mkt);
-                    EVENT_MARKETS_STORE.resolve().peek_entry(&key)
+                    EVENT_MARKETS_STORE
+                        .resolve()
+                        .peek_entry(&key)
+                        .map(|b| b.roster)
                 } else {
                     None
                 }
             });
-            if let Some(bundle) = cached_bundle {
-                let fee_subtotal_sats = if is_scruple || is_bch { 0 } else { total_sats };
-                match verify_seller_organizer_fee(
-                    fee_subtotal_sats,
-                    &bundle.roster,
+            let embedded_roster = if cached_roster.is_none() && has_v2_event_order_tags(&c_rec.rumor)
+            {
+                parse_event_order_tags(&c_rec.rumor)
+                    .ok()
+                    .flatten()
+                    .and_then(|et| {
+                        et.verified_evidence
+                            .get(&et.market_event_id)
+                            .and_then(|ev| {
+                                nostrblue_protocol::nip99_commerce::parse_event_market_roster(ev)
+                                    .ok()
+                            })
+                    })
+            } else {
+                None
+            };
+            let resolved_roster = cached_roster.or(embedded_roster);
+            if let Some(roster) = resolved_roster {
+                let commerce_total_minor = if is_scruple {
+                    amount_grains.unwrap_or(0)
+                } else if is_bch {
+                    amount_bch_sats.unwrap_or(0)
+                } else {
+                    total_sats
+                };
+                let rates = build_seller_shipping_rates();
+                match verify_seller_organizer_fee_for_asset(
+                    order_asset,
+                    commerce_total_minor,
+                    &roster,
                     c_rec.created_at,
                     claimed_organizer_fee_sats,
                     claimed_organizer_fee_proof.as_deref(),
+                    &rates,
                 ) {
                     SellerOrganizerFeeCheck::NotRequired => {
                         if claimed_organizer_fee_sats.is_some()
@@ -1470,6 +1700,8 @@ where
         .map(|(_, pk, _)| pk);
     let mut active_ready_event_id: Option<String> = active_future_market_ready_event_id(&order);
     let mut pending_seller_proofs: Vec<PendingSellerPaymentProof> = Vec::new();
+    let mut projected_encrypted_files: Vec<OrderEncryptedFileDelivery> = Vec::new();
+    let mut projected_return_request: Option<OrderReturnRequestRecord> = None;
 
     for (idx, rec) in decoded.iter().enumerate() {
         if Some(idx) == creation_idx {
@@ -1650,6 +1882,65 @@ where
                     kind: OrderMessageKind::Message,
                     status: None,
                     summary: body.to_string(),
+                    reopens_event_id: None,
+                    tracking_number: None,
+                    carrier: None,
+                },
+            );
+            order.updated_at = order.updated_at.max(ts);
+            continue;
+        }
+
+        // 2b. NIP-17 Kind-15 AES-GCM Encrypted Digital-Goods File Delivery (`3.14e`).
+        if kind_num == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE {
+            let Some((parsed_oid, delivery)) = parse_order_encrypted_file_rumor(&rec.rumor) else {
+                continue;
+            };
+            if parsed_oid != order.order_id {
+                continue;
+            }
+            // Only the merchant can deliver encrypted digital files for this order.
+            if !sender_is_merchant(&order.merchant_pubkey, Some(sender)) {
+                continue;
+            }
+            let cur_res = resolve_causal_order_status_detailed(&transitions);
+            let cur_st = cur_res
+                .as_ref()
+                .map(|r| map_causal_status_to_enum(&r.effective_status))
+                .unwrap_or(order.status);
+            if cur_st == OrderStatus::Cancelled {
+                continue;
+            }
+            if !projected_encrypted_files
+                .iter()
+                .any(|existing| existing.rumor_id == delivery.rumor_id)
+            {
+                projected_encrypted_files.push(delivery.clone());
+            }
+            order.digital_content_hash = Some(delivery.plaintext_sha256.clone());
+            order.shipping_status = Some(ShippingStatus::Delivered);
+            order.delivered_at = Some(order.delivered_at.unwrap_or(ts));
+            if cur_st != OrderStatus::Completed {
+                transitions.push(StatusTransitionRecord {
+                    event_id: rid.to_string(),
+                    timestamp: ts,
+                    status: "completed".into(),
+                    reopens_event_id: None,
+                });
+            }
+            let fname = delivery
+                .filename
+                .as_deref()
+                .unwrap_or("encrypted-file");
+            push_timeline_entry(
+                &mut order,
+                OrderTimelineEntry {
+                    event_id: rid.to_string(),
+                    timestamp: ts,
+                    actor_pubkey: sender.to_string(),
+                    kind: OrderMessageKind::ShippingUpdate,
+                    status: Some("delivered".into()),
+                    summary: format!("Encrypted digital file delivered ({fname})"),
                     reopens_event_id: None,
                     tracking_number: None,
                     carrier: None,
@@ -1901,6 +2192,80 @@ where
                     && !is_explicit_buyer_proof
                 {
                     // NEVER mark OrderStatus::Confirmed on Type-2 PaymentRequest (`P1-114`)!
+                    // Reject Type-2 requests on `Completed`, already-paid, or un-reopened
+                    // `Cancelled` orders (`P0-20`).
+                    let cur_causal = resolve_causal_order_status_detailed(&transitions);
+                    let cur_status = cur_causal
+                        .as_ref()
+                        .map(|r| map_causal_status_to_enum(&r.effective_status))
+                        .unwrap_or(order.status);
+                    let is_actively_cancelled = cur_causal
+                        .as_ref()
+                        .is_some_and(|r| r.active_cancellation.is_some())
+                        || cur_status == OrderStatus::Cancelled;
+                    let is_already_paid_or_completed = cur_status == OrderStatus::Completed
+                        || order.paid_at.is_some()
+                        || order.payment_verified_at.is_some();
+                    if is_actively_cancelled || is_already_paid_or_completed {
+                        let reason = if is_actively_cancelled {
+                            "Cannot apply payment request to a cancelled order"
+                        } else {
+                            "Cannot apply payment request to an already paid or completed order"
+                        };
+                        push_timeline_entry(
+                            &mut order,
+                            OrderTimelineEntry {
+                                event_id: rid.to_string(),
+                                timestamp: ts,
+                                actor_pubkey: sender.to_string(),
+                                kind: OrderMessageKind::PaymentRequest,
+                                status: Some("rejected_invoice".into()),
+                                summary: format!("Rejected invalid merchant invoice ({reason})"),
+                                reopens_event_id: None,
+                                tracking_number: None,
+                                carrier: None,
+                            },
+                        );
+                        order.updated_at = order.updated_at.max(ts);
+                        continue;
+                    }
+
+                    // Enforce Type-2 `["expiration", "<unix_ts>"]` across ALL payment rails (`P0-20`).
+                    let type2_expires_at = msg
+                        .payload
+                        .get("expiration")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&exp| exp > 0);
+                    if let Some(exp_ts) = type2_expires_at
+                        && now_secs_val >= exp_ts
+                    {
+                        push_timeline_entry(
+                            &mut order,
+                            OrderTimelineEntry {
+                                event_id: rid.to_string(),
+                                timestamp: ts,
+                                actor_pubkey: sender.to_string(),
+                                kind: OrderMessageKind::PaymentRequest,
+                                status: Some("rejected_invoice".into()),
+                                summary: "Rejected invalid merchant invoice (Payment request has expired)"
+                                    .to_string(),
+                                reopens_event_id: None,
+                                tracking_number: None,
+                                carrier: None,
+                            },
+                        );
+                        order.updated_at = order.updated_at.max(ts);
+                        continue;
+                    }
+
+                    let order_asset = if order.is_scruple() {
+                        crate::services::payments::asset::PaymentAsset::ScrupleGrains
+                    } else if order.is_bch() {
+                        crate::services::payments::asset::PaymentAsset::BchSats
+                    } else {
+                        crate::services::payments::asset::PaymentAsset::BtcSats
+                    };
+
                     let requested_amount = extract_type2_requested_amount(&order, &msg.payload);
                     let expected_sats_for_invoice = if !order.is_scruple() && !order.is_bch() {
                         requested_amount
@@ -1916,8 +2281,8 @@ where
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
 
-                    // Validate BOLT11 invoices (network/mainnet, expiry, amount, payment_hash)
-                    // and recognize BTC on-chain, LUD-16, LNURL, BOLT12, Cashu, BCH, Scruple.
+                    // Validate BOLT11 invoices (BTC-only, mainnet, expiry, amount, payment_hash)
+                    // and enforce strict order-asset compatibility across ALL rails (`P0-20`).
                     let mut rejected_reason: Option<String> = None;
                     let mut valid_options: Vec<OrderPaymentOption> = Vec::new();
                     for opt in &parsed_options {
@@ -1928,6 +2293,14 @@ where
                             .unwrap_or(opt.reference.as_str())
                             .trim();
                         if is_bolt11_string(ref_val) {
+                            if order_asset != crate::services::payments::asset::PaymentAsset::BtcSats
+                            {
+                                rejected_reason = Some(
+                                    "Cross-asset BOLT11 invoice rejected for non-BTC order"
+                                        .to_string(),
+                                );
+                                continue;
+                            }
                             match validate_type2_bolt11_invoice(
                                 ref_val,
                                 expected_sats_for_invoice,
@@ -1944,32 +2317,68 @@ where
                                     rejected_reason = Some(err);
                                 }
                             }
-                        } else if looks_like_payment_request_reference(Some(&opt.medium), ref_val) {
-                            valid_options.push(opt.clone());
-                        }
-                    }
-
-                    let mut valid_primary_req: Option<String> = None;
-                    if let Some(ref raw_req) = proof_or_req {
-                        if is_bolt11_string(raw_req) {
-                            match validate_type2_bolt11_invoice(
-                                raw_req,
-                                expected_sats_for_invoice,
-                                expected_pay_hash,
-                                now_secs_val,
+                        } else {
+                            match validate_type2_payment_reference_for_asset(
+                                order_asset,
+                                Some(&opt.medium),
+                                ref_val,
                             ) {
-                                Ok(_) => valid_primary_req = Some(raw_req.clone()),
+                                Ok(()) => valid_options.push(opt.clone()),
                                 Err(err) => {
                                     log::warn!(
-                                        "Rejected invalid Type-2 primary BOLT11 on order {}: {}",
+                                        "Rejected invalid Type-2 payment option on order {}: {}",
                                         order.order_id,
                                         err
                                     );
                                     rejected_reason = Some(err);
                                 }
                             }
-                        } else if looks_like_payment_request_reference(method.as_deref(), raw_req) {
-                            valid_primary_req = Some(raw_req.clone());
+                        }
+                    }
+
+                    let mut valid_primary_req: Option<String> = None;
+                    if let Some(ref raw_req) = proof_or_req {
+                        if is_bolt11_string(raw_req) {
+                            if order_asset != crate::services::payments::asset::PaymentAsset::BtcSats
+                            {
+                                rejected_reason = Some(
+                                    "Cross-asset BOLT11 invoice rejected for non-BTC order"
+                                        .to_string(),
+                                );
+                            } else {
+                                match validate_type2_bolt11_invoice(
+                                    raw_req,
+                                    expected_sats_for_invoice,
+                                    expected_pay_hash,
+                                    now_secs_val,
+                                ) {
+                                    Ok(_) => valid_primary_req = Some(raw_req.clone()),
+                                    Err(err) => {
+                                        log::warn!(
+                                            "Rejected invalid Type-2 primary BOLT11 on order {}: {}",
+                                            order.order_id,
+                                            err
+                                        );
+                                        rejected_reason = Some(err);
+                                    }
+                                }
+                            }
+                        } else {
+                            match validate_type2_payment_reference_for_asset(
+                                order_asset,
+                                method.as_deref(),
+                                raw_req,
+                            ) {
+                                Ok(()) => valid_primary_req = Some(raw_req.clone()),
+                                Err(err) => {
+                                    log::warn!(
+                                        "Rejected invalid Type-2 primary request on order {}: {}",
+                                        order.order_id,
+                                        err
+                                    );
+                                    rejected_reason = Some(err);
+                                }
+                            }
                         }
                     }
 
@@ -2168,8 +2577,35 @@ where
                     if !is_participant {
                         continue;
                     }
+                    let req_kind = msg
+                        .payload
+                        .get("request_type")
+                        .and_then(|v| v.as_str())
+                        .and_then(ReturnRequestKind::from_wire)
+                        .unwrap_or(ReturnRequestKind::Refund);
+                    let req_reason = msg
+                        .payload
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
                     order.refund_requested = true;
                     order.updated_at = order.updated_at.max(ts);
+                    projected_return_request = Some(OrderReturnRequestRecord {
+                        order_id: order.order_id.clone(),
+                        request_rumor_id: rid.to_string(),
+                        request_kind: req_kind,
+                        reason: req_reason.clone(),
+                        requested_by: sender.to_string(),
+                        requested_at: ts,
+                        resolution: ReturnRequestResolution::PendingReview,
+                    });
+                    let summary_text = if req_reason.is_empty() {
+                        format!("Buyer requested {}", req_kind.label())
+                    } else {
+                        format!("Buyer requested {}: {}", req_kind.label(), req_reason)
+                    };
                     push_timeline_entry(
                         &mut order,
                         OrderTimelineEntry {
@@ -2178,11 +2614,76 @@ where
                             actor_pubkey: sender.to_string(),
                             kind: OrderMessageKind::StatusUpdate,
                             status: Some("refund_requested".into()),
-                            summary: if is_buyer {
-                                "Buyer requested a refund".into()
-                            } else {
-                                "Refund requested".into()
-                            },
+                            summary: summary_text,
+                            reopens_event_id: None,
+                            tracking_number: None,
+                            carrier: None,
+                        },
+                    );
+                    continue;
+                }
+                if matches!(raw_lower.as_str(), "refund_accepted" | "refund_declined") {
+                    // Strictly merchant-only: buyers may never self-accept a return/refund/exchange!
+                    if !sender_is_merchant(&order.merchant_pubkey, Some(sender)) {
+                        continue;
+                    }
+                    if projected_return_request.is_none() && !order.refund_requested {
+                        continue;
+                    }
+                    let accepted = raw_lower == "refund_accepted";
+                    let res_note = msg
+                        .payload
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let resolution = if accepted {
+                        ReturnRequestResolution::Accepted {
+                            note: res_note.clone(),
+                            resolved_at: ts,
+                            rumor_id: rid.to_string(),
+                        }
+                    } else {
+                        ReturnRequestResolution::Declined {
+                            note: res_note.clone(),
+                            resolved_at: ts,
+                            rumor_id: rid.to_string(),
+                        }
+                    };
+                    let kind_label = projected_return_request
+                        .as_ref()
+                        .map(|r| r.request_kind.label())
+                        .unwrap_or("Refund");
+                    if let Some(ref mut existing) = projected_return_request {
+                        existing.resolution = resolution;
+                    } else {
+                        projected_return_request = Some(OrderReturnRequestRecord {
+                            order_id: order.order_id.clone(),
+                            request_rumor_id: rid.to_string(),
+                            request_kind: ReturnRequestKind::Refund,
+                            reason: String::new(),
+                            requested_by: order.buyer_pubkey.clone(),
+                            requested_at: order.created_at,
+                            resolution,
+                        });
+                    }
+                    order.refund_requested = false;
+                    order.updated_at = order.updated_at.max(ts);
+                    let verb = if accepted { "accepted" } else { "declined" };
+                    let summary = match res_note {
+                        Some(ref n) => format!("Merchant {verb} {kind_label} request: {n}"),
+                        None => format!("Merchant {verb} {kind_label} request"),
+                    };
+                    push_timeline_entry(
+                        &mut order,
+                        OrderTimelineEntry {
+                            event_id: rid.to_string(),
+                            timestamp: ts,
+                            actor_pubkey: sender.to_string(),
+                            kind: OrderMessageKind::StatusUpdate,
+                            status: Some(raw_lower),
+                            summary,
                             reopens_event_id: None,
                             tracking_number: None,
                             carrier: None,
@@ -2499,6 +3000,17 @@ where
                 }
                 if is_refund && sender_is_buyer(&order.buyer_pubkey, Some(sender)) {
                     order.refund_requested = true;
+                    if projected_return_request.is_none() {
+                        projected_return_request = Some(OrderReturnRequestRecord {
+                            order_id: order.order_id.clone(),
+                            request_rumor_id: rid.to_string(),
+                            request_kind: ReturnRequestKind::Refund,
+                            reason: text.to_string(),
+                            requested_by: sender.to_string(),
+                            requested_at: ts,
+                            resolution: ReturnRequestResolution::PendingReview,
+                        });
+                    }
                 }
                 push_timeline_entry(
                     &mut order,
@@ -2528,6 +3040,14 @@ where
     if let Some(res) = resolve_causal_order_status_detailed(&transitions) {
         order.status = map_causal_status_to_enum(&res.effective_status);
         order.reopened_from = res.last_reopened_event_id;
+    }
+
+    let proj_order_key = composite_order_key_for_order(&order);
+    if !projected_encrypted_files.is_empty() {
+        set_order_encrypted_files(&proj_order_key, projected_encrypted_files);
+    }
+    if let Some(ret_rec) = projected_return_request {
+        record_order_return_request(&proj_order_key, ret_rec);
     }
 
     Some(ProjectedOrderOutcome {
@@ -2979,14 +3499,7 @@ pub(super) async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) ->
     let my_pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex().to_ascii_lowercase())
         .map_err(|_| "Not authenticated".to_string())?;
-    let db = if dioxus::core::Runtime::try_current().is_some() {
-        SHOP_DB.peek().clone()
-    } else {
-        None
-    };
-    let Some(db) = db else {
-        return Err("ShopDatabase not initialized yet".to_string());
-    };
+    let db = super::ensure_shop_db_for_current_account().await?;
 
     let mut owned_rumor = rumor.clone();
     owned_rumor.ensure_id();
@@ -3071,6 +3584,11 @@ pub(super) async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) ->
                 return Ok(());
             };
             (subj, false, None)
+        } else if kind_num == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE {
+            let Some((oid, _)) = parse_order_encrypted_file_rumor(&owned_rumor) else {
+                return Ok(());
+            };
+            (oid, false, None)
         } else if kind_num == KIND_ORDER_MESSAGE {
             let Some(msg) = decode_validated_kind16_rumor(&owned_rumor) else {
                 return Ok(());
@@ -3274,7 +3792,8 @@ pub async fn listen_for_order_updates() -> Result<()> {
         {
             let is_commerce = nostrblue_protocol::nip99_commerce::is_commerce_rumor(
                 &unwrapped.rumor,
-            ) || parse_kind14_order_chat_subject(&unwrapped.rumor).is_some();
+            ) || parse_kind14_order_chat_subject(&unwrapped.rumor).is_some()
+                || parse_order_encrypted_file_rumor(&unwrapped.rumor).is_some();
             if is_commerce {
                 unwrapped_batch.push((event_id, unwrapped.rumor));
             } else {
@@ -4313,5 +4832,612 @@ mod order_sync_tests {
             ])
             .finalize_unsigned(buyer.public_key());
         assert!(decode_validated_kind16_rumor(&malformed_v2).is_none());
+    }
+
+    #[test]
+    fn type2_payment_request_rejects_cross_asset_expired_completed_paid_and_cancelled_until_reopened() {
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+        let buyer_hex = buyer.public_key().to_hex();
+        let merch_hex = merchant.public_key().to_hex();
+        let oid = "ord-p020-hardening";
+        let okey = composite_order_key(oid, &buyer_hex, &merch_hex);
+        let item = OrderItem {
+            product_coordinate: format!("30402:{merch_hex}:hat"),
+            quantity: 1,
+        };
+        let r_create = make_kind16(
+            &buyer,
+            merchant.public_key(),
+            1_700_000_000,
+            &OrderMessageContent::new_order(oid, vec![item], None, 10_000, None),
+        );
+
+        // 1. Cross-asset ScruplePay URL on BTC order MUST be rejected (`P0-20`)
+        let mut cross_pr = OrderMessageContent::new_payment_request_with_amount(
+            oid,
+            "scruple",
+            "https://pay.example.com/i/inv_hijack",
+            Some("sat"),
+            Some(10_000),
+        );
+        cross_pr
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .insert("expiration".into(), 1_700_010_000u64.into());
+        let r_cross = make_kind16(&merchant, buyer.public_key(), 1_700_000_100, &cross_pr);
+        let proj_cross = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_cross),
+            ],
+            &buyer_hex,
+            false,
+            1_700_000_500,
+            exact_total_eval(10_000),
+        )
+        .unwrap();
+        assert!(proj_cross.order.payment_request.is_none());
+        assert!(proj_cross
+            .order
+            .timeline
+            .iter()
+            .any(|e| e.status.as_deref() == Some("rejected_invoice")));
+
+        // 2. Expired non-BOLT11 Type-2 request (BTC on-chain past `expiration`) MUST be rejected (`P0-20`)
+        let mut exp_pr = OrderMessageContent::new_payment_request_with_amount(
+            oid,
+            "bitcoin",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            Some("sat"),
+            Some(10_000),
+        );
+        exp_pr
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .insert("expiration".into(), 1_700_000_400u64.into());
+        let r_exp = make_kind16(&merchant, buyer.public_key(), 1_700_000_100, &exp_pr);
+        let proj_exp = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_exp),
+            ],
+            &buyer_hex,
+            false,
+            1_700_000_500,
+            exact_total_eval(10_000),
+        )
+        .unwrap();
+        assert!(proj_exp.order.payment_request.is_none());
+        assert!(proj_exp
+            .order
+            .timeline
+            .iter()
+            .any(|e| e.status.as_deref() == Some("rejected_invoice")));
+
+        // 3. Cancelled order MUST reject Type-2 request; causal `reopens` restores eligibility (`P0-20`)
+        let r_cancel = make_kind16(
+            &merchant,
+            buyer.public_key(),
+            1_700_000_150,
+            &OrderMessageContent::new_status(oid, "cancelled", None),
+        );
+        let cancel_id = r_cancel.id.unwrap().to_hex();
+        let mut valid_pr = OrderMessageContent::new_payment_request_with_amount(
+            oid,
+            "bitcoin",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            Some("sat"),
+            Some(10_000),
+        );
+        valid_pr
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .insert("expiration".into(), 1_700_010_000u64.into());
+        let r_pr_while_cancelled =
+            make_kind16(&merchant, buyer.public_key(), 1_700_000_200, &valid_pr);
+        let proj_cancelled = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_cancel),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_pr_while_cancelled),
+            ],
+            &buyer_hex,
+            false,
+            1_700_000_500,
+            exact_total_eval(10_000),
+        )
+        .unwrap();
+        assert_eq!(proj_cancelled.order.status, OrderStatus::Cancelled);
+        assert!(proj_cancelled.order.payment_request.is_none());
+
+        // Causal reopen followed by fresh valid Type-2 request IS admitted
+        let r_reopen = make_kind16(
+            &merchant,
+            buyer.public_key(),
+            1_700_000_250,
+            &OrderMessageContent::new_reopen_status(oid, "pending", &cancel_id, None),
+        );
+        let r_pr_after_reopen =
+            make_kind16(&merchant, buyer.public_key(), 1_700_000_300, &valid_pr);
+        let proj_reopened = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_cancel),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_reopen),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_pr_after_reopen),
+            ],
+            &buyer_hex,
+            false,
+            1_700_000_500,
+            exact_total_eval(10_000),
+        )
+        .unwrap();
+        assert_eq!(proj_reopened.order.status, OrderStatus::Pending);
+        assert_eq!(
+            proj_reopened.order.payment_request.as_deref(),
+            Some("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+        );
+
+        // 4. Completed / already-paid order MUST reject subsequent Type-2 payment requests (`P0-20`)
+        let r_complete = make_kind16(
+            &merchant,
+            buyer.public_key(),
+            1_700_000_200,
+            &OrderMessageContent::new_status(oid, "completed", None),
+        );
+        let r_pr_after_complete =
+            make_kind16(&merchant, buyer.public_key(), 1_700_000_250, &valid_pr);
+        let proj_done = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_complete),
+                persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_pr_after_complete),
+            ],
+            &buyer_hex,
+            false,
+            1_700_000_500,
+            exact_total_eval(10_000),
+        )
+        .unwrap();
+        assert_eq!(proj_done.order.status, OrderStatus::Completed);
+        assert!(proj_done.order.payment_request.is_none());
+    }
+
+    #[test]
+    fn seller_organizer_fee_converts_bch_fails_closed_without_fx_and_uses_embedded_evidence_on_cold_cache() {
+        use crate::services::payments::asset::PaymentAsset;
+        use nostr::event::FinalizeEvent;
+        use nostrblue_protocol::nip99_commerce::{
+            build_event_order_tags_v2, compute_event_assignment_d_tag, EventMarketOrganizerFee,
+            EventMarketRoster, EventMarketStatus, EventOrderAssignmentRef, EventOrderTagsInput,
+            ShippingPricingRates, KIND_EVENT_MARKET, KIND_EVENT_MARKET_ASSIGNMENT,
+            KIND_EVENT_MARKET_AUTH, WIRE_TAG_EVENT_FEE, WIRE_TAG_OPENMARKETS,
+        };
+
+        let organizer = Keys::generate();
+        let merchant = Keys::generate();
+        let buyer = Keys::generate();
+        let org_pk = organizer.public_key().to_hex();
+        let merch_pk = merchant.public_key().to_hex();
+        let buyer_pk = buyer.public_key().to_hex();
+
+        let rates = ShippingPricingRates {
+            btc_usd: Some(100_000.0),
+            bch_usd: Some(500.0),
+            fiat_usd_rates: std::collections::BTreeMap::from([("USD".to_string(), 1.0)]),
+        };
+        let valid_preimage = "ab".repeat(32);
+
+        let roster = EventMarketRoster {
+            event_id: "1".repeat(64),
+            d_tag: "fair".into(),
+            coordinate: format!("30409:{org_pk}:fair"),
+            naddr: String::new(),
+            organizer_pubkey: org_pk.clone(),
+            schedule_coordinate: Some(format!("31923:{org_pk}:sched")),
+            status: EventMarketStatus::Open,
+            title: "Fair".into(),
+            summary: None,
+            description: None,
+            banner: None,
+            location: None,
+            geohash: None,
+            pickup_instructions: None,
+            merchant_pubkeys: vec![merch_pk.clone()],
+            merchants: Vec::new(),
+            tags: Vec::new(),
+            protocol_version: 2,
+            prev_event_id: None,
+            organizer_fee: Some(EventMarketOrganizerFee {
+                state: "active".into(),
+                fee_bps: Some(250),
+                min_fee_sats: Some(0),
+                lightning_address: Some("host@example.com".into()),
+                expires_at: Some(1_900_000_000),
+            }),
+            organizer_fee_malformed: false,
+            created_at: 1_700_000_000,
+        };
+
+        // 1. BCH order ($100 = 20,000,000 BCH sats -> 100,000 BTC sats @ $100k/$500 -> 2,500 sats fee)
+        assert_eq!(
+            verify_seller_organizer_fee_for_asset(
+                PaymentAsset::BchSats,
+                20_000_000,
+                &roster,
+                1_750_000_000,
+                Some(2_500),
+                Some(&valid_preimage),
+                &rates,
+            ),
+            SellerOrganizerFeeCheck::Verified {
+                expected_sats: 2_500,
+                reported_sats: 2_500,
+                proof: valid_preimage.clone(),
+            }
+        );
+        // Missing FX for BCH/Scruple on active-fee market MUST fail closed (`Unverified`, NEVER `NotRequired`!)
+        let empty_rates = ShippingPricingRates::default();
+        assert!(matches!(
+            verify_seller_organizer_fee_for_asset(
+                PaymentAsset::BchSats,
+                20_000_000,
+                &roster,
+                1_750_000_000,
+                Some(2_500),
+                Some(&valid_preimage),
+                &empty_rates,
+            ),
+            SellerOrganizerFeeCheck::Unverified { .. }
+        ));
+        assert!(matches!(
+            verify_seller_organizer_fee_for_asset(
+                PaymentAsset::ScrupleGrains,
+                1_000_000,
+                &roster,
+                1_750_000_000,
+                None,
+                None,
+                &empty_rates,
+            ),
+            SellerOrganizerFeeCheck::Unverified { .. }
+        ));
+        // Expired active fee MUST fail closed (`Unverified`)
+        assert!(matches!(
+            verify_seller_organizer_fee_for_asset(
+                PaymentAsset::BtcSats,
+                100_000,
+                &roster,
+                1_900_000_000,
+                Some(2_500),
+                Some(&valid_preimage),
+                &rates,
+            ),
+            SellerOrganizerFeeCheck::Unverified { .. }
+        ));
+
+        // 2. Cold-cache seller projection MUST parse organizer fee directly from embedded
+        //    signed `kind:30409` evidence and flag missing fee as `price_unverified = true`!
+        let mkt_coord = format!("{KIND_EVENT_MARKET}:{org_pk}:cold-fair");
+        let occ_coord = format!("31923:{org_pk}:cold-day1");
+        let prod_coord = format!("{KIND_PRODUCT}:{merch_pk}:jam");
+        let asg_d = compute_event_assignment_d_tag(&mkt_coord, &occ_coord, &prod_coord);
+        let asg_coord = format!("{KIND_EVENT_MARKET_ASSIGNMENT}:{merch_pk}:{asg_d}");
+        let roster_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET), "")
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("cold-fair"),
+                Tag::custom("event_market", ["2", "open"]),
+                Tag::custom("a", [occ_coord.clone()]),
+                Tag::custom("merchant", [merch_pk.as_str(), "merchant_present", "Booth 3"]),
+                Tag::custom(
+                    WIRE_TAG_EVENT_FEE,
+                    ["1", "active", "250", "500", "host@example.com"],
+                ),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let occ_ev = EventBuilder::new(Kind::Custom(31923), "")
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("cold-day1"),
+                Tag::custom("start", ["1700001000"]),
+                Tag::custom("end", ["1700010000"]),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let auth_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-auth", "1"]),
+                Tag::custom("a", [mkt_coord.clone()]),
+                Tag::custom("p", [merch_pk.clone()]),
+                Tag::custom("state", ["active"]),
+                Tag::custom("seq", ["0"]),
+            ])
+            .finalize(&organizer)
+            .unwrap();
+        let prod_ev = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "Jam")
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier("jam"),
+                Tag::custom("title", ["Berry Jam"]),
+                Tag::custom("price", ["100000", "SATS"]),
+                Tag::custom("type", ["simple", "physical"]),
+            ])
+            .finalize(&merchant)
+            .unwrap();
+        let asg_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_ASSIGNMENT), "")
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .tags([
+                Tag::identifier(asg_d),
+                Tag::custom(WIRE_TAG_OPENMARKETS, ["event-market-assignment", "1"]),
+                Tag::custom("a", [mkt_coord.clone()]),
+                Tag::custom("a", [occ_coord.clone()]),
+                Tag::custom("a", [prod_coord.clone()]),
+                Tag::custom("state", ["active"]),
+                Tag::custom("inventory", ["tracked", "5"]),
+                Tag::custom("fulfillment", ["pickup"]),
+            ])
+            .finalize(&merchant)
+            .unwrap();
+
+        let evt_tags = build_event_order_tags_v2(&EventOrderTagsInput {
+            market_coordinate: mkt_coord.clone(),
+            market_event_id: roster_ev.id.to_hex(),
+            occurrence_coordinate: occ_coord.clone(),
+            occurrence_event_id: occ_ev.id.to_hex(),
+            schedule_coordinate: None,
+            schedule_event_id: None,
+            auth_grant_event_id: Some(auth_ev.id.to_hex()),
+            assignments: vec![EventOrderAssignmentRef {
+                product_coordinate: prod_coord.clone(),
+                assignment_coordinate: asg_coord,
+                assignment_event_id: asg_ev.id.to_hex(),
+            }],
+            fulfillment_mode: "pickup".into(),
+            claim_ref: None,
+            evidence_events: vec![roster_ev, occ_ev, auth_ev, asg_ev, prod_ev],
+        })
+        .unwrap();
+
+        let oid_cold = "ord-cold-fee-1";
+        let okey_cold = composite_order_key(oid_cold, &buyer_pk, &merch_pk);
+        let mut order_tags = vec![
+            Tag::public_key(merchant.public_key()),
+            Tag::custom("type", ["1"]),
+            Tag::custom("order", [oid_cold]),
+            Tag::custom("amount", ["100000"]),
+            Tag::custom("item", [prod_coord.as_str(), "1"]),
+        ];
+        order_tags.extend(evt_tags);
+        let mut r_cold_order = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), "")
+            .custom_created_at(Timestamp::from(1_700_000_500))
+            .tags(order_tags)
+            .finalize_unsigned(buyer.public_key());
+        r_cold_order.ensure_id();
+
+        let proj_cold = project_order_from_rumors(
+            None,
+            &[persisted_from_rumor(
+                &okey_cold,
+                oid_cold,
+                &buyer_pk,
+                &merch_pk,
+                &r_cold_order,
+            )],
+            &merch_pk,
+            true,
+            1_700_000_600,
+            exact_total_eval(100_000),
+        )
+        .expect("cold-cache seller projection succeeds");
+        assert!(proj_cold.order.price_unverified);
+        let fee_rec = get_order_organizer_fee_record(&proj_cold.order)
+            .expect("organizer fee record derived from embedded 30409 evidence");
+        assert!(!fee_rec.verified);
+        assert_eq!(fee_rec.expected_sats, 2_500);
+    }
+
+    #[test]
+    fn project_order_kind15_encrypted_file_and_rejects_buyer_spoof() {
+        use super::codec::build_order_encrypted_file_rumor;
+        use nostrblue_protocol::nip17_media::encrypt_nip17_file;
+
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+        let buyer_pk = buyer.public_key().to_hex().to_ascii_lowercase();
+        let merch_pk = merchant.public_key().to_hex().to_ascii_lowercase();
+        let oid = "ord-k15-1";
+        let okey = composite_order_key(oid, &buyer_pk, &merch_pk);
+
+        let create_msg = OrderMessageContent::new_order(
+            oid,
+            vec![OrderItem {
+                product_coordinate: format!("30402:{merch_pk}:ebook-1"),
+                quantity: 1,
+            }],
+            None,
+            10_000,
+            None,
+        );
+        let r_create = make_kind16(&buyer, merchant.public_key(), 1_750_000_000, &create_msg);
+
+        // Buyer spoofed kind:15 MUST be ignored!
+        let enc_spoof = encrypt_nip17_file(b"spoofed").unwrap();
+        let r_spoof = build_order_encrypted_file_rumor(
+            buyer.public_key(),
+            merchant.public_key(),
+            oid,
+            "https://blossom.example.com/spoof.bin",
+            "application/pdf",
+            &enc_spoof,
+            Some("spoof.pdf"),
+            None,
+        )
+        .unwrap();
+
+        let proj_spoof = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_spoof),
+            ],
+            &buyer_pk,
+            false,
+            1_750_000_200,
+            exact_total_eval(10_000),
+        )
+        .expect("projection succeeds");
+        assert!(get_order_encrypted_files(&proj_spoof.order).is_empty());
+        assert_ne!(proj_spoof.order.status, OrderStatus::Completed);
+
+        // Authentic merchant kind:15 projects delivery, marks Delivered/Completed, and stores metadata.
+        let enc_real = encrypt_nip17_file(b"authentic pdf bytes").unwrap();
+        let r_real = build_order_encrypted_file_rumor(
+            merchant.public_key(),
+            buyer.public_key(),
+            oid,
+            "https://blossom.example.com/real.bin",
+            "application/pdf",
+            &enc_real,
+            Some("guide.pdf"),
+            Some("Enjoy!"),
+        )
+        .unwrap();
+        let proj_real = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_real),
+            ],
+            &buyer_pk,
+            false,
+            1_750_000_300,
+            exact_total_eval(10_000),
+        )
+        .expect("projection with merchant kind:15 succeeds");
+        assert_eq!(proj_real.order.status, OrderStatus::Completed);
+        assert_eq!(proj_real.order.shipping_status, Some(ShippingStatus::Delivered));
+        assert_eq!(
+            proj_real.order.digital_content_hash.as_deref(),
+            Some(enc_real.plaintext_sha256_hex.as_str())
+        );
+        let files = get_order_encrypted_files(&proj_real.order);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename.as_deref(), Some("guide.pdf"));
+    }
+
+    #[test]
+    fn project_order_return_request_and_merchant_accept_decline_transitions() {
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+        let buyer_pk = buyer.public_key().to_hex().to_ascii_lowercase();
+        let merch_pk = merchant.public_key().to_hex().to_ascii_lowercase();
+        let oid = "ord-return-flow-1";
+        let okey = composite_order_key(oid, &buyer_pk, &merch_pk);
+
+        let create_msg = OrderMessageContent::new_order(
+            oid,
+            vec![OrderItem {
+                product_coordinate: format!("30402:{merch_pk}:shirt-1"),
+                quantity: 1,
+            }],
+            None,
+            25_000,
+            None,
+        );
+        let r_create = make_kind16(&buyer, merchant.public_key(), 1_750_001_000, &create_msg);
+
+        let ret_msg = OrderMessageContent::new_return_request(
+            oid,
+            ReturnRequestKind::Return,
+            "Item arrived damaged",
+        );
+        let r_ret = make_kind16(&buyer, merchant.public_key(), 1_750_001_100, &ret_msg);
+
+        // Buyer self-approval MUST be ignored!
+        let buyer_self_accept = OrderMessageContent::new_return_resolution(oid, true, Some("self"));
+        let r_self_accept =
+            make_kind16(&buyer, merchant.public_key(), 1_750_001_150, &buyer_self_accept);
+
+        let proj_pending = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_ret),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_self_accept),
+            ],
+            &buyer_pk,
+            false,
+            1_750_001_200,
+            exact_total_eval(25_000),
+        )
+        .expect("pending return projection");
+        assert!(proj_pending.order.refund_requested);
+        let rec = get_order_return_request(&proj_pending.order).expect("return record present");
+        assert_eq!(rec.request_kind, ReturnRequestKind::Return);
+        assert_eq!(rec.reason, "Item arrived damaged");
+        assert_eq!(rec.resolution, ReturnRequestResolution::PendingReview);
+
+        // Merchant Accept transitions cleanly to Accepted and clears refund_requested flag.
+        let merch_accept = OrderMessageContent::new_return_resolution(
+            oid,
+            true,
+            Some("Return approved; sending return label"),
+        );
+        let r_accept = make_kind16(&merchant, buyer.public_key(), 1_750_001_300, &merch_accept);
+        let proj_accepted = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_ret),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_accept),
+            ],
+            &buyer_pk,
+            false,
+            1_750_001_400,
+            exact_total_eval(25_000),
+        )
+        .expect("accepted return projection");
+        assert!(!proj_accepted.order.refund_requested);
+        let acc_rec = get_order_return_request(&proj_accepted.order).expect("accepted record");
+        assert!(matches!(
+            acc_rec.resolution,
+            ReturnRequestResolution::Accepted { .. }
+        ));
+
+        // Merchant Decline transitions cleanly to Declined.
+        let merch_decline =
+            OrderMessageContent::new_return_resolution(oid, false, Some("Outside return window"));
+        let r_decline = make_kind16(&merchant, buyer.public_key(), 1_750_001_300, &merch_decline);
+        let proj_declined = project_order_from_rumors(
+            None,
+            &[
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_create),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_ret),
+                persisted_from_rumor(&okey, oid, &buyer_pk, &merch_pk, &r_decline),
+            ],
+            &buyer_pk,
+            false,
+            1_750_001_400,
+            exact_total_eval(25_000),
+        )
+        .expect("declined return projection");
+        assert!(!proj_declined.order.refund_requested);
+        let dec_rec = get_order_return_request(&proj_declined.order).expect("declined record");
+        assert!(matches!(
+            dec_rec.resolution,
+            ReturnRequestResolution::Declined { .. }
+        ));
     }
 }

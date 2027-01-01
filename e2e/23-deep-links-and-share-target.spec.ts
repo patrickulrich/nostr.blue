@@ -286,7 +286,7 @@ test('PWA CacheStorage media batch routes cleanly into Photos, Blossom UploadShe
     timeout: 15_000,
   });
   await page.getByRole('button', { name: 'New Recipient', exact: true }).click();
-  await expect(page.getByText('New Direct Message', { exact: true })).toBeVisible({
+  await expect(page.getByRole('heading', { name: 'New Message', exact: true })).toBeVisible({
     timeout: 15_000,
   });
   await expect(page.getByText('secret.png')).toBeVisible({ timeout: 10_000 });

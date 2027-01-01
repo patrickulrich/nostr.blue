@@ -347,7 +347,13 @@ pub fn WebVaultSettingsCard() -> Element {
     if !info.supported {
         return rsx! {};
     }
+    rsx! {
+        WebVaultSettingsCardInner { passphrase_enabled }
+    }
+}
 
+#[component]
+fn WebVaultSettingsCardInner(passphrase_enabled: bool) -> Element {
     let mut action_mode = use_signal(|| VaultActionMode::None);
     let mut current_secret = use_signal(ZeroizeString::default);
     let mut new_secret = use_signal(ZeroizeString::default);
@@ -554,7 +560,7 @@ pub fn WebVaultSettingsCard() -> Element {
                     if !passphrase_enabled {
                         button {
                             r#type: "button",
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-sm font-semibold transition cursor-pointer",
+                            class: "px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-semibold transition cursor-pointer",
                             onclick: move |_| {
                                 status_msg.set(None);
                                 clear_inputs();
@@ -565,7 +571,7 @@ pub fn WebVaultSettingsCard() -> Element {
                     } else {
                         button {
                             r#type: "button",
-                            class: "px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-semibold transition cursor-pointer",
+                            class: "px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-xl text-sm font-semibold transition cursor-pointer",
                             onclick: on_lock_now,
                             "Lock Vault Now"
                         }

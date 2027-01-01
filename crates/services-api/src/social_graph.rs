@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 
 const NOSTR_ARCHIVES_API: &str = "https://api.nostrarchives.com";
 const MAX_SOCIAL_GRAPH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Upstream NostrArchives `POST /v1/profiles/metadata` hard-rejects batches > 500 with HTTP 400.
+pub const MAX_PROFILES_METADATA_BATCH: usize = 500;
+/// Upstream NostrArchives `GET /v1/social/{pubkey}` clamps limits to `<= 500`.
+const MAX_SOCIAL_GRAPH_LIMIT: i64 = 500;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SocialListResponse {
@@ -83,9 +87,9 @@ pub async fn fetch_social_graph(
         "{}/v1/social/{}?follows_limit={}&follows_offset={}&followers_limit={}&followers_offset={}",
         NOSTR_ARCHIVES_API,
         encoded_pubkey,
-        follows_limit.max(0),
+        follows_limit.clamp(0, MAX_SOCIAL_GRAPH_LIMIT),
         follows_offset.max(0),
-        followers_limit.max(0),
+        followers_limit.clamp(0, MAX_SOCIAL_GRAPH_LIMIT),
         followers_offset.max(0),
     );
     let client = http_client().map_err(|e| format!("HTTP client error: {}", e))?;
@@ -102,6 +106,13 @@ pub async fn fetch_social_graph(
     Ok(sanitize_social_graph_response(response))
 }
 
+fn chunk_profile_pubkeys(pubkeys: &[String]) -> Vec<Vec<String>> {
+    pubkeys
+        .chunks(MAX_PROFILES_METADATA_BATCH)
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
 pub async fn fetch_profiles_metadata(
     pubkeys: Vec<String>,
 ) -> Result<Vec<ProfileMetadata>, String> {
@@ -116,21 +127,25 @@ pub async fn fetch_profiles_metadata(
     }
     let url = format!("{}/v1/profiles/metadata", NOSTR_ARCHIVES_API);
     let client = http_client().map_err(|e| format!("HTTP client error: {}", e))?;
-    let resp = send_with_timeout(
-        client
-            .post(&url)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .json(&BatchMetadataRequest { pubkeys }),
-        "fetch profile metadata",
-    )
-    .await?;
-    if !resp.status().is_success() {
-        return Err(format!("API returned status: {}", resp.status()));
+    let mut all_profiles = Vec::with_capacity(pubkeys.len());
+    for batch in chunk_profile_pubkeys(&pubkeys) {
+        let resp = send_with_timeout(
+            client
+                .post(&url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .json(&BatchMetadataRequest { pubkeys: batch }),
+            "fetch profile metadata",
+        )
+        .await?;
+        if !resp.status().is_success() {
+            return Err(format!("API returned status: {}", resp.status()));
+        }
+        let response: BatchMetadataResponse =
+            read_response_json_bounded(resp, MAX_SOCIAL_GRAPH_RESPONSE_BYTES).await?;
+        all_profiles.extend(response.profiles);
     }
-    let response: BatchMetadataResponse =
-        read_response_json_bounded(resp, MAX_SOCIAL_GRAPH_RESPONSE_BYTES).await?;
-    Ok(response.profiles)
+    Ok(all_profiles)
 }
 
 #[cfg(test)]
@@ -162,5 +177,16 @@ mod tests {
             pubkeys: vec![],
         };
         assert_eq!(positive.count_u64(), 99);
+    }
+
+    #[test]
+    fn profile_metadata_batches_never_exceed_upstream_500_limit() {
+        let pks: Vec<String> = (0..1205).map(|i| format!("{i:064x}")).collect();
+        let chunks = chunk_profile_pubkeys(&pks);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 500);
+        assert_eq!(chunks[1].len(), 500);
+        assert_eq!(chunks[2].len(), 205);
+        assert!(chunks.iter().all(|c| c.len() <= MAX_PROFILES_METADATA_BATCH));
     }
 }

@@ -52,7 +52,8 @@ static CLINK_POINTER_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
 
 /// Pricing mode for a CLINK Offer (`noffer` TLV 3).
 ///
-/// When TLV 3 is absent or unrecognized on decode, defaults to [`OfferPriceType::Spontaneous`].
+/// When TLV 3 is absent on decode, defaults to [`OfferPriceType::Spontaneous`];
+/// malformed or unknown TLV 3 values fail closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OfferPriceType {
@@ -134,23 +135,27 @@ impl NOffer {
 
     fn parse_tlv(bytes: &[u8]) -> Option<Self> {
         let entries = parse_tlv_entries(bytes)?;
-        let pubkey = first_32_byte_hex(&entries, tlv::PUBKEY)?;
-        let relays = collect_relays(&entries);
-        let pointer = first_utf8(&entries, tlv::POINTER);
-        let price_type = entries
-            .iter()
-            .find(|(t, _)| *t == tlv::PRICE_TYPE)
-            .and_then(|(_, v)| v.first().copied())
-            .and_then(OfferPriceType::from_code)
-            .unwrap_or(OfferPriceType::Spontaneous);
-        let price_sats = entries
-            .iter()
-            .find(|(t, _)| *t == tlv::PRICE)
-            .and_then(|(_, v)| {
-                let arr: [u8; 4] = v.as_slice().try_into().ok()?;
+        let pubkey = singleton_32_byte_hex(&entries, tlv::PUBKEY).ok()??;
+        let relays = collect_relays(&entries)?;
+        let pointer = singleton_utf8(&entries, tlv::POINTER).ok()?;
+        let price_type = match singleton_tlv(&entries, tlv::PRICE_TYPE).ok()? {
+            None => OfferPriceType::Spontaneous,
+            Some(v) if v.len() == 1 => OfferPriceType::from_code(v[0])?,
+            Some(_) => return None,
+        };
+        let price_sats = match singleton_tlv(&entries, tlv::PRICE).ok()? {
+            None => None,
+            Some(v) => {
+                let arr: [u8; 4] = v.try_into().ok()?;
                 Some(u64::from(u32::from_be_bytes(arr)))
-            });
-        let currency = first_utf8(&entries, tlv::CURRENCY).filter(|s| !s.is_empty());
+            }
+        };
+        if price_type == OfferPriceType::Fixed && price_sats.is_none() {
+            return None;
+        }
+        let currency = singleton_utf8(&entries, tlv::CURRENCY)
+            .ok()?
+            .filter(|s| !s.is_empty());
         Some(Self {
             pubkey,
             relays,
@@ -208,15 +213,10 @@ impl NDebit {
 
     fn parse_tlv(bytes: &[u8]) -> Option<Self> {
         let entries = parse_tlv_entries(bytes)?;
-        let pubkey = first_32_byte_hex(&entries, tlv::PUBKEY)?;
-        let relays = collect_relays(&entries);
-        let pointer = first_utf8(&entries, tlv::POINTER);
-        let k1 = match entries.iter().find(|(t, _)| *t == tlv::K1) {
-            None => None,
-            // Spec requires session k1 to be exactly 32 bytes; reject malformed session pointers.
-            Some((_, v)) if v.len() == 32 => Some(hex::encode(v)),
-            Some(_) => return None,
-        };
+        let pubkey = singleton_32_byte_hex(&entries, tlv::PUBKEY).ok()??;
+        let relays = collect_relays(&entries)?;
+        let pointer = singleton_utf8(&entries, tlv::POINTER).ok()?;
+        let k1 = singleton_32_byte_hex(&entries, tlv::K1).ok()?;
         Some(Self {
             pubkey,
             relays,
@@ -258,9 +258,9 @@ impl NManage {
 
     fn parse_tlv(bytes: &[u8]) -> Option<Self> {
         let entries = parse_tlv_entries(bytes)?;
-        let pubkey = first_32_byte_hex(&entries, tlv::PUBKEY)?;
-        let relays = collect_relays(&entries);
-        let pointer = first_utf8(&entries, tlv::POINTER);
+        let pubkey = singleton_32_byte_hex(&entries, tlv::PUBKEY).ok()??;
+        let relays = collect_relays(&entries)?;
+        let pointer = singleton_utf8(&entries, tlv::POINTER).ok()?;
         Some(Self {
             pubkey,
             relays,
@@ -331,6 +331,7 @@ impl ClinkPointerParser {
             return None;
         }
         let checked = CheckedHrpstring::new::<Bech32>(cleaned).ok()?;
+        checked.validate_segwit_padding().ok()?;
         let hrp = checked.hrp().as_str().to_ascii_lowercase();
         let bytes: Vec<u8> = checked.byte_iter().collect();
         if bytes.is_empty() {
@@ -839,35 +840,53 @@ fn parse_tlv_entries(bytes: &[u8]) -> Option<Vec<(u8, Vec<u8>)>> {
     Some(entries)
 }
 
-fn first_32_byte_hex(entries: &[(u8, Vec<u8>)], tag: u8) -> Option<String> {
-    let bytes = entries.iter().find(|(t, _)| *t == tag)?.1.as_slice();
-    if bytes.len() != 32 {
-        return None;
+/// Return the unique value for a singleton TLV tag: `Ok(None)` when absent,
+/// `Ok(Some(slice))` when present once, or `Err(())` when duplicated.
+fn singleton_tlv<'a>(entries: &'a [(u8, Vec<u8>)], tag: u8) -> Result<Option<&'a [u8]>, ()> {
+    let mut found: Option<&'a [u8]> = None;
+    for (t, v) in entries {
+        if *t == tag {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(v.as_slice());
+        }
     }
-    Some(hex::encode(bytes))
+    Ok(found)
 }
 
-fn first_utf8(entries: &[(u8, Vec<u8>)], tag: u8) -> Option<String> {
-    let bytes = entries.iter().find(|(t, _)| *t == tag)?.1.as_slice();
-    String::from_utf8(bytes.to_vec()).ok()
+fn singleton_32_byte_hex(entries: &[(u8, Vec<u8>)], tag: u8) -> Result<Option<String>, ()> {
+    let Some(bytes) = singleton_tlv(entries, tag)? else {
+        return Ok(None);
+    };
+    if bytes.len() != 32 {
+        return Err(());
+    }
+    Ok(Some(hex::encode(bytes)))
 }
 
-fn collect_relays(entries: &[(u8, Vec<u8>)]) -> Vec<String> {
+fn singleton_utf8(entries: &[(u8, Vec<u8>)], tag: u8) -> Result<Option<String>, ()> {
+    let Some(bytes) = singleton_tlv(entries, tag)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes.to_vec()).map(Some).map_err(|_| ())
+}
+
+fn collect_relays(entries: &[(u8, Vec<u8>)]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for (tag, bytes) in entries {
         if *tag != tlv::RELAY {
             continue;
         }
-        if let Ok(raw) = std::str::from_utf8(bytes)
-            && let Ok(parsed) = RelayUrl::parse(raw.trim())
-        {
+        let raw = std::str::from_utf8(bytes).ok()?;
+        if let Ok(parsed) = RelayUrl::parse(raw.trim()) {
             let normalized = parsed.as_str().trim_end_matches('/').to_string();
             if !out.contains(&normalized) {
                 out.push(normalized);
             }
         }
     }
-    out
+    Some(out)
 }
 
 fn decode_32_byte_hex(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
@@ -1137,5 +1156,110 @@ mod tests {
             "clink_offer": OFFER_SPONTANEOUS
         });
         assert!(parse_nip05_clink_offer(&flat_json, "_").is_some());
+    }
+
+    #[test]
+    fn p2_16_rejects_duplicate_tlvs_bad_price_type_invalid_utf8_and_bad_bech32_padding() {
+        use bech32::primitives::iter::{ByteIterExt, Fe32IterExt};
+        use bech32::Fe32;
+
+        let pk_bytes = hex::decode(TEST_PUBKEY).unwrap();
+        let hrp = Hrp::parse(NOffer::HRP).unwrap();
+
+        // 1. Unknown PRICE_TYPE code must fail closed (never downgrade to Spontaneous).
+        let mut unknown_pt = Vec::new();
+        push_tlv(&mut unknown_pt, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut unknown_pt, tlv::PRICE_TYPE, &[9]).unwrap();
+        let encoded = encode_bech32_standard(NOffer::HRP, &unknown_pt).unwrap();
+        assert!(ClinkPointerParser::parse(&encoded).is_none());
+
+        // 2. Empty or multi-byte PRICE_TYPE must fail closed.
+        for bad_pt in [&[][..], &[0u8, 1][..]] {
+            let mut buf = Vec::new();
+            push_tlv(&mut buf, tlv::PUBKEY, &pk_bytes).unwrap();
+            push_tlv(&mut buf, tlv::PRICE_TYPE, bad_pt).unwrap();
+            let s = encode_bech32_standard(NOffer::HRP, &buf).unwrap();
+            assert!(ClinkPointerParser::parse(&s).is_none());
+        }
+
+        // 3. OfferPriceType::Fixed with missing PRICE must fail closed.
+        let mut fixed_no_price = Vec::new();
+        push_tlv(&mut fixed_no_price, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut fixed_no_price, tlv::PRICE_TYPE, &[OfferPriceType::Fixed.code()]).unwrap();
+        let s = encode_bech32_standard(NOffer::HRP, &fixed_no_price).unwrap();
+        assert!(ClinkPointerParser::parse(&s).is_none());
+
+        // 4. Malformed PRICE length (len != 4) must fail closed.
+        let mut bad_price_len = Vec::new();
+        push_tlv(&mut bad_price_len, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut bad_price_len, tlv::PRICE_TYPE, &[OfferPriceType::Variable.code()]).unwrap();
+        push_tlv(&mut bad_price_len, tlv::PRICE, &[0x01, 0x02]).unwrap();
+        let s = encode_bech32_standard(NOffer::HRP, &bad_price_len).unwrap();
+        assert!(ClinkPointerParser::parse(&s).is_none());
+
+        // 5. Duplicate singleton TLVs (PUBKEY, POINTER, PRICE_TYPE, PRICE, CURRENCY, K1) fail closed.
+        let mut dup_pk = Vec::new();
+        push_tlv(&mut dup_pk, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut dup_pk, tlv::PUBKEY, &pk_bytes).unwrap();
+        assert!(ClinkPointerParser::parse(&encode_bech32_standard(NOffer::HRP, &dup_pk).unwrap()).is_none());
+
+        let mut dup_ptr = Vec::new();
+        push_tlv(&mut dup_ptr, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut dup_ptr, tlv::POINTER, b"a").unwrap();
+        push_tlv(&mut dup_ptr, tlv::POINTER, b"b").unwrap();
+        assert!(ClinkPointerParser::parse(&encode_bech32_standard(NOffer::HRP, &dup_ptr).unwrap()).is_none());
+
+        let mut dup_k1 = Vec::new();
+        push_tlv(&mut dup_k1, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut dup_k1, tlv::K1, &[0x11; 32]).unwrap();
+        push_tlv(&mut dup_k1, tlv::K1, &[0x22; 32]).unwrap();
+        assert!(ClinkPointerParser::parse(&encode_bech32_standard(NDebit::HRP, &dup_k1).unwrap()).is_none());
+
+        // 6. Invalid UTF-8 in text TLVs (POINTER / CURRENCY / RELAY) fails closed.
+        let mut bad_utf8 = Vec::new();
+        push_tlv(&mut bad_utf8, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut bad_utf8, tlv::POINTER, &[0xff, 0xfe]).unwrap();
+        assert!(ClinkPointerParser::parse(&encode_bech32_standard(NOffer::HRP, &bad_utf8).unwrap()).is_none());
+
+        let mut bad_relay_utf8 = Vec::new();
+        push_tlv(&mut bad_relay_utf8, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut bad_relay_utf8, tlv::RELAY, &[0xff, 0xfe]).unwrap();
+        assert!(ClinkPointerParser::parse(&encode_bech32_standard(NOffer::HRP, &bad_relay_utf8).unwrap()).is_none());
+
+        // 7. Valid Bech32 checksum with non-zero trailing padding bits MUST be rejected.
+        // 34-byte TLV (2B header + 32B pubkey): 34 * 8 = 272 bits -> 55 fe32s (275 bits) -> 3 zero pad bits.
+        let mut valid_buf = Vec::new();
+        push_tlv(&mut valid_buf, tlv::PUBKEY, &pk_bytes).unwrap();
+        assert_eq!(valid_buf.len(), 34);
+        let mut fes: Vec<Fe32> = valid_buf.iter().copied().bytes_to_fes().collect();
+        assert_eq!(fes.len() * 5 % 8, 3);
+        let last = fes.pop().unwrap();
+        fes.push(Fe32::try_from(last.to_u8() | 0b0000_0001).unwrap());
+        let non_zero_pad: String = fes.iter().copied().with_checksum::<Bech32>(&hrp).chars().collect();
+        assert!(
+            ClinkPointerParser::parse(&non_zero_pad).is_none(),
+            "non-zero Bech32 padding bits must be rejected"
+        );
+
+        // 8. Valid Bech32 checksum with excess (>= 5) trailing padding bits MUST be rejected.
+        // Appending one extra 5-bit zero character to 55 fe32s yields 56 * 5 = 280 -> wait, 280 % 8 == 0!
+        // Use 35 bytes (2B + 32B + 1B? No: 36 bytes = 288 bits -> 58 fe32s (290 bits, 2 pad) + 1 zero fe32 = 59 fe32s -> 295 % 8 = 7 >= 5!).
+        let mut buf_36 = Vec::new();
+        push_tlv(&mut buf_36, tlv::PUBKEY, &pk_bytes).unwrap();
+        push_tlv(&mut buf_36, tlv::POINTER, &[]).unwrap();
+        assert_eq!(buf_36.len(), 36);
+        let mut excess_fes: Vec<Fe32> = buf_36.iter().copied().bytes_to_fes().collect();
+        excess_fes.push(Fe32::Q); // 59 * 5 % 8 = 7 excess padding bits
+        assert_eq!(excess_fes.len() * 5 % 8, 7);
+        let excess_pad: String = excess_fes
+            .iter()
+            .copied()
+            .with_checksum::<Bech32>(&hrp)
+            .chars()
+            .collect();
+        assert!(
+            ClinkPointerParser::parse(&excess_pad).is_none(),
+            "excess Bech32 padding bits (>= 5) must be rejected"
+        );
     }
 }

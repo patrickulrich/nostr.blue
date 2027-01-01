@@ -1064,40 +1064,287 @@ fn spells_std_clock(code: &str) -> Option<&'static str> {
     None
 }
 
-fn test_module_lines(lines: &[&str]) -> Vec<bool> {
-    let mut in_test = vec![false; lines.len()];
-    let is_cfg_test = |line: &str| {
-        let t = line.trim_start();
-        t.starts_with("#[cfg(test") || t.starts_with("#[cfg(all(test")
-    };
+/// Returns `true` if `trimmed` begins a Rust item or statement whose body ends
+/// at `;` or `{ ... }` (never at a bare top-level `,`, unlike struct fields,
+/// enum variants, or struct-literal fields).
+fn starts_semicolon_or_block_item(trimmed: &str) -> bool {
+    let mut s = trimmed;
+    if let Some(rest) = s.strip_prefix("pub")
+        && (rest.is_empty() || rest.starts_with([' ', '\t', '(']))
+    {
+        s = rest.trim_start();
+        if let Some(after_paren) = s.strip_prefix('(')
+            && let Some(close) = after_paren.find(')')
+        {
+            s = after_paren[close + 1..].trim_start();
+        }
+    }
+    for prefix in ["async ", "unsafe ", "const ", "default "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+        }
+    }
+    const KEYWORDS: &[&str] = &[
+        "use", "mod", "fn", "struct", "enum", "union", "trait", "impl", "type", "let", "static",
+        "const", "extern", "if", "match", "for", "while", "loop", "return", "break", "continue",
+    ];
+    KEYWORDS.iter().any(|kw| {
+        s.strip_prefix(kw)
+            .is_some_and(|after| after.is_empty() || !is_ident_char(after.as_bytes()[0]))
+    })
+}
+
+/// Mask every line belonging to a single Rust item, statement, expression, or
+/// block decorated by a `#[cfg(...)]` attribute for which `is_matching_cfg`
+/// returns `true`.
+///
+/// Uses `mask_strings_and_comments` so `;`, `{`, `}`, `[`, `]` inside strings
+/// or comments never confuse item boundaries:
+/// - Handles multi-line `#[cfg(all(...))]` attributes and stacked attributes.
+/// - Stops at top-level `;` (or `,` for struct/enum fields) BEFORE any `{`, so
+///   `#[cfg(test)] use foo;` or `#[cfg(feature = "external_payment_uris")] use foo;`
+///   never swallows subsequent production code or blocks.
+/// - When `{` opens before `;`, tracks balanced `{`/`}` on masked code
+///   (continuing across chained `else` / `else if` blocks) until depth returns to 0.
+fn cfg_item_lines(lines: &[&str], is_matching_cfg: impl Fn(&str) -> bool) -> Vec<bool> {
+    let n = lines.len();
+    let mut marked = vec![false; n];
+    if n == 0 {
+        return marked;
+    }
+    let joined = lines.join("\n");
+    let masked = mask_strings_and_comments(&joined);
+    let masked_lines: Vec<&str> = masked.split('\n').collect();
+
     let mut i = 0;
-    while i < lines.len() {
-        if !is_cfg_test(lines[i]) {
+    while i < n {
+        let trimmed_i = without_comment(lines[i]).trim_start();
+        if !trimmed_i.starts_with("#[cfg(") {
             i += 1;
             continue;
         }
-        in_test[i] = true;
+        // 1. Collect the full `#[cfg(...)]` attribute (may span multiple lines).
+        let mut attr_text = String::new();
+        let mut attr_brackets = 0i32;
+        let mut attr_end_line = i;
+        let mut tail_after_attr: Option<(usize, usize)> = None;
         let mut j = i;
-        let mut header = lines[i];
-        while !header.contains('{') && j + 1 < lines.len() && !is_cfg_test(lines[j + 1]) {
+        while j < n {
+            let raw_code = without_comment(lines[j]);
+            let ml = masked_lines.get(j).copied().unwrap_or("");
+            if j > i {
+                attr_text.push(' ');
+            }
+            attr_text.push_str(raw_code.trim());
+            let mut closed_at = None;
+            for (k, &b) in ml.as_bytes().iter().enumerate() {
+                if b == b'[' {
+                    attr_brackets += 1;
+                } else if b == b']' {
+                    attr_brackets -= 1;
+                    if attr_brackets <= 0 {
+                        closed_at = Some(k + 1);
+                        break;
+                    }
+                }
+            }
+            attr_end_line = j;
             j += 1;
-            header = lines[j];
-            in_test[j] = true;
+            if let Some(after_idx) = closed_at {
+                if !ml[after_idx..].trim().is_empty() {
+                    tail_after_attr = Some((attr_end_line, after_idx));
+                }
+                break;
+            }
         }
-        if !header.contains("mod ") {
-            i = j + 1;
+        if !is_matching_cfg(&attr_text) {
+            i = j;
             continue;
         }
-        let mut depth = header.matches('{').count() as i32 - header.matches('}').count() as i32;
-        let mut k = j + 1;
-        while depth > 0 && k < lines.len() {
-            in_test[k] = true;
-            depth += lines[k].matches('{').count() as i32 - lines[k].matches('}').count() as i32;
-            k += 1;
+        for flag in &mut marked[i..=attr_end_line] {
+            *flag = true;
         }
-        i = k;
+
+        // 2. Skip blank/comment lines and stacked `#[...]` attributes attached to the same item.
+        let mut cur_line = j;
+        let mut start_col = 0usize;
+        if let Some((line_idx, col)) = tail_after_attr {
+            cur_line = line_idx;
+            start_col = col;
+        } else {
+            while cur_line < n {
+                let t = masked_lines.get(cur_line).copied().unwrap_or("").trim();
+                if t.is_empty() {
+                    marked[cur_line] = true;
+                    cur_line += 1;
+                    continue;
+                }
+                if t.starts_with("#[") {
+                    let mut stacked_brackets = 0i32;
+                    while cur_line < n {
+                        marked[cur_line] = true;
+                        let ml = masked_lines.get(cur_line).copied().unwrap_or("");
+                        let mut closed_at = None;
+                        for (k, &b) in ml.as_bytes().iter().enumerate() {
+                            if b == b'[' {
+                                stacked_brackets += 1;
+                            } else if b == b']' {
+                                stacked_brackets -= 1;
+                                if stacked_brackets <= 0 {
+                                    closed_at = Some(k + 1);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(after_idx) = closed_at {
+                            if !ml[after_idx..].trim().is_empty() {
+                                start_col = after_idx;
+                                break;
+                            }
+                            cur_line += 1;
+                            break;
+                        }
+                        cur_line += 1;
+                    }
+                    if start_col > 0 {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+
+        // 3. Mark the single decorated item, statement, expression, or block.
+        let first_slice = masked_lines
+            .get(cur_line)
+            .copied()
+            .unwrap_or("")
+            .get(start_col..)
+            .unwrap_or("")
+            .trim_start();
+        let allow_comma_end = !starts_semicolon_or_block_item(first_slice);
+
+        let mut brace_depth = 0i32;
+        let mut paren_depth = 0i32;
+        let mut bracket_depth = 0i32;
+        let mut angle_depth = 0i32;
+        let mut saw_brace = false;
+        while cur_line < n {
+            let full_ml = masked_lines.get(cur_line).copied().unwrap_or("");
+            let slice = full_ml.get(start_col..).unwrap_or("");
+            start_col = 0;
+
+            if !saw_brace
+                && brace_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && slice.trim_start().starts_with('}')
+            {
+                break;
+            }
+
+            marked[cur_line] = true;
+            let bytes = slice.as_bytes();
+            let mut done = false;
+            for (k, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = (paren_depth - 1).max(0),
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth = (bracket_depth - 1).max(0),
+                    b'<' if allow_comma_end && bytes.get(k + 1) != Some(&b'=') => {
+                        angle_depth += 1;
+                    }
+                    b'>' if allow_comma_end
+                        && (k == 0 || !matches!(bytes[k - 1], b'-' | b'=')) =>
+                    {
+                        angle_depth = (angle_depth - 1).max(0);
+                    }
+                    b'{' => {
+                        brace_depth += 1;
+                        saw_brace = true;
+                    }
+                    b'}' => {
+                        if brace_depth == 0 {
+                            done = true;
+                            break;
+                        }
+                        brace_depth -= 1;
+                        if saw_brace
+                            && brace_depth == 0
+                            && paren_depth == 0
+                            && bracket_depth == 0
+                        {
+                            let rest = slice[k + 1..].trim();
+                            if rest.starts_with("else") {
+                                continue;
+                            }
+                            if rest.is_empty() || rest == ";" || rest == "," {
+                                let mut nxt = cur_line + 1;
+                                while nxt < n
+                                    && masked_lines
+                                        .get(nxt)
+                                        .copied()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .is_empty()
+                                {
+                                    nxt += 1;
+                                }
+                                let next_is_else = rest.is_empty()
+                                    && nxt < n
+                                    && masked_lines
+                                        .get(nxt)
+                                        .copied()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .starts_with("else");
+                                if !next_is_else {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    b';' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                        done = true;
+                        break;
+                    }
+                    b',' if allow_comma_end
+                        && !saw_brace
+                        && brace_depth == 0
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && angle_depth == 0 =>
+                    {
+                        done = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            cur_line += 1;
+            if done {
+                break;
+            }
+        }
+        i = cur_line.max(i + 1);
     }
-    in_test
+    marked
+}
+
+fn is_cfg_test_attr(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "#[cfg(test)]"
+        || compact.starts_with("#[cfg(all(test,")
+        || compact.starts_with("#[cfg(all(test)")
+        || (compact.starts_with("#[cfg(all(")
+            && (compact.contains(",test,") || compact.contains(",test)")))
+}
+
+fn test_module_lines(lines: &[&str]) -> Vec<bool> {
+    cfg_item_lines(lines, is_cfg_test_attr)
 }
 
 #[test]
@@ -1670,12 +1917,19 @@ fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
     let mut violations = Vec::new();
     for (path, text) in &source(&root) {
         let file_name = path.rsplit('/').next().unwrap_or(path);
-        let is_composer = (path.starts_with("routes/")
+        let is_route_dir = path.starts_with("routes/")
+            || (path.starts_with("crates/") && path.contains("/src/routes/"));
+        let is_composer = (is_route_dir
             && (file_name.ends_with("_new.rs")
                 || file_name.starts_with("create_")
-                || file_name == "new.rs"
-                || file_name == "create.rs"
-                || file_name == "new_post.rs"))
+                || matches!(
+                    file_name,
+                    "new.rs"
+                        | "create.rs"
+                        | "new_post.rs"
+                        | "code_import.rs"
+                        | "shop_shipping_policy.rs"
+                )))
             || matches!(
                 path.as_str(),
                 "components/pin_board_form.rs"
@@ -2090,41 +2344,15 @@ const PAYMENT_URI_SCHEMES: &[&str] = &[
     "spark:",
 ];
 
+fn is_external_payment_uri_cfg_attr(attr: &str) -> bool {
+    let trimmed = attr.trim();
+    trimmed.starts_with("#[cfg(")
+        && trimmed.contains("feature = \"external_payment_uris\"")
+        && !trimmed.contains("not(feature = \"external_payment_uris\")")
+}
+
 fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
-    let mut guarded = vec![false; lines.len()];
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = without_comment(lines[i]).trim();
-        let is_positive_cfg = trimmed.starts_with("#[cfg(")
-            && trimmed.contains("feature = \"external_payment_uris\"")
-            && !trimmed.contains("not(feature = \"external_payment_uris\")");
-        if !is_positive_cfg {
-            i += 1;
-            continue;
-        }
-        guarded[i] = true;
-        // Walk forward until the opening `{` of the cfg-gated block/item.
-        let mut j = i + 1;
-        while j < lines.len() && !without_comment(lines[j]).contains('{') {
-            guarded[j] = true;
-            j += 1;
-        }
-        if j >= lines.len() {
-            break;
-        }
-        let header = without_comment(lines[j]);
-        guarded[j] = true;
-        let mut depth = header.matches('{').count() as i32 - header.matches('}').count() as i32;
-        let mut k = j + 1;
-        while depth > 0 && k < lines.len() {
-            guarded[k] = true;
-            let code = without_comment(lines[k]);
-            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
-            k += 1;
-        }
-        i = k;
-    }
-    guarded
+    cfg_item_lines(lines, is_external_payment_uri_cfg_attr)
 }
 
 fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
@@ -2198,6 +2426,106 @@ fn good() {
     assert_eq!(found[0].line, 3);
 }
 
+#[test]
+fn cfg_item_scanner_stops_at_semicolon_for_external_payment_uris_and_cfg_test() {
+    let dir = std::env::temp_dir().join(format!(
+        "nostrblue_hygiene_cfg_semicolon_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. `#[cfg(feature = "external_payment_uris")] use ...;` must NOT swallow
+    //    the following ungated `fn bad()` containing a `lightning:` href.
+    let pay_sample = dir.join("pay_semicolon.rs");
+    std::fs::write(
+        &pay_sample,
+        r#"#[cfg(feature = "external_payment_uris")]
+use foo::bar;
+
+fn bad_after_use() {
+    let _ = rsx! { a { href: "lightning:alice@example.com", "Pay" } };
+}
+
+#[cfg(feature = "external_payment_uris")]
+fn good_with_semicolon_in_string() {
+    let _sep = "a;b";
+    let _ = rsx! { a { href: "lightning:ok@example.com", "Pay" } };
+}
+
+#[cfg(feature = "external_payment_uris")]
+let good_if_else = if ";" != "" {
+    rsx! { a { href: "lightning:branch1@example.com", "Pay" } }
+} else {
+    rsx! { a { href: "bitcoin:bc1qexample", "Pay" } }
+};
+
+fn bad_after_if_else() {
+    let _ = rsx! { a { href: "bitcoin:bc1qungated", "Pay" } };
+}
+"#,
+    )
+    .unwrap();
+    let pay_found = ungated_external_payment_uri_hrefs(&dir);
+    let pay_lines: Vec<usize> = pay_found.iter().map(|v| v.line).collect();
+    assert_eq!(
+        pay_lines,
+        vec![5, 22],
+        "expected ungated hrefs on lines 5 and 22 only, got {pay_found:?}"
+    );
+
+    // 2. `#[cfg(test)] use ...;`, `#[cfg(test)] let ...;`, and struct-field
+    //    `#[cfg(test)] field: T,` must NOT swallow subsequent production lines,
+    //    while multi-line `#[cfg(all(test, ...))] mod tests { ... }` IS skipped.
+    let test_sample = dir.join("test_semicolon.rs");
+    std::fs::write(
+        &test_sample,
+        r#"#[cfg(test)]
+use foo::bar;
+
+fn prod_after_cfg_test_use() {
+    let _ = "fixed inset-0";
+}
+
+struct Holder {
+    #[cfg(test)]
+    stamp: Signal<u64>,
+}
+
+fn prod_after_cfg_test_field() {
+    let _ = "fixed inset-0";
+}
+
+#[cfg(all(
+    test,
+    feature = "desktop"
+))]
+mod nested_tests {
+    fn ok_in_test() {
+        let _ = "fixed inset-0";
+    }
+}
+
+fn prod_after_multiline_cfg_test_mod() {
+    let _ = "fixed inset-0";
+}
+"#,
+    )
+    .unwrap();
+    let overlay_found = raw_fixed_inset_overlays(&dir);
+    let overlay_lines: Vec<usize> = overlay_found
+        .iter()
+        .filter(|v| v.path == "test_semicolon.rs")
+        .map(|v| v.line)
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        overlay_lines,
+        vec![5, 14, 28],
+        "expected production violations on lines 5, 14, and 28 only, got {overlay_found:?}"
+    );
+}
+
 // ─── rule 16: every ComposerShell route is registered in Route::is_composer ──
 //
 // `Layout` suppresses the mobile shell header for routes where
@@ -2234,19 +2562,43 @@ fn composer_shell_routes_missing_from_is_composer(root: &Path) -> Vec<Violation>
     };
     let mut found = Vec::new();
     for (path, text) in &all {
-        if !path.starts_with("routes/") || path == "routes/route_enum.rs" {
+        let is_route_file = path.starts_with("routes/")
+            || (path.starts_with("crates/") && path.contains("/src/routes/"));
+        if !is_route_file || path == "routes/route_enum.rs" {
             continue;
         }
+        let masked = mask_strings_and_comments(text);
+        let mbytes = masked.as_bytes();
         let mut cursor = 0usize;
-        while let Some(rel) = text[cursor..].find("#[component]") {
+        while let Some(rel) = masked[cursor..].find("#[component]") {
             let attr_at = cursor + rel;
             cursor = attr_at + "#[component]".len();
-            if !is_code(text, attr_at) {
-                continue;
+            // Skip whitespace and any stacked attributes (`#[cfg(...)]`, `#[allow(...)]`, etc.).
+            let mut scan = cursor;
+            while scan < mbytes.len() {
+                if mbytes[scan].is_ascii_whitespace() {
+                    scan += 1;
+                } else if masked[scan..].starts_with("#[") {
+                    let mut bdepth = 0i32;
+                    while scan < mbytes.len() {
+                        match mbytes[scan] {
+                            b'[' => bdepth += 1,
+                            b']' => {
+                                bdepth -= 1;
+                                if bdepth <= 0 {
+                                    scan += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        scan += 1;
+                    }
+                } else {
+                    break;
+                }
             }
-            let after_attr = &text[cursor..];
-            let trimmed = after_attr.trim_start();
-            let Some(after_pub_fn) = trimmed.strip_prefix("pub fn ") else {
+            let Some(after_pub_fn) = masked[scan..].strip_prefix("pub fn ") else {
                 continue;
             };
             let fn_name: String = after_pub_fn
@@ -2256,21 +2608,21 @@ fn composer_shell_routes_missing_from_is_composer(root: &Path) -> Vec<Violation>
             if fn_name.is_empty() {
                 continue;
             }
-            let fn_name_offset = text.len() - after_pub_fn.len();
+            let fn_name_offset = masked.len() - after_pub_fn.len();
             let Some(open_paren_rel) = after_pub_fn.find('(') else {
                 continue;
             };
             let paren_pos = fn_name_offset + open_paren_rel;
-            let params_len = delimited(text, paren_pos).len();
-            let after_params = paren_pos + 1 + params_len + 1;
-            let Some(open_brace_rel) = text[after_params..].find('{') else {
+            let params_len = delimited(&masked, paren_pos).len();
+            let after_params = (paren_pos + 1 + params_len + 1).min(masked.len());
+            let Some(open_brace_rel) = masked[after_params..].find('{') else {
                 continue;
             };
-            let body = delimited(text, after_params + open_brace_rel);
-            if code_occurrences(body, "ComposerShell").next().is_some()
+            let body = delimited(&masked, after_params + open_brace_rel);
+            if contains_ident(body, "ComposerShell")
                 && !route_variant_mentioned(is_composer_body, &fn_name)
             {
-                found.push(Violation::new(path, line_of(text, fn_name_offset), REASON));
+                found.push(Violation::new(path, line_of(&masked, fn_name_offset), REASON));
             }
         }
     }
@@ -2569,12 +2921,10 @@ fn dead_components(root: &Path) -> Vec<Violation> {
         }
     }
 
-    // 2. Collect `#[component]` definitions under components/, crates/icons/src/, crates/ui/src/.
+    // 2. Collect `#[component]` definitions under components/ and crates/*/src/.
     let mut found = Vec::new();
     for (file_idx, (path, text)) in all.iter().enumerate() {
-        let in_scope = path.starts_with("components/")
-            || path.starts_with("crates/icons/src/")
-            || path.starts_with("crates/ui/src/");
+        let in_scope = path.starts_with("components/") || path.starts_with("crates/");
         if !in_scope {
             continue;
         }
@@ -2643,7 +2993,7 @@ fn no_dead_components() {
     assert_eq!(
         shown(&dead_components(&src_root())),
         BTreeSet::new(),
-        "every `#[component]` under src/components/, crates/icons/src/, and crates/ui/src/ must be referenced"
+        "every `#[component]` under src/components/ and crates/*/src/ must be referenced"
     );
 }
 
@@ -3351,4 +3701,868 @@ fn no_non_loop_rsx_key_attributes() {
         BTreeSet::new(),
         "Dioxus ignores `key:` on nodes that are not direct iterator children (`for ... in ...` or `.map(...)`)"
     );
+}
+
+// ─── rule 26: Dioxus Rules of Hooks in `#[component]` functions (P0-06) ─
+//
+// Dioxus stores hooks in a per-scope `Vec<Box<dyn Any>>` indexed sequentially
+// on each render. Calling any hook (`use_*(` / `try_use_*(`) after an early
+// `return` or inside a conditional/loop branch (`if`/`else`/`match`/`for`/
+// `while`/`loop`, including inside `rsx!`) shifts hook indices, leaks hooks on
+// branch toggles, and panics when slot types diverge. Non-hook context/router
+// lookups (`consume_context`, `try_consume_context`, `consume_toast`,
+// `navigator`, `router`, `try_router`) and `use_reactive` do NOT allocate hook
+// slots and are explicitly allowed anywhere.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookFrameKind {
+    Root,
+    Plain,
+    CfgBlock,
+    Cond,
+    Rsx,
+    Skip,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HookFrame {
+    kind: HookFrameKind,
+    saw_return: bool,
+    saw_cond_return: bool,
+}
+
+fn starts_with_kw(s: &str, kw: &str) -> bool {
+    s.strip_prefix(kw)
+        .is_some_and(|after| after.is_empty() || !is_ident_char(after.as_bytes()[0]))
+}
+
+fn ends_with_kw(s: &str, kw: &str) -> bool {
+    s.strip_suffix(kw).is_some_and(|before| {
+        before
+            .as_bytes()
+            .last()
+            .is_none_or(|&b| !is_ident_char(b))
+    })
+}
+
+fn strip_leading_attrs_and_ws(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with("#[") {
+            return s;
+        }
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut i = 1usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        s = &s[i..];
+    }
+}
+
+fn hook_header_is_cfg_only(hdr: &str) -> bool {
+    let t = hdr.trim();
+    t.starts_with("#[") && t.contains("#[cfg(") && strip_leading_attrs_and_ws(t).is_empty()
+}
+
+fn hook_header_ends_with_closure_params(hdr: &str) -> bool {
+    let mut s = hdr.trim_end();
+    if let Some(arrow) = s.rfind("->") {
+        let before = s[..arrow].trim_end();
+        let after = &s[arrow + 2..];
+        if before.ends_with('|') && !after.contains(';') && !after.contains("=>") {
+            s = before;
+        }
+    }
+    if !s.ends_with('|') {
+        return false;
+    }
+    if s.ends_with("||") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let mut i = bytes.len() - 1;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'|' {
+            return i == 0 || bytes[i - 1] != b'|';
+        }
+        if matches!(bytes[i], b';' | b'{' | b'}') {
+            return false;
+        }
+    }
+    false
+}
+
+fn hook_header_starts_item_def(hdr: &str) -> bool {
+    let mut s = strip_leading_attrs_and_ws(hdr);
+    if starts_with_kw(s, "pub") {
+        s = s[3..].trim_start();
+        if let Some(after_paren) = s.strip_prefix('(')
+            && let Some(close) = after_paren.find(')')
+        {
+            s = after_paren[close + 1..].trim_start();
+        }
+    }
+    for kw in ["async", "unsafe", "const"] {
+        if starts_with_kw(s, kw) {
+            s = s[kw.len()..].trim_start();
+        }
+    }
+    ["fn", "struct", "enum", "impl", "trait", "mod"]
+        .iter()
+        .any(|kw| starts_with_kw(s, kw))
+}
+
+fn hook_header_is_async_block(hdr: &str) -> bool {
+    let s = hdr.trim_end();
+    if ends_with_kw(s, "async") {
+        return true;
+    }
+    if let Some(before) = s.strip_suffix("move")
+        && before
+            .as_bytes()
+            .last()
+            .is_none_or(|&b| !is_ident_char(b))
+    {
+        return ends_with_kw(before.trim_end(), "async");
+    }
+    false
+}
+
+fn is_cond_clause(s: &str) -> bool {
+    let s = strip_leading_attrs_and_ws(s).trim();
+    if s.is_empty() {
+        return false;
+    }
+    if ["if", "else", "match", "for", "while", "loop"]
+        .iter()
+        .any(|kw| starts_with_kw(s, kw))
+    {
+        return true;
+    }
+    if ends_with_kw(s, "else") || s.ends_with("=>") {
+        return true;
+    }
+    if starts_with_kw(s, "let")
+        && let Some((_, rhs)) = s.split_once('=')
+    {
+        let rhs = rhs.trim_start();
+        if ["if", "match", "loop"]
+            .iter()
+            .any(|kw| starts_with_kw(rhs, kw))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn last_top_level_comma_tail(hdr: &str) -> &str {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut last_comma = None;
+    for (idx, &b) in hdr.as_bytes().iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b',' if paren == 0 && bracket == 0 => last_comma = Some(idx),
+            _ => {}
+        }
+    }
+    match last_comma {
+        Some(idx) => hdr[idx + 1..].trim(),
+        None => hdr,
+    }
+}
+
+fn hook_header_is_cond(hdr: &str) -> bool {
+    is_cond_clause(hdr) || is_cond_clause(last_top_level_comma_tail(hdr))
+}
+
+fn precedes_closure_start(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    matches!(
+        trimmed.as_bytes().last().copied(),
+        None | Some(b'(' | b',' | b':' | b'=' | b'{' | b'>')
+    ) || ends_with_kw(trimmed, "move")
+}
+
+fn skip_expr_closure(body: &str, after_pipes: usize) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut p = after_pipes;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] == b'{' || body[p..].starts_with("->") {
+        return None;
+    }
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    while p < bytes.len() {
+        match bytes[p] {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            b',' | b';' if paren == 0 && bracket == 0 && brace == 0 => break,
+            _ => {}
+        }
+        p += 1;
+    }
+    Some(p)
+}
+
+fn is_dioxus_hook_ident(word: &str) -> bool {
+    if matches!(
+        word,
+        "use_reactive"
+            | "consume_context"
+            | "try_consume_context"
+            | "consume_toast"
+            | "navigator"
+            | "router"
+            | "try_router"
+    ) {
+        return false;
+    }
+    word.starts_with("use_") || word.starts_with("try_use_")
+}
+
+fn conditional_or_post_return_hooks(root: &Path) -> Vec<Violation> {
+    const REASON_RETURN: &str = "Dioxus hook called after an early `return` inside `#[component]`: hoist all hooks unconditionally above every early return or extract a child `#[component]`";
+    const REASON_COND: &str = "Dioxus hook called inside a conditional or loop branch (`if`/`else`/`match`/`for`/`while`/`loop`) in `#[component]`: hoist hooks unconditionally to top-level component scope or extract a child `#[component]`";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        if !text.contains("#[component") {
+            continue;
+        }
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let masked = mask_strings_and_comments(text);
+        let mbytes = masked.as_bytes();
+        let mut cur = 0usize;
+
+        while let Some(rel) = masked[cur..].find("#[component") {
+            let attr_at = cur + rel;
+            let after_tag = attr_at + "#[component".len();
+            cur = after_tag;
+            if !matches!(mbytes.get(after_tag), Some(b']' | b'(')) {
+                continue;
+            }
+            let attr_line = line_of(&masked, attr_at);
+            if attr_line >= 1 && attr_line <= in_test.len() && in_test[attr_line - 1] {
+                continue;
+            }
+            // Advance past `#[component...]`
+            let mut scan = attr_at + 2;
+            let mut bdepth = 1i32;
+            while scan < mbytes.len() && bdepth > 0 {
+                match mbytes[scan] {
+                    b'[' => bdepth += 1,
+                    b']' => bdepth -= 1,
+                    _ => {}
+                }
+                scan += 1;
+            }
+            let rest = strip_leading_attrs_and_ws(&masked[scan..]);
+            let fn_start = masked.len() - rest.len();
+            let mut sig = rest;
+            if starts_with_kw(sig, "pub") {
+                sig = sig[3..].trim_start();
+                if let Some(after_paren) = sig.strip_prefix('(')
+                    && let Some(close) = after_paren.find(')')
+                {
+                    sig = after_paren[close + 1..].trim_start();
+                }
+            }
+            if !starts_with_kw(sig, "fn") {
+                continue;
+            }
+            let Some(open_paren_rel) = masked[fn_start..].find('(') else {
+                continue;
+            };
+            let paren_pos = fn_start + open_paren_rel;
+            let params_len = delimited(&masked, paren_pos).len();
+            let after_params = (paren_pos + 1 + params_len + 1).min(masked.len());
+            let Some(open_brace_rel) = masked[after_params..].find('{') else {
+                continue;
+            };
+            let body_open = after_params + open_brace_rel;
+            let body = delimited(&masked, body_open);
+            let body_offset = body_open + 1;
+            let bytes = body.as_bytes();
+
+            let mut stack = vec![HookFrame {
+                kind: HookFrameKind::Root,
+                saw_return: false,
+                saw_cond_return: false,
+            }];
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                if b == b'}' {
+                    if stack.len() > 1
+                        && let Some(popped) = stack.pop()
+                        && let Some(parent) = stack.last_mut()
+                    {
+                        match popped.kind {
+                            HookFrameKind::Cond => {
+                                if popped.saw_return {
+                                    parent.saw_return = true;
+                                    parent.saw_cond_return = true;
+                                }
+                            }
+                            HookFrameKind::Plain | HookFrameKind::Rsx => {
+                                if popped.saw_return {
+                                    parent.saw_return = true;
+                                }
+                                if popped.saw_cond_return {
+                                    parent.saw_cond_return = true;
+                                }
+                            }
+                            HookFrameKind::CfgBlock => {
+                                if popped.saw_cond_return {
+                                    parent.saw_return = true;
+                                    parent.saw_cond_return = true;
+                                }
+                            }
+                            HookFrameKind::Root | HookFrameKind::Skip => {}
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'{' {
+                    let kind = if stack.iter().any(|f| f.kind == HookFrameKind::Skip) {
+                        HookFrameKind::Skip
+                    } else if body[..i].trim_end().ends_with("rsx!") {
+                        HookFrameKind::Rsx
+                    } else {
+                        let mut hdr_start = i;
+                        let mut pd = 0i32;
+                        let mut bd = 0i32;
+                        while hdr_start > 0 {
+                            hdr_start -= 1;
+                            match bytes[hdr_start] {
+                                b')' => pd += 1,
+                                b'(' => pd = (pd - 1).max(0),
+                                b']' => bd += 1,
+                                b'[' => bd = (bd - 1).max(0),
+                                b';' | b'{' | b'}' if pd == 0 && bd == 0 => {
+                                    hdr_start += 1;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let hdr = body[hdr_start..i].trim();
+                        if hook_header_is_async_block(hdr)
+                            || hook_header_ends_with_closure_params(hdr)
+                            || hook_header_starts_item_def(hdr)
+                        {
+                            HookFrameKind::Skip
+                        } else if hook_header_is_cfg_only(hdr) {
+                            HookFrameKind::CfgBlock
+                        } else if hook_header_is_cond(hdr) {
+                            HookFrameKind::Cond
+                        } else {
+                            HookFrameKind::Plain
+                        }
+                    };
+                    stack.push(HookFrame {
+                        kind,
+                        saw_return: false,
+                        saw_cond_return: false,
+                    });
+                    i += 1;
+                    continue;
+                }
+                if stack.iter().any(|f| f.kind == HookFrameKind::Skip) {
+                    i += body[i..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                // Skip expression closures without `{` (`|x| expr` / `|| expr`).
+                if b == b'|' {
+                    if bytes.get(i + 1) == Some(&b'|') {
+                        if precedes_closure_start(&body[..i])
+                            && let Some(next_i) = skip_expr_closure(body, i + 2)
+                        {
+                            i = next_i;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if (i == 0 || bytes[i - 1] != b'|')
+                        && precedes_closure_start(&body[..i])
+                        && let Some(rel_end) = body[i + 1..].find('|')
+                    {
+                        let param_slice = &body[i + 1..i + 1 + rel_end];
+                        if !param_slice.contains('\n')
+                            && !param_slice.contains(';')
+                            && let Some(next_i) = skip_expr_closure(body, i + 1 + rel_end + 1)
+                        {
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && is_ident_char(bytes[i]) {
+                        i += 1;
+                    }
+                    let word = &body[start..i];
+                    if word == "return" {
+                        if let Some(top) = stack.last_mut() {
+                            top.saw_return = true;
+                        }
+                    } else if is_dioxus_hook_ident(word) {
+                        let is_method = body[..start].trim_end().ends_with('.');
+                        let after = body[i..].trim_start();
+                        let is_call = after.starts_with('(') || after.starts_with("::<");
+                        if !is_method && is_call {
+                            let in_cond = stack.iter().any(|f| f.kind == HookFrameKind::Cond);
+                            let after_ret = stack.iter().any(|f| f.saw_return);
+                            if in_cond || after_ret {
+                                let lno = line_of(&masked, body_offset + start);
+                                if !(lno >= 1 && lno <= in_test.len() && in_test[lno - 1]) {
+                                    found.push(Violation::new(
+                                        path,
+                                        lno,
+                                        if in_cond { REASON_COND } else { REASON_RETURN },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i += body[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_conditional_or_post_return_hooks() {
+    assert_eq!(
+        shown(&conditional_or_post_return_hooks(&src_root())),
+        BTreeSet::new(),
+        "Dioxus hooks in `#[component]` functions must be called unconditionally before any early `return` and outside `if`/`match`/loop branches"
+    );
+}
+
+#[test]
+fn flags_conditional_and_post_return_hooks() {
+    let dir = std::env::temp_dir().join(format!(
+        "nostrblue_hygiene_hook_order_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("hooks_sample.rs");
+    std::fs::write(
+        &sample,
+        r#"#[component]
+fn BadAfterReturn(show: bool) -> Element {
+    if !show {
+        return rsx! {};
+    }
+    let _s = use_signal(|| 0);
+    let _ctx = try_use_context::<usize>();
+    rsx! {}
+}
+
+#[component]
+fn BadInRsxCond(show: bool) -> Element {
+    rsx! {
+        div {
+            class: "p-2",
+            if show {
+                {
+                    let _s = use_signal(|| None::<u8>);
+                    rsx! {}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn GoodNonHookLookupsAfterReturn(open: bool) -> Element {
+    if !open {
+        return rsx! {};
+    }
+    let _toast = consume_toast();
+    let _nav = navigator();
+    let _r = router();
+    let _tr = try_router();
+    let _c = consume_context::<usize>();
+    let _tc = try_consume_context::<usize>();
+    let _m = foo.use_custom_method();
+    rsx! {}
+}
+
+#[component]
+fn GoodClosureReturnBeforeHook(ready: bool) -> Element {
+    use_effect(move || {
+        if !ready {
+            return;
+        }
+    });
+    let _cb = use_callback(move |_: ()| {
+        if !ready {
+            return;
+        }
+    });
+    let _s = use_signal(|| 0);
+    rsx! {}
+}
+
+#[component]
+fn GoodMutuallyExclusiveCfg() -> Element {
+    #[cfg(not(feature = "native"))]
+    {
+        return rsx! {};
+    }
+    #[cfg(feature = "native")]
+    {
+        let _s = use_signal(|| 0);
+        rsx! {}
+    }
+}
+
+fn plain_helper_not_a_component(flag: bool) {
+    if !flag {
+        return;
+    }
+    let _ = use_non_hook_helper();
+}
+"#,
+    )
+    .unwrap();
+    let found = conditional_or_post_return_hooks(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines: Vec<usize> = found.iter().map(|v| v.line).collect();
+    assert_eq!(
+        lines,
+        vec![6, 7, 18],
+        "expected hook-order violations strictly on lines 6, 7, and 18, got {found:?}"
+    );
+}
+
+// ─── rule: i18n zero unreferenced keys & 100% locale parity ─────────────
+//
+// Every canonical English key in `crates/core/src/stores/ui/i18n.rs`
+// (`build_english_strings`) must be referenced in production source code
+// (either directly or via its plural stem for `tr_plural`), and every
+// locale catalog under `assets/locales/*.json` must be valid JSON with an
+// identical key set, non-empty string values, and identical `{placeholder}`
+// sets compared to English.
+
+fn parse_rust_i18n_string_literal(s: &str, start: usize) -> Option<(String, usize)> {
+    let rest = s.get(start..)?;
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, start + 1 + idx + 1)),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '\n' => {
+                        while let Some(&(_, ws)) = chars.peek() {
+                            if matches!(ws, ' ' | '\t' | '\r' | '\n') {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    '\r' => {
+                        if let Some(&(_, '\n')) = chars.peek() {
+                            chars.next();
+                        }
+                        while let Some(&(_, ws)) = chars.peek() {
+                            if matches!(ws, ' ' | '\t' | '\r' | '\n') {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn parse_english_i18n_catalog(i18n_src: &str) -> std::collections::BTreeMap<String, String> {
+    let start = i18n_src
+        .find("fn build_english_strings()")
+        .expect("build_english_strings() not found in crates/core/src/stores/ui/i18n.rs");
+    let end = i18n_src[start..]
+        .find("fn english_strings()")
+        .map(|rel| start + rel)
+        .expect("english_strings() not found after build_english_strings()");
+    let body = &i18n_src[start..end];
+
+    let mut catalog = std::collections::BTreeMap::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("m.insert(") {
+        let m_pos = cursor + rel;
+        if !is_code(body, m_pos) {
+            cursor = m_pos + "m.insert(".len();
+            continue;
+        }
+        let mut p = m_pos + "m.insert(".len();
+        while body.as_bytes().get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+        }
+        let (key, after_key) = parse_rust_i18n_string_literal(body, p)
+            .unwrap_or_else(|| panic!("failed to parse i18n key literal at byte {p}"));
+        p = after_key;
+        while body
+            .as_bytes()
+            .get(p)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+        {
+            p += 1;
+        }
+        let (val, after_val) = parse_rust_i18n_string_literal(body, p)
+            .unwrap_or_else(|| panic!("failed to parse i18n value literal for key `{key}`"));
+        assert!(
+            !val.trim().is_empty(),
+            "empty English canonical translation for key `{key}`"
+        );
+        assert!(
+            catalog.insert(key.clone(), val).is_none(),
+            "duplicate canonical English i18n key `{key}` in build_english_strings()"
+        );
+        cursor = after_val;
+    }
+    assert!(
+        !catalog.is_empty(),
+        "parsed 0 keys from build_english_strings() in i18n.rs"
+    );
+    catalog
+}
+
+fn extract_i18n_placeholders(s: &str) -> BTreeSet<String> {
+    let mut placeholders = BTreeSet::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        if let Some(end) = rest.find('}') {
+            let name = &rest[..end];
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                placeholders.insert(name.to_string());
+            }
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    placeholders
+}
+
+fn collect_i18n_key_tokens(line: &str, out: &mut std::collections::HashSet<String>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            let mut has_dot = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                    j += 1;
+                } else if b == b'.' {
+                    has_dot = true;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let closed_by_quote = j < bytes.len() && bytes[j] == b'"';
+            let closed_by_escaped_quote =
+                j + 1 < bytes.len() && bytes[j] == b'\\' && bytes[j + 1] == b'"';
+            if has_dot && j > start && (closed_by_quote || closed_by_escaped_quote) {
+                out.insert(line[start..j].to_string());
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn no_unreferenced_i18n_keys_and_full_locale_parity() {
+    const PLURAL_SUFFIXES: &[&str] = &[
+        "_zero",
+        "_one",
+        "_two",
+        "_few",
+        "_many",
+        "_other",
+        "_99_plus",
+    ];
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let i18n_rel = "crates/core/src/stores/ui/i18n.rs";
+    let i18n_src = std::fs::read_to_string(manifest.join(i18n_rel))
+        .expect("read crates/core/src/stores/ui/i18n.rs");
+    let english_catalog = parse_english_i18n_catalog(&i18n_src);
+
+    // 1. Verify every canonical English key is referenced in non-test production source.
+    let mut referenced_tokens = std::collections::HashSet::new();
+    for (path, text) in &source(&src_root()) {
+        if path == i18n_rel {
+            continue;
+        }
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (idx, line) in raw_lines.iter().enumerate() {
+            if in_test[idx] {
+                continue;
+            }
+            let code = without_comment(line);
+            collect_i18n_key_tokens(code, &mut referenced_tokens);
+        }
+    }
+
+    let unreferenced: Vec<&str> = english_catalog
+        .keys()
+        .map(String::as_str)
+        .filter(|key| {
+            let direct = referenced_tokens.contains(*key);
+            let via_plural_stem = PLURAL_SUFFIXES.iter().any(|suffix| {
+                key.strip_suffix(suffix)
+                    .is_some_and(|stem| referenced_tokens.contains(stem))
+            });
+            !(direct || via_plural_stem)
+        })
+        .collect();
+
+    assert!(
+        unreferenced.is_empty(),
+        "Found {} unreferenced i18n key(s) in build_english_strings(): {:?}",
+        unreferenced.len(),
+        unreferenced
+    );
+
+    // 2. Verify every locale JSON catalog under assets/locales/*.json has valid
+    //    JSON, 100% key parity, non-empty string values, and 100% placeholder parity.
+    let locales_dir = manifest.join("assets/locales");
+    let mut locale_files: Vec<PathBuf> = std::fs::read_dir(&locales_dir)
+        .expect("read assets/locales directory")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    locale_files.sort();
+    assert!(
+        !locale_files.is_empty(),
+        "expected locale JSON catalogs under assets/locales/"
+    );
+
+    let expected_keys: BTreeSet<&str> = english_catalog.keys().map(String::as_str).collect();
+    for locale_path in locale_files {
+        let filename = locale_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<unknown>");
+        let raw = std::fs::read_to_string(&locale_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", locale_path.display()));
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON in assets/locales/{filename}: {e}"));
+        let obj = parsed
+            .as_object()
+            .unwrap_or_else(|| panic!("assets/locales/{filename} root must be a JSON object"));
+
+        let actual_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        let missing: Vec<&str> = expected_keys.difference(&actual_keys).copied().collect();
+        let extra: Vec<&str> = actual_keys.difference(&expected_keys).copied().collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "key parity mismatch in assets/locales/{filename}: missing={missing:?}, extra={extra:?}"
+        );
+
+        for (key, en_val) in &english_catalog {
+            let val = obj
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| {
+                    panic!("assets/locales/{filename} key `{key}` must be a string value")
+                });
+            assert!(
+                !val.trim().is_empty(),
+                "empty translation for key `{key}` in assets/locales/{filename}"
+            );
+            let expected_ph = extract_i18n_placeholders(en_val);
+            let actual_ph = extract_i18n_placeholders(val);
+            assert_eq!(
+                actual_ph, expected_ph,
+                "placeholder mismatch for key `{key}` in assets/locales/{filename}: expected {expected_ph:?}, got {actual_ph:?}"
+            );
+        }
+    }
 }

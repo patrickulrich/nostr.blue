@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use nostrblue_spark::SparkEventSummary;
+use nostrblue_spark::{SparkEventSummary, SparkWorkerRequest};
 
 /// Canonical Web Worker IPC contract shared with `src/js/spark-worker.js`.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -23,6 +23,95 @@ pub const SPARK_WORKER_EVENT_TYPE: &str = "event";
 pub const SPARK_WORKER_RESPONSE_TYPE: &str = "response";
 
 pub type SparkEventCallback = Arc<dyn Fn(SparkEventSummary) + Send + Sync>;
+
+/// Returns `true` for Spark worker RPCs that initiate or finalize fund movements
+/// whose network timeout must be surfaced strictly as an ambiguous outcome rather
+/// than terminating the shared worker (`W1-P1-08`).
+#[cfg_attr(
+    not(all(not(feature = "spark_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+fn is_payment_worker_rpc(req: &SparkWorkerRequest) -> bool {
+    matches!(
+        req,
+        SparkWorkerRequest::PayBolt11Verified { .. }
+            | SparkWorkerRequest::ExecuteSend { .. }
+            | SparkWorkerRequest::ExecuteQuotedWithdraw { .. }
+            | SparkWorkerRequest::ClaimLnurlWithdraw { .. }
+            | SparkWorkerRequest::ClaimDeposit { .. }
+            | SparkWorkerRequest::RefundDeposit { .. }
+            | SparkWorkerRequest::RecoverFunds { .. }
+    )
+}
+
+/// Returns `true` for Spark worker RPCs that mutate wallet/session state and must
+/// be serialized through the async worker mutex so concurrent mutations cannot
+/// race or corrupt shared worker state (`W1-P1-08`).
+#[cfg_attr(
+    not(all(not(feature = "spark_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+fn is_mutating_worker_rpc(req: &SparkWorkerRequest) -> bool {
+    is_payment_worker_rpc(req)
+        || matches!(
+            req,
+            SparkWorkerRequest::Connect { .. }
+                | SparkWorkerRequest::Disconnect { .. }
+                | SparkWorkerRequest::SyncWallet { .. }
+                | SparkWorkerRequest::Snapshot {
+                    ensure_synced: true,
+                    ..
+                }
+                | SparkWorkerRequest::CreateBolt11Invoice { .. }
+                | SparkWorkerRequest::CreateSparkInvoice { .. }
+                | SparkWorkerRequest::RegisterLightningAddress { .. }
+                | SparkWorkerRequest::DeleteLightningAddress { .. }
+                | SparkWorkerRequest::AuthorizeLightningAddressTransfer { .. }
+                | SparkWorkerRequest::ClaimLightningAddressTransfer { .. }
+                | SparkWorkerRequest::GetBitcoinDepositAddress {
+                    new_address: true,
+                    ..
+                }
+                | SparkWorkerRequest::OptimizeLeaves { .. }
+                | SparkWorkerRequest::SetPrivateMode { .. }
+                | SparkWorkerRequest::ImportUnilateralExitState { .. }
+                | SparkWorkerRequest::PrepareRecoverFunds { .. }
+        )
+}
+
+#[cfg_attr(
+    not(all(not(feature = "spark_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerTimeoutAction {
+    /// Timed-out payment RPC: never kill the worker; surface strict ambiguity so the user
+    /// inspects payment history and late events/responses can still settle.
+    KeepWorkerAliveAmbiguous,
+    /// Non-payment RPC timed out while unrelated requests are still in flight: keep the shared
+    /// worker alive so sibling requests (especially payments) are not aborted.
+    KeepWorkerAlive,
+    /// Non-payment RPC timed out and no other worker requests remain in flight: safe to recycle.
+    TerminateAndResetWorker,
+}
+
+#[cfg_attr(
+    not(all(not(feature = "spark_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+fn decide_worker_timeout_action(
+    timed_out_is_payment: bool,
+    remaining_pending_count: usize,
+    remaining_payment_count: usize,
+) -> WorkerTimeoutAction {
+    if timed_out_is_payment {
+        WorkerTimeoutAction::KeepWorkerAliveAmbiguous
+    } else if remaining_pending_count > 0 || remaining_payment_count > 0 {
+        WorkerTimeoutAction::KeepWorkerAlive
+    } else {
+        WorkerTimeoutAction::TerminateAndResetWorker
+    }
+}
 
 #[cfg(feature = "spark_native")]
 mod imp {
@@ -336,6 +425,7 @@ mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::LazyLock;
 
     use futures::channel::oneshot;
     use js_sys::{Object, Reflect};
@@ -354,18 +444,28 @@ mod imp {
     use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
 
     use super::{
-        SparkEventCallback, SPARK_WORKER_EVENT_TYPE, SPARK_WORKER_FIELD_PAYLOAD,
-        SPARK_WORKER_RESPONSE_TYPE, SPARK_WORKER_SCRIPT_PATH,
+        decide_worker_timeout_action, is_mutating_worker_rpc, is_payment_worker_rpc,
+        SparkEventCallback, WorkerTimeoutAction, SPARK_WORKER_EVENT_TYPE,
+        SPARK_WORKER_FIELD_PAYLOAD, SPARK_WORKER_RESPONSE_TYPE, SPARK_WORKER_SCRIPT_PATH,
     };
 
     static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
     static NEXT_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
+    /// Serializes mutating Spark Web Worker RPCs so concurrent sends, claims, connects,
+    /// and syncs cannot race against shared worker state (`W1-P1-08`).
+    static MUTATING_RPC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    struct PendingRpc {
+        tx: oneshot::Sender<Result<String, String>>,
+        is_payment: bool,
+    }
 
     struct WorkerState {
         worker_gen: u64,
         worker: Worker,
         next_req_id: u64,
-        pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
+        pending: HashMap<u64, PendingRpc>,
         listeners: HashMap<u64, SparkEventCallback>,
         _on_message: Closure<dyn FnMut(MessageEvent)>,
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
@@ -394,7 +494,7 @@ mod imp {
                 }
                 let txs = slot
                     .as_mut()
-                    .map(|st| st.pending.drain().map(|(_, tx)| tx).collect())
+                    .map(|st| st.pending.drain().map(|(_, entry)| entry.tx).collect())
                     .unwrap_or_default();
                 if let Some(st) = slot.take() {
                     st.worker.terminate();
@@ -474,20 +574,20 @@ mod imp {
                         .ok()
                         .and_then(|v| v.as_string());
                     if let Some(req_id) = id {
-                        let tx = SPARK_WORKER.with(|c| {
+                        let entry = SPARK_WORKER.with(|c| {
                             c.borrow_mut()
                                 .as_mut()
                                 .filter(|st| st.worker_gen == worker_gen)
                                 .and_then(|st| st.pending.remove(&req_id))
                         });
-                        if let Some(tx) = tx {
+                        if let Some(entry) = entry {
                             let res = if ok {
                                 Ok(result_str.unwrap_or_default())
                             } else {
                                 Err(error_str
                                     .unwrap_or_else(|| "Spark worker request failed".into()))
                             };
-                            let _ = tx.send(res);
+                            let _ = entry.tx.send(res);
                         }
                     }
                 }
@@ -551,6 +651,14 @@ mod imp {
         expected_worker_gen: Option<u64>,
         req: SparkWorkerRequest,
     ) -> SparkResult<SparkWorkerResponse> {
+        let is_payment = is_payment_worker_rpc(&req);
+        let is_mutating = is_mutating_worker_rpc(&req);
+        let _mutating_guard = if is_mutating {
+            Some(MUTATING_RPC_LOCK.lock().await)
+        } else {
+            None
+        };
+
         let timeout_ms = rpc_timeout_ms_for(&req);
         let active_gen = match expected_worker_gen {
             Some(exp) => {
@@ -582,7 +690,7 @@ mod imp {
                 .ok_or_else(|| SparkError::Sdk("Spark worker unavailable".into()))?;
             let id = st.next_req_id;
             st.next_req_id = st.next_req_id.wrapping_add(1).max(1);
-            st.pending.insert(id, tx);
+            st.pending.insert(id, PendingRpc { tx, is_payment });
 
             let msg = Object::new();
             let _ = Reflect::set(&msg, &JsValue::from_str("id"), &JsValue::from_f64(id as f64));
@@ -609,25 +717,64 @@ mod imp {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => return Err(SparkError::Sdk(e)),
                     Err(_) => {
-                        let msg = "Spark worker dropped response channel".to_string();
-                        terminate_and_reset_worker(&msg, Some(active_gen), true);
+                        let msg = if is_payment {
+                            "Payment status is ambiguous: Spark worker dropped response channel; check payment history before retrying"
+                                .to_string()
+                        } else {
+                            "Spark worker dropped response channel".to_string()
+                        };
+                        let remaining_pending = SPARK_WORKER.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .filter(|st| st.worker_gen == active_gen)
+                                .map(|st| st.pending.len())
+                                .unwrap_or(0)
+                        });
+                        if !is_payment && remaining_pending == 0 {
+                            terminate_and_reset_worker(&msg, Some(active_gen), true);
+                        }
                         return Err(SparkError::Sdk(msg));
                     }
                 },
                 Either::Right((_, _)) => {
-                    SPARK_WORKER.with(|cell| {
+                    let (remaining_pending, remaining_payments) = SPARK_WORKER.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut()
                             && st.worker_gen == active_gen
                         {
                             st.pending.remove(&req_id);
+                            let rem_all = st.pending.len();
+                            let rem_pay = st.pending.values().filter(|p| p.is_payment).count();
+                            (rem_all, rem_pay)
+                        } else {
+                            (0, 0)
                         }
                     });
-                    let msg = format!(
-                        "Spark worker RPC timed out after {}s",
-                        timeout_ms / 1_000
-                    );
-                    terminate_and_reset_worker(&msg, Some(active_gen), true);
-                    return Err(SparkError::Sdk(msg));
+                    match decide_worker_timeout_action(
+                        is_payment,
+                        remaining_pending,
+                        remaining_payments,
+                    ) {
+                        WorkerTimeoutAction::KeepWorkerAliveAmbiguous => {
+                            return Err(SparkError::Sdk(format!(
+                                "Payment status is ambiguous: Spark worker RPC timed out after {}s; check payment history before retrying",
+                                timeout_ms / 1_000
+                            )));
+                        }
+                        WorkerTimeoutAction::KeepWorkerAlive => {
+                            return Err(SparkError::Sdk(format!(
+                                "Spark worker RPC timed out after {}s while {remaining_pending} other worker request(s) remained in flight",
+                                timeout_ms / 1_000
+                            )));
+                        }
+                        WorkerTimeoutAction::TerminateAndResetWorker => {
+                            let msg = format!(
+                                "Spark worker RPC timed out after {}s",
+                                timeout_ms / 1_000
+                            );
+                            terminate_and_reset_worker(&msg, Some(active_gen), true);
+                            return Err(SparkError::Sdk(msg));
+                        }
+                    }
                 }
             }
         };
@@ -1602,6 +1749,92 @@ mod tests {
         assert!(
             js_src.contains("nostrblue_spark_v1") && js_src.contains("'vault'"),
             "JS worker IndexedDB schema must match PlatformSparkBlobStore (nostrblue_spark_v1 / vault)"
+        );
+    }
+
+    /// `W1-P1-08`: payment RPCs are classified as both payment and mutating, read-only RPCs
+    /// remain unblocked, and worker timeouts never hard-terminate the shared worker when a
+    /// payment timed out or unrelated requests remain in flight.
+    #[test]
+    fn spark_worker_rpc_classification_and_timeout_policy_protect_inflight_payments() {
+        use super::{
+            decide_worker_timeout_action, is_mutating_worker_rpc, is_payment_worker_rpc,
+            WorkerTimeoutAction,
+        };
+        use nostrblue_spark::{SparkOnchainSpeed, SparkWorkerRequest};
+
+        let pay_req = SparkWorkerRequest::PayBolt11Verified {
+            handle_id: 1,
+            bolt11: "lnbc100n1test".into(),
+            amount_sats_override: None,
+            idempotency_key: Some("idem-1".into()),
+            timeout_secs: Some(30),
+        };
+        assert!(is_payment_worker_rpc(&pay_req));
+        assert!(is_mutating_worker_rpc(&pay_req));
+
+        let send_req = SparkWorkerRequest::ExecuteSend {
+            handle_id: 1,
+            input: "sp1test".into(),
+            amount_sats: Some(1_000),
+            comment: None,
+            speed: SparkOnchainSpeed::Medium,
+            fees_included: false,
+            quote_id: None,
+            idempotency_key: None,
+        };
+        assert!(is_payment_worker_rpc(&send_req));
+        assert!(is_mutating_worker_rpc(&send_req));
+
+        let sync_req = SparkWorkerRequest::SyncWallet { handle_id: 1 };
+        assert!(!is_payment_worker_rpc(&sync_req));
+        assert!(is_mutating_worker_rpc(&sync_req));
+
+        let synced_snap = SparkWorkerRequest::Snapshot {
+            handle_id: 1,
+            ensure_synced: true,
+        };
+        assert!(!is_payment_worker_rpc(&synced_snap));
+        assert!(is_mutating_worker_rpc(&synced_snap));
+
+        let readonly_snap = SparkWorkerRequest::Snapshot {
+            handle_id: 1,
+            ensure_synced: false,
+        };
+        assert!(!is_payment_worker_rpc(&readonly_snap));
+        assert!(!is_mutating_worker_rpc(&readonly_snap));
+
+        let lookup_req = SparkWorkerRequest::GetPayment {
+            handle_id: 1,
+            payment_id: "pay-1".into(),
+        };
+        assert!(!is_payment_worker_rpc(&lookup_req));
+        assert!(!is_mutating_worker_rpc(&lookup_req));
+
+        // Timed-out payment RPC MUST remain ambiguous and NEVER terminate the worker.
+        assert_eq!(
+            decide_worker_timeout_action(true, 0, 0),
+            WorkerTimeoutAction::KeepWorkerAliveAmbiguous
+        );
+        assert_eq!(
+            decide_worker_timeout_action(true, 2, 1),
+            WorkerTimeoutAction::KeepWorkerAliveAmbiguous
+        );
+
+        // Non-payment RPC timing out while ANY other request is in flight MUST keep worker alive.
+        assert_eq!(
+            decide_worker_timeout_action(false, 1, 0),
+            WorkerTimeoutAction::KeepWorkerAlive
+        );
+        assert_eq!(
+            decide_worker_timeout_action(false, 1, 1),
+            WorkerTimeoutAction::KeepWorkerAlive
+        );
+
+        // Only an idle non-payment timeout with zero remaining in-flight RPCs may recycle the worker.
+        assert_eq!(
+            decide_worker_timeout_action(false, 0, 0),
+            WorkerTimeoutAction::TerminateAndResetWorker
         );
     }
 }

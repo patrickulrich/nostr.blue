@@ -742,16 +742,24 @@ impl PrefsBlob for UserPrefsBlob {
         // blob never downgrades a local V3 24-word post-quantum Funding Key.
         if !matches!(source, BlobSource::Cache) {
             let local_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
-            if let Some(ref remote_funds) = self.funds_mnemonic
-                && let Err(e) = apply_remote_funds_mnemonic_with(
+            let mut funds_key_changed = false;
+            let mut standalone_spark_changed = false;
+            if let Some(ref remote_funds) = self.funds_mnemonic {
+                match apply_remote_funds_mnemonic_with(
                     remote_funds,
                     self.funds_schema_version,
                     local_schema,
                     crate::stores::onboarding::try_load_funds_mnemonic,
                     crate::stores::onboarding::store_funds_mnemonic,
-                )
-            {
-                log::warn!("apply (main): refused or failed to restore funds mnemonic: {e}");
+                ) {
+                    Ok(true) => {
+                        funds_key_changed = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        log::warn!("apply (main): refused or failed to restore funds mnemonic: {e}");
+                    }
+                }
             }
             for legacy_pk in &self.legacy_cashu_p2pk_privkeys {
                 let _ = crate::stores::onboarding::archive_legacy_cashu_keys(Some(legacy_pk), None);
@@ -766,17 +774,23 @@ impl PrefsBlob for UserPrefsBlob {
             for legacy_btc in &self.legacy_btc_mnemonics {
                 let _ = crate::stores::onboarding::archive_legacy_btc_mnemonic(legacy_btc);
             }
-            if let Some(ref remote_spark) = self.standalone_spark_mnemonic
-                && let Err(e) = apply_remote_standalone_spark_mnemonic_with(
+            if let Some(ref remote_spark) = self.standalone_spark_mnemonic {
+                match apply_remote_standalone_spark_mnemonic_with(
                     remote_spark,
                     crate::stores::onboarding::try_load_standalone_spark_mnemonic,
                     crate::stores::onboarding::archive_legacy_spark_mnemonic,
                     crate::stores::onboarding::store_standalone_spark_mnemonic,
-                )
-            {
-                log::warn!(
-                    "apply (main): refused or failed to restore standalone Spark mnemonic: {e}"
-                );
+                ) {
+                    Ok(true) => {
+                        standalone_spark_changed = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        log::warn!(
+                            "apply (main): refused or failed to restore standalone Spark mnemonic: {e}"
+                        );
+                    }
+                }
             }
             for legacy_spark in &self.legacy_spark_mnemonics {
                 let _ = crate::stores::onboarding::archive_legacy_spark_mnemonic(legacy_spark);
@@ -787,6 +801,20 @@ impl PrefsBlob for UserPrefsBlob {
             let current_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
             if self.funds_schema_version > current_schema {
                 crate::stores::onboarding::set_funds_schema_version(self.funds_schema_version);
+            }
+            if (funds_key_changed || standalone_spark_changed)
+                && dioxus::core::Runtime::try_current().is_some()
+            {
+                let expected_gen = crate::stores::auth_store::session_generation();
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "user_prefs_funds_key_rekey_wallets",
+                    async move {
+                        if !crate::stores::auth_store::session_current(expected_gen) {
+                            return;
+                        }
+                        nostrblue_core::lifecycle::run_vertical_funds_key_changed_hooks().await;
+                    },
+                );
             }
         }
 
@@ -1680,6 +1708,38 @@ mod tests {
         .expect("v3 replacement should succeed");
         assert!(updated);
         assert_eq!(stored, vec![REMOTE_24.to_string()]);
+
+        // 4. Local V2 12-word upgraded remotely to V3 24-word returns Ok(true) so re-key hooks run.
+        stored.clear();
+        let upgraded = apply_remote_funds_mnemonic_with(
+            REMOTE_24,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            2,
+            || Ok(Some(ZeroizeString::from(REMOTE_12))),
+            |next| {
+                stored.push(next.to_string());
+                Ok(())
+            },
+        )
+        .expect("12w->24w upgrade should succeed");
+        assert!(upgraded);
+        assert_eq!(stored, vec![REMOTE_24.to_string()]);
+
+        // 5. Identical phrase (ignoring whitespace) returns Ok(false) so active engines are not needlessly restarted.
+        stored.clear();
+        let unchanged = apply_remote_funds_mnemonic_with(
+            &format!("  {LOCAL_24}  "),
+            crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            || Ok(Some(ZeroizeString::from(LOCAL_24))),
+            |next| {
+                stored.push(next.to_string());
+                Ok(())
+            },
+        )
+        .expect("identical phrase should be a no-op");
+        assert!(!unchanged);
+        assert!(stored.is_empty());
     }
 
     #[test]

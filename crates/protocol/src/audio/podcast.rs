@@ -156,6 +156,43 @@ pub struct ValueBlock {
     pub suggested: Option<f64>,
     /// Payment recipients with splits
     pub recipients: Vec<ValueRecipient>,
+    /// Podcasting 2.0 `<podcast:valueTimeSplit>` time-bounded overrides
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_splits: Vec<ValueTimeSplit>,
+}
+/// Remote item reference inside `<podcast:valueTimeSplit>` (`<podcast:remoteItem>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueRemoteItem {
+    pub feed_guid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium: Option<String>,
+}
+/// Podcasting 2.0 `<podcast:valueTimeSplit>` block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ValueTimeSplit {
+    /// Start offset in seconds from start of the episode
+    pub start_time: f64,
+    /// Duration of the split window in seconds
+    pub duration: f64,
+    /// Optional start time inside the referenced remote item (defaults to 0.0)
+    #[serde(default)]
+    pub remote_start_time: f64,
+    /// Percentage (`0..=100`, default `100`) of non-fee splits allocated to the split recipients
+    #[serde(default = "default_remote_percentage")]
+    pub remote_percentage: u8,
+    /// Inline `<podcast:valueRecipient>` overrides
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<ValueRecipient>,
+    /// Referenced `<podcast:remoteItem>` when inline recipients are omitted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_item: Option<ValueRemoteItem>,
+}
+fn default_remote_percentage() -> u8 {
+    100
 }
 /// Parse a Podcasting 2.0 `suggested` BTC attribute string into a finite positive `f64`.
 pub fn parse_suggested_btc(raw: &str) -> Option<f64> {
@@ -185,7 +222,158 @@ impl ValueBlock {
     pub fn suggested_sats(&self) -> Option<u64> {
         self.suggested.and_then(suggested_btc_to_sats)
     }
+
+    /// Return the active `<podcast:valueTimeSplit>` covering `time_secs`, if any.
+    pub fn active_time_split(&self, time_secs: f64) -> Option<&ValueTimeSplit> {
+        if !time_secs.is_finite() || time_secs < 0.0 {
+            return None;
+        }
+        self.time_splits.iter().find(|s| {
+            s.start_time.is_finite()
+                && s.duration.is_finite()
+                && s.duration > 0.0
+                && time_secs >= s.start_time
+                && time_secs < s.start_time + s.duration
+        })
+    }
+
+    /// Resolve effective V4V recipients at `time_secs`, applying an active
+    /// `<podcast:valueTimeSplit>` per Podcasting 2.0 spec:
+    /// - Parent `fee="true"` recipients are kept off the top before split allocation.
+    /// - Inline split recipients take precedence over `remote_recipients` (and any
+    ///   nested time splits on a remote feed must be ignored by the caller).
+    /// - Non-fee integer splits are normalized to sum to `100` with a `>= 1` floor
+    ///   for every non-zero recipient share.
+    pub fn resolve_recipients_at(
+        &self,
+        time_secs: f64,
+        remote_recipients: Option<&[ValueRecipient]>,
+    ) -> Vec<ValueRecipient> {
+        let Some(split) = self.active_time_split(time_secs) else {
+            return self.recipients.clone();
+        };
+        resolve_value_time_split_recipients(&self.recipients, split, remote_recipients)
+    }
 }
+
+/// Normalize parent + time-split V4V recipients per Podcasting 2.0 `<podcast:valueTimeSplit>`.
+pub fn resolve_value_time_split_recipients(
+    base_recipients: &[ValueRecipient],
+    split: &ValueTimeSplit,
+    remote_recipients: Option<&[ValueRecipient]>,
+) -> Vec<ValueRecipient> {
+    let active_remote: &[ValueRecipient] = if !split.recipients.is_empty() {
+        &split.recipients
+    } else if let Some(remote) = remote_recipients
+        && !remote.is_empty()
+    {
+        remote
+    } else {
+        return base_recipients.to_vec();
+    };
+
+    let mut out: Vec<ValueRecipient> = Vec::new();
+    let mut parent_normal: Vec<&ValueRecipient> = Vec::new();
+    for r in base_recipients {
+        if r.fee == Some(true) {
+            out.push(r.clone());
+        } else if r.split > 0 {
+            parent_normal.push(r);
+        }
+    }
+
+    let mut remote_normal: Vec<&ValueRecipient> = Vec::new();
+    for r in active_remote {
+        if r.fee == Some(true) {
+            out.push(r.clone());
+        } else if r.split > 0 {
+            remote_normal.push(r);
+        }
+    }
+
+    let remote_pct = f64::from(split.remote_percentage.min(100));
+    let parent_pct = 100.0 - remote_pct;
+
+    let parent_sum: f64 = parent_normal.iter().map(|r| f64::from(r.split)).sum();
+    let remote_sum: f64 = remote_normal.iter().map(|r| f64::from(r.split)).sum();
+
+    let mut weighted: Vec<(ValueRecipient, f64)> = Vec::new();
+    if parent_pct > 0.0 && parent_sum > 0.0 {
+        for r in parent_normal {
+            let w = parent_pct * f64::from(r.split) / parent_sum;
+            if w > 0.0 {
+                weighted.push((r.clone(), w));
+            }
+        }
+    }
+    if remote_pct > 0.0 && remote_sum > 0.0 {
+        for r in remote_normal {
+            let w = remote_pct * f64::from(r.split) / remote_sum;
+            if w > 0.0 {
+                weighted.push((r.clone(), w));
+            }
+        }
+    }
+
+    if weighted.is_empty() {
+        return out;
+    }
+
+    // Integer split normalization summing to 100 with >= 1 floor per non-zero recipient.
+    let mut ints: Vec<u32> = weighted
+        .iter()
+        .map(|(_, w)| (w.floor() as u32).max(1))
+        .collect();
+    let mut total: u32 = ints.iter().sum();
+
+    if total < 100 {
+        let deficit = (100 - total) as usize;
+        let mut order: Vec<usize> = (0..weighted.len()).collect();
+        order.sort_by(|&a, &b| {
+            let fa = weighted[a].1 - weighted[a].1.floor();
+            let fb = weighted[b].1 - weighted[b].1.floor();
+            fb.partial_cmp(&fa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    weighted[b]
+                        .1
+                        .partial_cmp(&weighted[a].1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.cmp(&b))
+        });
+        for i in 0..deficit {
+            let idx = order[i % order.len()];
+            ints[idx] += 1;
+        }
+    } else if total > 100 {
+        // Reduce entries above the 1% floor starting with those most over-allocated.
+        while total > 100 {
+            let best = (0..weighted.len())
+                .filter(|&i| ints[i] > 1)
+                .max_by(|&a, &b| {
+                    let over_a = f64::from(ints[a]) - weighted[a].1;
+                    let over_b = f64::from(ints[b]) - weighted[b].1;
+                    over_a
+                        .partial_cmp(&over_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| ints[a].cmp(&ints[b]))
+                });
+            let Some(idx) = best else {
+                break;
+            };
+            ints[idx] -= 1;
+            total -= 1;
+        }
+    }
+
+    for ((mut rec, _), split_val) in weighted.into_iter().zip(ints) {
+        rec.split = split_val;
+        out.push(rec);
+    }
+    out
+}
+
 impl Default for ValueBlock {
     fn default() -> Self {
         Self {
@@ -193,6 +381,7 @@ impl Default for ValueBlock {
             method: "keysend".to_string(),
             suggested: None,
             recipients: Vec::new(),
+            time_splits: Vec::new(),
         }
     }
 }
@@ -996,6 +1185,7 @@ fn parse_value_block_from_json(json: &serde_json::Value) -> Option<ValueBlock> {
         method,
         suggested,
         recipients,
+        time_splits: Vec::new(),
     })
 }
 /// Parse V4V value block from event tags
@@ -1052,6 +1242,7 @@ fn parse_value_block(event: &Event) -> Option<ValueBlock> {
         method,
         suggested,
         recipients,
+        time_splits: Vec::new(),
     })
 }
 /// Check if an event is podcast metadata (Kind 30078)
@@ -1306,5 +1497,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(block.suggested_sats(), Some(5));
+    }
+
+    #[test]
+    fn test_value_time_split_resolution_preserves_fees_and_normalizes_with_floor() {
+        let mk = |name: &str, split: u32, fee: Option<bool>| ValueRecipient {
+            name: Some(name.to_string()),
+            recipient_type: "node".to_string(),
+            address: format!("03{name}"),
+            split,
+            custom_key: None,
+            custom_value: None,
+            fee,
+        };
+        let block = ValueBlock {
+            recipients: vec![
+                mk("AppFee", 1, Some(true)),
+                mk("Host", 100, None),
+            ],
+            time_splits: vec![ValueTimeSplit {
+                start_time: 60.0,
+                duration: 120.0,
+                remote_start_time: 0.0,
+                remote_percentage: 90,
+                recipients: vec![
+                    mk("ArtistA", 99, None),
+                    mk("ArtistB", 1, None),
+                ],
+                remote_item: None,
+            }],
+            ..Default::default()
+        };
+        // Outside window -> base recipients untouched.
+        assert_eq!(block.resolve_recipients_at(10.0, None), block.recipients);
+
+        // Inside window -> fee kept off top, non-fee splits sum to 100 with >= 1% floor.
+        let resolved = block.resolve_recipients_at(90.0, None);
+        let fees: Vec<_> = resolved.iter().filter(|r| r.fee == Some(true)).collect();
+        let normal: Vec<_> = resolved.iter().filter(|r| r.fee != Some(true)).collect();
+        assert_eq!(fees.len(), 1);
+        assert_eq!(fees[0].name.as_deref(), Some("AppFee"));
+        assert_eq!(fees[0].split, 1);
+
+        assert_eq!(normal.len(), 3);
+        let sum: u32 = normal.iter().map(|r| r.split).sum();
+        assert_eq!(sum, 100);
+        for r in &normal {
+            assert!(r.split >= 1, "every non-zero split keeps >= 1% floor");
+        }
+        assert_eq!(
+            normal.iter().find(|r| r.name.as_deref() == Some("Host")).unwrap().split,
+            10
+        );
+        assert_eq!(
+            normal.iter().find(|r| r.name.as_deref() == Some("ArtistB")).unwrap().split,
+            1
+        );
+        assert_eq!(
+            normal.iter().find(|r| r.name.as_deref() == Some("ArtistA")).unwrap().split,
+            89
+        );
     }
 }

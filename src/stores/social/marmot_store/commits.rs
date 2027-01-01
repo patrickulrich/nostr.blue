@@ -117,6 +117,37 @@ pub(super) async fn apply_drained_effects(
         let mut notify_calendar_by_group: HashMap<String, (String, String, u64)> = HashMap::new();
 
         for msg in effects.messages {
+            // Handle opened Blossom overflow `kind 473` history delivery descriptors
+            // emitted by the device-group control handler without polluting chat timelines.
+            if msg.kind == 473
+                && msg
+                    .tags
+                    .iter()
+                    .any(|t| t.first().map(String::as_str) == Some("nb_blossom_history"))
+            {
+                let dg_gid = msg.mls_group_id_hex.clone();
+                let desc_json = msg.content.clone();
+                let pk_owned = pubkey_hex.to_string();
+                platform_spawn::spawn_forever_catch_unwind(
+                    "marmot_blossom_history_fetch",
+                    async move {
+                        if !auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        if let Err(e) = fetch_and_open_blossom_history_delivery(
+                            &pk_owned,
+                            &dg_gid,
+                            &desc_json,
+                            session_gen,
+                        )
+                        .await
+                        {
+                            log::warn!("Blossom kind-473 history delivery fetch failed: {e}");
+                        }
+                    },
+                );
+                continue;
+            }
             let gid = msg.mls_group_id_hex.clone();
             let is_inbound = !pubkey_hex.is_empty()
                 && !msg.sender_pubkey_hex.eq_ignore_ascii_case(pubkey_hex);
@@ -134,9 +165,7 @@ pub(super) async fn apply_drained_effects(
                     && t.get(1)
                         .is_some_and(|v| v.eq_ignore_ascii_case(pubkey_hex))
             });
-            let is_pending_group = groups_snapshot.iter().any(|g| {
-                g.mls_group_id_hex.eq_ignore_ascii_case(&gid) && g.pending_confirmation
-            });
+            let is_pending_group = is_group_pending_in_slice(&groups_snapshot, &gid);
             if let Ok(mut seen) = seen_events_lock().lock() {
                 seen.insert(msg.event_id.clone());
                 if !msg.outer_event_id.is_empty() {
@@ -455,9 +484,6 @@ pub(super) async fn apply_drained_effects(
             if !auth_store::session_current(session_gen) {
                 return;
             }
-            if let Err(e) = ensure_key_package_published().await {
-                log::warn!("Post-Welcome KeyPackage lifecycle refresh failed: {e}");
-            }
             let _ = sync_group_messages().await;
             for dg_id in joined_device_groups {
                 if !auth_store::session_current(session_gen) {
@@ -468,6 +494,21 @@ pub(super) async fn apply_drained_effects(
                 }
             }
             run_maintenance_pass_if_due(session_gen, true).await;
+            // Canonical 5–25s anti-correlation jitter before replacing a
+            // post-Welcome consumed KeyPackage.
+            let mut rnd = [0u8; 8];
+            let jitter_secs = if getrandom::getrandom(&mut rnd).is_ok() {
+                5u64 + (u64::from_le_bytes(rnd) % 21)
+            } else {
+                12u64
+            };
+            crate::platform::timer::sleep(Duration::from_secs(jitter_secs)).await;
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            if let Err(e) = ensure_key_package_published().await {
+                log::warn!("Post-Welcome KeyPackage lifecycle refresh failed: {e}");
+            }
         });
     }
 
@@ -577,10 +618,13 @@ pub(super) async fn publish_staged_commit_classified(
     let commit_event_for_unknown = commit_event.clone();
 
     for r in &group_relays {
-        crate::services::admission_policy::record_relay_purpose(
-            r,
-            crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
-        );
+        let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(r);
+        if relay::coverage::is_connectable_public_relay_url(&upgraded) {
+            crate::services::admission_policy::record_relay_purpose(
+                &upgraded,
+                crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
+            );
+        }
     }
 
     let classified = nostr_client::send_presigned_event_confirmed_classified(
@@ -1334,7 +1378,10 @@ pub(super) async fn upload_ratchet_tree_blob_to_blossom(
 
     let mut uploaded_urls: Vec<String> = Vec::new();
     let mut last_err = String::new();
-    for server in candidate_servers.into_iter().take(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS) {
+    for server in candidate_servers {
+        if uploaded_urls.len() >= MAX_RATCHET_TREE_UPLOAD_ENDPOINTS {
+            break;
+        }
         match crate::stores::blossom_store::upload_raw_blob_with_signer(
             ciphertext.clone(),
             "application/octet-stream".to_string(),
@@ -2105,6 +2152,27 @@ pub(super) async fn finish_staged_commit_delivery(
     staged: nostrblue_protocol::marmot_types::MarmotStagedCommitResult,
     session_gen: u64,
 ) -> Result<Option<MarmotGroupSummary>, String> {
+    finish_staged_commit_delivery_inner(pubkey_hex, mls_group_id_hex, staged, session_gen, false)
+        .await
+}
+
+pub(super) async fn finish_staged_commit_delivery_confirmed(
+    pubkey_hex: &str,
+    mls_group_id_hex: &str,
+    staged: nostrblue_protocol::marmot_types::MarmotStagedCommitResult,
+    session_gen: u64,
+) -> Result<Option<MarmotGroupSummary>, String> {
+    finish_staged_commit_delivery_inner(pubkey_hex, mls_group_id_hex, staged, session_gen, true)
+        .await
+}
+
+async fn finish_staged_commit_delivery_inner(
+    pubkey_hex: &str,
+    mls_group_id_hex: &str,
+    staged: nostrblue_protocol::marmot_types::MarmotStagedCommitResult,
+    session_gen: u64,
+    confirm_standalone: bool,
+) -> Result<Option<MarmotGroupSummary>, String> {
     commit_partition_ops(pubkey_hex, &staged.partition_ops).await?;
     apply_drained_effects(pubkey_hex, staged.effects, false, session_gen).await;
 
@@ -2128,6 +2196,43 @@ pub(super) async fn finish_staged_commit_delivery(
             .await?
             {
                 return Ok(Some(summary));
+            }
+        } else if confirm_standalone {
+            // W2-P1-11: Standalone proposal (e.g. SelfRemove during invitation
+            // decline) must await confirmed relay delivery before finalizing.
+            let safe_relays: Vec<String> = group_relays
+                .into_iter()
+                .filter_map(|r| {
+                    let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(&r);
+                    if relay::coverage::is_connectable_public_relay_url(&upgraded) {
+                        crate::services::admission_policy::record_relay_purpose(
+                            &upgraded,
+                            crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
+                        );
+                        Some(upgraded)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if safe_relays.is_empty() {
+                return Err(
+                    "No reachable public group relays to publish Leave proposal".to_string(),
+                );
+            }
+            let classified = nostr_client::send_presigned_event_confirmed_classified(
+                commit_event,
+                safe_relays,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                false,
+            )
+            .await?;
+            if !classified.any_accepted() {
+                return Err(format!(
+                    "Leave proposal was not accepted by group relays: {}",
+                    classified.summary_error()
+                ));
             }
         } else {
             // Standalone proposal (e.g. SelfRemove).
@@ -2167,6 +2272,11 @@ pub(super) async fn finish_staged_commit_flow(
 
 /// Rotate group encryption keys via publish-before-apply MLS SelfUpdate (PCS).
 pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
+    if is_group_pending_confirmation_resolved(mls_group_id_hex) {
+        return Err(
+            "Accept this group invitation before rotating encryption keys".to_string(),
+        );
+    }
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
     let pubkey_hex = active_pubkey_hex()?;
@@ -2346,7 +2456,7 @@ pub async fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), Strin
         refresh_group_signal(groups);
     }
     if let Some(welcomes) = mutation.pending_welcomes {
-        refresh_pending_welcomes_signal(welcomes);
+        refresh_pending_welcomes_signal(welcomes).await;
     }
     MARMOT_MESSAGES.resolve().remove_entry(mls_group_id_hex);
     if ACTIVE_MLS_GROUP.peek().as_deref() == Some(mls_group_id_hex) {

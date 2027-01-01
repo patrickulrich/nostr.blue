@@ -1,9 +1,10 @@
 //! Cross-platform WebRTC call bridge and native Android call-shell hooks.
 //!
 //! Keeps heavy WebRTC orchestration out of `main.wasm` by lazily loading
-//! `/webrtc-call.js` (`window.__nostrBlueWebRtc`) on first call start across
-//! Web WASM, Desktop WebKitGTK, and Android WebView. Every value interpolated
-//! into `document::eval` scripts is serialized with `serde_json::to_string`.
+//! `/webrtc-call.js` (`window.__nostrBlueWebRtc`) on Web WASM and injecting
+//! the compiled-in script idempotently via `document::eval` on native Desktop
+//! WebKitGTK and Android WebView. Every value interpolated into `document::eval`
+//! scripts is serialized with `serde_json::to_string`.
 
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +58,9 @@ pub enum WebRtcBridgeEvent {
     PeerEnded {
         peer_pubkey: String,
     },
+    ScreenShareState {
+        active: bool,
+    },
     Error {
         message: String,
     },
@@ -100,8 +104,43 @@ async fn eval_webrtc_call(
     Ok(value)
 }
 
-/// Lazily inject `/webrtc-call.js` into the active browser or WebView once and
-/// resolve when `window.__nostrBlueWebRtc` is initialized.
+#[cfg(not(feature = "web"))]
+const WEBRTC_CALL_INJECT_SCRIPT: &str = concat!(
+    "try {\n",
+    "  if (window.__nostrBlueWebRtc && window.__nostrBlueWebRtc.__version === 1) {\n",
+    "    return { ok: true };\n",
+    "  }\n",
+    "  if (!window.__nbWebRtcInit) {\n",
+    "    const p = (async () => {\n",
+    include_str!("../../../public/webrtc-call.js"),
+    "\n      return true;\n",
+    "    })();\n",
+    "    window.__nbWebRtcInit = p;\n",
+    "    try {\n",
+    "      await p;\n",
+    "    } finally {\n",
+    "      if (window.__nbWebRtcInit === p) {\n",
+    "        window.__nbWebRtcInit = null;\n",
+    "      }\n",
+    "    }\n",
+    "  } else {\n",
+    "    await window.__nbWebRtcInit;\n",
+    "  }\n",
+    "  if (typeof window.__nostrBlueWebRtc === 'undefined') {\n",
+    "    return { ok: false, error: 'webrtc-call.js evaluated but window.__nostrBlueWebRtc is unavailable' };\n",
+    "  }\n",
+    "  return { ok: true };\n",
+    "} catch (e) {\n",
+    "  return { ok: false, error: String((e && e.message) || e) };\n",
+    "}\n",
+);
+
+/// Ensure `window.__nostrBlueWebRtc` is initialized in the active browser or
+/// WebView.
+///
+/// - On `web`: dynamically loads `/webrtc-call.js` (zero JS bytes in WASM).
+/// - On native (Desktop / Android WebView): injects `public/webrtc-call.js`
+///   idempotently via `document::eval` so Desktop does not 404 on `public/`.
 pub async fn ensure_webrtc_script_loaded() -> Result<(), String> {
     #[cfg(feature = "web")]
     {
@@ -109,36 +148,7 @@ pub async fn ensure_webrtc_script_loaded() -> Result<(), String> {
     }
     #[cfg(not(feature = "web"))]
     {
-        let script = r#"
-            try {
-                if (typeof window.__nostrBlueWebRtc !== 'undefined') return { ok: true };
-                window.__nbScripts = window.__nbScripts || new Map();
-                let p = window.__nbScripts.get('/webrtc-call.js');
-                if (!p) {
-                    p = new Promise((resolve, reject) => {
-                        const s = document.createElement('script');
-                        s.src = '/webrtc-call.js';
-                        s.async = true;
-                        s.onload = () => resolve(true);
-                        s.onerror = () => {
-                            window.__nbScripts.delete('/webrtc-call.js');
-                            s.remove();
-                            reject(new Error('Failed to load /webrtc-call.js from WebView assets'));
-                        };
-                        (document.head || document.documentElement).appendChild(s);
-                    });
-                    window.__nbScripts.set('/webrtc-call.js', p);
-                }
-                await p;
-                if (typeof window.__nostrBlueWebRtc === 'undefined') {
-                    return { ok: false, error: 'webrtc-call.js loaded but window.__nostrBlueWebRtc is unavailable' };
-                }
-                return { ok: true };
-            } catch (e) {
-                return { ok: false, error: String((e && e.message) || e) };
-            }
-        "#;
-        let ready = dioxus::document::eval(script)
+        let ready = dioxus::document::eval(WEBRTC_CALL_INJECT_SCRIPT)
             .await
             .map_err(|e| format!("Failed to load WebRTC call runtime: {e:?}"))?;
         if ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -153,11 +163,92 @@ pub async fn ensure_webrtc_script_loaded() -> Result<(), String> {
     }
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static AUDIO_CAPTURE_INTENT_REFS: AtomicUsize = AtomicUsize::new(0);
+static VIDEO_CAPTURE_INTENT_REFS: AtomicUsize = AtomicUsize::new(0);
+static DEVICE_INFO_INTENT_REFS: AtomicUsize = AtomicUsize::new(0);
+
+/// Scoped RAII guard signaling an active first-party audio capture request
+/// (WebRTC call audio, voice recorder) so Linux Desktop WebKitGTK's
+/// `UserMediaPermissionRequest` handler permits only explicitly initiated
+/// first-party audio capture and denies ambient/subframe requests (`P2-45`).
+pub struct AudioCaptureIntentGuard;
+
+impl AudioCaptureIntentGuard {
+    pub fn acquire() -> Self {
+        AUDIO_CAPTURE_INTENT_REFS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for AudioCaptureIntentGuard {
+    fn drop(&mut self) {
+        AUDIO_CAPTURE_INTENT_REFS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Scoped RAII guard signaling an active first-party video/display capture
+/// request (WebRTC video call, camera toggle, screen share, live QR scan).
+pub struct VideoCaptureIntentGuard;
+
+impl VideoCaptureIntentGuard {
+    pub fn acquire() -> Self {
+        VIDEO_CAPTURE_INTENT_REFS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for VideoCaptureIntentGuard {
+    fn drop(&mut self) {
+        VIDEO_CAPTURE_INTENT_REFS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Scoped RAII guard signaling an active first-party `enumerateDevices()` call.
+pub struct DeviceInfoIntentGuard;
+
+impl DeviceInfoIntentGuard {
+    pub fn acquire() -> Self {
+        DEVICE_INFO_INTENT_REFS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DeviceInfoIntentGuard {
+    fn drop(&mut self) {
+        DEVICE_INFO_INTENT_REFS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Returns `true` strictly while a first-party Rust flow has actively initiated
+/// microphone capture (safe to call from off-runtime GTK callbacks).
+pub fn is_audio_capture_allowed() -> bool {
+    AUDIO_CAPTURE_INTENT_REFS.load(Ordering::SeqCst) > 0
+}
+
+/// Returns `true` strictly while a first-party Rust flow has actively initiated
+/// camera or screen-share video capture.
+pub fn is_video_capture_allowed() -> bool {
+    VIDEO_CAPTURE_INTENT_REFS.load(Ordering::SeqCst) > 0
+}
+
+/// Returns `true` strictly while a first-party Rust flow has actively initiated
+/// media device enumeration or media capture.
+pub fn is_device_info_allowed() -> bool {
+    DEVICE_INFO_INTENT_REFS.load(Ordering::SeqCst) > 0
+        || AUDIO_CAPTURE_INTENT_REFS.load(Ordering::SeqCst) > 0
+        || VIDEO_CAPTURE_INTENT_REFS.load(Ordering::SeqCst) > 0
+}
+
 pub async fn start_local_media(
     video: bool,
     audio_device_id: Option<&str>,
     video_device_id: Option<&str>,
 ) -> Result<(), String> {
+    let _audio_guard = AudioCaptureIntentGuard::acquire();
+    let _video_guard = video.then(VideoCaptureIntentGuard::acquire);
+    let _device_guard = DeviceInfoIntentGuard::acquire();
     let args = [
         serialize_js_arg(&video, "video")?,
         serialize_js_arg(&audio_device_id, "audio_device_id")?,
@@ -218,6 +309,7 @@ pub async fn apply_renegotiate(
     sdp_type: &str,
     ice_servers: &[IceServerConfig],
     relay_only: bool,
+    polite: bool,
 ) -> Result<Option<String>, String> {
     let args = [
         serialize_js_arg(&peer_pubkey, "peer_pubkey")?,
@@ -225,6 +317,7 @@ pub async fn apply_renegotiate(
         serialize_js_arg(&sdp_type, "sdp_type")?,
         serialize_js_arg(&ice_servers, "ice_servers")?,
         serialize_js_arg(&relay_only, "relay_only")?,
+        serialize_js_arg(&polite, "polite")?,
     ];
     let val = eval_webrtc_call("applyRenegotiate", &args).await?;
     Ok(val
@@ -263,12 +356,15 @@ pub async fn set_audio_muted(muted: bool) -> Result<(), String> {
 }
 
 pub async fn set_video_enabled(enabled: bool) -> Result<(), String> {
+    let _video_guard = enabled.then(VideoCaptureIntentGuard::acquire);
     let args = [serialize_js_arg(&enabled, "enabled")?];
     let _ = eval_webrtc_call("setVideoEnabled", &args).await?;
     Ok(())
 }
 
 pub async fn set_screen_share(enabled: bool) -> Result<bool, String> {
+    let _video_guard = enabled.then(VideoCaptureIntentGuard::acquire);
+    let _audio_guard = enabled.then(AudioCaptureIntentGuard::acquire);
     let args = [serialize_js_arg(&enabled, "enabled")?];
     let val = eval_webrtc_call("setScreenShare", &args).await?;
     Ok(val
@@ -278,6 +374,9 @@ pub async fn set_screen_share(enabled: bool) -> Result<bool, String> {
 }
 
 pub async fn switch_media_device(kind: &str, device_id: &str) -> Result<(), String> {
+    let _audio_guard = (kind == "audioinput").then(AudioCaptureIntentGuard::acquire);
+    let _video_guard = (kind == "videoinput").then(VideoCaptureIntentGuard::acquire);
+    let _device_guard = DeviceInfoIntentGuard::acquire();
     let args = [
         serialize_js_arg(&kind, "kind")?,
         serialize_js_arg(&device_id, "device_id")?,
@@ -287,6 +386,7 @@ pub async fn switch_media_device(kind: &str, device_id: &str) -> Result<(), Stri
 }
 
 pub async fn list_media_devices() -> Result<Vec<MediaDeviceSummary>, String> {
+    let _device_guard = DeviceInfoIntentGuard::acquire();
     let val = eval_webrtc_call("listMediaDevices", &[]).await?;
     let Some(raw) = val.get("devices").cloned() else {
         return Ok(Vec::new());
@@ -599,6 +699,7 @@ mod tests {
             WebRtcBridgeEvent::PeerEnded {
                 peer_pubkey: "abcd".to_string(),
             },
+            WebRtcBridgeEvent::ScreenShareState { active: false },
             WebRtcBridgeEvent::Error {
                 message: "permission denied".to_string(),
             },

@@ -169,6 +169,213 @@ pub async fn send_group_media(
     Err(last_err)
 }
 
+const MAX_CUSTOM_EMOJI_BYTES: usize = 2 * 1024 * 1024;
+
+fn sniff_custom_emoji_image_mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("image/png", "png"))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("image/jpeg", "jpg"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(("image/gif", "gif"))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("image/webp", "webp"))
+    } else {
+        None
+    }
+}
+
+/// Encrypt a custom emoji reaction artwork under MIP-04 `encrypted-media-v2`
+/// (after strict metadata stripping + ephemeral Blossom upload) and emit a
+/// canonical inner `kind 7` reaction carrying `content = ":<shortcode>:"`,
+/// `["e", target_event_id]`, `["imeta", ...]`, AND `["emoji", shortcode, encrypted_blossom_locator_url]`
+/// matching the `imeta` locator so MDK classifies it as `AttachmentRole::InlineEmoji` (`Phase 0.4`).
+pub async fn send_group_custom_reaction(
+    mls_group_id_hex: &str,
+    target_event_id: &str,
+    shortcode: &str,
+    emoji_url: &str,
+) -> Result<DecryptedMarmotMessage, String> {
+    use nostrblue_protocol::marmot_media::{
+        BLOSSOM_LOCATOR_KIND_V1, MarmotMediaAttachment, encrypt_marmot_media_v1,
+        encrypt_marmot_media_v2, v1_blossom_locator_matches_hash,
+    };
+
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let clean_shortcode = shortcode.trim().trim_matches(':');
+    if clean_shortcode.is_empty()
+        || clean_shortcode.len() > 64
+        || !clean_shortcode
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Invalid custom emoji shortcode".to_string());
+    }
+    let clean_target = target_event_id.trim();
+    if clean_target.is_empty() {
+        return Err("Missing reaction target event ID".to_string());
+    }
+    let clean_url = emoji_url.trim();
+    if !nostrblue_protocol::validation::is_public_media_url(clean_url) {
+        return Err("Custom emoji URL must be a public HTTPS media URL".to_string());
+    }
+
+    let raw_bytes =
+        crate::stores::blossom_store::download_public_blob_unauthenticated(clean_url, None)
+            .await
+            .map_err(|e| format!("Failed downloading custom emoji artwork: {e}"))?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_CUSTOM_EMOJI_BYTES {
+        return Err("Custom emoji artwork exceeds 2 MiB limit or is empty".to_string());
+    }
+    let (mime_type, ext) = sniff_custom_emoji_image_mime(&raw_bytes).ok_or_else(|| {
+        "Unsupported custom emoji format (only PNG, JPEG, GIF, and WebP are permitted)".to_string()
+    })?;
+    let cleaned =
+        nostrblue_protocol::media_strip::strip_media_metadata_strict(&raw_bytes, mime_type, false)?;
+    let (dim, _blurhash_omitted, thumbhash) =
+        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, mime_type).await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let filename = format!("{clean_shortcode}.{ext}");
+    let group_blossom_endpoints: Vec<String> = MARMOT_GROUPS
+        .peek()
+        .iter()
+        .find(|g| g.mls_group_id_hex == mls_group_id_hex)
+        .map(|g| g.blossom_endpoints.clone())
+        .unwrap_or_default();
+
+    const MAX_EPOCH_PIN_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+    for attempt in 0..MAX_EPOCH_PIN_ATTEMPTS {
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
+        let pin = match call_marmot_engine(MarmotWorkerRequest::GetEpochPin {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+        })
+        .await?
+        {
+            MarmotWorkerResponse::EpochPin(p) => p,
+            _ => return Err("Unexpected response from Marmot GetEpochPin".to_string()),
+        };
+
+        let mut media_secret = zeroize::Zeroizing::new([0u8; 32]);
+        let decoded = hex::decode(&pin.media_secret_hex)
+            .map_err(|e| format!("Invalid MLS media secret hex: {e}"))?;
+        if decoded.len() != 32 {
+            return Err("Invalid MLS media secret length".to_string());
+        }
+        media_secret.copy_from_slice(&decoded);
+
+        let encrypted = if pin.encrypted_media_v2 {
+            encrypt_marmot_media_v2(&media_secret, &cleaned, mime_type, &filename)?
+        } else {
+            encrypt_marmot_media_v1(&media_secret, &cleaned, mime_type, &filename)?
+        };
+
+        let mut uploaded_url: Option<String> = None;
+        let mut upload_err = String::new();
+        let ephemeral_keys = Keys::generate();
+        for ep in &group_blossom_endpoints {
+            match crate::stores::blossom_store::upload_raw_blob_with_signer(
+                encrypted.ciphertext.clone(),
+                "application/octet-stream".to_string(),
+                Some(ep.clone()),
+                &ephemeral_keys,
+            )
+            .await
+            {
+                Ok(url) if nostrblue_protocol::validation::is_public_media_url(&url) => {
+                    uploaded_url = Some(url);
+                    break;
+                }
+                Ok(bad) => upload_err = format!("Non-public Blossom URL returned: {bad}"),
+                Err(e) => upload_err = e,
+            }
+        }
+        let uploaded_url = match uploaded_url {
+            Some(url) => url,
+            None => crate::stores::blossom_store::upload_encrypted_blob_ephemeral(
+                encrypted.ciphertext,
+                group_blossom_endpoints.first().cloned(),
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Encrypted custom emoji upload failed (not sent unencrypted): {upload_err}; {e}"
+                )
+            })?,
+        };
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
+
+        if !pin.encrypted_media_v2
+            && !v1_blossom_locator_matches_hash(&uploaded_url, &encrypted.ciphertext_sha256_hex)
+        {
+            return Err(format!(
+                "Blossom upload URL does not carry matching encrypted-media-v1 SHA-256 hash: {uploaded_url}"
+            ));
+        }
+
+        let attachment = MarmotMediaAttachment {
+            version: encrypted.version,
+            locators: vec![(BLOSSOM_LOCATOR_KIND_V1.to_string(), uploaded_url.clone())],
+            ciphertext_sha256: encrypted.ciphertext_sha256_hex,
+            plaintext_sha256: encrypted.plaintext_sha256_hex,
+            nonce_hex: encrypted.nonce_hex,
+            media_type: encrypted.canonical_mime,
+            filename: encrypted.filename,
+            dim: dim.clone(),
+            thumbhash: thumbhash.clone(),
+        };
+
+        let content = format!(":{clean_shortcode}:");
+        let tags = vec![
+            vec!["e".to_string(), clean_target.to_string()],
+            attachment.build_imeta_tag(),
+            vec![
+                "emoji".to_string(),
+                clean_shortcode.to_string(),
+                uploaded_url,
+            ],
+        ];
+
+        match send_app_event_pinned(
+            mls_group_id_hex,
+            KIND_INNER_REACTION,
+            &content,
+            tags,
+            Some(pin.epoch),
+            Some(pin.identity_hex),
+            Some(pin.member_pubkeys),
+        )
+        .await
+        {
+            Ok(msg) => return Ok(msg),
+            Err(err)
+                if attempt + 1 < MAX_EPOCH_PIN_ATTEMPTS
+                    && (err.contains("app_message_epoch_mismatch")
+                        || err.contains("app_message_epoch_unsettled")
+                        || err.contains("MLS epoch changed")) =>
+            {
+                last_err = err;
+                crate::platform::timer::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
 pub(super) fn is_pubkey_blocked_in_cache(pubkey: &str, fail_closed_when_unloaded: bool) -> bool {
     if dioxus::core::Runtime::try_current().is_none() {
         return fail_closed_when_unloaded;
@@ -275,7 +482,11 @@ pub async fn fetch_and_decrypt_group_media_bytes(
     mls_group_id_hex: &str,
     attachment: &nostrblue_protocol::marmot_media::MarmotMediaAttachment,
 ) -> Result<Vec<u8>, String> {
+    let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let allowed_group = group_allows_remote_media_fetch(mls_group_id_hex)?;
 
     // For `>= 3`-member groups (after `pending_confirmation` & 1:1 checks above),
@@ -305,6 +516,9 @@ pub async fn fetch_and_decrypt_group_media_bytes(
     // and bound total concurrent Blossom downloads via a 4-permit semaphore.
     let key_lock = media_fetch_lock(&cache_key);
     let _key_guard = key_lock.lock().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     if let Ok(mut cache) = decrypted_media_cache_lock().lock()
         && let Some(hit) = cache.get(&cache_key)
     {
@@ -315,6 +529,9 @@ pub async fn fetch_and_decrypt_group_media_bytes(
         .acquire_owned()
         .await
         .map_err(|_| "Media download semaphore closed".to_string())?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
 
     let mut candidates: Vec<(u64, zeroize::Zeroizing<[u8; 32]>)> = Vec::new();
     let mut seen_pairs: HashSet<(u64, [u8; 32])> = HashSet::new();
@@ -354,9 +571,15 @@ pub async fn fetch_and_decrypt_group_media_bytes(
     )
     .await
     {
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
         for (ep, secret_hex) in secrets {
             push_secret(ep, &secret_hex);
         }
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
     }
 
     // 3. Append any remaining distinct per-message secrets (preserving multiple
@@ -392,6 +615,9 @@ pub async fn fetch_and_decrypt_group_media_bytes(
     let mut ciphertext = None;
     let mut last_err = String::from("Failed to download encrypted attachment");
     for url in urls {
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
         match crate::stores::blossom_store::download_public_blob_unauthenticated(
             &url,
             Some(&attachment.ciphertext_sha256),
@@ -405,12 +631,18 @@ pub async fn fetch_and_decrypt_group_media_bytes(
             Err(e) => last_err = e,
         }
     }
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let ciphertext = ciphertext.ok_or(last_err)?;
     let decrypted = nostrblue_protocol::marmot_media::decrypt_marmot_media(
         &candidates,
         &ciphertext,
         attachment,
     )?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     if decrypted.len() <= DECRYPTED_MEDIA_CACHE_MAX_ITEM_BYTES
         && let Ok(mut cache) = decrypted_media_cache_lock().lock()
     {
@@ -521,7 +753,11 @@ pub async fn clear_group_avatar(mls_group_id_hex: &str) -> Result<MarmotGroupSum
 pub async fn fetch_and_decrypt_group_avatar_bytes(
     mls_group_id_hex: &str,
 ) -> Result<Option<nostrblue_core::lifecycle::DecryptedGroupAvatar>, String> {
+    let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let group = group_allows_remote_media_fetch(mls_group_id_hex)?;
     let Some(hash_hex) = group.encrypted_avatar_hash_hex else {
         return Ok(None);
@@ -540,6 +776,9 @@ pub async fn fetch_and_decrypt_group_avatar_bytes(
     let mut ciphertext = None;
     let mut last_err = "Failed to download encrypted group avatar".to_string();
     for server in servers {
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
         let base = server.trim_end_matches('/');
         let url = format!("{base}/{hash_hex}");
         match crate::stores::blossom_store::download_public_blob_unauthenticated(
@@ -554,6 +793,9 @@ pub async fn fetch_and_decrypt_group_avatar_bytes(
             }
             Err(e) => last_err = e,
         }
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
     }
     let ciphertext = ciphertext.ok_or(last_err)?;
 
@@ -571,6 +813,9 @@ pub async fn fetch_and_decrypt_group_avatar_bytes(
         } => (plaintext_b64, media_type),
         _ => return Err("Unexpected response from Marmot DecryptGroupAvatar".to_string()),
     };
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
 
     let safe_mime = sanitize_encrypted_media_mime(&media_type).to_string();
     let bytes = BASE64_STD

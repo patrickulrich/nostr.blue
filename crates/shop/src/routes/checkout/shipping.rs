@@ -20,7 +20,9 @@ use crate::utils::format::{format_npub_short, format_sats_with_separator};
 use crate::utils::nip99::{CartItem, ShippingService};
 use dioxus::prelude::*;
 use nostrblue_protocol::bch_tips::format_bch_auto;
-use nostrblue_protocol::nip99_commerce::shipping_dimension_warnings;
+use nostrblue_protocol::nip99_commerce::{
+    is_valid_iso_country_code, shipping_dimension_warnings, ISO_COUNTRIES,
+};
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
@@ -238,14 +240,30 @@ pub fn ShippingStep(
                         }
                     }
                     div { class: "space-y-1",
-                        label { class: "font-medium text-muted-foreground", "Country (2-letter ISO) *" }
-                        input {
-                            r#type: "text",
-                            maxlength: "2",
-                            class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-sm uppercase font-mono",
-                            placeholder: "US",
-                            value: "{form.country()}",
-                            oninput: move |e| form.country().set(e.value().to_ascii_uppercase()),
+                        label { class: "font-medium text-muted-foreground", "Country *" }
+                        {
+                            let cur_country = form.country().read().trim().to_ascii_uppercase();
+                            let has_custom = !cur_country.is_empty()
+                                && !is_valid_iso_country_code(&cur_country);
+                            rsx! {
+                                select {
+                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-sm text-foreground cursor-pointer",
+                                    value: "{cur_country}",
+                                    onchange: move |e| form.country().set(e.value().to_ascii_uppercase()),
+                                    option { value: "", selected: cur_country.is_empty(), "Select country..." }
+                                    if has_custom {
+                                        option { value: "{cur_country}", selected: true, "{cur_country}" }
+                                    }
+                                    for (code, name) in ISO_COUNTRIES {
+                                        option {
+                                            key: "ship-ctry-{code}",
+                                            value: "{code}",
+                                            selected: cur_country == *code,
+                                            "{name} ({code})"
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     div { class: "space-y-1",

@@ -564,8 +564,14 @@ fn skip_fenced_code_block(input: &str, pos: usize) -> Option<usize> {
     Some(input.len())
 }
 
-/// Find the byte offset past an inline backtick code span starting at `pos`.
-fn skip_inline_code_span(input: &str, pos: usize) -> Option<usize> {
+/// Find the byte offset past an inline backtick code span starting at `pos`,
+/// bounding lookahead strictly to `MAX_LATEX_LEN` so unclosed backtick runs
+/// cannot cause O(N²) rescanning (`W2-P1-24`).
+fn skip_inline_code_span(
+    input: &str,
+    pos: usize,
+    unmatched_runs: &mut std::collections::HashSet<usize>,
+) -> Option<usize> {
     let bytes = input.as_bytes();
     if bytes.get(pos) != Some(&b'`') {
         return None;
@@ -574,8 +580,12 @@ fn skip_inline_code_span(input: &str, pos: usize) -> Option<usize> {
     while pos + run < bytes.len() && bytes[pos + run] == b'`' {
         run += 1;
     }
+    if unmatched_runs.contains(&run) {
+        return Some(pos + run);
+    }
+    let scan_limit = bytes.len().min((pos + run).saturating_add(MAX_LATEX_LEN));
     let mut i = pos + run;
-    while i < bytes.len() {
+    while i < scan_limit {
         if bytes[i] == b'`' {
             let mut close_run = 0usize;
             while i + close_run < bytes.len() && bytes[i + close_run] == b'`' {
@@ -589,7 +599,10 @@ fn skip_inline_code_span(input: &str, pos: usize) -> Option<usize> {
             i += 1;
         }
     }
-    // Unclosed backtick run: skip just the opening backticks.
+    if scan_limit == bytes.len() {
+        unmatched_runs.insert(run);
+    }
+    // Unclosed backtick run within lookahead bound: skip just the opening backticks.
     Some(pos + run)
 }
 
@@ -609,6 +622,11 @@ pub fn extract_math_spans(input: &str) -> Vec<MathSpan> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut spans = Vec::new();
+    let mut unmatched_backtick_runs: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
+    // High-water mark of offsets already proven to contain no valid display `$$`
+    // closer, making repeated unclosed/digit-followed `$$` linear O(N) (`W2-P1-24`).
+    let mut display_no_close_before = 0usize;
     let mut i = 0usize;
 
     while i < len {
@@ -622,7 +640,7 @@ pub fn extract_math_spans(input: &str) -> Vec<MathSpan> {
 
         // 2. Skip inline backtick code spans.
         if bytes[i] == b'`'
-            && let Some(next_i) = skip_inline_code_span(input, i)
+            && let Some(next_i) = skip_inline_code_span(input, i, &mut unmatched_backtick_runs)
         {
             i = next_i;
             continue;
@@ -646,11 +664,13 @@ pub fn extract_math_spans(input: &str) -> Vec<MathSpan> {
         }
 
         if dollar_run == 2 {
-            // Display math `$$...$$`.
+            // Display math `$$...$$` with lookahead bounded strictly to MAX_LATEX_LEN
+            // plus monotonic high-water memoization for O(N) worst-case time.
             let inner_start = i + 2;
-            let mut j = inner_start;
+            let scan_limit = len.min(inner_start.saturating_add(MAX_LATEX_LEN + 2));
+            let mut j = inner_start.max(display_no_close_before);
             let mut found_close = None;
-            while j + 1 < len {
+            while j + 1 < scan_limit {
                 if bytes[j] == b'$' && bytes[j + 1] == b'$' && !is_escaped(bytes, j) {
                     // Reject if part of `$$$` or immediately followed by an ASCII digit
                     // (e.g. `$$50 and $$60`).
@@ -684,6 +704,8 @@ pub fn extract_math_spans(input: &str) -> Vec<MathSpan> {
                     i = close_idx + 2;
                     continue;
                 }
+            } else {
+                display_no_close_before = display_no_close_before.max(scan_limit.saturating_sub(1));
             }
             i += 2;
             continue;
@@ -708,10 +730,11 @@ pub fn extract_math_spans(input: &str) -> Vec<MathSpan> {
             continue;
         }
 
-        // Scan to the matching closing single `$` on the same line.
+        // Scan to the matching closing single `$` on the same line, bounded by MAX_LATEX_LEN.
+        let inline_limit = len.min(inner_start.saturating_add(MAX_LATEX_LEN + 1));
         let mut j = inner_start;
         let mut found_close = None;
-        while j < len {
+        while j < inline_limit {
             let b = bytes[j];
             if b == b'\n' || b == b'\r' {
                 break;
@@ -744,7 +767,7 @@ pub fn extract_math_spans(input: &str) -> Vec<MathSpan> {
 
         if let Some(close_idx) = found_close {
             let raw_inner = &input[inner_start..close_idx];
-            if !is_currency_false_positive(raw_inner) {
+            if raw_inner.len() <= MAX_LATEX_LEN && !is_currency_false_positive(raw_inner) {
                 spans.push(MathSpan {
                     start: i,
                     end: close_idx + 1,
@@ -833,9 +856,8 @@ fn decode_xml_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';')
-            && semi <= 12
-        {
+        let bounded = &after.as_bytes()[..after.len().min(13)];
+        if let Some(semi) = bounded.iter().position(|&b| b == b';') {
             let entity = &after[..semi];
             let decoded = match entity {
                 "amp" => Some('&'),
@@ -928,6 +950,7 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
     };
 
     while i < len && node_count < MAX_AST_NODES {
+        let prev_i = i;
         if bytes[i] != b'<' {
             let start = i;
             while i < len && bytes[i] != b'<' {
@@ -996,6 +1019,17 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
             continue;
         }
 
+        // A `<` not followed by an ASCII alphabetic tag name (e.g. unescaped `<`
+        // inside `<mo><</mo>` or `<mo>< /</mo>`, or a trailing `<`) is literal text.
+        if !bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+            if forbidden_depth == 0 {
+                node_count += 1;
+                push_child(&mut stack, &mut roots, MathMlNode::Text("<".to_string()));
+            }
+            i += 1;
+            continue;
+        }
+
         // Opening or self-closing tag `<name ...>` / `<name ... />`.
         let name_start = i + 1;
         let mut j = name_start;
@@ -1004,7 +1038,7 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
         }
         let raw_name = raw[name_start..j].to_ascii_lowercase();
         if raw_name.is_empty() {
-            i += 1;
+            i = prev_i + 1;
             continue;
         }
 
@@ -1012,6 +1046,7 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
         let mut raw_attrs: Vec<(String, String)> = Vec::new();
         let mut self_closing = false;
         while j < len {
+            let prev_j = j;
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
@@ -1026,6 +1061,10 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
                 self_closing = true;
                 j += 2;
                 break;
+            }
+            if bytes[j] == b'/' {
+                j += 1;
+                continue;
             }
             let attr_start = j;
             while j < len && !bytes[j].is_ascii_whitespace() && !matches!(bytes[j], b'=' | b'>' | b'/') {
@@ -1065,8 +1104,17 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
             if !attr_name.is_empty() {
                 raw_attrs.push((attr_name, attr_val));
             }
+            // Enforce strict monotonic progress (`j > prev_j`) on every iteration
+            // while preserving UTF-8 char boundaries.
+            if j <= prev_j {
+                j = prev_j + raw[prev_j..].chars().next().map_or(1, char::len_utf8);
+            }
         }
-        i = j;
+        i = if j > prev_i {
+            j
+        } else {
+            prev_i + raw[prev_i..].chars().next().map_or(1, char::len_utf8)
+        };
 
         if forbidden_depth > 0 {
             if !self_closing && is_forbidden_subtree_tag(&raw_name) {
@@ -1142,8 +1190,9 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
 
     if roots.len() == 1
         && matches!(roots[0], MathMlNode::Element { tag: MathMlTag::Math, .. })
+        && let Some(root) = roots.pop()
     {
-        return roots.pop().unwrap();
+        return root;
     }
 
     MathMlNode::Element {
@@ -1154,6 +1203,54 @@ pub(crate) fn parse_raw_mathml_to_ast(raw: &str, display: bool) -> MathMlNode {
         )],
         children: roots,
     }
+}
+
+/// Returns `true` if `tex` contains any TeX macro-definition or alias control word
+/// (`\def`, `\edef`, `\gdef`, `\xdef`, `\newcommand`, `\renewcommand`,
+/// `\providecommand`, `\let`, `\futurelet`).
+///
+/// Matches exact TeX control words (`\` followed by a maximal ASCII alphabetic run)
+/// so escaped line breaks (`\\def`) and longer identifiers (`\default`, `\letter`,
+/// `\eqdef`) are not falsely rejected.
+fn contains_disallowed_macro_command(tex: &str) -> bool {
+    let bytes = tex.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= len {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            let word_start = i;
+            while i < len && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if matches!(
+                &tex[word_start..i],
+                "def"
+                    | "edef"
+                    | "gdef"
+                    | "xdef"
+                    | "newcommand"
+                    | "renewcommand"
+                    | "providecommand"
+                    | "let"
+                    | "futurelet"
+            ) {
+                return true;
+            }
+        } else {
+            // Control symbol (single UTF-8 scalar value, e.g. `\\`, `\%`, `\{`).
+            // Consuming the full symbol keeps `\\def` allowed while still catching `\\\def`.
+            i += tex[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    false
 }
 
 /// Build an `<math><merror><mtext>...</mtext></merror></math>` fallback node.
@@ -1196,25 +1293,36 @@ pub fn parse_latex_to_mathml(tex: &str, display: bool) -> MathMlNode {
     if trimmed.len() > MAX_LATEX_LEN {
         return mathml_error_fallback(display, "LaTeX expression exceeds maximum length");
     }
-
-    let storage = Storage::new();
-    let parser = Parser::new(trimmed, &storage)
-        .map(|res| res.map_err(|e| EscapedLatexError(escape_xml_text(&e.to_string()))));
-    let config = RenderConfig {
-        display_mode: if display {
-            DisplayMode::Block
-        } else {
-            DisplayMode::Inline
-        },
-        annotation: None,
-        xml: false,
-        ..RenderConfig::default()
-    };
-
-    let mut raw_mathml = String::with_capacity(trimmed.len().saturating_mul(4).max(64));
-    if push_mathml(&mut raw_mathml, parser, config).is_err() {
-        return mathml_error_fallback(display, trimmed);
+    if contains_disallowed_macro_command(trimmed) {
+        return mathml_error_fallback(display, "LaTeX macro definitions are not supported");
     }
+
+    // Defense-in-depth for dev/test builds; production release builds set
+    // `panic = "abort"`, so panic/OOM safety is enforced directly in the
+    // vendored `pulldown-latex` crate and pre-validation above.
+    let rendered = std::panic::catch_unwind(|| {
+        let storage = Storage::new();
+        let parser = Parser::new(trimmed, &storage)
+            .map(|res| res.map_err(|e| EscapedLatexError(escape_xml_text(&e.to_string()))));
+        let config = RenderConfig {
+            display_mode: if display {
+                DisplayMode::Block
+            } else {
+                DisplayMode::Inline
+            },
+            annotation: None,
+            xml: false,
+            ..RenderConfig::default()
+        };
+
+        let mut raw_mathml = String::with_capacity(trimmed.len().saturating_mul(4).max(64));
+        push_mathml(&mut raw_mathml, parser, config).map(|()| raw_mathml)
+    });
+
+    let raw_mathml = match rendered {
+        Ok(Ok(mathml)) => mathml,
+        Ok(Err(_)) | Err(_) => return mathml_error_fallback(display, trimmed),
+    };
 
     parse_raw_mathml_to_ast(&raw_mathml, display)
 }
@@ -1442,5 +1550,202 @@ mod tests {
         let html = serialize_mathml_node(&ast);
         assert!(html.contains("minsize=\"1.2em\""), "got: {html}");
         assert!(html.contains("maxsize=\"1.2em\""), "got: {html}");
+    }
+
+    #[test]
+    fn parses_less_than_relations_without_hanging() {
+        for (tex, expected_text) in [
+            ("x < y", "x<y"),
+            (r"a \lt b", "a<b"),
+            ("a < b < c", "a<b<c"),
+        ] {
+            let ast = parse_latex_to_mathml(tex, false);
+            let html = serialize_mathml_node(&ast);
+            assert!(
+                html.contains("<mo>&lt;</mo>"),
+                "expected escaped <mo>&lt;</mo> for {tex:?}, got: {html}"
+            );
+            let mut text = String::new();
+            collect_text(&ast, &mut text);
+            assert_eq!(text, expected_text, "unexpected text for {tex:?}");
+        }
+
+        let spans = extract_math_spans(r"Check $x < y$ and $a \lt b$ here.");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].tex, "x < y");
+        assert_eq!(spans[1].tex, r"a \lt b");
+    }
+
+    #[test]
+    fn raw_mathml_parser_handles_unescaped_lt_and_malformed_tag_fragments() {
+        let raw_lt = r#"<math display="inline"><mi>x</mi><mo><</mo><mi>y</mi></math>"#;
+        let ast_lt = parse_raw_mathml_to_ast(raw_lt, false);
+        assert_eq!(
+            serialize_mathml_node(&ast_lt),
+            r#"<math display="inline"><mi>x</mi><mo>&lt;</mo><mi>y</mi></math>"#
+        );
+
+        let raw_lt_slash = "<math><mo>< /</mo></math>";
+        let ast_lt_slash = parse_raw_mathml_to_ast(raw_lt_slash, false);
+        assert!(
+            serialize_mathml_node(&ast_lt_slash).contains("<mo>&lt; /</mo>"),
+            "got: {}",
+            serialize_mathml_node(&ast_lt_slash)
+        );
+
+        // Stray `/` in tags and truncated tags must terminate cleanly.
+        let ast_trunc = parse_raw_mathml_to_ast("<a/", false);
+        assert!(serialize_mathml_node(&ast_trunc).starts_with("<math"));
+
+        let ast_stray_slash = parse_raw_mathml_to_ast(
+            r#"<math display="inline"><foo / bar="1"><mi>x</mi></foo></math>"#,
+            false,
+        );
+        let html_stray_slash = serialize_mathml_node(&ast_stray_slash);
+        assert!(html_stray_slash.contains("<mi>x</mi>"), "got: {html_stray_slash}");
+
+        let ast_trailing_lt = parse_raw_mathml_to_ast("<math><mo><</mo><", false);
+        assert!(serialize_mathml_node(&ast_trailing_lt).contains("<mo>&lt;</mo>"));
+    }
+
+    #[test]
+    fn vendored_pulldown_latex_utf8_and_numeric_edge_cases_never_panic() {
+        // Non-ASCII `\char` operand (`unsigned_integer` UTF-8 boundary) and huge integer overflow.
+        for bad_char in [r"\char é", r"\char `é", r"\char 999999999999999999999999"] {
+            let ast = parse_latex_to_mathml(bad_char, false);
+            let html = serialize_mathml_node(&ast);
+            assert!(html.starts_with("<math"), "got: {html}");
+            assert!(html.contains("<merror>"), "expected merror for {bad_char:?}, got: {html}");
+        }
+
+        // Non-ASCII whitespace after dimension units (`one_optional_space` UTF-8 boundary).
+        for nbsp_input in [
+            "\\kern 1em\u{00A0}x",
+            "\\kern 1em\u{2003}x",
+            "\\kern 1em\u{3000}x",
+        ] {
+            let ast = parse_latex_to_mathml(nbsp_input, false);
+            let html = serialize_mathml_node(&ast);
+            assert!(html.contains("<mspace"), "expected mspace for {nbsp_input:?}, got: {html}");
+            assert!(html.contains("<mi>x</mi>"), "expected x for {nbsp_input:?}, got: {html}");
+            assert!(!html.contains("<merror>"), "unexpected merror for {nbsp_input:?}, got: {html}");
+        }
+
+        // Non-ASCII `\color` values including 6-byte multi-byte hex specs (`lex::color`).
+        for bad_color in [r"\color{é} x", r"\color{#aéaé} x", r"\color{#ééé} x"] {
+            let ast = parse_latex_to_mathml(bad_color, false);
+            let html = serialize_mathml_node(&ast);
+            assert!(html.starts_with("<math"), "got: {html}");
+            assert!(html.contains("<merror>"), "expected merror for {bad_color:?}, got: {html}");
+        }
+
+        // Unbraced recursion depth, large `alignat` pair count, and trailing backslash in `\buildrel`.
+        let deep_frac = r"\frac".repeat(200);
+        let ast_deep = parse_latex_to_mathml(&deep_frac, false);
+        assert!(serialize_mathml_node(&ast_deep).contains("<merror>"));
+
+        let ast_alignat = parse_latex_to_mathml(r"\begin{alignat}{40000} a & b \end{alignat}", true);
+        assert!(serialize_mathml_node(&ast_alignat).starts_with("<math"));
+
+        let ast_buildrel = parse_latex_to_mathml(r"\buildrel a\", false);
+        assert!(serialize_mathml_node(&ast_buildrel).contains("<merror>"));
+    }
+
+    #[test]
+    fn rejects_macro_definitions_without_false_positives_and_bounds_expansion_in_vendor() {
+        // Pre-filter rejects macro-definition and alias control words.
+        for macro_input in [
+            r"\def\a{1}\a",
+            r"\edef\a{1}",
+            r"\gdef\a{1}",
+            r"\xdef\a{1}",
+            r"\newcommand{\x}[0][a]{b}\x",
+            r"\renewcommand{\x}[1]{#1}",
+            r"\providecommand{\x}[1]{#1}",
+            r"\let\a=\b",
+            r"\futurelet\a\b\c",
+            r"\\\def\a{1}",
+        ] {
+            assert!(
+                contains_disallowed_macro_command(macro_input),
+                "expected macro pre-filter to reject {macro_input:?}"
+            );
+            let ast = parse_latex_to_mathml(macro_input, false);
+            let html = serialize_mathml_node(&ast);
+            assert!(html.contains("<merror>"), "expected merror for {macro_input:?}, got: {html}");
+        }
+
+        // Word boundaries and escaped `\\` must not trigger false positives.
+        for allowed_input in [
+            r"\default",
+            r"\letter",
+            r"a \eqdef b",
+            r"\bullet",
+            r"\begin{pmatrix} a \\ def \end{pmatrix}",
+            r"\begin{pmatrix} a \\def \end{pmatrix}",
+        ] {
+            assert!(
+                !contains_disallowed_macro_command(allowed_input),
+                "false positive macro rejection on {allowed_input:?}"
+            );
+        }
+        let eqdef_html = serialize_mathml_node(&parse_latex_to_mathml(r"a \eqdef b", false));
+        assert!(!eqdef_html.contains("<merror>"), "got: {eqdef_html}");
+
+        // Direct vendored `pulldown-latex` verification: `0u8 - 1u8` command underflow
+        // and exponential / single-step macro expansion bombs return `Err` without panic or OOM.
+        let underflow_storage = Storage::new();
+        let underflow_events: Vec<_> =
+            Parser::new(r"\newcommand{\x}[0][a]{b}\x", &underflow_storage).collect();
+        assert!(underflow_events.iter().any(Result::is_err));
+
+        let exp_storage = Storage::new();
+        let exp_bomb = concat!(
+            r"\def\a#1{#1#1#1#1#1#1#1#1#1#1}",
+            r"\def\b#1{\a{\a{\a{\a{#1}}}}}",
+            r"\b{xxxxxxxxxx}",
+        );
+        let exp_events: Vec<_> = Parser::new(exp_bomb, &exp_storage).collect();
+        assert!(exp_events.iter().any(Result::is_err));
+
+        let single_storage = Storage::new();
+        let repeat_param = "#1".repeat(200);
+        let payload = "x".repeat(2000);
+        let single_step_bomb = format!(r"\def\a#1{{{repeat_param}}}\a{{{payload}}}");
+        let single_events: Vec<_> = Parser::new(&single_step_bomb, &single_storage).collect();
+        assert!(single_events.iter().any(Result::is_err));
+    }
+
+    #[test]
+    fn rejects_latex_exceeding_max_len() {
+        let oversized = "x+".repeat(MAX_LATEX_LEN);
+        let ast = parse_latex_to_mathml(&oversized, false);
+        let html = serialize_mathml_node(&ast);
+        assert!(html.contains("<merror>"), "got: {html}");
+        assert!(html.contains("maximum length"), "got: {html}");
+    }
+
+    #[test]
+    fn w2_p1_24_extract_math_spans_and_xml_decode_stay_linear_on_adversarial_inputs() {
+        // Unclosed / digit-followed display `$$` bombs stay linear O(N).
+        let dollar_bomb = "$$1".repeat(15_000);
+        assert!(extract_math_spans(&dollar_bomb).is_empty());
+
+        // Distinct unclosed backtick runs with a trailing `$x$` stay bounded and still find math.
+        let mut backtick_bomb = String::new();
+        for k in 1..=200 {
+            backtick_bomb.push_str(&"`".repeat(k));
+            backtick_bomb.push('a');
+        }
+        backtick_bomb.push_str(" $x+1$");
+        let spans = extract_math_spans(&backtick_bomb);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].tex, "x+1");
+
+        // Long runs of bare `&` without `;` stay strictly linear O(N).
+        let amp_bomb = "&".repeat(50_000);
+        let decoded = decode_xml_entities(&amp_bomb);
+        assert_eq!(decoded.len(), 50_000);
+        assert_eq!(decode_xml_entities("&amp;&lt;&#65;&#x42;"), "&<AB");
     }
 }

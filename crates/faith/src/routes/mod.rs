@@ -55,6 +55,7 @@ use crate::stores::settings_store::{
 use crate::utils::format::safe_slice;
 use crate::utils::nip84::{self, Highlight};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
@@ -130,50 +131,50 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
     // Determine effective tab label & accent colors based on tradition
     let (page_title, page_subtitle, accent_border, accent_pill) = if bible_only {
         (
-            "Bible",
+            tr("faith.bible"),
             "Scripture, Study & Fellowship",
             "border-amber-500",
             "bg-amber-600 text-white",
         )
     } else if quran_only {
         (
-            "Quran",
+            tr("faith.quran"),
             "Recitation, Reflection & Study",
             "border-emerald-500",
             "bg-emerald-600 text-white",
         )
     } else {
         (
-            "Faith",
+            tr("nav.faith"),
             "Scripture Study, Reflections & Journal",
             "border-primary",
             "bg-primary text-primary-foreground",
         )
     };
 
-    let tabs: Vec<(&'static str, &'static str)> = if bible_only {
+    let tabs: Vec<(&'static str, String)> = if bible_only {
         vec![
-            ("today", "Today"),
-            ("bible", "Read"),
-            ("community", "Community"),
-            ("journal", "Journal"),
-            ("topics", "Topics"),
+            ("today", "Today".to_string()),
+            ("bible", "Read".to_string()),
+            ("community", "Community".to_string()),
+            ("journal", "Journal".to_string()),
+            ("topics", "Topics".to_string()),
         ]
     } else if quran_only {
         vec![
-            ("today", "Today"),
-            ("quran", "Read"),
-            ("community", "Community"),
-            ("journal", "Journal"),
+            ("today", "Today".to_string()),
+            ("quran", "Read".to_string()),
+            ("community", "Community".to_string()),
+            ("journal", "Journal".to_string()),
         ]
     } else {
         vec![
-            ("today", "Today"),
-            ("bible", "Bible"),
-            ("quran", "Quran"),
-            ("community", "Community"),
-            ("journal", "Journal"),
-            ("topics", "Topics"),
+            ("today", "Today".to_string()),
+            ("bible", tr("faith.bible")),
+            ("quran", tr("faith.quran")),
+            ("community", "Community".to_string()),
+            ("journal", "Journal".to_string()),
+            ("topics", "Topics".to_string()),
         ]
     };
 
@@ -263,7 +264,7 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
                                     .await;
                                 });
                             },
-                            "Bible"
+                            {tr("faith.bible")}
                         }
                         button {
                             r#type: "button",
@@ -276,7 +277,7 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
                                     .await;
                                 });
                             },
-                            "Quran"
+                            {tr("faith.quran")}
                         }
                         button {
                             r#type: "button",
@@ -680,7 +681,7 @@ fn FaithTodayPanel(
                                 div { class: "flex items-center gap-2",
                                     span { class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 text-xs font-semibold",
                                         SparklesIcon { class: "w-3.5 h-3.5".to_string() }
-                                        "Verse of the Day"
+                                        {tr("faith.verse_of_the_day")}
                                     }
                                     if let Some(ref holiday) = votd.pick.holiday {
                                         span { class: "px-2.5 py-1 rounded-full bg-amber-600 text-white text-xs font-semibold",
@@ -1187,10 +1188,7 @@ fn BibleBrowsePanel() -> Element {
         let store_initialized = *BIBLE_STORE_INITIALIZED.read();
         let current_translation = CURRENT_TRANSLATION.read().clone();
         let books_loaded = !CURRENT_BOOKS.read().is_empty();
-        if !store_initialized
-            || translation == current_translation
-            || (translation == bible_store::DEFAULT_TRANSLATION && books_loaded)
-        {
+        if !store_initialized || (translation == current_translation && books_loaded) {
             return;
         }
         spawn(async move {

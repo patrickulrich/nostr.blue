@@ -20,7 +20,11 @@ use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use zeroize::{Zeroize, Zeroizing};
 
 use add_wallet_sheet::{AddWalletAction, AddWalletSheet};
-use btc_hub::{BitcoinHub, BitcoinPrefillChannels, BitcoinSubWallet};
+use btc_hub::{
+    current_btc_spend_priority_rails, route_bolt11_by_readiness, route_lnurl_by_readiness,
+    BitcoinHub, BitcoinPrefillChannels, BitcoinSubWallet, BtcDestinationRoute,
+    BtcRouteAvailability,
+};
 use portfolio::PortfolioOverview;
 use qr_modal::UniversalWalletQrModal;
 
@@ -44,6 +48,7 @@ use crate::components::spark::SparkPrefillAction;
 use crate::components::wallet_shared::{is_balance_hidden, truncate_middle};
 use crate::components::{Modal, PublishQueueIndicator};
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
+use crate::stores::ui::i18n::tr;
 use crate::stores::ui::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, clink_store, nostr_client, nwc_store, wallet_balance_cache};
 
@@ -93,6 +98,17 @@ impl WalletAssetTab {
             Self::Bch => "Bitcoin Cash",
             #[cfg(feature = "scruple")]
             Self::Scruple => "Scruple",
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Overview => tr("wallets.overview"),
+            Self::Bitcoin => tr("wallets.bitcoin"),
+            #[cfg(feature = "bch")]
+            Self::Bch => tr("nav.bch_wallet"),
+            #[cfg(feature = "scruple")]
+            Self::Scruple => tr("nav.scruple_wallet"),
         }
     }
 }
@@ -277,8 +293,7 @@ pub fn WalletHub(
                 *SCRUPLE_WALLET.resolve().status().peek() == ScrupleWalletStatus::Uninitialized;
             if scruple_uninit
                 && crate::stores::scruple::check_terms_accepted()
-                && *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
-                    >= crate::stores::onboarding::FUNDS_SCHEMA_V3
+                && crate::stores::scruple::has_root_24word_key()
             {
                 spawn(async move {
                     if let Err(e) = crate::stores::scruple::init_wallet().await {
@@ -399,28 +414,46 @@ pub fn WalletHub(
         }
         UniversalWalletInput::Lightning(ParsedLightningInput::Bolt11 { invoice: inv })
         | UniversalWalletInput::Spark(ParsedSparkInput::Bolt11Invoice { invoice: inv }) => {
-            #[cfg(feature = "spark")]
-            if crate::stores::spark::is_wallet_ready() {
-                spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(inv))));
-                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
-                return;
+            let avail = current_btc_route_availability();
+            let ordered = current_btc_spend_priority_rails();
+            match route_bolt11_by_readiness(inv.clone(), avail, &ordered) {
+                BtcDestinationRoute::SparkSend(val) => {
+                    #[cfg(feature = "spark")]
+                    {
+                        spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(val))));
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+                    }
+                    #[cfg(not(feature = "spark"))]
+                    {
+                        let _ = val;
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+                    }
+                }
+                BtcDestinationRoute::NwcPayInvoice(val) => {
+                    nwc_prefill.set(Some(NwcPrefillAction::PayInvoice(val)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Nwc));
+                }
+                BtcDestinationRoute::CashuSendLightning(val) => {
+                    #[cfg(feature = "cashu")]
+                    {
+                        cashu_prefill.set(Some(CashuPrefillAction::SendLightning(val)));
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
+                    }
+                    #[cfg(not(feature = "cashu"))]
+                    {
+                        let _ = val;
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+                    }
+                }
+                BtcDestinationRoute::ClinkPayInvoice(val) => {
+                    clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(val)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
+                }
+                _ => {
+                    clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(inv)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
+                }
             }
-            if nwc_store::is_connected() {
-                nwc_prefill.set(Some(NwcPrefillAction::PayInvoice(inv)));
-                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Nwc));
-                return;
-            }
-            #[cfg(feature = "cashu")]
-            if matches!(
-                *crate::stores::cashu::WALLET_STATUS.peek(),
-                crate::stores::cashu::WalletStatus::Ready
-            ) {
-                cashu_prefill.set(Some(CashuPrefillAction::SendLightning(inv)));
-                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
-                return;
-            }
-            clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(inv)));
-            navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
         }
         UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer { offer: val }) => {
             // Cashu NUT-25 (`CashuSendLightningModal`) natively supports BOLT12
@@ -474,10 +507,55 @@ pub fn WalletHub(
         }
         UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress { address: val })
         | UniversalWalletInput::Lightning(ParsedLightningInput::Lnurl { lnurl: val })
-        | UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: val, .. })
         | UniversalWalletInput::Spark(ParsedSparkInput::LightningAddress { address: val })
-        | UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: val })
-        | UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: val }) => {
+        | UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: val }) => {
+            let avail = current_btc_route_availability();
+            let ordered = current_btc_spend_priority_rails();
+            match route_lnurl_by_readiness(val.clone(), avail, &ordered) {
+                BtcDestinationRoute::SparkSend(target) => {
+                    #[cfg(feature = "spark")]
+                    {
+                        spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(target))));
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+                    }
+                    #[cfg(not(feature = "spark"))]
+                    {
+                        let _ = target;
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+                    }
+                }
+                BtcDestinationRoute::NwcPayInvoice(target) => {
+                    nwc_prefill.set(Some(NwcPrefillAction::PayInvoice(target)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Nwc));
+                }
+                BtcDestinationRoute::CashuSendLightning(target) => {
+                    #[cfg(feature = "cashu")]
+                    {
+                        cashu_prefill.set(Some(CashuPrefillAction::SendLightning(target)));
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
+                    }
+                    #[cfg(not(feature = "cashu"))]
+                    {
+                        let _ = target;
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+                    }
+                }
+                BtcDestinationRoute::ClinkPayInvoice(target) => {
+                    clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(target)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
+                }
+                _ => {
+                    toast.info(
+                        "Connect a Lightning wallet".to_string(),
+                        ToastOptions::new().description(
+                            "Connect Spark, NWC, Cashu, or CLINK Debit to pay this Lightning Address or LNURL.",
+                        ),
+                    );
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+                }
+            }
+        }
+        UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: val, .. }) => {
             #[cfg(feature = "spark")]
             {
                 spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(val))));
@@ -489,39 +567,88 @@ pub fn WalletHub(
                 navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
             }
         }
+        UniversalWalletInput::Spark(ParsedSparkInput::BitcoinOnchain { raw: val }) => {
+            #[cfg(feature = "btc")]
+            if crate::stores::btc::is_wallet_ready() || crate::stores::btc::has_accepted_terms() {
+                btc_onchain_prefill.set(Some(BtcOnChainPrefillAction::Send {
+                    target: val,
+                    amount_sats: None,
+                }));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+                return;
+            }
+            #[cfg(feature = "spark")]
+            {
+                spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(val))));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+            }
+            #[cfg(all(not(feature = "spark"), feature = "btc"))]
+            {
+                btc_onchain_prefill.set(Some(BtcOnChainPrefillAction::Send {
+                    target: val,
+                    amount_sats: None,
+                }));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+            }
+            #[cfg(all(not(feature = "spark"), not(feature = "btc")))]
+            {
+                let _ = val;
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+            }
+        }
         UniversalWalletInput::BitcoinUnified(bip) => {
             if let Some(inv) = bip.lightning {
-                #[cfg(feature = "spark")]
-                if crate::stores::spark::is_wallet_ready() {
-                    spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(inv))));
-                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
-                    return;
-                }
-                if nwc_store::is_connected() {
-                    nwc_prefill.set(Some(NwcPrefillAction::PayInvoice(inv)));
-                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Nwc));
-                    return;
-                }
-                #[cfg(feature = "cashu")]
-                if matches!(
-                    *crate::stores::cashu::WALLET_STATUS.peek(),
-                    crate::stores::cashu::WalletStatus::Ready
-                ) {
-                    cashu_prefill.set(Some(CashuPrefillAction::SendLightning(inv)));
-                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
-                    return;
-                }
-                #[cfg(feature = "spark")]
-                {
-                    spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(inv))));
-                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
-                    return;
-                }
-                #[cfg(not(feature = "spark"))]
-                {
-                    clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(inv)));
-                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
-                    return;
+                let avail = current_btc_route_availability();
+                let ordered = current_btc_spend_priority_rails();
+                match route_bolt11_by_readiness(inv.clone(), avail, &ordered) {
+                    BtcDestinationRoute::SparkSend(target) => {
+                        #[cfg(feature = "spark")]
+                        {
+                            spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(target))));
+                            navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+                            return;
+                        }
+                        #[cfg(not(feature = "spark"))]
+                        {
+                            let _ = target;
+                        }
+                    }
+                    BtcDestinationRoute::NwcPayInvoice(target) => {
+                        nwc_prefill.set(Some(NwcPrefillAction::PayInvoice(target)));
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Nwc));
+                        return;
+                    }
+                    BtcDestinationRoute::CashuSendLightning(target) => {
+                        #[cfg(feature = "cashu")]
+                        {
+                            cashu_prefill.set(Some(CashuPrefillAction::SendLightning(target)));
+                            navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
+                            return;
+                        }
+                        #[cfg(not(feature = "cashu"))]
+                        {
+                            let _ = target;
+                        }
+                    }
+                    BtcDestinationRoute::ClinkPayInvoice(target) => {
+                        clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(target)));
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
+                        return;
+                    }
+                    _ => {
+                        #[cfg(feature = "spark")]
+                        {
+                            spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(inv))));
+                            navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+                            return;
+                        }
+                        #[cfg(not(feature = "spark"))]
+                        {
+                            clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(inv)));
+                            navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
+                            return;
+                        }
+                    }
                 }
             }
             if let Some(offer) = bip.bolt12_offer {
@@ -686,17 +813,59 @@ pub fn WalletHub(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            #[cfg(feature = "spark")]
-                            {
-                                spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(
-                                    ln_target.to_string(),
-                                ))));
-                                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
-                                return;
-                            }
-                            #[cfg(not(feature = "spark"))]
-                            {
-                                let _ = ln_target;
+                            let avail = current_btc_route_availability();
+                            let ordered = current_btc_spend_priority_rails();
+                            match route_lnurl_by_readiness(ln_target.to_string(), avail, &ordered) {
+                                BtcDestinationRoute::SparkSend(target) => {
+                                    #[cfg(feature = "spark")]
+                                    {
+                                        spark_prefill
+                                            .set(Some(SparkPrefillAction::SendTo(Some(target))));
+                                        navigate_hub(
+                                            WalletAssetTab::Bitcoin,
+                                            Some(BitcoinSubWallet::Spark),
+                                        );
+                                        return;
+                                    }
+                                    #[cfg(not(feature = "spark"))]
+                                    {
+                                        let _ = target;
+                                    }
+                                }
+                                BtcDestinationRoute::NwcPayInvoice(target) => {
+                                    nwc_prefill.set(Some(NwcPrefillAction::PayInvoice(target)));
+                                    navigate_hub(
+                                        WalletAssetTab::Bitcoin,
+                                        Some(BitcoinSubWallet::Nwc),
+                                    );
+                                    return;
+                                }
+                                BtcDestinationRoute::CashuSendLightning(target) => {
+                                    #[cfg(feature = "cashu")]
+                                    {
+                                        cashu_prefill
+                                            .set(Some(CashuPrefillAction::SendLightning(target)));
+                                        navigate_hub(
+                                            WalletAssetTab::Bitcoin,
+                                            Some(BitcoinSubWallet::Cashu),
+                                        );
+                                        return;
+                                    }
+                                    #[cfg(not(feature = "cashu"))]
+                                    {
+                                        let _ = target;
+                                    }
+                                }
+                                BtcDestinationRoute::ClinkPayInvoice(target) => {
+                                    clink_prefill
+                                        .set(Some(ClinkPrefillAction::PayInvoice(target)));
+                                    navigate_hub(
+                                        WalletAssetTab::Bitcoin,
+                                        Some(BitcoinSubWallet::Clink),
+                                    );
+                                    return;
+                                }
+                                _ => {}
                             }
                         }
                         #[cfg(feature = "bch")]
@@ -803,7 +972,7 @@ pub fn WalletHub(
                             WalletIcon { class: "w-4 h-4".to_string() }
                         }
                         h1 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground truncate",
-                            "Wallet"
+                            {tr("nav.wallet_hub")}
                         }
                     }
 
@@ -841,7 +1010,7 @@ pub fn WalletHub(
                         button {
                             r#type: "button",
                             aria_label: "Sync active wallets",
-                            title: "Sync wallets",
+                            title: tr("common.refresh"),
                             disabled: *refreshing.read(),
                             class: "p-2 rounded-full border border-border/80 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
@@ -916,9 +1085,7 @@ pub fn WalletHub(
                                             ScrupleWalletStatus::Uninitialized
                                                 | ScrupleWalletStatus::Error(_)
                                         ) && crate::stores::scruple::check_terms_accepted()
-                                            && *crate::stores::onboarding::FUNDS_SCHEMA_VERSION
-                                                .peek()
-                                                >= crate::stores::onboarding::FUNDS_SCHEMA_V3
+                                            && crate::stores::scruple::has_root_24word_key()
                                         {
                                             let _ = crate::stores::scruple::init_wallet().await;
                                         }
@@ -938,8 +1105,8 @@ pub fn WalletHub(
                         // Add / Connect Wallet
                         button {
                             r#type: "button",
-                            aria_label: "Add or connect wallet",
-                            title: "Add / Connect Wallet",
+                            aria_label: tr("wallets.add_wallet"),
+                            title: tr("wallets.add_wallet"),
                             class: "p-2 rounded-full border border-border/80 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
                             onclick: move |_| add_sheet_open.set(true),
                             PlusIcon { class: "w-4 h-4".to_string() }
@@ -951,7 +1118,7 @@ pub fn WalletHub(
                             class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-border/80 bg-card hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition",
                             title: "Payments & Wallets Settings",
                             SettingsIcon { class: "w-3.5 h-3.5".to_string() }
-                            span { class: "hidden sm:inline", "Settings" }
+                            span { class: "hidden sm:inline", {tr("nav.settings")} }
                         }
 
                         PublishQueueIndicator {}
@@ -979,7 +1146,7 @@ pub fn WalletHub(
                                             "px-3.5 py-1.5 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition whitespace-nowrap cursor-pointer"
                                         },
                                         onclick: move |_| navigate_hub(item, None),
-                                        "{item.label()}"
+                                        {item.display_label()}
                                     }
                                 }
                             }
@@ -1045,6 +1212,10 @@ pub fn WalletHub(
                 open: add_sheet_open,
                 on_close: move |_| add_sheet_open.set(false),
                 on_select: move |action| match action {
+                    #[cfg(feature = "btc")]
+                    AddWalletAction::OpenBtcOnChain => {
+                        navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::OnChain));
+                    }
                     AddWalletAction::OpenSpark => {
                         #[cfg(feature = "spark")]
                         navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
@@ -1186,7 +1357,7 @@ pub fn WalletHub(
                                             clear_scanned_nwc_uri();
                                             nwc_connect_error.set(None);
                                         },
-                                        "Cancel"
+                                        {tr("common.cancel")}
                                     }
                                     button {
                                         r#type: "button",
@@ -1223,5 +1394,31 @@ pub fn WalletHub(
                 }
             }
         }
+    }
+}
+
+fn current_btc_route_availability() -> BtcRouteAvailability {
+    BtcRouteAvailability {
+        btc_onchain_enabled: cfg!(feature = "btc"),
+        #[cfg(feature = "btc")]
+        btc_onchain_ready: crate::stores::btc::is_wallet_ready(),
+        #[cfg(not(feature = "btc"))]
+        btc_onchain_ready: false,
+        spark_enabled: cfg!(feature = "spark"),
+        #[cfg(feature = "spark")]
+        spark_ready: crate::stores::spark::is_wallet_ready(),
+        #[cfg(not(feature = "spark"))]
+        spark_ready: false,
+        nwc_connected: nwc_store::NWC_CLIENT.peek().is_some(),
+        cashu_enabled: cfg!(feature = "cashu"),
+        #[cfg(feature = "cashu")]
+        cashu_ready: matches!(
+            *crate::stores::cashu::WALLET_STATUS.peek(),
+            crate::stores::cashu::WalletStatus::Ready
+                | crate::stores::cashu::WalletStatus::Recovering
+        ),
+        #[cfg(not(feature = "cashu"))]
+        cashu_ready: false,
+        clink_active: clink_store::has_active_debit(),
     }
 }

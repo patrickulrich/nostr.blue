@@ -39,6 +39,15 @@ struct NostrWineTrendingItem {
     reposts: u32,
     zap_count: u32,
 }
+fn ensure_trending_api_allowed(full_proxy_active: bool) -> Result<(), String> {
+    if full_proxy_active {
+        return Err(
+            "Third-party trending API disabled while Tor/SOCKS5 proxy is active".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Fetch trending notes from nostr.wine API
 /// Returns the top trending posts ordered by reactions
 ///
@@ -47,6 +56,7 @@ struct NostrWineTrendingItem {
 ///
 /// Note: Hours is fixed at 24 and order is fixed to "reactions" for best engagement signal.
 pub async fn get_trending_notes(limit: Option<usize>) -> Result<Vec<TrendingNote>, String> {
+    ensure_trending_api_allowed(crate::platform::http::is_full_proxy_active())?;
     let limit = limit.unwrap_or(10).clamp(1, 200);
     let url = format!(
         "{}/trending?limit={}&hours=24&order=reactions",
@@ -153,5 +163,13 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].reactions, 42);
         assert_eq!(parsed[0].zap_count, 5);
+    }
+
+    #[test]
+    fn trending_api_fails_closed_when_full_proxy_is_active() {
+        assert!(ensure_trending_api_allowed(false).is_ok());
+        let err = ensure_trending_api_allowed(true)
+            .expect_err("nostr.wine REST API must fail closed under full Tor/SOCKS5 proxy");
+        assert!(err.contains("Tor/SOCKS5 proxy"));
     }
 }

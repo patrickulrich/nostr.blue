@@ -273,8 +273,17 @@ cleanup() {
 
 backup_dioxus_config() {
     if [ -z "${DIOXUS_CONFIG_BACKUP:-}" ]; then
-        DIOXUS_CONFIG_BACKUP="${DIOXUS_CONFIG}.bak"
-        cp "$DIOXUS_CONFIG" "$DIOXUS_CONFIG_BACKUP"
+        local candidate="${DIOXUS_CONFIG}.bak"
+        if [ -e "$candidate" ]; then
+            echo "ERROR: Existing backup found at $candidate (likely from an interrupted previous build)." >&2
+            echo "  Refusing to overwrite it with a potentially mutated $DIOXUS_CONFIG." >&2
+            echo "  Inspect 'git diff Dioxus.toml', then restore the backup with:" >&2
+            echo "    mv \"$candidate\" \"$DIOXUS_CONFIG\"" >&2
+            echo "  or remove \"$candidate\" once you have verified $DIOXUS_CONFIG is clean." >&2
+            exit 1
+        fi
+        DIOXUS_CONFIG_BACKUP="$candidate"
+        cp -p "$DIOXUS_CONFIG" "$DIOXUS_CONFIG_BACKUP"
     fi
 }
 
@@ -459,14 +468,23 @@ configure_release_signing() {
 
     backup_dioxus_config
 
-    python3 - "$DIOXUS_CONFIG" <<'PY'
+    (
+        umask 077
+        chmod 600 "$DIOXUS_CONFIG"
+        python3 - "$DIOXUS_CONFIG" "$DX_ANDROID" <<'PY'
 from pathlib import Path
 import json
 import os
 import sys
 
 path = Path(sys.argv[1])
-jks_file = os.environ["ANDROID_KEYSTORE_FILE"]
+dx_android = Path(sys.argv[2])
+# dx's Android template (`build.gradle.kts.hbs`) prepends `../../../../../../../`
+# to `jks_file` relative to `$DX_ANDROID/app`. Compute a relative path from that
+# resolved base so both absolute and relative `ANDROID_KEYSTORE_FILE` paths work.
+dx_jks_base = (dx_android / "app" / "../../../../../../..").resolve()
+jks_abs = Path(os.environ["ANDROID_KEYSTORE_FILE"]).resolve()
+jks_file = os.path.relpath(jks_abs, dx_jks_base)
 jks_password = os.environ["ANDROID_KEYSTORE_PASSWORD"]
 key_alias = os.environ["ANDROID_KEY_ALIAS"]
 key_password = os.environ["ANDROID_KEY_PASSWORD"]
@@ -524,6 +542,7 @@ for key, value in required_keys.items():
 
 path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 PY
+    )
 }
 
 configure_outputs() {
@@ -755,6 +774,8 @@ GRADLE_USER_HOME="${GRADLE_USER_HOME:-$PROJECT_ROOT/.gradle-home}"
 configure_outputs
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$GRADLE_USER_HOME/init.d"
 export GRADLE_USER_HOME

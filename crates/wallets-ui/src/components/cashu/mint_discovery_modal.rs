@@ -114,7 +114,7 @@ pub fn CashuMintDiscoveryModal(
                 } else {
                     div { class: "space-y-3",
                         p { class: "text-sm text-muted-foreground mb-4",
-                            "Mints discovered via NIP-87. Sorted by recommendation count."
+                            "Mints discovered via NIP-87. Prioritized by people you follow, then recommendations."
                         }
                         for (mint , display_name) in mints_with_display.read().iter() {
                             {
@@ -160,7 +160,12 @@ pub fn CashuMintDiscoveryModal(
                                             p { class: "text-sm text-muted-foreground mt-2 line-clamp-2", "{desc}" }
                                         }
                                         div { class: "flex items-center justify-between mt-3 pt-2 border-t border-border/50",
-                                            div { class: "flex items-center gap-1 text-sm",
+                                            div { class: "flex flex-wrap items-center gap-2 text-sm",
+                                                if mint.followed_recommender_count > 0 {
+                                                    span { class: "px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold",
+                                                        "{mint.followed_recommender_count} followed"
+                                                    }
+                                                }
                                                 if mint.recommendation_count > 0 {
                                                     {
                                                         let count = mint.recommendation_count;

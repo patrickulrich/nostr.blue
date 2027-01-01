@@ -66,7 +66,7 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_STALL => {
                 if let Ok(s) = parse_stall(&ev) {
                     stalls_map
-                        .entry(s.coordinate.to_ascii_lowercase())
+                        .entry(super::normalize_shop_coord(&s.coordinate))
                         .and_modify(|prev| {
                             if super::is_newer_replaceable(
                                 s.created_at,
@@ -83,7 +83,7 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_NIP15_PRODUCT => {
                 if let Ok(p) = parse_nip15_product(&ev) {
                     products_map
-                        .entry(p.coordinate.to_ascii_lowercase())
+                        .entry(super::normalize_shop_coord(&p.coordinate))
                         .and_modify(|prev| {
                             if super::is_newer_replaceable(
                                 p.created_at,
@@ -100,7 +100,7 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_AUCTION => {
                 if let Ok(a) = parse_auction(&ev) {
                     auctions_map
-                        .entry(a.coordinate.to_ascii_lowercase())
+                        .entry(super::normalize_shop_coord(&a.coordinate))
                         .and_modify(|prev| {
                             if super::is_newer_replaceable(
                                 a.created_at,
@@ -117,7 +117,7 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_MARKETPLACE => {
                 if let Ok(m) = parse_marketplace(&ev) {
                     markets_map
-                        .entry(m.coordinate.to_ascii_lowercase())
+                        .entry(super::normalize_shop_coord(&m.coordinate))
                         .and_modify(|prev| {
                             if super::is_newer_replaceable(
                                 m.created_at,
@@ -222,7 +222,7 @@ pub async fn fetch_legacy_stall_bundle(naddr_or_coord: &str) -> Result<Option<Ni
             KIND_NIP15_PRODUCT => {
                 if let Ok(p) = parse_nip15_product(&ev) {
                     products_map
-                        .entry(p.coordinate.to_ascii_lowercase())
+                        .entry(super::normalize_shop_coord(&p.coordinate))
                         .and_modify(|prev| {
                             if super::is_newer_replaceable(
                                 p.created_at,
@@ -239,7 +239,7 @@ pub async fn fetch_legacy_stall_bundle(naddr_or_coord: &str) -> Result<Option<Ni
             KIND_AUCTION => {
                 if let Ok(a) = parse_auction(&ev) {
                     auctions_map
-                        .entry(a.coordinate.to_ascii_lowercase())
+                        .entry(super::normalize_shop_coord(&a.coordinate))
                         .and_modify(|prev| {
                             if super::is_newer_replaceable(
                                 a.created_at,

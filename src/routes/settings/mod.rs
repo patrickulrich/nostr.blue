@@ -1,6 +1,8 @@
 mod account_section;
 pub mod catalog;
 mod cloud_backup_section;
+mod devtools_drawer;
+mod list_backup_section;
 mod negentropy_section;
 mod sections_views;
 pub mod shell;

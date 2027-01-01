@@ -43,6 +43,7 @@ pub(super) fn MessageBubble(
     is_mine: bool,
     #[props(default = false)] is_group: bool,
     #[props(default = false)] grouped_with_prev: bool,
+    #[props(default = false)] withhold_remote: bool,
     #[props(default = false)] auto_decrypt_media: bool,
     #[props(default = String::new())] our_pubkey: String,
     timestamp: nostr::types::time::Timestamp,
@@ -149,11 +150,12 @@ pub(super) fn MessageBubble(
             // Avatar column (hidden on consecutive grouped bubbles to keep spacing clean)
             div { class: "w-8 shrink-0 flex items-end",
                 if !grouped_with_prev && !is_mine {
+                    // W2-P1-13: Never fetch remote avatar URLs while remote fetches are withheld.
                     UserAvatar {
-                        picture: sender_picture,
+                        picture: (!withhold_remote).then_some(sender_picture).flatten(),
                         name: sender_name.clone(),
                         class: "w-8 h-8 rounded-full".to_string(),
-                        author_pubkey: Some(sender_pubkey.clone()),
+                        author_pubkey: (!withhold_remote).then_some(sender_pubkey.clone()),
                     }
                 }
             }
@@ -501,7 +503,7 @@ pub(super) fn MessageBubble(
                                                     handler.call(sel);
                                                 }
                                             },
-                                            if let Some(ref url) = rx.emoji_url {
+                                            if !withhold_remote && let Some(ref url) = rx.emoji_url {
                                                 img {
                                                     src: "{url}",
                                                     alt: "{rx.emoji}",

@@ -9,6 +9,7 @@ use crate::stores::{profiles, shop_store};
 use crate::utils::format::{format_npub_short, format_sats_with_separator};
 use crate::utils::nip99::CartItem;
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr_plural;
 use nostrblue_protocol::bch_tips::format_bch_auto;
 use nostrblue_protocol::nip99_commerce::CheckoutBatch;
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
@@ -177,7 +178,12 @@ pub fn ReviewStep(
                                 class: "rounded-2xl border border-border/80 bg-card p-4 space-y-3",
                                 div { class: "flex items-center justify-between text-xs font-semibold text-muted-foreground pb-2 border-b border-border/60",
                                     span { "{name}" }
-                                    span { "{items.len()} item(s)" }
+                                    span {
+                                        {
+                                            let count = items.len();
+                                            tr_plural("marketplace.items", count as u64, &[("count", &count.to_string())])
+                                        }
+                                    }
                                 }
                                 for item in items.iter() {
                                     {

@@ -23,6 +23,7 @@ pub fn ShopSearch(q: String) -> Element {
     let mut streaming = use_signal(|| false);
     let mut wot_only = use_signal(|| false);
     let mut geohash_filter = use_signal(|| Option::<(String, String)>::None);
+    let mut geohash_precision = use_signal(|| 4usize);
     let mut sort_by = use_signal(|| shop_store::ProductSortBy::FreshDiverse);
     let load_guard = use_stale_guard();
 
@@ -171,7 +172,7 @@ pub fn ShopSearch(q: String) -> Element {
                 (!t.is_empty()).then_some(t)
             },
             geohash_prefix: geohash_filter.read().as_ref().map(|(g, _)| g.clone()),
-            geohash_precision: 4,
+            geohash_precision: *geohash_precision.read(),
             wot_only: *wot_only.read(),
             ..Default::default()
         };
@@ -199,6 +200,8 @@ pub fn ShopSearch(q: String) -> Element {
                 on_toggle_wot: move |_| wot_only.with_mut(|v| *v = !*v),
                 around_me_label: geohash_filter.read().as_ref().map(|(_, l)| l.clone()),
                 on_select_geohash: move |val| geohash_filter.set(val),
+                geohash_precision: Some(*geohash_precision.read()),
+                on_select_precision: move |prec| geohash_precision.set(prec),
                 initial_search: query.read().clone(),
                 on_search_change: move |val| query.set(val),
             }

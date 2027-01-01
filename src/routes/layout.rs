@@ -1,4 +1,5 @@
 use super::app_directory::AppDirectoryPanel;
+use super::command_palette::CommandPalette;
 use super::sidebar::{
     current_account_labels, CompactNavRail, CurrentUserAvatar, MobileBottomBar,
     MobileMenuAvatarTrigger, SidebarFooter, SidebarNav,
@@ -162,6 +163,7 @@ pub fn Layout() -> Element {
     let mut mobile_search_open = back_navigation::MOBILE_SEARCH_OPEN.signal();
     let mut add_account_modal_open = back_navigation::ADD_ACCOUNT_MODAL_OPEN.signal();
     let mut drawer_switcher_open = use_signal(|| false);
+    let mut command_palette_open = use_signal(|| false);
     #[allow(unused_mut, unused_variables)]
     let mut android_back_nonce = use_signal(|| 0u64);
     #[allow(unused_mut, unused_variables)]
@@ -191,6 +193,9 @@ pub fn Layout() -> Element {
     use_effect(use_reactive(
         (&current_route_key, &route_for_intent_check),
         move |(route_key, active_route): (String, Route)| {
+            // Renew Privacy Lock inactivity window on route transitions (sweeps
+            // expired scopes first so overdue locks are never revived).
+            crate::stores::privacy_lock::record_user_activity();
             // Dismiss transient navigation / create overlays on route transitions.
             back_navigation::close_create_launcher();
             if *back_navigation::ALL_APPS_OPEN.peek() {
@@ -198,6 +203,10 @@ pub fn Layout() -> Element {
             }
             if *back_navigation::ACCOUNT_SWITCHER_OPEN.peek() {
                 *back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
+            }
+            let palette_was_open = *command_palette_open.peek();
+            if palette_was_open {
+                command_palette_open.set(false);
             }
             let pending_intent = *back_navigation::PENDING_CREATE_MODAL.peek();
             if let Some(intent) = pending_intent
@@ -349,7 +358,7 @@ pub fn Layout() -> Element {
                     let _ = back_navigation::close_topmost_mobile_overlay();
                 }
             },
-            LayoutBackgroundWatchers {}
+            LayoutBackgroundWatchers { command_palette_open }
             a {
                 href: "#main-content",
                 class: "sr-only focus:not-sr-only focus:fixed focus:top-2 focus:start-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-primary focus:text-primary-foreground focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-ring",
@@ -379,6 +388,37 @@ pub fn Layout() -> Element {
                     aria_label: "{crate::stores::ui::i18n::tr(\"a11y.primary_nav\")}",
                     class: "w-[260px] shrink-0 border-e border-border sticky top-0 h-screen hidden lg:flex flex-col bg-background",
                     SidebarNav {}
+                    div { class: "px-3 pb-2 shrink-0",
+                        button {
+                            r#type: "button",
+                            "data-testid": "command-palette-trigger",
+                            title: "Command Palette (⌘K / Ctrl+K)",
+                            aria_label: "{crate::stores::ui::i18n::tr(\"command.quick_jump\")}",
+                            class: "w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border border-border bg-muted/50 hover:bg-accent text-muted-foreground hover:text-foreground text-xs transition cursor-pointer",
+                            onclick: move |_| {
+                                if super::command_palette::can_open_command_palette() {
+                                    back_navigation::close_create_launcher();
+                                    let all_apps_was_open = *back_navigation::ALL_APPS_OPEN.peek();
+                                    if all_apps_was_open {
+                                        *back_navigation::ALL_APPS_OPEN.write() = false;
+                                    }
+                                    let switcher_was_open =
+                                        *back_navigation::ACCOUNT_SWITCHER_OPEN.peek();
+                                    if switcher_was_open {
+                                        *back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
+                                    }
+                                    command_palette_open.set(true);
+                                }
+                            },
+                            span { class: "flex items-center gap-2 min-w-0",
+                                crate::components::icons::SearchIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                span { class: "truncate", "{crate::stores::ui::i18n::tr(\"command.quick_jump\")}" }
+                            }
+                            kbd { class: "px-1.5 py-0.5 rounded border border-border bg-background text-[10px] font-mono text-muted-foreground shrink-0",
+                                "⌘K"
+                            }
+                        }
+                    }
                     SidebarFooter {}
                 }
                 // Tier 2: Tablet compact icon navigation rail (640px..1024px)
@@ -428,7 +468,7 @@ pub fn Layout() -> Element {
                                     }
                                 } else {
                                     div { class: "flex items-center gap-2.5",
-                                        span { class: "w-8 h-8 rounded-full bg-blue-500 text-white font-bold text-sm flex items-center justify-center",
+                                        span { class: "w-8 h-8 rounded-full bg-blue-600 text-white font-bold text-sm flex items-center justify-center",
                                             "N"
                                         }
                                         span { class: "text-sm font-bold text-foreground", "nostr.blue" }
@@ -470,8 +510,8 @@ pub fn Layout() -> Element {
                                     }
                                     Link {
                                         to: Route::Settings {},
-                                        aria_label: "Settings",
-                                        title: "Settings",
+                                        aria_label: "{crate::stores::ui::i18n::tr(\"settings.title\")}",
+                                        title: "{crate::stores::ui::i18n::tr(\"settings.title\")}",
                                         onclick: move |_| {
                                             drawer_switcher_open.set(false);
                                             *sidebar_open.write() = false;
@@ -481,7 +521,7 @@ pub fn Layout() -> Element {
                                     }
                                     button {
                                         r#type: "button",
-                                        aria_label: "Close navigation",
+                                        aria_label: "{crate::stores::ui::i18n::tr(\"common.close\")}",
                                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                                         onclick: move |_| {
                                             drawer_switcher_open.set(false);
@@ -716,7 +756,14 @@ pub fn Layout() -> Element {
             }
             if audio_chrome.zap_dialog_open {
                 crate::components::PanelErrorBoundary { label: "music zap dialog",
-                    crate::routes::audio_split::MusicZapDialogLazy {}
+                    crate::components::PrivacyLockGate {
+                        scope: crate::stores::privacy_lock::LockScope::Wallet,
+                        label: Some("Music Zap".to_string()),
+                        on_cancel: move |_| {
+                            crate::stores::music_player::hide_zap_dialog();
+                        },
+                        crate::routes::audio_split::MusicZapDialogLazy {}
+                    }
                 }
             }
             crate::components::PwaUpdateBanner {}
@@ -801,6 +848,8 @@ pub fn Layout() -> Element {
                     rsx! {}
                 }
             }
+            // Global `Cmd/Ctrl+K` Command Palette (App Lock gated, zero vertical crate imports)
+            CommandPalette { open: command_palette_open }
         }
     }
 }

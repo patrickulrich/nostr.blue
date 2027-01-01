@@ -10,21 +10,24 @@
 
 use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
-    CheckCircleIcon, ClockIcon, DownloadIcon, MessageCircleIcon, QrCodeIcon, SendIcon, ShieldIcon,
+    AlertTriangleIcon, CheckCircleIcon, CheckIcon, ClockIcon, DownloadIcon, LockIcon,
+    MessageCircleIcon, QrCodeIcon, SendIcon, ShieldIcon, XIcon,
 };
 use crate::components::modal::{DialogDescription, DialogTitle, ModalSize};
 use crate::components::shop::OrderStatusBadge;
 use crate::components::{CopyButton, Modal, QrCodeSvg};
 use crate::stores::shop_store::{
     self, ensure_orders_loaded, fetch_my_orders, fetch_seller_orders, listen_for_order_updates,
+    ReturnRequestResolution,
 };
 use crate::stores::{auth_store, profiles};
 use crate::utils::format::{format_npub_short, truncate_id};
 use crate::utils::nip99::{
-    extract_product_name_from_coordinate, OrderFlowKind, OrderMessageKind, OrderTimelineEntry,
-    ShopOrder,
+    extract_product_name_from_coordinate, OrderFlowKind, OrderMessageKind, OrderStatus,
+    OrderTimelineEntry, ShippingStatus, ShopOrder,
 };
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr_plural;
 
 /// Whose orders a workbench displays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +155,363 @@ pub fn flow_kind_badge(flow: OrderFlowKind) -> (&'static str, &'static str) {
     }
 }
 
+/// Payment settlement flow category displayed in the flow-aware Order Workbench stepper (`3.14e`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderPaymentFlowKind {
+    /// Paid upfront at checkout without waiting for a separate merchant invoice.
+    Prepaid,
+    /// Order placed first; merchant issues a payment request/invoice and buyer settles later.
+    InvoicePayLater,
+    /// Zero-cost Event Market pickup reservation (no payment required).
+    ZeroCostEventPickup,
+}
+
+impl OrderPaymentFlowKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prepaid => "Prepaid",
+            Self::InvoicePayLater => "Invoice / Pay-Later",
+            Self::ZeroCostEventPickup => "Zero-Cost Event Pickup",
+        }
+    }
+
+    pub fn badge_class(self) -> &'static str {
+        match self {
+            Self::Prepaid => "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+            Self::InvoicePayLater => "bg-amber-500/12 text-amber-700 dark:text-amber-300",
+            Self::ZeroCostEventPickup => "bg-primary/12 text-primary",
+        }
+    }
+}
+
+/// Classify whether an order follows Prepaid, Invoice/Pay-Later, or Zero-Cost Event Pickup.
+pub fn classify_order_payment_flow(order: &ShopOrder) -> OrderPaymentFlowKind {
+    let is_zero_cost = order.amount_sats == 0
+        && order.amount_grains.unwrap_or(0) == 0
+        && order.amount_bch_sats.unwrap_or(0) == 0;
+    if order.flow_kind() == OrderFlowKind::EventPickup && is_zero_cost {
+        return OrderPaymentFlowKind::ZeroCostEventPickup;
+    }
+    let has_invoice_request = order.payment_request.is_some()
+        || !order.payment_options.is_empty()
+        || order
+            .timeline
+            .iter()
+            .any(|e| e.kind == OrderMessageKind::PaymentRequest);
+    if !has_invoice_request
+        && (order.paid_at.is_some()
+            || order.payment_verified_at.is_some()
+            || order.payment_proof.is_some())
+    {
+        OrderPaymentFlowKind::Prepaid
+    } else {
+        OrderPaymentFlowKind::InvoicePayLater
+    }
+}
+
+/// Flow-aware step timeline distinguishing Prepaid vs Invoice / Pay-Later vs
+/// Zero-Cost Event Pickup, plus explicit causal cancellation reopen status (`3.14e`).
+#[component]
+pub fn OrderFlowStepper(order: ShopOrder) -> Element {
+    let payment_flow = classify_order_payment_flow(&order);
+    let flow_kind = order.flow_kind();
+    let is_cancelled = order.status == OrderStatus::Cancelled;
+    let is_paid = order.paid_at.is_some()
+        || order.payment_verified_at.is_some()
+        || matches!(
+            order.status,
+            OrderStatus::Confirmed | OrderStatus::Processing | OrderStatus::Completed
+        );
+    let is_confirmed = matches!(
+        order.status,
+        OrderStatus::Confirmed | OrderStatus::Processing | OrderStatus::Completed
+    );
+    let is_invoice_sent = order.payment_request.is_some()
+        || !order.payment_options.is_empty()
+        || order
+            .timeline
+            .iter()
+            .any(|e| e.kind == OrderMessageKind::PaymentRequest)
+        || is_paid;
+    let is_ready_event = order
+        .timeline
+        .iter()
+        .any(|e| e.kind == OrderMessageKind::FutureMarketReady)
+        || order.status == OrderStatus::Completed;
+    let is_fulfilled = order.status == OrderStatus::Completed
+        || order.shipping_status == Some(ShippingStatus::Delivered)
+        || order.shipping_status == Some(ShippingStatus::Shipped);
+
+    let final_step_label = match flow_kind {
+        OrderFlowKind::Digital => "Delivered",
+        OrderFlowKind::EventPickup => "Picked Up",
+        OrderFlowKind::Shipping | OrderFlowKind::Unknown => {
+            if order.shipping_status == Some(ShippingStatus::Delivered)
+                || order.status == OrderStatus::Completed
+            {
+                "Delivered"
+            } else {
+                "Shipped"
+            }
+        }
+    };
+
+    let steps: Vec<(&'static str, bool)> = match payment_flow {
+        OrderPaymentFlowKind::Prepaid => vec![
+            ("Paid at Checkout", is_paid),
+            ("Confirmed", is_confirmed),
+            (final_step_label, is_fulfilled),
+        ],
+        OrderPaymentFlowKind::InvoicePayLater => vec![
+            ("Order Placed", true),
+            ("Invoice Sent", is_invoice_sent),
+            ("Paid", is_paid),
+            (final_step_label, is_fulfilled),
+        ],
+        OrderPaymentFlowKind::ZeroCostEventPickup => vec![
+            ("Reserved (Free)", true),
+            ("Confirmed", is_confirmed),
+            ("Ready at Booth", is_ready_event),
+            ("Handed Out", order.status == OrderStatus::Completed),
+        ],
+    };
+
+    rsx! {
+        div { class: "rounded-2xl border border-border/70 bg-muted/25 p-3.5 space-y-2.5 text-xs",
+            div { class: "flex flex-wrap items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 flex-wrap",
+                    span { class: "text-[11px] font-bold uppercase tracking-wider text-muted-foreground",
+                        "Order Flow"
+                    }
+                    span { class: "px-2 py-0.5 rounded-full text-[11px] font-semibold {payment_flow.badge_class()}",
+                        "{payment_flow.label()}"
+                    }
+                }
+                if let Some(ref cancel_ev_id) = order.reopened_from {
+                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                        CheckCircleIcon { class: "w-3 h-3 shrink-0" }
+                        "Reopened ({truncate_id(cancel_ev_id, 8)})"
+                    }
+                }
+            }
+            if is_cancelled {
+                div { class: "rounded-xl border border-destructive/30 bg-destructive/8 px-3 py-2 text-[11px] font-medium text-destructive",
+                    "This order is currently cancelled."
+                }
+            } else {
+                div { class: "grid grid-cols-3 sm:grid-cols-4 gap-2",
+                    for (idx, (label, done)) in steps.iter().enumerate() {
+                        div {
+                            key: "step-{idx}-{label}",
+                            class: if *done {
+                                "rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-2 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200"
+                            } else {
+                                "rounded-xl border border-border/60 bg-background/70 px-2.5 py-2 flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground"
+                            },
+                            span {
+                                class: if *done {
+                                    "w-4 h-4 rounded-full bg-emerald-600 text-white text-[10px] flex items-center justify-center shrink-0"
+                                } else {
+                                    "w-4 h-4 rounded-full bg-muted text-muted-foreground text-[10px] flex items-center justify-center shrink-0 tabular-nums"
+                                },
+                                if *done {
+                                    CheckIcon { class: "w-2.5 h-2.5" }
+                                } else {
+                                    "{idx + 1}"
+                                }
+                            }
+                            span { class: "truncate", "{label}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Explicit Return / Refund / Exchange review banner with merchant Accept/Decline controls (`3.14e`).
+#[component]
+pub fn OrderReturnRequestBanner(
+    order: ShopOrder,
+    is_seller_side: bool,
+    on_updated: EventHandler<()>,
+) -> Element {
+    let mut merchant_note = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut action_error = use_signal(|| Option::<String>::None);
+
+    let record = shop_store::get_order_return_request(&order);
+    if record.is_none() && !order.refund_requested {
+        return rsx! {};
+    }
+
+    let order_key = shop_store::order_composite_key(&order);
+    let (kind_label, reason_text, requested_at, resolution) = match record {
+        Some(rec) => (
+            rec.request_kind.label(),
+            rec.reason,
+            rec.requested_at,
+            rec.resolution,
+        ),
+        None => (
+            "Refund",
+            "Buyer requested a refund on this order.".to_string(),
+            order.updated_at,
+            ReturnRequestResolution::PendingReview,
+        ),
+    };
+
+    let (border_cls, title_text, pill_cls, pill_text) = match &resolution {
+        ReturnRequestResolution::PendingReview => (
+            "border-amber-500/40 bg-amber-500/10",
+            format!("{kind_label} Request — Awaiting Merchant Review"),
+            "bg-amber-500/20 text-amber-800 dark:text-amber-200",
+            "RefundRequested",
+        ),
+        ReturnRequestResolution::Accepted { .. } => (
+            "border-emerald-500/40 bg-emerald-500/10",
+            format!("{kind_label} Request Accepted"),
+            "bg-emerald-500/20 text-emerald-800 dark:text-emerald-200",
+            "Accepted",
+        ),
+        ReturnRequestResolution::Declined { .. } => (
+            "border-rose-500/40 bg-rose-500/10",
+            format!("{kind_label} Request Declined"),
+            "bg-rose-500/20 text-rose-800 dark:text-rose-200",
+            "Declined",
+        ),
+    };
+
+    let oid_accept = order_key.clone();
+    let oid_decline = order_key;
+
+    rsx! {
+        div { class: "rounded-2xl border p-4 space-y-2.5 text-xs {border_cls}",
+            div { class: "flex flex-wrap items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 font-bold text-foreground",
+                    AlertTriangleIcon { class: "w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" }
+                    span { "{title_text}" }
+                }
+                span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold {pill_cls}",
+                    "{pill_text}"
+                }
+            }
+            if !reason_text.trim().is_empty() {
+                p { class: "text-foreground/90 leading-relaxed", "{reason_text}" }
+            }
+            p { class: "text-[11px] text-muted-foreground", "Submitted {order_date(requested_at)}" }
+
+            match &resolution {
+                ReturnRequestResolution::Accepted { note, resolved_at, .. } => rsx! {
+                    div { class: "pt-2 border-t border-border/50 space-y-1 text-[11px]",
+                        p { class: "font-semibold text-emerald-800 dark:text-emerald-200",
+                            "Merchant accepted on {order_date(*resolved_at)}"
+                        }
+                        if let Some(n) = note {
+                            p { class: "text-foreground/90", "{n}" }
+                        }
+                    }
+                },
+                ReturnRequestResolution::Declined { note, resolved_at, .. } => rsx! {
+                    div { class: "pt-2 border-t border-border/50 space-y-1 text-[11px]",
+                        p { class: "font-semibold text-rose-800 dark:text-rose-200",
+                            "Merchant declined on {order_date(*resolved_at)}"
+                        }
+                        if let Some(n) = note {
+                            p { class: "text-foreground/90", "{n}" }
+                        }
+                    }
+                },
+                ReturnRequestResolution::PendingReview => rsx! {
+                    if is_seller_side {
+                        div { class: "pt-2 border-t border-border/50 space-y-2",
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                placeholder: "Optional response note for buyer (return instructions, refund timeline, or reason)...",
+                                disabled: *busy.read(),
+                                value: "{merchant_note}",
+                                oninput: move |e| merchant_note.set(e.value()),
+                            }
+                            if let Some(ref err) = *action_error.read() {
+                                p { class: "text-[11px] text-destructive", "{err}" }
+                            }
+                            div { class: "flex flex-wrap gap-2",
+                                button {
+                                    r#type: "button",
+                                    disabled: *busy.read(),
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        if *busy.peek() {
+                                            return;
+                                        }
+                                        let oid = oid_accept.clone();
+                                        let note = merchant_note.peek().trim().to_string();
+                                        let note_opt = (!note.is_empty()).then_some(note);
+                                        busy.set(true);
+                                        action_error.set(None);
+                                        spawn(async move {
+                                            match shop_store::resolve_seller_return_request(
+                                                &oid,
+                                                true,
+                                                note_opt.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(_) => {
+                                                    merchant_note.set(String::new());
+                                                    on_updated.call(());
+                                                }
+                                                Err(e) => action_error.set(Some(e)),
+                                            }
+                                            busy.set(false);
+                                        });
+                                    },
+                                    CheckIcon { class: "w-3.5 h-3.5" }
+                                    "Accept Request"
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *busy.read(),
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border border-destructive/40 text-destructive hover:bg-destructive/10 disabled:opacity-50 transition cursor-pointer",
+                                    onclick: move |_| {
+                                        if *busy.peek() {
+                                            return;
+                                        }
+                                        let oid = oid_decline.clone();
+                                        let note = merchant_note.peek().trim().to_string();
+                                        let note_opt = (!note.is_empty()).then_some(note);
+                                        busy.set(true);
+                                        action_error.set(None);
+                                        spawn(async move {
+                                            match shop_store::resolve_seller_return_request(
+                                                &oid,
+                                                false,
+                                                note_opt.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(_) => {
+                                                    merchant_note.set(String::new());
+                                                    on_updated.call(());
+                                                }
+                                                Err(e) => action_error.set(Some(e)),
+                                            }
+                                            busy.set(false);
+                                        });
+                                    },
+                                    XIcon { class: "w-3.5 h-3.5" }
+                                    "Decline Request"
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
 fn kind_label(kind: OrderMessageKind) -> &'static str {
     match kind {
         OrderMessageKind::Order => "Order Placed",
@@ -196,7 +556,10 @@ pub fn OrderListRow(
                 i.quantity
             )
         })
-        .unwrap_or_else(|| format!("{} item(s)", order.items.len()));
+        .unwrap_or_else(|| {
+            let count = order.items.len();
+            tr_plural("marketplace.items", count as u64, &[("count", &count.to_string())])
+        });
     let extra_items = order.items.len().saturating_sub(1);
     let (flow_lbl, flow_cls) = flow_kind_badge(order.flow_kind());
     let short_id = if order.order_id.len() > 10 {
@@ -572,22 +935,142 @@ pub fn OrderPickupQrCard(order: ShopOrder) -> Element {
     }
 }
 
-/// Digital Goods Delivery Card (sanitized `http(s)` download URL, license key, SHA-256 hash).
+fn format_file_size_label(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Digital Goods Delivery Card:
+/// - NIP-17 `kind:15` AES-256-GCM encrypted files with fail-closed `x` (ciphertext) + `ox`
+///   (plaintext) SHA-256 verification before/after decryption
+/// - Kind-16 Type-4 sanitized public `https://` download URL, license key, and SHA-256 hash.
 #[component]
 pub fn OrderDigitalDeliveryCard(order: ShopOrder) -> Element {
+    let mut downloading_id = use_signal(|| Option::<String>::None);
+    let mut download_error = use_signal(|| Option::<String>::None);
+    let mut download_ok_msg = use_signal(|| Option::<String>::None);
+
     let safe_download_url = order.safe_download_url();
+    let encrypted_files = shop_store::get_order_encrypted_files(&order);
     if safe_download_url.is_none()
         && order.license_key.is_none()
         && order.digital_content_hash.is_none()
+        && encrypted_files.is_empty()
     {
         return rsx! {};
     }
 
     rsx! {
-        div { class: "rounded-2xl border border-primary/30 bg-primary/8 p-4 space-y-2.5 text-xs",
-            div { class: "flex items-center gap-2 font-bold text-primary",
-                DownloadIcon { class: "w-4 h-4 shrink-0" }
-                span { "Digital Delivery" }
+        div { class: "rounded-2xl border border-primary/30 bg-primary/8 p-4 space-y-3 text-xs",
+            div { class: "flex items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 font-bold text-primary",
+                    DownloadIcon { class: "w-4 h-4 shrink-0" }
+                    span { "Digital Delivery" }
+                }
+                if !encrypted_files.is_empty() {
+                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                        LockIcon { class: "w-3 h-3" }
+                        "AES-256-GCM Verified"
+                    }
+                }
+            }
+            if !encrypted_files.is_empty() {
+                div { class: "space-y-2",
+                    for file in encrypted_files.iter() {
+                        {
+                            let file_for_dl = file.clone();
+                            let rumor_id = file.rumor_id.clone();
+                            let is_downloading = downloading_id.read().as_deref() == Some(rumor_id.as_str());
+                            let display_name = file
+                                .filename
+                                .clone()
+                                .unwrap_or_else(|| "encrypted-digital-file.bin".to_string());
+                            let size_label = file
+                                .size
+                                .map(format_file_size_label)
+                                .unwrap_or_else(|| "Encrypted blob".to_string());
+                            rsx! {
+                                div {
+                                    key: "enc-file-{file.rumor_id}",
+                                    class: "rounded-xl border border-border bg-background p-3 space-y-2",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        div { class: "min-w-0 space-y-0.5",
+                                            p { class: "font-semibold text-foreground truncate", "{display_name}" }
+                                            p { class: "text-[11px] text-muted-foreground",
+                                                "{file.file_type} · {size_label} · NIP-17 Kind 15"
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            disabled: downloading_id.read().is_some(),
+                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer shrink-0",
+                                            onclick: move |_| {
+                                                if downloading_id.peek().is_some() {
+                                                    return;
+                                                }
+                                                let target = file_for_dl.clone();
+                                                let dl_name = target
+                                                    .filename
+                                                    .clone()
+                                                    .unwrap_or_else(|| "digital-delivery.bin".to_string());
+                                                let dl_mime = target.file_type.clone();
+                                                downloading_id.set(Some(target.rumor_id.clone()));
+                                                download_error.set(None);
+                                                download_ok_msg.set(None);
+                                                spawn(async move {
+                                                    match shop_store::download_and_decrypt_order_file(&target).await {
+                                                        Ok(plaintext) => {
+                                                            match crate::platform::download::save_bytes(
+                                                                &dl_name,
+                                                                &plaintext,
+                                                                &dl_mime,
+                                                            ) {
+                                                                Ok(()) => {
+                                                                    download_ok_msg.set(Some(format!(
+                                                                        "Verified x/ox SHA-256 & decrypted {dl_name}"
+                                                                    )));
+                                                                }
+                                                                Err(e) => {
+                                                                    download_error.set(Some(format!(
+                                                                        "Decrypted file verified, but save failed: {e}"
+                                                                    )));
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            download_error.set(Some(e));
+                                                        }
+                                                    }
+                                                    downloading_id.set(None);
+                                                });
+                                            },
+                                            DownloadIcon { class: "w-3.5 h-3.5" }
+                                            if is_downloading { "Verifying & Decrypting…" } else { "Download & Decrypt" }
+                                        }
+                                    }
+                                    if let Some(ref note) = file.summary {
+                                        p { class: "text-[11px] text-muted-foreground", "{note}" }
+                                    }
+                                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px] font-mono text-muted-foreground",
+                                        span { class: "truncate", title: "{file.ciphertext_sha256}", "x: {truncate_id(&file.ciphertext_sha256, 16)}" }
+                                        span { class: "truncate", title: "{file.plaintext_sha256}", "ox: {truncate_id(&file.plaintext_sha256, 16)}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref ok_msg) = *download_ok_msg.read() {
+                        p { class: "text-[11px] font-medium text-emerald-700 dark:text-emerald-300", "{ok_msg}" }
+                    }
+                    if let Some(ref err) = *download_error.read() {
+                        p { class: "text-[11px] font-medium text-destructive", "{err}" }
+                    }
+                }
             }
             if let Some(ref url) = safe_download_url {
                 div { class: "flex items-center gap-2",
@@ -669,5 +1152,46 @@ mod tests {
         let ids: Vec<&str> = sorted.iter().map(|o| o.order_id.as_str()).collect();
         assert_eq!(ids, ["b", "c", "a"]);
         assert!(newest_first(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn classify_order_payment_flow_distinguishes_prepaid_invoice_and_free_event_pickup() {
+        let free_pickup = ShopOrder {
+            order_id: "free-1".into(),
+            fulfillment_mode: Some("pickup".into()),
+            event_market_coord: Some("30409:aaaa:mkt".into()),
+            amount_sats: 0,
+            amount_grains: None,
+            amount_bch_sats: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_order_payment_flow(&free_pickup),
+            OrderPaymentFlowKind::ZeroCostEventPickup
+        );
+
+        let prepaid = ShopOrder {
+            order_id: "pre-1".into(),
+            amount_sats: 5_000,
+            paid_at: Some(1_750_000_100),
+            payment_proof: Some("aa".repeat(32)),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_order_payment_flow(&prepaid),
+            OrderPaymentFlowKind::Prepaid
+        );
+
+        let invoice_pay_later = ShopOrder {
+            order_id: "inv-1".into(),
+            amount_sats: 5_000,
+            payment_request: Some("lnbc50u1...".into()),
+            paid_at: Some(1_750_000_200),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_order_payment_flow(&invoice_pay_later),
+            OrderPaymentFlowKind::InvoicePayLater
+        );
     }
 }

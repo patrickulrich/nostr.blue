@@ -1,3 +1,4 @@
+use crate::stores::mostro::i18n;
 use crate::stores::mostro::trade_store::{Trade, TradeStatus};
 use dioxus::prelude::*;
 
@@ -144,7 +145,7 @@ pub fn TradeTimeline(trade: Trade) -> Element {
     rsx! {
         div { class: "p-4 sm:p-5 bg-card border border-border rounded-2xl space-y-3",
             h3 { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
-                "Progress"
+                {i18n::tr("mostro.progress")}
             }
             div { class: "space-y-0",
                 for (i, step) in steps.iter().enumerate() {
@@ -192,22 +193,22 @@ fn render_off_track_badge(status: &TradeStatus) -> Element {
     let (label, color, dot_class) = if is_truly_terminal(*status) {
         match status {
             TradeStatus::Canceled => (
-                "Canceled".to_string(),
+                i18n::tr("mostro.canceled"),
                 "text-muted-foreground",
                 "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             TradeStatus::CooperativelyCanceled => (
-                "Mutual Cancel".to_string(),
+                i18n::tr("mostro.mutual_cancel"),
                 "text-muted-foreground",
                 "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             TradeStatus::CanceledByAdmin => (
-                "Admin Canceled".to_string(),
+                i18n::tr("mostro.admin_canceled"),
                 "text-destructive",
                 "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             TradeStatus::Expired => (
-                "Expired".to_string(),
+                i18n::tr("mostro.expired"),
                 "text-destructive",
                 "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
@@ -216,12 +217,12 @@ fn render_off_track_badge(status: &TradeStatus) -> Element {
     } else {
         match status {
             TradeStatus::CancelPending => (
-                "Cancel Pending".to_string(),
+                i18n::tr("mostro.cancel_pending"),
                 "text-amber-600 dark:text-amber-400",
                 "w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0",
             ),
             TradeStatus::Dispute => (
-                "In Dispute".to_string(),
+                i18n::tr("mostro.in_dispute"),
                 "text-destructive",
                 "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),

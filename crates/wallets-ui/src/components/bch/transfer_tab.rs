@@ -1,7 +1,7 @@
 //! Send, Receive, and Paper Wallet / CashStamp / External Seed Sweep Tab for `/bchwallet`.
 
 use dioxus::prelude::*;
-use nostrblue_protocol::bch_types::{BchDerivationScheme, BchFeeEstimate};
+use nostrblue_protocol::bch_types::{BchDerivationScheme, BchFeeEstimate, BchSweepRemainder};
 use nostrblue_protocol::bch_tips::{
     format_bch_number_plain, normalize_cashaddr, parse_cashaddr_mainnet, BCH_DUST_FLOOR_SATS,
 };
@@ -32,6 +32,28 @@ struct ConfirmSendSnapshot {
     input_count: usize,
     est_bytes: usize,
     is_max: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepSourceKind {
+    Wif,
+    ExternalSeed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SweepSuccessOutcome {
+    source: SweepSourceKind,
+    txid: String,
+    amount_sats: u64,
+    remainder: Option<BchSweepRemainder>,
+    notice: Option<String>,
+}
+
+/// Keep the pasted WIF / seed secret populated in the sweep form whenever any
+/// remainder UTXOs (clean batch overflow, CashTokens, immature coinbase, or
+/// sub-dust / uneconomical outputs) remain on the source key (`W1-P1-09`).
+fn should_preserve_sweep_secret_input(remainder: Option<&BchSweepRemainder>) -> bool {
+    remainder.is_some_and(bch::init::has_any_sweep_remainder)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +120,7 @@ pub fn BchTransferTab(
     let mut ext_seed_input = use_signal(|| Zeroizing::new(String::new()));
     let mut ext_scheme_legacy = use_signal(|| false);
     let mut sweeping_seed = use_signal(|| false);
-    let mut sweep_result = use_signal(|| Option::<Result<(String, u64), String>>::None);
+    let mut sweep_result = use_signal(|| Option::<Result<SweepSuccessOutcome, String>>::None);
 
     use_drop(move || {
         if let Ok(mut w) = wif_input.try_write() {
@@ -619,21 +641,87 @@ pub fn BchTransferTab(
                 div { class: "space-y-4",
                     if let Some(ref res) = *sweep_result.read() {
                         match res {
-                            Ok((txid, sats)) => rsx! {
-                                div { class: "rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 space-y-1 text-xs",
-                                    p { class: "font-semibold text-emerald-700 dark:text-emerald-300",
-                                        "Swept {format_bch_unit(*sats, unit)} into your HD wallet!"
-                                    }
-                                    a {
-                                        href: "{explorer_tx_url(txid)}",
-                                        target: "_blank",
-                                        rel: "noopener noreferrer",
-                                        class: "inline-flex items-center gap-1 font-mono text-emerald-600 dark:text-emerald-400 hover:underline",
-                                        "tx: {truncate_mid(txid, 14, 10)}"
-                                        ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                            Ok(outcome) => {
+                                let rem = outcome.remainder.as_ref();
+                                let has_unrecovered = rem.is_some_and(BchSweepRemainder::has_unrecovered_funds);
+                                let has_any_rem = rem.is_some_and(bch::init::has_any_sweep_remainder);
+                                let source_kind = outcome.source;
+                                rsx! {
+                                    div { class: "rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 space-y-2.5 text-xs",
+                                        div { class: "space-y-1",
+                                            p { class: "font-semibold text-emerald-700 dark:text-emerald-300",
+                                                "Swept {format_bch_unit(outcome.amount_sats, unit)} into your HD wallet!"
+                                            }
+                                            a {
+                                                href: "{explorer_tx_url(&outcome.txid)}",
+                                                target: "_blank",
+                                                rel: "noopener noreferrer",
+                                                class: "inline-flex items-center gap-1 font-mono text-emerald-600 dark:text-emerald-400 hover:underline",
+                                                "tx: {truncate_mid(&outcome.txid, 14, 10)}"
+                                                ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                                            }
+                                        }
+                                        if has_any_rem {
+                                            div { class: "rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 space-y-2 text-amber-800 dark:text-amber-200",
+                                                div { class: "flex items-start gap-2",
+                                                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                                    div { class: "space-y-1 min-w-0",
+                                                        p { class: "font-semibold",
+                                                            if has_unrecovered {
+                                                                "Remainder Funds Still on Source Key — Do NOT Discard Key Yet"
+                                                            } else {
+                                                                "Sub-Dust Outputs Left on Source Key"
+                                                            }
+                                                        }
+                                                        if let Some(ref notice) = outcome.notice {
+                                                            p { class: "leading-relaxed break-words", "{notice}" }
+                                                        }
+                                                        if let Some(r) = rem {
+                                                            ul { class: "list-disc pl-4 space-y-0.5 text-[11px]",
+                                                                if r.remaining_clean_utxos > 0 {
+                                                                    li { "{r.remaining_clean_utxos} clean BCH UTXO(s) remaining — click Sweep again to sweep the next batch." }
+                                                                }
+                                                                if r.skipped_cashtokens_utxos > 0 {
+                                                                    li { "{r.skipped_cashtokens_utxos} CashTokens UTXO(s) left untouched on source key to prevent token burn." }
+                                                                }
+                                                                if r.skipped_immature_coinbase_utxos > 0 {
+                                                                    li { "{r.skipped_immature_coinbase_utxos} immature coinbase UTXO(s) awaiting 100 confirmations." }
+                                                                }
+                                                                if r.skipped_uneconomical_utxos > 0 {
+                                                                    li { "{r.skipped_uneconomical_utxos} sub-dust / uneconomical UTXO(s) skipped (fee exceeds value)." }
+                                                                }
+                                                            }
+                                                        }
+                                                        p { class: "text-[11px] opacity-90",
+                                                            "Your pasted key/phrase was kept in the form below so you can run another sweep pass or verify before clearing."
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "flex flex-wrap items-center gap-2 pt-1",
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded-lg border border-amber-500/45 bg-background/80 hover:bg-amber-500/15 text-[11px] font-semibold cursor-pointer",
+                                                        onclick: move |_| {
+                                                            match source_kind {
+                                                                SweepSourceKind::Wif => {
+                                                                    wif_input.write().zeroize();
+                                                                    wif_input.set(Zeroizing::new(String::new()));
+                                                                    wif_from_stamp.set(false);
+                                                                }
+                                                                SweepSourceKind::ExternalSeed => {
+                                                                    ext_seed_input.write().zeroize();
+                                                                    ext_seed_input.set(Zeroizing::new(String::new()));
+                                                                }
+                                                            }
+                                                        },
+                                                        "I Verified Remainder — Clear Key From Form"
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            },
+                            }
                             Err(err) => rsx! {
                                 div { class: "rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive break-words",
                                     "{err}"
@@ -696,9 +784,31 @@ pub fn BchTransferTab(
                                 spawn(async move {
                                     match bch::sweep_wif(&key).await {
                                         Ok(res) => {
-                                            wif_input.set(Zeroizing::new(String::new()));
-                                            wif_from_stamp.set(false);
-                                            sweep_result.set(Some(Ok((res.txid, res.amount_sats))));
+                                            let preserve_key = should_preserve_sweep_secret_input(
+                                                res.sweep_remainder.as_ref(),
+                                            );
+                                            let notice = res
+                                                .sweep_remainder
+                                                .as_ref()
+                                                .filter(|r| bch::init::has_any_sweep_remainder(r))
+                                                .map(|r| {
+                                                    bch::init::format_sweep_remainder_notice(
+                                                        "paper wallet WIF",
+                                                        r,
+                                                    )
+                                                });
+                                            if !preserve_key {
+                                                wif_input.write().zeroize();
+                                                wif_input.set(Zeroizing::new(String::new()));
+                                                wif_from_stamp.set(false);
+                                            }
+                                            sweep_result.set(Some(Ok(SweepSuccessOutcome {
+                                                source: SweepSourceKind::Wif,
+                                                txid: res.txid,
+                                                amount_sats: res.amount_sats,
+                                                remainder: res.sweep_remainder,
+                                                notice,
+                                            })));
                                         }
                                         Err(e) => sweep_result.set(Some(Err(e))),
                                     }
@@ -753,8 +863,34 @@ pub fn BchTransferTab(
                                     spawn(async move {
                                         match bch::sweep_external_mnemonic(&words, scheme).await {
                                             Ok(res) => {
-                                                ext_seed_input.set(Zeroizing::new(String::new()));
-                                                sweep_result.set(Some(Ok((res.txid, res.amount_sats))));
+                                                let preserve_key =
+                                                    should_preserve_sweep_secret_input(
+                                                        res.sweep_remainder.as_ref(),
+                                                    );
+                                                let notice = res
+                                                    .sweep_remainder
+                                                    .as_ref()
+                                                    .filter(|r| {
+                                                        bch::init::has_any_sweep_remainder(r)
+                                                    })
+                                                    .map(|r| {
+                                                        bch::init::format_sweep_remainder_notice(
+                                                            "external BCH seed",
+                                                            r,
+                                                        )
+                                                    });
+                                                if !preserve_key {
+                                                    ext_seed_input.write().zeroize();
+                                                    ext_seed_input
+                                                        .set(Zeroizing::new(String::new()));
+                                                }
+                                                sweep_result.set(Some(Ok(SweepSuccessOutcome {
+                                                    source: SweepSourceKind::ExternalSeed,
+                                                    txid: res.txid,
+                                                    amount_sats: res.amount_sats,
+                                                    remainder: res.sweep_remainder,
+                                                    notice,
+                                                })));
                                             }
                                             Err(e) => sweep_result.set(Some(Err(e))),
                                         }
@@ -883,5 +1019,43 @@ pub fn BchTransferTab(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sweep_remainder_ui_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_secret_input_preserved_whenever_any_remainder_exists() {
+        assert!(!should_preserve_sweep_secret_input(None));
+        assert!(!should_preserve_sweep_secret_input(Some(
+            &BchSweepRemainder::default()
+        )));
+
+        assert!(should_preserve_sweep_secret_input(Some(
+            &BchSweepRemainder {
+                remaining_clean_utxos: 1,
+                ..Default::default()
+            }
+        )));
+        assert!(should_preserve_sweep_secret_input(Some(
+            &BchSweepRemainder {
+                skipped_cashtokens_utxos: 1,
+                ..Default::default()
+            }
+        )));
+        assert!(should_preserve_sweep_secret_input(Some(
+            &BchSweepRemainder {
+                skipped_immature_coinbase_utxos: 1,
+                ..Default::default()
+            }
+        )));
+        assert!(should_preserve_sweep_secret_input(Some(
+            &BchSweepRemainder {
+                skipped_uneconomical_utxos: 2,
+                ..Default::default()
+            }
+        )));
     }
 }

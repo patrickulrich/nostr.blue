@@ -21,6 +21,10 @@ impl MdkAccountSession {
         self.last_known_now_secs = now_secs;
         // Heal any pre-existing future-skewed persisted sync cursors durably.
         let _ = self.storage.update_group_sync_cursors_clamped(&[], now_secs);
+        // Hard-delete replaced KeyPackage private material + welcome_wrap_key once
+        // its canonical 24h replacement grace window (`min(replaced_at + 86_400, not_after)`)
+        // has elapsed.
+        let _ = self.retire_expired_retained_key_packages(now_secs);
         let _ = self.engine()?.ratchet_tree_custody().reconcile(now_secs);
         let periodic_policy = self
             .storage
@@ -43,6 +47,18 @@ impl MdkAccountSession {
                         }
                     }
                 }
+                continue;
+            }
+            // P0-27 zero-fetch privacy wall: NEVER enroll `GroupMaintenanceState`
+            // (`enrolled_at`, `next_periodic_rotation_at`) or emit `SelfUpdate`
+            // actions for unanswered (`pending_confirmation`) or declined groups
+            // (resolved through `ReInit` lineage head).
+            let head_gid = self.resolve_reinit_head(gid);
+            if !self.is_device_group_id(gid)
+                && !self.is_device_group_id(&head_gid)
+                && (self.storage.get_group_confirmation(gid).is_unaccepted()
+                    || self.storage.get_group_confirmation(&head_gid).is_unaccepted())
+            {
                 continue;
             }
             let gid_hex = hex::encode(gid.as_slice());
@@ -203,6 +219,53 @@ impl MdkAccountSession {
             partition_ops,
             effects,
         })
+    }
+
+    /// Initialize `GroupMaintenanceState.enrolled_at` and Post-Join quiet/grace
+    /// strictly upon explicit invitation acceptance (`P0-27`), so an unanswered
+    /// invite never ages its enrollment clock or races with post-accept EOSE sync.
+    pub(super) fn enroll_group_maintenance_on_accept(&mut self, gid: &GroupId, now_secs: u64) {
+        const PERIODIC_MIN_SECS: u64 = 24 * 24 * 60 * 60;
+        const PERIODIC_SPAN_SECS: u64 = 12 * 24 * 60 * 60;
+
+        self.last_group_activity_secs
+            .insert(gid.as_slice().to_vec(), now_secs);
+        let periodic_enabled = self
+            .storage
+            .periodic_maintenance_policy()
+            .unwrap_or_default()
+            == PeriodicMaintenancePolicy::EnabledForNewGroups;
+        let mut h = Sha256::new();
+        h.update(b"marmot-maintenance-jitter-v1");
+        h.update(self.pubkey_hex.as_bytes());
+        h.update(gid.as_slice());
+        let digest = h.finalize();
+        let seed = u64::from_be_bytes(digest[..8].try_into().unwrap_or([0; 8]));
+
+        let mut state = self
+            .storage
+            .group_maintenance(gid)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| GroupMaintenanceState {
+                group_id: gid.clone(),
+                enrolled_at: Some(MdkTimestamp(now_secs)),
+                periodic_enrolled: periodic_enabled,
+                last_own_leaf_rotation_at: None,
+                next_periodic_rotation_at: None,
+                leaf_refresh_due_at: None,
+                post_join_history: None,
+                reinit_request: None,
+                reinit_candidates: Vec::new(),
+                reinit_auto_upgrade: None,
+            });
+        state.enrolled_at = Some(MdkTimestamp(now_secs));
+        state.periodic_enrolled = periodic_enabled;
+        if periodic_enabled && state.next_periodic_rotation_at.is_none() {
+            let period = PERIODIC_MIN_SECS.saturating_add(seed % (PERIODIC_SPAN_SECS + 1));
+            state.next_periodic_rotation_at = Some(MdkTimestamp(now_secs.saturating_add(period)));
+        }
+        let _ = self.storage.put_group_maintenance(&state);
     }
 
     pub fn mark_group_maintenance_rotated(

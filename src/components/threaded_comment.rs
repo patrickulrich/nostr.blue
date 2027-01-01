@@ -22,7 +22,7 @@ use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use nostr_sdk::prelude::{Event as NostrEvent, Filter, Kind};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
@@ -43,6 +43,7 @@ pub fn ThreadedComment(
     depth: usize,
     #[props(default)] on_reply: Option<EventHandler<NostrEvent>>,
     #[props(default)] precomputed_counts: Option<InteractionCounts>,
+    #[props(default = None)] counts_map: Option<Signal<HashMap<String, InteractionCounts>>>,
     #[props(default = None)] root_event: Option<NostrEvent>,
     #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
@@ -76,10 +77,14 @@ pub fn ThreadedComment(
     let mut show_reply_modal = use_signal(|| false);
     let mut show_zap_modal = use_signal(|| false);
 
+    let effective_precomputed = precomputed_counts
+        .clone()
+        .or_else(|| counts_map.and_then(|map| map.read().get(&event_id).cloned()));
+
     let reaction = use_reaction(
         event_id_like.clone(),
         author_pubkey_like.clone(),
-        precomputed_counts.as_ref(),
+        effective_precomputed.as_ref(),
     );
     let mut reply_count = use_signal(|| 0usize);
     let mut repost_count = use_signal(|| 0usize);
@@ -90,7 +95,9 @@ pub fn ThreadedComment(
     let mut is_word_filtered = use_signal(|| None::<bool>);
     let mut show_hidden_anyway = use_signal(|| false);
 
-    let has_precomputed = precomputed_counts.is_some();
+    // Skip per-comment N+1 relay fetches whenever counts are supplied directly
+    // or managed by an ancestor batch `counts_map` signal.
+    let has_precomputed = effective_precomputed.is_some() || counts_map.is_some();
     let edit_info = edit_cache::get_latest_edit_tracked(&event_id);
     let display_content = edit_info
         .as_ref()
@@ -114,7 +121,7 @@ pub fn ThreadedComment(
         event.tags.iter().cloned().collect()
     };
 
-    use_effect(use_reactive(&precomputed_counts, move |counts_opt| {
+    use_effect(use_reactive(&effective_precomputed, move |counts_opt| {
         if let Some(counts) = counts_opt {
             reply_count.set(counts.replies);
             repost_count.set(counts.reposts);
@@ -237,7 +244,7 @@ pub fn ThreadedComment(
                         Err(_) => return,
                     };
                 let current_user_pubkey = SIGNER_INFO
-                    .read()
+                    .peek()
                     .as_ref()
                     .map(|info| info.public_key.clone());
                 let combined_filter = Filter::new()
@@ -512,7 +519,9 @@ pub fn ThreadedComment(
                         node: child.clone(),
                         depth: depth + 1,
                         on_reply,
-                        precomputed_counts: None,
+                        precomputed_counts: counts_map
+                            .and_then(|map| map.read().get(&child.event.id.to_hex()).cloned()),
+                        counts_map,
                         root_event: root_event.clone(),
                         cached_muted_posts: cached_muted_posts.clone(),
                         cached_blocked_users: cached_blocked_users.clone(),
@@ -539,7 +548,9 @@ pub fn ThreadedComment(
                         node: child.clone(),
                         depth: depth + 1,
                         on_reply,
-                        precomputed_counts: None,
+                        precomputed_counts: counts_map
+                            .and_then(|map| map.read().get(&child.event.id.to_hex()).cloned()),
+                        counts_map,
                         root_event: root_event.clone(),
                         cached_muted_posts: cached_muted_posts.clone(),
                         cached_blocked_users: cached_blocked_users.clone(),
@@ -786,7 +797,7 @@ pub fn ThreadedComment(
                                 title: if is_protected { "Protected reply (NIP-70) cannot be reposted" } else { "Repost" },
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
-                                    if !has_signer || *is_reposting.read() || is_protected {
+                                    if !has_signer || *is_reposting.peek() || is_protected {
                                         return;
                                     }
                                     let event_id_clone = event_id_repost.clone();
@@ -796,7 +807,7 @@ pub fn ThreadedComment(
                                             Ok(repost_id) => {
                                                 log::info!("Reposted event, repost ID: {}", repost_id);
                                                 is_reposted.set(true);
-                                                let current_count = *repost_count.read();
+                                                let current_count = *repost_count.peek();
                                                 repost_count.set(current_count.saturating_add(1));
                                                 is_reposting.set(false);
                                             }
@@ -876,7 +887,7 @@ pub fn ThreadedComment(
                                 disabled: *is_bookmarking.read(),
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
-                                    if *is_bookmarking.read() {
+                                    if *is_bookmarking.peek() {
                                         return;
                                     }
                                     let event_id_clone = event_id_bookmark.clone();
@@ -911,12 +922,16 @@ pub fn ThreadedComment(
                             key: "{child.event.id}",
                             node: child.clone(),
                             depth: depth + 1,
+                            precomputed_counts: counts_map
+                                .and_then(|map| map.read().get(&child.event.id.to_hex()).cloned()),
+                            counts_map,
                             root_event: root_event.clone(),
                             on_reply,
                             cached_muted_posts: cached_muted_posts.clone(),
                             cached_blocked_users: cached_blocked_users.clone(),
                             cached_muted_words: cached_muted_words.clone(),
                             collapsed_ids,
+                            parent_created_at: Some(event.created_at.as_secs()),
                         }
                     }
                 }
@@ -941,7 +956,7 @@ pub fn ThreadedComment(
                 },
                 on_success: move |reply_event: NostrEvent| {
                     // Update reply count for immediate visual feedback
-                    let current = *reply_count.read();
+                    let current = *reply_count.peek();
                     reply_count.set(current + 1);
                     // Bubble up the reply event for optimistic update BEFORE closing modal
                     if let Some(handler) = on_reply.as_ref() {

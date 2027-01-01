@@ -21,7 +21,7 @@ use chacha20poly1305::{
 use base64::Engine;
 
 pub const NONCE_SIZE: usize = 12;
-const TAG_SIZE: usize = 16; // ChaCha20-Poly1305 auth tag
+pub const TAG_SIZE: usize = 16; // ChaCha20-Poly1305 auth tag
 
 /// Maximum encrypted chat attachment plaintext size (25 MiB, matching the protocol standard).
 pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;

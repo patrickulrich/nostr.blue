@@ -15,6 +15,7 @@ use crate::stores::ai_chat_seed_store::{
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::pin_boards_store::{PinContentType, PinReference};
 use crate::stores::pinned_notes;
+use crate::stores::ui::i18n::tr;
 use crate::stores::{auth_store, nostr_client, relay};
 use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
@@ -257,6 +258,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let event_id_pin_board = event_id.clone();
     let event_broadcast = Arc::clone(&event);
     let event_edit = Arc::clone(&event);
+    let event_id_edit = event_id.clone();
+    let event_id_share = event_id.clone();
     let event_attest = Arc::clone(&event);
     let event_request_attest = Arc::clone(&event);
     let event_kind_delete = event.kind.as_u16();
@@ -368,6 +371,69 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     button {
                         class: crate::components::action_menu::MENU_ITEM_CLASS,
                         "role": "menuitem",
+                        onclick: {
+                            let eid = event_attest.id.to_hex();
+                            let toast_api = toast;
+                            move |e: MouseEvent| {
+                                e.stop_propagation();
+                                is_open.set(false);
+                                let eid = eid.clone();
+                                spawn(async move {
+                                    match crate::stores::social::ots_store::verify_ots_for_target(&eid, true).await {
+                                        crate::stores::social::ots_store::OtsVerdict::Verified { block_height, .. } => {
+                                            toast_api.success(
+                                                format!("Verified in BTC block #{block_height}"),
+                                                ToastOptions::new()
+                                                    .description("NIP-03 OpenTimestamps proof confirmed")
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            );
+                                        }
+                                        crate::stores::social::ots_store::OtsVerdict::Pending { .. } => {
+                                            toast_api.info(
+                                                "OTS proof pending".to_string(),
+                                                ToastOptions::new()
+                                                    .description("Submitted to calendar; awaiting Bitcoin confirmation")
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            );
+                                        }
+                                        crate::stores::social::ots_store::OtsVerdict::NotStamped => {
+                                            toast_api.info(
+                                                "No OTS timestamp found".to_string(),
+                                                ToastOptions::new()
+                                                    .description("No kind:1040 proof exists for this note yet")
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            );
+                                        }
+                                        crate::stores::social::ots_store::OtsVerdict::Invalid(msg) => {
+                                            toast_api.error(
+                                                "Invalid OTS proof".to_string(),
+                                                ToastOptions::new()
+                                                    .description(msg)
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            );
+                                        }
+                                        crate::stores::social::ots_store::OtsVerdict::NetworkError { message, .. } => {
+                                            toast_api.error(
+                                                "OTS verification failed".to_string(),
+                                                ToastOptions::new()
+                                                    .description(message)
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        },
+                        span { class: "text-sm", "Verify OTS Timestamp" }
+                    }
+                    button {
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         disabled: !*HAS_SIGNER.read() || *is_updating_pin.read(),
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
@@ -428,11 +494,14 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     button {
                         class: crate::components::action_menu::MENU_ITEM_CLASS,
                         "role": "menuitem",
+                        title: "{tr(\"common.copy\")}",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             is_open.set(false);
                             let event_id = event_id_copy.clone();
                             let toast_api = toast;
+                            let copied_title = format!("{}!", tr("common.copied"));
+                            let error_title = tr("common.error");
                             let event_for_nevent = event_nevent_copy.clone();
                             let event_id_parsed = crate::utils::nips::nip19::parse_event_id(&event_id)
                                 .map(|parsed| parsed.event_id);
@@ -451,7 +520,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                         Ok(_) => {
                                             toast_api
                                                 .success(
-                                                    "Copied!".to_string(),
+                                                    copied_title,
                                                     ToastOptions::new()
                                                         .description("Note ID (nevent) copied to clipboard")
                                                         .duration(Duration::from_secs(2))
@@ -461,7 +530,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                         Err(_) => {
                                             toast_api
                                                 .error(
-                                                    "Error".to_string(),
+                                                    error_title,
                                                     ToastOptions::new()
                                                         .description("Failed to copy to clipboard")
                                                         .duration(Duration::from_secs(2))
@@ -473,7 +542,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             } else {
                                 toast_api
                                     .error(
-                                        "Error".to_string(),
+                                        error_title,
                                         ToastOptions::new()
                                             .description("Invalid note ID format")
                                             .duration(Duration::from_secs(2))
@@ -486,17 +555,20 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     button {
                         class: crate::components::action_menu::MENU_ITEM_CLASS,
                         "role": "menuitem",
+                        title: "{tr(\"common.copy\")}",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             is_open.set(false);
                             let content = event_content_copy.content.clone();
                             let toast_api = toast;
+                            let copied_title = format!("{}!", tr("common.copied"));
+                            let error_title = tr("common.error");
                             spawn(async move {
                                 match copy_to_clipboard(&content).await {
                                     Ok(_) => {
                                         toast_api
                                             .success(
-                                                "Copied!".to_string(),
+                                                copied_title,
                                                 ToastOptions::new()
                                                     .description("Note content copied to clipboard")
                                                     .duration(Duration::from_secs(2))
@@ -506,7 +578,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                     Err(_) => {
                                         toast_api
                                             .error(
-                                                "Error".to_string(),
+                                                error_title,
                                                 ToastOptions::new()
                                                     .description("Failed to copy to clipboard")
                                                     .duration(Duration::from_secs(2))
@@ -521,12 +593,13 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     button {
                         class: crate::components::action_menu::MENU_ITEM_CLASS,
                         "role": "menuitem",
+                        title: "{tr(\"common.share\")}",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             active_modal.set(NoteMenuModal::Share);
                             is_open.set(false);
                         },
-                        span { class: "text-sm", "Share..." }
+                        span { class: "text-sm", "{tr(\"social.share_note\")}" }
                     }
                     {
                         #[cfg(feature = "ai_chat")]
@@ -640,16 +713,17 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     }
                     if *HAS_SIGNER.read() {
                         div { class: "h-px bg-border my-1" }
-                        if is_own_note && event.kind == Kind::TextNote {
+                        if is_own_note && matches!(event.kind, Kind::TextNote | Kind::Comment) {
                             button {
                                 class: crate::components::action_menu::MENU_ITEM_CLASS,
                                 "role": "menuitem",
+                                title: "{tr(\"common.edit\")}",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
                                     active_modal.set(NoteMenuModal::Edit);
                                     is_open.set(false);
                                 },
-                                span { class: "text-sm", "Edit Post" }
+                                span { class: "text-sm", "{tr(\"social.edit_note\")}" }
                             }
                         }
                         if is_own_note && matches!(event.kind, Kind::TextNote | Kind::Comment) {
@@ -667,7 +741,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 }
                             }
                         }
-                        if !is_own_note && event.kind == Kind::TextNote {
+                        if !is_own_note && matches!(event.kind, Kind::TextNote | Kind::Comment) {
                             button {
                                 class: crate::components::action_menu::MENU_ITEM_CLASS,
                                 "role": "menuitem",
@@ -782,12 +856,54 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     on_close: move |_| active_modal.set(NoteMenuModal::None),
                 }
             },
-            NoteMenuModal::Share => rsx! {
-                ShareModal {
-                    target: ShareTarget::event(&event_share, None),
-                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+            NoteMenuModal::Share => {
+                let mut share_target = ShareTarget::event(&event_share, None);
+                let note_text = crate::stores::edit_cache::get_latest_edit(&event_id_share)
+                    .map(|info| info.edited_content)
+                    .unwrap_or_else(|| event_share.content.clone());
+                if share_target.text.is_none() && !note_text.trim().is_empty() {
+                    share_target.text = Some(note_text);
                 }
-            },
+                let author_hex = event_share.pubkey.to_hex();
+                let cached_profile = crate::stores::profiles::get_cached_profile(&author_hex);
+                let quote_author_name = cached_profile
+                    .as_ref()
+                    .and_then(|p| {
+                        p.display_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| p.name.as_deref().filter(|s| !s.trim().is_empty()))
+                    })
+                    .map(String::from)
+                    .unwrap_or_else(|| crate::utils::format::format_npub_short(&author_hex));
+                let quote_author_handle = cached_profile
+                    .as_ref()
+                    .and_then(|p| {
+                        p.nip05
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| p.name.as_deref().filter(|s| !s.trim().is_empty()))
+                    })
+                    .map(|s| {
+                        if s.contains('@') {
+                            s.to_string()
+                        } else {
+                            format!("@{s}")
+                        }
+                    })
+                    .unwrap_or_else(|| crate::utils::format::format_npub_short(&author_hex));
+                let quote_timestamp = crate::utils::time::to_human_datetime(event_share.created_at);
+                rsx! {
+                    ShareModal {
+                        target: share_target,
+                        show_qr: true,
+                        quote_author_name: Some(quote_author_name),
+                        quote_author_handle: Some(quote_author_handle),
+                        quote_timestamp: Some(quote_timestamp),
+                        on_close: move |_| active_modal.set(NoteMenuModal::None),
+                    }
+                }
+            }
             NoteMenuModal::AddToList => rsx! {
                 AddToListModal {
                     event_id: event_id_modal_list.clone(),
@@ -805,32 +921,43 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     on_close: move |_| active_modal.set(NoteMenuModal::None),
                 }
             },
-            NoteMenuModal::Edit => rsx! {
-                EditPostView {
-                    original_event: (*event_edit).clone(),
-                    on_close: move |_| active_modal.set(NoteMenuModal::None),
-                    on_success: move |_| active_modal.set(NoteMenuModal::None),
+            NoteMenuModal::Edit => {
+                let latest_edit_content = crate::stores::edit_cache::get_latest_edit(&event_id_edit)
+                    .map(|info| info.edited_content);
+                rsx! {
+                    EditPostView {
+                        original_event: (*event_edit).clone(),
+                        prefill_content: latest_edit_content,
+                        on_close: move |_| active_modal.set(NoteMenuModal::None),
+                        on_success: move |_| active_modal.set(NoteMenuModal::None),
+                    }
                 }
-            },
-            NoteMenuModal::ProposeEdit => rsx! {
-                EditPostView {
-                    original_event: (*event_edit).clone(),
-                    is_proposal: true,
-                    on_close: move |_| active_modal.set(NoteMenuModal::None),
-                    on_success: move |_| active_modal.set(NoteMenuModal::None),
+            }
+            NoteMenuModal::ProposeEdit => {
+                let latest_edit_content = crate::stores::edit_cache::get_latest_edit(&event_id_edit)
+                    .map(|info| info.edited_content);
+                rsx! {
+                    EditPostView {
+                        original_event: (*event_edit).clone(),
+                        prefill_content: latest_edit_content,
+                        is_proposal: true,
+                        on_close: move |_| active_modal.set(NoteMenuModal::None),
+                        on_success: move |_| active_modal.set(NoteMenuModal::None),
+                    }
                 }
-            },
+            }
             NoteMenuModal::DeleteConfirm => rsx! {
                 ConfirmModal {
                     title: "Delete Note?".to_string(),
                     message: "This will publish a deletion request to your relays. There is no guarantee that all relays will honor this request or that the note will be permanently removed.".to_string(),
-                    confirm_text: Some("Delete".to_string()),
-                    cancel_text: Some("Cancel".to_string()),
+                    confirm_text: Some(tr("common.delete")),
+                    cancel_text: Some(tr("common.cancel")),
                     on_confirm: move |_| {
                         active_modal.set(NoteMenuModal::None);
                         is_deleting.set(true);
                         let event_id = event_id_delete.clone();
                         let toast_api = toast;
+                        let error_title = tr("common.error");
                         crate::platform::spawn::spawn_forever_catch_unwind(
                             "note_menu_delete_note",
                             async move {
@@ -842,7 +969,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                     Some(id) => id,
                                     None => {
                                         toast_api.error(
-                                            "Error".to_string(),
+                                            error_title,
                                             ToastOptions::new()
                                                 .description("Invalid event ID".to_string())
                                                 .duration(Duration::from_secs(3))
@@ -888,7 +1015,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                     }
                                     Err(e) => {
                                         toast_api.error(
-                                            "Error".to_string(),
+                                            error_title,
                                             ToastOptions::new()
                                                 .description(format!("Failed to sign deletion: {e}"))
                                                 .duration(Duration::from_secs(3))

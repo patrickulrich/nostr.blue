@@ -208,15 +208,24 @@ impl Overlay {
 pub fn OverlayShown(
     overlay: Overlay,
     #[props(default)] on_close: Option<Callback<()>>,
+    /// Explicit override for whether this overlay blocks dismissal of lower
+    /// overlays (and external fallback handlers) when `on_close` is `None`.
+    ///
+    /// When `None`, defaults to `on_close.is_some() || in_dialog`. Set to
+    /// `Some(true)` for non-dismissible full-screen overlays mounted outside a
+    /// `DialogRoot` (such as the `App`-scope Privacy Lock screen).
+    #[props(default)]
+    blocks_dismissal: Option<bool>,
 ) -> Element {
     let (id, base_z, mut shown) = (overlay.id, overlay.base_z, overlay.shown);
     let in_dialog = crate::dialog::has_dialog_context();
-    let blocks_dismissal = on_close.is_some() || in_dialog;
+    let effective_blocks_dismissal =
+        blocks_dismissal.unwrap_or_else(|| on_close.is_some() || in_dialog);
     use_hook(|| {
-        enter(id, base_z, on_close, blocks_dismissal);
+        enter(id, base_z, on_close, effective_blocks_dismissal);
         shown.set(true);
     });
-    update_close(id, on_close, blocks_dismissal);
+    update_close(id, on_close, effective_blocks_dismissal);
     use_drop(move || {
         leave(id);
         if let Ok(mut w) = shown.try_write() {
@@ -560,6 +569,73 @@ mod tests {
         vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert!(request_close_topmost());
         assert!(UPPER_CLOSED.with(|c| c.get()));
+        assert!(!LOWER_CLOSED.with(|c| c.get()));
+
+        let (lower_id, upper_id) = IDS.with(|c| c.get());
+        if let Some(id) = upper_id {
+            leave(id);
+        }
+        if let Some(id) = lower_id {
+            leave(id);
+        }
+    }
+
+    #[test]
+    fn explicit_blocks_dismissal_blocks_outside_dialog_without_on_close() {
+        use std::cell::Cell;
+        thread_local! {
+            static BLOCKS: Cell<Option<Signal<Option<bool>>>> = const { Cell::new(None) };
+            static LOWER_CLOSED: Cell<bool> = const { Cell::new(false) };
+            static IDS: Cell<(Option<u64>, Option<u64>)> = const { Cell::new((None, None)) };
+        }
+        BLOCKS.with(|c| c.set(None));
+        LOWER_CLOSED.with(|c| c.set(false));
+        IDS.with(|c| c.set((None, None)));
+
+        #[allow(non_snake_case)]
+        fn App() -> Element {
+            let lower = use_overlay(50);
+            let upper = use_overlay(10_000);
+            let blocks = use_signal(|| Some(true));
+            BLOCKS.with(|c| c.set(Some(blocks)));
+            IDS.with(|c| c.set((Some(lower.id), Some(upper.id))));
+            let on_lower_close = use_callback(|()| {
+                LOWER_CLOSED.with(|c| c.set(true));
+            });
+            rsx! {
+                crate::dialog::DialogRoot {
+                    default_open: true,
+                    OverlayShown { overlay: lower, on_close: Some(on_lower_close) }
+                }
+                // Non-dialog overlay (e.g. PrivacyLockBackdrop) explicitly blocking dismissal.
+                OverlayShown {
+                    overlay: upper,
+                    on_close: None,
+                    blocks_dismissal: *blocks.read(),
+                }
+            }
+        }
+
+        let mut vdom = VirtualDom::new(App);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+
+        assert!(
+            request_close_topmost(),
+            "explicit blocks_dismissal = Some(true) must consume back/dismissal even outside DialogRoot"
+        );
+        assert!(
+            !LOWER_CLOSED.with(|c| c.get()),
+            "lower overlay must never be closed behind a dismissal-blocking overlay"
+        );
+
+        // Switching blocks_dismissal to Some(false) releases dismissal fallthrough.
+        BLOCKS.with(|c| c.get().unwrap().set(Some(false)));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(
+            !request_close_topmost(),
+            "blocks_dismissal = Some(false) without on_close falls through"
+        );
         assert!(!LOWER_CLOSED.with(|c| c.get()));
 
         let (lower_id, upper_id) = IDS.with(|c| c.get());

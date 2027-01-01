@@ -12,6 +12,7 @@ mkdir -p "$OUT_DIR"
 
 echo "==> Building nostrblue-cashu-wasm (wasm32-unknown-unknown, release)..."
 cargo build \
+  --locked \
   --manifest-path "$CASHU_WASM_DIR/Cargo.toml" \
   --target wasm32-unknown-unknown \
   --release

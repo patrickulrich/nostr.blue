@@ -141,8 +141,16 @@ pub async fn restore_google_backup(file_id: &str, passphrase: &str) {
     use crate::services::cloud_backup;
 
     let state = GOOGLE_BACKUP_STATE.read().clone();
-    let auth = match state {
-        cloud_backup::GoogleBackupState::Choose { auth, .. } => auth,
+    let (auth, expected_npub) = match state {
+        cloud_backup::GoogleBackupState::Choose { entries, auth } => {
+            let Some(entry) = entries.into_iter().find(|e| e.file_id == file_id) else {
+                *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Error(
+                    "Selected backup entry was not found".to_string(),
+                );
+                return;
+            };
+            (auth, entry.npub)
+        }
         _ => {
             *GOOGLE_BACKUP_STATE.write() =
                 cloud_backup::GoogleBackupState::Error("Invalid state for restore".to_string());
@@ -152,31 +160,92 @@ pub async fn restore_google_backup(file_id: &str, passphrase: &str) {
 
     *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Working;
 
-    match cloud_backup::restore_from_cloud_with_passphrase(file_id, &auth, passphrase).await {
-        Ok(restored) => {
-            if restored.legacy {
-                log::warn!(
-                    "Restored a legacy (passphrase-less) backup; re-encrypt it from \
-                     Settings → Cloud Backup"
-                );
-            }
+    match cloud_backup::restore_from_cloud_with_passphrase_checked(
+        file_id,
+        &expected_npub,
+        &auth,
+        passphrase,
+    )
+    .await
+    {
+        Ok(cloud_backup::CloudRestoreOutcome::Restored(restored)) => {
             let bundle = restored.bundle;
-            match store_key_from_google_restore(&bundle.nsec_hex, bundle.nwc_uri.as_deref())
-                .await
-            {
-            Ok(()) => {
-                *GOOGLE_BACKUP_STATE.write() =
-                    cloud_backup::GoogleBackupState::Done { is_new_account: false };
-            }
-                Err(e) => {
+            match store_key_from_google_restore(&bundle.nsec_hex, bundle.nwc_uri.as_deref()).await {
+                Ok(()) => {
                     *GOOGLE_BACKUP_STATE.write() =
-                        cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+                        cloud_backup::GoogleBackupState::Done { is_new_account: false };
+                }
+                Err(e) => {
+                    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Error(format!(
+                        "Failed to store key: {}",
+                        e
+                    ));
                 }
             }
+        }
+        Ok(cloud_backup::CloudRestoreOutcome::LegacyConfirmationRequired(preview)) => {
+            // P0-26: Never silently install a passphrase-less LegacyV1 backup;
+            // require explicit user confirmation showing derived_npub and
+            // never auto-import nwc_uri.
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::ConfirmLegacyRestore {
+                    file_id: file_id.to_string(),
+                    auth,
+                    expected_npub,
+                    derived_npub: preview.derived_npub,
+                    had_nwc_uri: preview.had_nwc_uri,
+                    bundle: preview.bundle,
+                };
         }
         Err(e) => {
             *GOOGLE_BACKUP_STATE.write() =
                 cloud_backup::GoogleBackupState::Error(format!("Failed to restore: {}", e));
+        }
+    }
+}
+
+/// Completes restoration of an unauthenticated LegacyV1 backup strictly after
+/// explicit user confirmation. NEVER auto-imports `nwc_uri`.
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+pub async fn confirm_legacy_google_restore() {
+    use crate::services::cloud_backup;
+
+    let prev = std::mem::replace(
+        &mut *GOOGLE_BACKUP_STATE.write(),
+        cloud_backup::GoogleBackupState::Working,
+    );
+    let (expected_npub, bundle) = match prev {
+        cloud_backup::GoogleBackupState::ConfirmLegacyRestore {
+            expected_npub,
+            bundle,
+            ..
+        } => (expected_npub, bundle),
+        other => {
+            *GOOGLE_BACKUP_STATE.write() = other;
+            return;
+        }
+    };
+
+    if let Err(e) = cloud_backup::crypto::verify_bundle_npub(&bundle, Some(&expected_npub)) {
+        *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Error(e);
+        return;
+    }
+
+    log::warn!(
+        "User explicitly confirmed restoring a legacy (passphrase-less) backup for {}; \
+         nwc_uri will not be auto-imported — re-encrypt from Settings → Cloud Backup",
+        expected_npub
+    );
+    match store_key_from_google_restore(&bundle.nsec_hex, None).await {
+        Ok(()) => {
+            *GOOGLE_BACKUP_STATE.write() =
+                cloud_backup::GoogleBackupState::Done { is_new_account: false };
+        }
+        Err(e) => {
+            *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Error(format!(
+                "Failed to store key: {}",
+                e
+            ));
         }
     }
 }
@@ -362,14 +431,23 @@ async fn store_key_from_google_restore(
     crate::platform::storage::delete(STORAGE_KEY_NSEC)?;
 
     if let Some(uri) = nwc_uri {
-        let _ = crate::stores::nwc_store::save_nwc_uri_secure_for_pubkey_async(
-            &pubkey_str,
-            uri,
-            Some(login_gen),
-        )
-        .await;
-        if !session_current(login_gen) {
-            return Err("Session changed during Google restore".to_string());
+        let trimmed = uri.trim();
+        if !trimmed.is_empty() {
+            if <nostr::nips::nip47::NostrWalletConnectUri as std::str::FromStr>::from_str(trimmed)
+                .is_ok()
+            {
+                let _ = crate::stores::nwc_store::save_nwc_uri_secure_for_pubkey_async(
+                    &pubkey_str,
+                    trimmed,
+                    Some(login_gen),
+                )
+                .await;
+                if !session_current(login_gen) {
+                    return Err("Session changed during Google restore".to_string());
+                }
+            } else {
+                log::warn!("Skipping malformed NWC URI during Google backup restore");
+            }
         }
     }
 
@@ -421,13 +499,19 @@ impl Drop for PreserveStagedShareGuard {
 }
 
 /// Cleanly tear down a previous account session when signing into a different
-/// account OR switching login methods for the same account (`D9`), and remove
-/// stale unrelated auth markers such as `STORAGE_KEY_GOOGLE_BACKUP_USER`.
+/// account OR switching login methods for the same account (`D9`), reset Guest
+/// session state on Guest -> Account transitions (`W3-P1-01`), and remove stale
+/// unrelated auth markers such as `STORAGE_KEY_GOOGLE_BACKUP_USER`.
 pub(super) async fn prepare_for_login_transition(
     incoming_pubkey_hex: &str,
     incoming_method: LoginMethod,
     preserve_google_marker: bool,
 ) {
+    // Immediately invalidate any in-flight teardown (such as
+    // `cancel_password_prompt_teardown`) or stale async task BEFORE mutating
+    // credentials, storage, or attaching a signer (`W3-P1-01` / `W3-P1-02`).
+    supersede_session();
+    let transition_gen = session_generation();
     if !preserve_google_marker {
         let _ = crate::platform::storage::delete(STORAGE_KEY_GOOGLE_BACKUP_USER);
     }
@@ -435,6 +519,9 @@ pub(super) async fn prepare_for_login_transition(
     // overwritten by a different incoming account (e.g. after a boot-restore failure
     // that called `clear_auth()` without logging out).
     crate::stores::nwc_store::scrub_legacy_nwc_uri_if_owner_mismatch(incoming_pubkey_hex).await;
+    if !session_current(transition_gen) {
+        return;
+    }
     let (prev_account, prev_method) = {
         let auth = AUTH_STATE.peek();
         (auth.pubkey.clone(), auth.login_method.clone())
@@ -454,6 +541,9 @@ pub(super) async fn prepare_for_login_transition(
         } else {
             None
         };
+        #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+        let saved_google_state =
+            preserve_google_marker.then(|| GOOGLE_BACKUP_STATE.peek().clone());
         log::info!(
             "Transitioning active session from {} ({:?}) to {} ({:?}); resetting previous account state",
             prev,
@@ -482,6 +572,10 @@ pub(super) async fn prepare_for_login_transition(
         crate::lifecycle::run_pre_clear_auth_hooks().await;
         clear_auth();
         crate::lifecycle::run_logout_sync_hooks(Some(prev.as_str()));
+        #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+        if let Some(state) = saved_google_state {
+            *GOOGLE_BACKUP_STATE.write() = state;
+        }
         crate::stores::signer::clear_signer();
         if let Err(e) = crate::lifecycle::run_post_logout_async_hooks(Some(prev.clone())).await {
             log::warn!("Post-logout async cleanup warning during account switch: {}", e);
@@ -489,6 +583,28 @@ pub(super) async fn prepare_for_login_transition(
         // Wipe & zeroize secure-storage memory cache AFTER async hooks finish
         // deleting outgoing session secrets.
         crate::platform::secure_storage::clear_memory_cache();
+    } else if prev_account.is_none() {
+        // Guest -> Account transition (`W3-P1-01`): run synchronous account &
+        // vertical resets and clear legacy unscoped NIP-78 cache keys via
+        // `run_logout_sync_hooks(None)` (which invokes `account_reset::reset_all_account_state(None)`
+        // while honoring `PreserveStagedShareGuard` for inline `/share` sign-in).
+        // Cold-boot same-account restores populate `AUTH_STATE.pubkey = Some(...)`
+        // synchronously in `init_auth()` and never enter this branch.
+        log::info!(
+            "Transitioning from Guest session to {} ({:?}); resetting guest state",
+            incoming_pubkey_hex,
+            incoming_method
+        );
+        #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+        let saved_google_state =
+            preserve_google_marker.then(|| GOOGLE_BACKUP_STATE.peek().clone());
+        set_bunker_reconnect_error(None);
+        clear_nip46_auth_url();
+        crate::lifecycle::run_logout_sync_hooks(None);
+        #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+        if let Some(state) = saved_google_state {
+            *GOOGLE_BACKUP_STATE.write() = state;
+        }
     }
 }
 
@@ -540,6 +656,7 @@ pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
 }
 /// Login with private key without password (internal use only for session restore)
 pub(super) async fn login_with_keys_internal(keys: Keys) -> Result<(), String> {
+    supersede_session();
     let login_gen = session_generation();
     let pubkey = keys.public_key();
     let pubkey_str = pubkey.to_string();
@@ -567,7 +684,10 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     log::info!("Logging in with public key (read-only)...");
     let pubkey = PublicKey::parse(npub).map_err(|e| format!("Invalid public key: {}", e))?;
     let pubkey_str = pubkey.to_string();
-    let prev_account = AUTH_STATE.read().pubkey.clone();
+    let prev_account = AUTH_STATE.peek().pubkey.clone();
+    // Immediately invalidate any in-flight cancelled-session teardown before
+    // awaiting flush/read-only transitions (`W3-P1-01` / `W3-P1-02`).
+    supersede_session();
     // Switching sessions (e.g. from a signed-in account to read-only):
     // stop live subscriptions, flush pending preference snapshots while the old
     // signer & session are still active, discard stragglers, supersede session,

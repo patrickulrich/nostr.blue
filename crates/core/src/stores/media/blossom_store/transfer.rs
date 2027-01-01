@@ -410,13 +410,15 @@ pub async fn preflight_upload_check(
             },
         };
     };
-    let Ok(http) = crate::platform::http::http_client_cloned() else {
+    let Ok(http) = blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await
+    else {
         return PreflightCheckResult {
             server: validated,
             status: PreflightStatus::Unsupported,
         };
     };
-    let client = BlossomClient::with_client(url, http);
+    let client = BlossomClient::with_client(url, http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
     let sha = Sha256Hash::hash(data);
     let signer = active_blossom_signer().ok();
     let opts = BlossomAuthorizationOptions {
@@ -477,14 +479,49 @@ pub async fn upload_image_with_meta(
     .await
 }
 
+/// Prepare raw-mode bytes for upload: losslessly strips EXIF/GPS/XMP metadata
+/// by default (`preserve_metadata == false`), preserving unmodified bytes ONLY
+/// when the caller explicitly opts in (`preserve_metadata == true`).
+fn prepare_raw_original_bytes(
+    data: Vec<u8>,
+    content_type: &str,
+    preserve_metadata: bool,
+) -> Vec<u8> {
+    if preserve_metadata {
+        data
+    } else {
+        nostrblue_protocol::media_strip::strip_media_metadata(&data, content_type)
+    }
+}
+
 /// Upload any file with explicit `BlossomOptimizationMode` (powers `/blossom`'s
 /// Server Optimize / Client Optimize / Raw Exact Bytes selector).
+///
+/// Strips EXIF/GPS/XMP metadata losslessly by default even in
+/// [`BlossomOptimizationMode::RawOriginal`]; use
+/// [`upload_file_with_options_and_metadata`] to explicitly opt into preserving
+/// raw metadata.
 pub async fn upload_file_with_options(
     data: Vec<u8>,
     content_type: String,
     quality: u8,
     server_url: Option<String>,
     mode: BlossomOptimizationMode,
+) -> Result<UploadedMediaMeta, String> {
+    upload_file_with_options_and_metadata(data, content_type, quality, server_url, mode, false)
+        .await
+}
+
+/// Upload any file with explicit `BlossomOptimizationMode` and opt-in metadata
+/// preservation (`preserve_metadata = false` strips EXIF/GPS/XMP losslessly by
+/// default even in [`BlossomOptimizationMode::RawOriginal`]).
+pub async fn upload_file_with_options_and_metadata(
+    data: Vec<u8>,
+    content_type: String,
+    quality: u8,
+    server_url: Option<String>,
+    mode: BlossomOptimizationMode,
+    preserve_metadata: bool,
 ) -> Result<UploadedMediaMeta, String> {
     let generation = next_upload_gen();
     let mut progress_guard = UploadProgressGuard::new(generation);
@@ -496,8 +533,9 @@ pub async fn upload_file_with_options(
     let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
     let (final_data, final_ct, dim, blurhash, thumbhash) = match mode {
         BlossomOptimizationMode::RawOriginal => {
-            let (d, bh, th) = extract_image_dim_and_hashes(&data, &content_type).await;
-            (data, content_type, d, bh, th)
+            let processed = prepare_raw_original_bytes(data, &content_type, preserve_metadata);
+            let (d, bh, th) = extract_image_dim_and_hashes(&processed, &content_type).await;
+            (processed, content_type, d, bh, th)
         }
         BlossomOptimizationMode::ServerBud05 | BlossomOptimizationMode::ClientLocal => {
             if content_type.to_ascii_lowercase().starts_with("image/") {
@@ -816,6 +854,181 @@ fn clear_paid_operation(server: &Url, sha256: &Sha256Hash, operation: PaymentOpe
     blossom_payment::clear_answered_prompt(&origin, &sha256.to_string(), operation, None);
 }
 
+/// Validate a Blossom HTTP(S) mirror/descriptor URL against SSRF, embedded
+/// credentials, control characters, and unproxied `.onion` DNS leaks.
+fn validate_blossom_mirror_source_url(raw: &str, allow_onion: bool) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("Blossom source URL is empty or contains invalid characters".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid Blossom source URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Blossom source URL must be http(s) without embedded credentials".to_string());
+    }
+    let is_onion = parsed
+        .host_str()
+        .is_some_and(crate::platform::http::is_onion_host);
+    if is_onion {
+        if !allow_onion {
+            return Err("Tor/SOCKS5 proxy is required for .onion Blossom source URLs".to_string());
+        }
+        return Ok(parsed);
+    }
+    if !nostrblue_protocol::validation::is_public_host(&parsed) {
+        return Err("Blossom source URL targets a private or local host".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Validate a single BUD-13 mirror source entry (`http(s)` URL or `blossom:` URI).
+fn validate_blossom_mirror_source_entry(
+    raw: &str,
+    expected_sha: Sha256Hash,
+    allow_onion: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("blossom:") {
+        let uri: BlossomUri = trimmed
+            .parse()
+            .map_err(|e| format!("Invalid blossom: URI: {e}"))?;
+        if uri.sha256 != expected_sha {
+            return Err("blossom: URI hash does not match target blob SHA-256".to_string());
+        }
+        for hint in &uri.servers {
+            let hint_trimmed = hint.trim();
+            let candidate = if hint_trimmed.contains("://") {
+                hint_trimmed.to_string()
+            } else {
+                format!("https://{hint_trimmed}/")
+            };
+            validate_blossom_mirror_source_url(&candidate, allow_onion)?;
+        }
+        Ok(uri.to_string())
+    } else {
+        Ok(validate_blossom_mirror_source_url(trimmed, allow_onion)?.to_string())
+    }
+}
+
+/// Build an SSRF-hardened HTTP client for a Blossom server URL:
+/// - Rejects `.onion` hosts (both `http://` and `https://`) when no native proxy is active.
+/// - Skips local DNS lookup for `.onion` hosts under an active proxy (resolves over SOCKS5h).
+/// - On native, resolves and pins public host IPs via `resolve_and_validate_public_host` +
+///   `pinned_http_client` (`Policy::none()`) to prevent DNS-rebinding TOCTOU attacks.
+pub(crate) async fn blossom_http_client_for_url(
+    url: &Url,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Blossom URL missing host".to_string())?;
+    let is_onion = crate::platform::http::is_onion_host(host);
+    if is_onion && !crate::platform::http::is_proxy_active() {
+        return Err("Tor/SOCKS5 proxy is required for .onion Blossom servers".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if is_onion {
+            return crate::platform::http::pinned_http_client(host, &[], false, timeout);
+        }
+        if !nostrblue_protocol::validation::is_public_host(url) {
+            #[cfg(test)]
+            {
+                if matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback()) {
+                    return crate::platform::http::http_client_cloned();
+                }
+            }
+            return Err("Refusing to connect to a non-public Blossom host".to_string());
+        }
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| "Blossom URL missing port".to_string())?;
+        let addrs = crate::platform::http::resolve_and_validate_public_host(
+            host,
+            port,
+            nostrblue_protocol::validation::is_non_public_ip,
+        )
+        .await?;
+        crate::platform::http::pinned_http_client(host, &addrs, false, timeout)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = timeout;
+        if !nostrblue_protocol::validation::is_public_host(url) {
+            return Err("Refusing to connect to a non-public Blossom host".to_string());
+        }
+        crate::platform::http::http_client_cloned()
+    }
+}
+
+/// Send a native Blossom `GET` or `HEAD` request while following up to
+/// `MAX_BLOB_REDIRECTS` bounded, SSRF-validated, same-SHA256 redirects,
+/// resolving and IP-pinning EVERY redirect hop via [`blossom_http_client_for_url`]
+/// and stripping `Authorization`/`Cookie`/`Proxy-Authorization`/`X-*` headers on
+/// cross-origin hops.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn send_blossom_request_pinned_redirects(
+    method: reqwest::Method,
+    initial_url: Url,
+    mut headers: reqwest::header::HeaderMap,
+    expected_sha256: Sha256Hash,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Response, String> {
+    let allow_onion = crate::platform::http::is_proxy_active();
+    let base_is_public =
+        nostr_blossom::client::BlossomClient::is_public_blossom_host_with_onion(
+            &initial_url,
+            allow_onion,
+        );
+    let mut current_url = initial_url.clone();
+    let mut trusted_origin = Some(initial_url.origin());
+
+    for hop in 0..=nostr_blossom::client::MAX_BLOB_REDIRECTS {
+        let client = blossom_http_client_for_url(&current_url, timeout).await?;
+        let resp = crate::platform::http::send_with_custom_timeout(
+            client
+                .request(method.clone(), current_url.as_str())
+                .headers(headers.clone()),
+            timeout,
+            "fetch blossom blob",
+        )
+        .await?;
+        if !nostr_blossom::client::is_followable_blob_redirect(resp.status()) {
+            return Ok(resp);
+        }
+        if hop == nostr_blossom::client::MAX_BLOB_REDIRECTS {
+            return Err("Too many blob redirects".to_string());
+        }
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| "Redirect response missing Location header".to_string())?;
+        let next_url = nostr_blossom::client::validate_same_hash_redirect_target_with_onion(
+            &initial_url,
+            &current_url,
+            location,
+            expected_sha256,
+            base_is_public,
+            allow_onion,
+        )
+        .map_err(|e| e.to_string())?;
+        if trusted_origin.as_ref() != Some(&next_url.origin()) {
+            nostr_blossom::client::strip_sensitive_headers_for_cross_origin(&mut headers);
+            trusted_origin = None;
+        }
+        current_url = next_url;
+    }
+    Err("Too many blob redirects".to_string())
+}
+
 /// Best-effort BUD-13 (`POST /<sha256>`) → BUD-04 (`PUT /mirror`) background
 /// auto-mirroring reusing the pre-signed multi-server BUD-11 `upload` header
 /// (so even remote NIP-07/NIP-46/NIP-55 signers require ZERO extra prompts!).
@@ -1052,25 +1265,34 @@ async fn upload_blob_with_auth(
     });
 
     if allow_auto_mirror && !explicit_server && candidate_servers.len() > 1 {
-        let primary_origin = get_url_origin(descriptor.url.as_str());
-        let backups: Vec<String> = get_servers()
-            .into_iter()
-            .filter(|s| get_url_origin(s) != primary_origin)
-            .collect();
-        // Reuse the pre-signed upload token only if the hash wasn't transformed by BUD-05.
-        let reusable_auth = if path != UploadPath::Media && descriptor.sha256 == sha256 {
-            pre_signed_upload_auth
+        let allow_onion = crate::platform::http::is_proxy_active();
+        if let Err(reason) =
+            validate_blossom_mirror_source_url(descriptor.url.as_str(), allow_onion)
+        {
+            log::warn!(
+                "Skipping auto-mirror for untrusted descriptor URL ({reason})"
+            );
         } else {
-            None
-        };
-        spawn_auto_mirror_to_backups(
-            descriptor.sha256.to_string(),
-            descriptor.url.to_string(),
-            descriptor.mime_type.clone(),
-            descriptor.size,
-            backups,
-            reusable_auth,
-        );
+            let primary_origin = get_url_origin(descriptor.url.as_str());
+            let backups: Vec<String> = get_servers()
+                .into_iter()
+                .filter(|s| get_url_origin(s) != primary_origin)
+                .collect();
+            // Reuse the pre-signed upload token only if the hash wasn't transformed by BUD-05.
+            let reusable_auth = if path != UploadPath::Media && descriptor.sha256 == sha256 {
+                pre_signed_upload_auth
+            } else {
+                None
+            };
+            spawn_auto_mirror_to_backups(
+                descriptor.sha256.to_string(),
+                descriptor.url.to_string(),
+                descriptor.mime_type.clone(),
+                descriptor.size,
+                backups,
+                reusable_auth,
+            );
+        }
     }
 
     Ok(UploadedMediaMeta {
@@ -1103,8 +1325,10 @@ async fn upload_pipeline<T>(
 where
     T: nostr::key::AsyncGetPublicKey + nostr::event::AsyncSignEvent,
 {
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(server.clone(), http);
+    let http =
+        blossom_http_client_for_url(server, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(server.clone(), http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
     let sha256 = Sha256Hash::hash(&data);
     let size = data.len() as u64;
     let ct = content_type.clone();
@@ -1517,8 +1741,10 @@ pub async fn upload_raw_blob_with_signer(
     let server_url = crate::utils::validation::validate_blossom_server_url(&server_url)
         .map_err(|e| format!("Unsafe Blossom server URL: {e}"))?;
     let url = Url::parse(&server_url).map_err(|e| format!("Invalid server URL: {e}"))?;
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(url, http);
+    let http =
+        blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(url, http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
     let auth_options = Some(BlossomAuthorizationOptions {
         content: Some("Upload encrypted attachment via nostr.blue".to_string()),
         expiration: Some(expiration_after_secs(600)),
@@ -1611,11 +1837,33 @@ fn extract_trailing_sha256_from_url(url: &str) -> Option<String> {
     extract_trailing_sha256_from_path(parsed.path())
 }
 
+fn is_allowed_public_download_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed
+        .host_str()
+        .is_some_and(crate::platform::http::is_onion_host)
+        && !crate::platform::http::is_proxy_active()
+    {
+        return false;
+    }
+    crate::utils::validation::is_public_media_url(raw)
+}
+
 fn normalize_download_server_origin(server_or_blob_url: &str) -> Result<String, String> {
     if let Ok(valid) = crate::utils::validation::validate_blossom_server_url(server_or_blob_url) {
+        if Url::parse(&valid)
+            .ok()
+            .and_then(|u| u.host_str().map(crate::platform::http::is_onion_host))
+            .unwrap_or(false)
+            && !crate::platform::http::is_proxy_active()
+        {
+            return Err("Tor/SOCKS5 proxy is required for .onion Blossom servers".to_string());
+        }
         return Ok(valid);
     }
-    if !crate::utils::validation::is_public_media_url(server_or_blob_url) {
+    if !is_allowed_public_download_url(server_or_blob_url) {
         return Err("Refusing to download from a non-public URL".to_string());
     }
     let parsed =
@@ -1625,6 +1873,7 @@ fn normalize_download_server_origin(server_or_blob_url: &str) -> Result<String, 
 }
 
 async fn send_public_blob_get(
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     client: &reqwest::Client,
     url: &str,
     expected_sha256: Option<&str>,
@@ -1639,25 +1888,37 @@ async fn send_public_blob_get(
                     .and_then(|s| s.parse::<Sha256Hash>().ok())
             });
         if let Some(sha) = redirect_sha {
-            return nostr_blossom::client::send_following_same_hash_redirects(
-                client,
+            return send_blossom_request_pinned_redirects(
                 reqwest::Method::GET,
                 parsed_url,
                 reqwest::header::HeaderMap::new(),
                 sha,
-                Some(nostr_blossom::client::BLOB_FETCH_TIMEOUT),
+                nostr_blossom::client::BLOB_FETCH_TIMEOUT,
             )
             .await
             .map_err(|e| format!("download failed: {e}"));
         }
+        let pinned = blossom_http_client_for_url(
+            &parsed_url,
+            nostr_blossom::client::BLOB_FETCH_TIMEOUT,
+        )
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+        pinned
+            .get(parsed_url.as_str())
+            .send()
+            .await
+            .map_err(|e| format!("download failed: {e}"))
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = expected_sha256;
-    client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))
+    {
+        let _ = expected_sha256;
+        client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("download failed: {e}"))
+    }
 }
 
 /// Matches MIP-04 & Mostro encrypted attachment ceiling (25 MiB plaintext + 12B nonce + 16B AEAD tag).
@@ -1688,7 +1949,7 @@ pub async fn download_public_blob_unauthenticated(
     url: &str,
     expected_sha256: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    if !crate::utils::validation::is_public_media_url(url) {
+    if !is_allowed_public_download_url(url) {
         return Err("Refusing to download from a non-public URL".to_string());
     }
     let inferred_sha256 = if expected_sha256.is_none() {
@@ -1735,7 +1996,7 @@ pub async fn download_blob_checked(
     url: &str,
     expected_sha256: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    if !crate::utils::validation::is_public_media_url(url) {
+    if !is_allowed_public_download_url(url) {
         return Err("Refusing to download from a non-public URL".to_string());
     }
     let inferred_sha256 = if expected_sha256.is_none() {
@@ -1812,8 +2073,10 @@ async fn complete_paid_blob_download_bounded(
 ) -> Result<Vec<u8>, String> {
     let validated = normalize_download_server_origin(server_url)?;
     let url = Url::parse(&validated).map_err(|e| format!("Invalid server URL: {e}"))?;
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(url.clone(), http);
+    let http =
+        blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(url.clone(), http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
     match payment_flow_with_reason(&url, &sha, requests, reason, PaymentOperation::Download).await?
     {
         Some(proof) => match client
@@ -1852,8 +2115,10 @@ async fn download_blob_with_payment_bounded(
     let sha: Sha256Hash = sha256_hex
         .parse()
         .map_err(|_| "Invalid SHA-256 hash".to_string())?;
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(url.clone(), http);
+    let http =
+        blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(url.clone(), http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
 
     // Issue the initial GET unauthenticated so arbitrary 402 servers never
     // receive a signed BUD-11 `Authorization: Nostr` header or trigger a signer prompt.
@@ -1882,8 +2147,10 @@ pub async fn delete_blob_with_keys(
     let sha: Sha256Hash = sha256
         .parse()
         .map_err(|_| "Invalid SHA-256 hash".to_string())?;
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(url, http);
+    let http =
+        blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(url, http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
     let opts = BlossomAuthorizationOptions {
         content: Some("Delete expired encrypted blob".to_string()),
         expiration: Some(expiration_after_secs(300)),
@@ -1904,8 +2171,10 @@ pub async fn delete_file_from_server(sha256: &str, server_url: &str) -> Result<(
     let sha: Sha256Hash = sha256
         .parse()
         .map_err(|_| "Invalid SHA-256 hash".to_string())?;
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(url.clone(), http);
+    let http =
+        blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(url.clone(), http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
     let signer = active_blossom_signer()?;
     let opts = build_delete_auth_options(&validated);
 
@@ -2117,8 +2386,23 @@ async fn mirror_to_single_server_with_client<T>(
 where
     T: nostr::key::AsyncGetPublicKey + nostr::event::AsyncSignEvent,
 {
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(url.clone(), http);
+    let allow_onion = crate::platform::http::is_proxy_active();
+    let validated_primary = validate_blossom_mirror_source_url(primary_source_url, allow_onion)?;
+    let mut validated_sources = Vec::with_capacity(sources.len());
+    for src in sources {
+        if let Ok(clean) = validate_blossom_mirror_source_entry(src, sha, allow_onion)
+            && !validated_sources.contains(&clean)
+        {
+            validated_sources.push(clean);
+        }
+    }
+    if validated_sources.is_empty() {
+        validated_sources.push(validated_primary.to_string());
+    }
+
+    let http =
+        blossom_http_client_for_url(url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(url.clone(), http).with_allow_onion(allow_onion);
     let auth_opts = BlossomAuthorizationOptions {
         content: Some("Mirror file via nostr.blue".to_string()),
         expiration: Some(expiration_after_secs(600)),
@@ -2135,7 +2419,13 @@ where
         .is_none_or(|c| !c.probed_options || c.bud13_post_mirror);
     if try_bud13 {
         match client
-            .mirror_blob_at_hash_or_402(sha, sources, Some(auth_opts.clone()), Some(signer), None)
+            .mirror_blob_at_hash_or_402(
+                sha,
+                &validated_sources,
+                Some(auth_opts.clone()),
+                Some(signer),
+                None,
+            )
             .await
         {
             Ok(BlossomTransferOutcome::Ok(desc)) => return Ok(desc.url.to_string()),
@@ -2149,7 +2439,7 @@ where
                     Some(proof) => match client
                         .mirror_blob_at_hash_or_402(
                             sha,
-                            sources,
+                            &validated_sources,
                             Some(auth_opts.clone()),
                             Some(signer),
                             Some(&proof),
@@ -2165,20 +2455,35 @@ where
                             return Err("Server requested payment twice".to_string());
                         }
                         Err(e) => {
+                            let err_msg = e.to_string();
                             if !blossom_payment::is_refundable_proof(&proof) {
                                 return Err(format!(
-                                    "BUD-13 mirror failed after non-refundable payment on {validated}: {e}"
+                                    "BUD-13 mirror failed after non-refundable payment on {validated}: {err_msg}"
                                 ));
                             }
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
-                            log::debug!("BUD-13 paid mirror failed on {validated}: {e}");
+                            if !is_bud13_endpoint_unsupported(&err_msg) {
+                                return Err(format!(
+                                    "BUD-13 paid mirror rejected on {validated}: {err_msg}"
+                                ));
+                            }
+                            log::debug!("BUD-13 paid mirror unavailable on {validated}: {err_msg}");
                         }
                     },
                     None => return Err("Payment required — mirror cancelled".to_string()),
                 }
             }
             Err(e) => {
-                log::debug!("BUD-13 POST /<sha256> unavailable on {validated} ({e}); trying BUD-04");
+                let err_msg = e.to_string();
+                if !is_bud13_endpoint_unsupported(&err_msg) {
+                    // Per BUD-13, fall back to legacy BUD-04 `PUT /mirror` strictly on
+                    // endpoint-unsupported statuses (`404`/`405`/`501`), NEVER on
+                    // `409 Conflict` hash mismatches or other definitive rejections.
+                    return Err(format!("BUD-13 mirror rejected on {validated}: {err_msg}"));
+                }
+                log::debug!(
+                    "BUD-13 POST /<sha256> unavailable on {validated} ({err_msg}); trying BUD-04"
+                );
             }
         }
     }
@@ -2187,11 +2492,9 @@ where
     let try_bud04 = caps
         .as_ref()
         .is_none_or(|c| !c.probed_options || c.bud04_put_mirror);
-    if try_bud04
-        && let Ok(source_url) = Url::parse(primary_source_url)
-    {
+    if try_bud04 {
         let stub = BlobDescriptor {
-            url: source_url,
+            url: validated_primary.clone(),
             sha256: sha,
             size,
             mime_type: mime_type.to_string(),
@@ -2292,12 +2595,14 @@ pub async fn report_blob_dual(
     let signed = sign_event_with_active_signer(builder).await?;
 
     let mut server_accepted = 0usize;
-    let http = crate::platform::http::http_client_cloned()?;
+    let allow_onion = crate::platform::http::is_proxy_active();
     for srv in hosting_servers {
         if let Ok(valid) = crate::utils::validation::validate_blossom_server_url(srv)
             && let Ok(url) = Url::parse(&valid)
+            && let Ok(http) =
+                blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await
         {
-            let client = BlossomClient::with_client(url, http.clone());
+            let client = BlossomClient::with_client(url, http).with_allow_onion(allow_onion);
             if client.report_blobs(&signed).await.is_ok() {
                 server_accepted += 1;
             }
@@ -2326,32 +2631,44 @@ pub async fn import_blossom_uri(raw_input: &str) -> Result<String, String> {
         return Err("Enter a blossom: URI or Blossom HTTPS URL".to_string());
     }
 
+    let allow_onion = crate::platform::http::is_proxy_active();
     let (sha, sources, primary_http_url, mime_type, size_hint) =
         if trimmed.starts_with("blossom:") {
             let uri: BlossomUri = trimmed
                 .parse()
                 .map_err(|e| format!("Invalid blossom: URI: {e}"))?;
-            let candidates = uri.candidate_urls([], []);
-            let primary = candidates
+            let safe_candidates: Vec<String> = uri
+                .candidate_urls([], [])
+                .into_iter()
+                .filter_map(|c| {
+                    validate_blossom_mirror_source_url(c.as_str(), allow_onion)
+                        .ok()
+                        .map(|u| u.to_string())
+                })
+                .collect();
+            let primary = safe_candidates
                 .first()
-                .map(ToString::to_string)
-                .ok_or("blossom: URI has no server hints; add ?xs=<server> or paste an HTTPS URL")?;
+                .cloned()
+                .ok_or("blossom: URI has no valid public server hints; add ?xs=<server> or paste an HTTPS URL")?;
             let mime = crate::utils::media::mime_type_from_filename(&format!("f.{}", uri.extension))
                 .to_string();
-            let mut srcs = vec![trimmed.to_string()];
-            for c in candidates {
-                srcs.push(c.to_string());
+            let mut srcs = Vec::new();
+            if let Ok(valid_uri) =
+                validate_blossom_mirror_source_entry(trimmed, uri.sha256, allow_onion)
+            {
+                srcs.push(valid_uri);
+            }
+            for c in safe_candidates {
+                srcs.push(c);
             }
             (uri.sha256, srcs, primary, mime, uri.size.unwrap_or(0))
         } else {
-            let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
-            if parsed.scheme() != "https" && parsed.scheme() != "http" {
-                return Err("URL must use https://, http://, or blossom:".to_string());
-            }
+            let parsed = validate_blossom_mirror_source_url(trimmed, allow_onion)?;
             let sha = nostr_blossom::bud03::extract_sha256(parsed.path())
                 .ok_or("URL path does not contain a 64-char SHA-256 Blossom hash")?;
             let mime = crate::utils::media::mime_type_from_filename(parsed.path()).to_string();
-            (sha, vec![trimmed.to_string()], trimmed.to_string(), mime, 0)
+            let canonical = parsed.to_string();
+            (sha, vec![canonical.clone()], canonical, mime, 0)
         };
 
     let targets = get_servers();
@@ -2410,8 +2727,10 @@ pub async fn import_from_external_server(
     let pubkey = PublicKey::from_bech32(&pubkey_str)
         .or_else(|_| PublicKey::from_hex(&pubkey_str))
         .map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let http = crate::platform::http::http_client_cloned()?;
-    let client = BlossomClient::with_client(url, http);
+    let http =
+        blossom_http_client_for_url(&url, nostr_blossom::client::BLOB_FETCH_TIMEOUT).await?;
+    let client = BlossomClient::with_client(url, http)
+        .with_allow_onion(crate::platform::http::is_proxy_active());
     let list_opts = BlossomListOptions {
         limit: Some(500),
         ..Default::default()
@@ -3146,5 +3465,156 @@ mod transfer_tests {
             "must NEVER fall through to BUD-04 /mirror or Tier 3 /upload after non-refundable Lightning failure; calls={calls:?}"
         );
         blossom_payment::reset();
+    }
+
+    #[test]
+    fn raw_original_strips_exif_by_default_and_preserves_only_on_opt_in() {
+        // Minimal valid JPEG containing an APP1 EXIF segment with fake GPS text.
+        let mut jpeg_with_exif = vec![0xFF, 0xD8]; // SOI
+        let exif_payload = b"Exif\0\0GPS-SECRET-COORDS";
+        let seg_len = (exif_payload.len() + 2) as u16;
+        jpeg_with_exif.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        jpeg_with_exif.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg_with_exif.extend_from_slice(exif_payload);
+        // Minimal DQT/SOF/SOS/EOI-free or simple EOI marker
+        jpeg_with_exif.extend_from_slice(&[0xFF, 0xD9]); // EOI
+
+        let stripped = prepare_raw_original_bytes(jpeg_with_exif.clone(), "image/jpeg", false);
+        assert!(
+            !stripped.windows(b"GPS-SECRET-COORDS".len()).any(|w| w == b"GPS-SECRET-COORDS"),
+            "RawOriginal MUST strip EXIF/GPS by default"
+        );
+        assert!(stripped.starts_with(&[0xFF, 0xD8]) && stripped.ends_with(&[0xFF, 0xD9]));
+
+        let preserved = prepare_raw_original_bytes(jpeg_with_exif.clone(), "image/jpeg", true);
+        assert_eq!(
+            preserved, jpeg_with_exif,
+            "Explicit opt-in preserve_metadata=true must keep original bytes intact"
+        );
+    }
+
+    #[test]
+    fn mirror_source_validation_blocks_ssrf_and_unproxied_onion() {
+        let sha = Sha256Hash::hash(b"mirror-ssrf");
+        assert!(validate_blossom_mirror_source_url("https://cdn.example/blob.png", false).is_ok());
+        assert!(validate_blossom_mirror_source_url("http://example123456.onion/blob", true).is_ok());
+
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/secret",
+            "https://10.0.0.1/internal",
+            "https://[::1]/secret",
+            "https://[fd00:ec2::254]/latest",
+            "https://example123456.onion/blob",
+            "http://example123456.onion/blob",
+            "https://user:pass@cdn.example/blob",
+        ] {
+            assert!(
+                validate_blossom_mirror_source_url(bad, false).is_err(),
+                "mirror source must reject {bad}"
+            );
+        }
+
+        assert!(
+            validate_blossom_mirror_source_entry(
+                &format!("blossom:{sha}.png?xs=169.254.169.254"),
+                sha,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_blossom_mirror_source_entry(
+                &format!("blossom:{sha}.png?xs=cdn.example"),
+                sha,
+                false,
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn bud13_mirror_409_conflict_does_not_fallback_to_bud04_whereas_405_does() {
+        let keys = nostr::key::Keys::generate();
+        let sha = Sha256Hash::hash(b"bud13-conflict-vs-405");
+        let sha_hex = sha.to_string();
+
+        // 1. 409 Conflict on BUD-13 POST /<sha256> MUST NOT fall back to BUD-04 PUT /mirror.
+        let (conflict_url, conflict_seen) = spawn_mock_blossom_server(|method, path, _raw| {
+            match (method, path) {
+                ("POST", p) if p.len() == 65 && p.starts_with('/') => {
+                    "HTTP/1.1 409 Conflict\r\nX-Reason: sha256 mismatch\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                _ => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            }
+        })
+        .await;
+
+        let conflict_res = mirror_to_single_server_with_client(
+            &keys,
+            &conflict_url,
+            conflict_url.as_str().trim_end_matches('/'),
+            sha,
+            &[format!("https://origin.example/{sha_hex}.bin")],
+            &format!("https://origin.example/{sha_hex}.bin"),
+            "application/octet-stream",
+            21,
+            None,
+            false,
+            false,
+        )
+        .await;
+        assert!(conflict_res.is_err(), "409 Conflict must return Err");
+        let conflict_calls = conflict_seen.lock().unwrap().clone();
+        assert!(
+            !conflict_calls.iter().any(|(_, p)| p == "/mirror"),
+            "409 Conflict MUST NEVER fall back to BUD-04 PUT /mirror; calls={conflict_calls:?}"
+        );
+
+        // 2. 405 Method Not Allowed on BUD-13 POST /<sha256> SHOULD fall back to BUD-04 PUT /mirror.
+        let sha_for_405 = sha_hex.clone();
+        let (unsupported_url, unsupported_seen) = spawn_mock_blossom_server(move |method, path, _raw| {
+            match (method, path) {
+                ("POST", p) if p.len() == 65 && p.starts_with('/') => {
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                ("PUT", "/mirror") => {
+                    let body = format!(
+                        r#"{{"url":"https://backup.example/{sha_for_405}.bin","sha256":"{sha_for_405}","size":21,"type":"application/octet-stream","uploaded":1700000000}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            }
+        })
+        .await;
+
+        let ok_url = mirror_to_single_server_with_client(
+            &keys,
+            &unsupported_url,
+            unsupported_url.as_str().trim_end_matches('/'),
+            sha,
+            &[format!("https://origin.example/{sha_hex}.bin")],
+            &format!("https://origin.example/{sha_hex}.bin"),
+            "application/octet-stream",
+            21,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("405 Method Not Allowed on BUD-13 must cleanly fall back to BUD-04 PUT /mirror");
+        assert_eq!(ok_url, format!("https://backup.example/{sha_hex}.bin"));
+        let fallback_calls = unsupported_seen.lock().unwrap().clone();
+        assert!(
+            fallback_calls.iter().any(|(m, p)| m == "PUT" && p == "/mirror"),
+            "expected BUD-04 PUT /mirror fallback after 405; calls={fallback_calls:?}"
+        );
     }
 }

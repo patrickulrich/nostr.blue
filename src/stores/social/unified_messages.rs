@@ -225,14 +225,17 @@ fn build_direct_rows(
 ) -> Vec<UnifiedChatRow> {
     let convos = dms::CONVERSATIONS.resolve().snapshot_entries();
     let decrypted_store = dms::DECRYPTED_BY_PARTNER.resolve();
+    let read_store = dms::DM_LAST_READ.resolve();
+    let own_handles = dms::own_mention_handles_for(our_hex);
     let now = crate::platform::timestamp::now_secs();
     let mut rows = Vec::with_capacity(convos.len());
 
     for (_, convo) in convos {
-        let protocol = match convo.messages.last() {
-            Some(dms::ConversationMessage::Nip04 { .. }) => ChatFeedType::Nip04,
-            _ => ChatFeedType::Nip17,
-        };
+        let active_msgs: Vec<&dms::ConversationMessage> = convo
+            .messages
+            .iter()
+            .filter(|m| !nostrblue_protocol::event::tags_expired_at(m.tags(), now))
+            .collect();
         let room_key = convo.pubkey.to_ascii_lowercase();
         let is_archived = prefs
             .archived_rooms
@@ -242,6 +245,24 @@ fn build_direct_rows(
             .pinned_rooms
             .iter()
             .any(|k| k.eq_ignore_ascii_case(&room_key));
+        let has_draft = drafts
+            .get(&convo.pubkey)
+            .or_else(|| drafts.get(&room_key))
+            .is_some_and(|d| !d.trim().is_empty());
+        let has_pending_sends = deliveries.values().any(|rec| {
+            rec.conversation_key.eq_ignore_ascii_case(&convo.pubkey)
+                && matches!(rec.status, dms::DmDeliveryStatus::Sending)
+        });
+        // W2-P1-14 / W2-P1-16: Skip empty conversations (zero non-expired
+        // messages, e.g. tombstone-only or expired-only threads) unless pinned,
+        // holding a draft, or actively sending.
+        if active_msgs.is_empty() && !is_pinned && !has_draft && !has_pending_sends {
+            continue;
+        }
+        let protocol = match active_msgs.last() {
+            Some(dms::ConversationMessage::Nip04 { .. }) => ChatFeedType::Nip04,
+            _ => ChatFeedType::Nip17,
+        };
         let notification_mode = dms::room_notification_mode_peek(&room_key);
         let bucket = if is_archived {
             UnifiedChatBucket::Archived
@@ -295,14 +316,17 @@ fn build_direct_rows(
             UnifiedChatAvatar::SingleUser(peer)
         };
 
-        let last_msg = convo.messages.last();
+        let last_msg = active_msgs.last().copied();
         let last_activity_ts = last_msg
             .map(|m| clamp_inbox_activity_ts(m.created_at().as_secs(), now))
             .unwrap_or(0);
         let preview_sender_pubkey = last_msg.map(|m| m.sender().to_hex());
-        let decrypted_preview = decrypted_store
-            .peek_entry(&convo.pubkey)
-            .and_then(|list| list.last().map(|(_, body)| body.clone()));
+        let decrypted_preview = decrypted_store.peek_entry(&convo.pubkey).and_then(|list| {
+            list.into_iter()
+                .rev()
+                .find(|(m, _)| !nostrblue_protocol::event::tags_expired_at(m.tags(), now))
+                .map(|(_, body)| body)
+        });
         let preview = if let Some(body) = decrypted_preview {
             match body {
                 dms::DecryptedMessageBody::Plaintext(plain) => sanitize_chat_preview(&plain, 80),
@@ -327,23 +351,47 @@ fn build_direct_rows(
             "No messages yet".to_string()
         };
 
-        let unread_count = convo.unread_count as u32;
-        let unread_mention_count = if convo.is_group() {
-            // In multi-party NIP-17 DMs, only count explicit @-mentions if available;
-            // default to 0 unless `MentionsOnly` detects an explicit mention in plaintext.
+        let last_read = read_store.peek_entry(&convo.pubkey).unwrap_or(0);
+        let active_is_open =
+            dms::ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(convo.pubkey.as_str());
+        let unread_count = if active_is_open {
             0
+        } else if active_msgs.len() != convo.messages.len() {
+            active_msgs
+                .iter()
+                .filter(|m| {
+                    !m.sender().to_hex().eq_ignore_ascii_case(our_hex)
+                        && dms::is_countable_unread_ts_pub(m.created_at().as_secs(), last_read, now)
+                })
+                .count() as u32
+        } else {
+            convo.unread_count as u32
+        };
+        let unread_mention_count = if convo.is_group() {
+            if unread_count == 0 {
+                0
+            } else {
+                active_msgs
+                    .iter()
+                    .filter(|m| {
+                        !m.sender().to_hex().eq_ignore_ascii_case(our_hex)
+                            && dms::is_countable_unread_ts_pub(
+                                m.created_at().as_secs(),
+                                last_read,
+                                now,
+                            )
+                            && dms::rumor_explicitly_mentions_us(
+                                m,
+                                &convo.messages,
+                                our_hex,
+                                &own_handles,
+                            )
+                    })
+                    .count() as u32
+            }
         } else {
             unread_count
         };
-
-        let has_draft = drafts
-            .get(&convo.pubkey)
-            .or_else(|| drafts.get(&room_key))
-            .is_some_and(|d| !d.trim().is_empty());
-        let has_pending_sends = deliveries.values().any(|rec| {
-            rec.conversation_key.eq_ignore_ascii_case(&convo.pubkey)
-                && matches!(rec.status, dms::DmDeliveryStatus::Sending)
-        });
 
         rows.push(UnifiedChatRow {
             id: UnifiedChatId::Direct(convo.pubkey.clone()),
@@ -498,7 +546,11 @@ fn build_marmot_rows(
             .unwrap_or(0);
         let valid_msgs: Vec<&DecryptedMarmotMessage> = msgs
             .iter()
-            .filter(|m| !m.invalidated && !m.expires_at.is_some_and(|exp| exp <= now))
+            .filter(|m| {
+                !m.is_content_scrubbed()
+                    && !m.invalidated
+                    && !m.expires_at.is_some_and(|exp| exp <= now)
+            })
             .collect();
         let (deletions, latest_edits) = resolve_marmot_deletions_and_edits(&valid_msgs);
 
@@ -1220,6 +1272,119 @@ mod tests {
             MARMOT_MESSAGES.resolve().clear_entries();
             *MARMOT_GROUPS.write() = Vec::new();
             *MARMOT_PENDING_WELCOMES.write() = Vec::new();
+            dms::clear_caches();
+            auth_store::AUTH_STATE.write().pubkey = None;
+        });
+    }
+
+    #[test]
+    fn w2_p1_14_and_phase_0_2_direct_rows_filter_expired_and_count_group_mentions() {
+        use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
+        use nostr::key::Keys;
+        use nostr::nips::nip19::ToBech32;
+        use nostr::types::Timestamp;
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
+            dms::clear_caches();
+            let now = crate::platform::timestamp::now_secs();
+            let me = Keys::generate();
+            let alice = Keys::generate();
+            let bob = Keys::generate();
+            let me_hex = me.public_key().to_hex();
+            let me_npub = me.public_key().to_bech32().unwrap();
+            let alice_hex = alice.public_key().to_hex();
+            let bob_hex = bob.public_key().to_hex();
+            auth_store::AUTH_STATE.write().pubkey = Some(me_hex.clone());
+
+            let wrap_stub = EventBuilder::new(Kind::GiftWrap, "w")
+                .finalize(&Keys::generate())
+                .unwrap();
+
+            // 1. Expired-only 1:1 thread must be omitted from direct rows entirely.
+            let mut exp_rumor = EventBuilder::new(Kind::PrivateDirectMessage, "expired secret")
+                .tag(Tag::public_key(me.public_key()))
+                .tag(Tag::expiration(Timestamp::from(1)))
+                .custom_created_at(Timestamp::from(now.saturating_sub(5)))
+                .finalize_unsigned(alice.public_key());
+            exp_rumor.ensure_id();
+            let exp_msg = dms::ConversationMessage::Nip17 {
+                gift_wrap: wrap_stub.clone(),
+                rumor: exp_rumor,
+                sender: alice.public_key(),
+            };
+            let mut exp_convo =
+                dms::Conversation::new_for_key(alice_hex.clone(), vec![alice_hex.clone()], None);
+            exp_convo.messages.push(exp_msg.clone());
+            exp_convo.unread_count = 1;
+            dms::CONVERSATIONS
+                .resolve()
+                .insert_entry(alice_hex.clone(), exp_convo);
+            dms::DECRYPTED_BY_PARTNER.resolve().insert_entry(
+                alice_hex.clone(),
+                vec![(
+                    exp_msg,
+                    dms::DecryptedMessageBody::Plaintext("expired secret".into()),
+                )],
+            );
+
+            // 2. Group DM with 1 non-mention + 1 explicit `nostr:npub1…` mention
+            //    must compute `unread_count == 2` and `unread_mention_count == 1`.
+            let mut peers = vec![alice_hex.clone(), bob_hex.clone()];
+            peers.sort();
+            let group_key = peers.join(",");
+            let mut g_plain = EventBuilder::new(Kind::PrivateDirectMessage, "general chatter")
+                .tag(Tag::public_key(me.public_key()))
+                .tag(Tag::public_key(bob.public_key()))
+                .custom_created_at(Timestamp::from(now.saturating_sub(20)))
+                .finalize_unsigned(alice.public_key());
+            g_plain.ensure_id();
+            let mut g_mention = EventBuilder::new(
+                Kind::PrivateDirectMessage,
+                format!("hey nostr:{me_npub} urgent"),
+            )
+            .tag(Tag::public_key(me.public_key()))
+            .tag(Tag::public_key(alice.public_key()))
+            .custom_created_at(Timestamp::from(now.saturating_sub(10)))
+            .finalize_unsigned(bob.public_key());
+            g_mention.ensure_id();
+
+            let mut group_convo =
+                dms::Conversation::new_for_key(group_key.clone(), peers, Some("Team".into()));
+            group_convo.messages.push(dms::ConversationMessage::Nip17 {
+                gift_wrap: wrap_stub.clone(),
+                rumor: g_plain,
+                sender: alice.public_key(),
+            });
+            group_convo.messages.push(dms::ConversationMessage::Nip17 {
+                gift_wrap: wrap_stub,
+                rumor: g_mention,
+                sender: bob.public_key(),
+            });
+            group_convo.unread_count = 2;
+            dms::CONVERSATIONS
+                .resolve()
+                .insert_entry(group_key.clone(), group_convo);
+
+            let prefs = dms::DmPrefsData::default();
+            let rows = build_direct_rows(&me_hex, &prefs, &HashMap::new(), &HashMap::new());
+            assert!(
+                rows.iter()
+                    .all(|r| r.id != UnifiedChatId::Direct(alice_hex.clone())),
+                "expired-only DM conversation must be excluded from sidebar rows"
+            );
+            let g_row = rows
+                .iter()
+                .find(|r| r.id == UnifiedChatId::Direct(group_key.clone()))
+                .expect("group DM row");
+            assert_eq!(g_row.unread_count, 2);
+            assert_eq!(
+                g_row.unread_mention_count, 1,
+                "NIP-17 group DM must count explicit mentions for MentionsOnly badge"
+            );
+
             dms::clear_caches();
             auth_store::AUTH_STATE.write().pubkey = None;
         });

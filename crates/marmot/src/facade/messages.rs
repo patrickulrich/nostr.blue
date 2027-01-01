@@ -285,6 +285,7 @@ impl MdkAccountSession {
 
     pub fn get_epoch_pin(&self, mls_group_id_hex: &str) -> Result<MarmotEpochPin, String> {
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "GetEpochPin")?;
         let engine = self.engine()?;
         let summary = self.extract_group_summary(&gid)?;
         if summary.lifecycle == GroupLifecycle::Disbanded {
@@ -326,6 +327,7 @@ impl MdkAccountSession {
     ) -> Result<MarmotEncryptedAppResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
+        self.ensure_group_accepted(&gid, "AppMessage")?;
         let summary = self.extract_group_summary(&gid)?;
         let group_relays = summary.relays.clone();
         let nostr_group_id_hex = summary.nostr_group_id_hex.clone();
@@ -361,6 +363,23 @@ impl MdkAccountSession {
             }
             None => None,
         };
+
+        if inner_kind == KIND_HISTORY_DELIVERY {
+            if tags.iter().any(|t| {
+                t.first().map(String::as_str) == Some(history::INTERNAL_HISTORY_BUILD_TAG)
+            }) {
+                let spec: history::HistoryDeliveryBuildSpec = serde_json::from_str(&content)
+                    .map_err(|e| format!("invalid HistoryDeliveryBuildSpec JSON: {e}"))?;
+                return self.build_encrypted_history_delivery(mls_group_id_hex, spec, now_secs);
+            }
+            if tags.iter().any(|t| {
+                t.first().map(String::as_str) == Some(history::INTERNAL_HISTORY_OPEN_BLOSSOM_TAG)
+            }) {
+                let spec: history::OpenBlossomHistorySpec = serde_json::from_str(&content)
+                    .map_err(|e| format!("invalid OpenBlossomHistorySpec JSON: {e}"))?;
+                return self.open_downloaded_blossom_history(mls_group_id_hex, spec, now_secs);
+            }
+        }
 
         let app_event = MarmotAppEvent::new(
             self.pubkey_hex.clone(),

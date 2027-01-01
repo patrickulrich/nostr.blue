@@ -965,19 +965,23 @@ fn ChatZapCard(
     stream_coord: String,
     allowed_recipients: Vec<PublicKey>,
 ) -> Element {
-    let Some((zap, _)) = engagement_port().and_then(|p| {
+    let verified = engagement_port().and_then(|p| {
         p.verified_zap_with_comment_for_coordinate(
             &event,
             Some(&stream_coord),
             Some(&allowed_recipients),
         )
-    }) else {
+    });
+    let sender_hex = verified
+        .as_ref()
+        .and_then(|(zap, _)| zap.sender.map(|pk| pk.to_hex()));
+    let sender_meta = use_author_metadata(sender_hex.clone().unwrap_or_default());
+
+    let Some((zap, _)) = verified else {
         return rsx! {};
     };
     let comment = zap.comment;
     let sats = zap.amount_sats;
-    let sender_hex = zap.sender.map(|pk| pk.to_hex());
-    let sender_meta = use_author_metadata(sender_hex.clone().unwrap_or_default());
     let sender_name = match sender_hex.as_deref() {
         Some(pk) => sender_meta
             .read()

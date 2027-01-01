@@ -41,6 +41,14 @@ fn resolve_avatar_picture(pubkey: &PublicKey) -> Option<String> {
     crate::stores::profiles::get_cached_profile_tracked(&pk_hex).and_then(|p| p.picture)
 }
 
+fn active_chess_pubkey_peek() -> Option<PublicKey> {
+    crate::stores::auth_store::AUTH_STATE
+        .peek()
+        .pubkey
+        .as_deref()
+        .and_then(|pk| PublicKey::from_hex(pk).ok())
+}
+
 /// Evict excess accumulated game events under spam pressure WITHOUT ever
 /// dropping the start event, any move in the verified move chain, or player
 /// control/terminal events.
@@ -135,10 +143,15 @@ fn merge_and_reconstruct(
 
     // Preserve any newer optimistic local move not yet echoed back from relays,
     // unless the game is now over or remote chain caught up/overtook us.
-    let current_len = game_state.peek().san_list().len();
+    // Also preserve the user's history-review cursor across periodic polls.
+    let (current_len, prev_pointer, was_viewing_history) = {
+        let cur = game_state.peek();
+        (cur.san_list().len(), cur.pointer(), cur.is_viewing_history())
+    };
     let remote_len = reconstructed.move_history.len();
     if remote_len >= current_len || reconstructed.is_game_over {
-        let actual_fen = reconstructed.game_state.fen();
+        let mut next_gs = reconstructed.game_state;
+        let actual_fen = next_gs.head_fen();
         if let Some(ref reported_fen) = reconstructed.reported_head_fen {
             if !GameState::fen_matches_lenient(&actual_fen, reported_fen) {
                 desync_warning.set(Some("Board state mismatch with relay data".to_string()));
@@ -148,7 +161,10 @@ fn merge_and_reconstruct(
         } else {
             desync_warning.set(None);
         }
-        game_state.set(reconstructed.game_state);
+        if was_viewing_history {
+            next_gs.set_pointer(prev_pointer);
+        }
+        game_state.set(next_gs);
         terminal_game_over.set(reconstructed.is_game_over);
         head_event_id.set(Some(reconstructed.head_event_id));
         last_move_at.set(reconstructed.last_move_at);
@@ -246,25 +262,26 @@ fn ChessPlayerBar(pubkey: Option<PublicKey>, is_white: bool, is_turn: bool) -> E
 #[component]
 pub fn ChessGameDetail(game_id: String) -> Element {
     let open = use_signal(|| true);
-    let game_state: Signal<GameState> = use_signal(GameState::new_game);
-    let terminal_game_over: Signal<bool> = use_signal(|| false);
-    let viewer_role = use_signal(|| ViewerRole::Spectator);
-    let is_loading = use_signal(|| true);
-    let game_title = use_signal(String::new);
-    let start_event_id: Signal<Option<EventId>> = use_signal(|| None);
-    let head_event_id: Signal<Option<EventId>> = use_signal(|| None);
-    let last_move_at: Signal<u64> = use_signal(|| 0);
-    let abandonment_anchor_at: Signal<u64> = use_signal(|| 0);
-    let opponent_has_participated: Signal<bool> = use_signal(|| false);
-    let white_player_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
-    let black_player_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
-    let opponent_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
-    let publish_error: Signal<Option<String>> = use_signal(|| None);
-    let desync_warning: Signal<Option<String>> = use_signal(|| None);
+    let mut game_state: Signal<GameState> = use_signal(GameState::new_game);
+    let mut terminal_game_over: Signal<bool> = use_signal(|| false);
+    let mut viewer_role = use_signal(|| ViewerRole::Spectator);
+    let mut is_loading = use_signal(|| true);
+    let mut game_title = use_signal(String::new);
+    let mut start_event_id: Signal<Option<EventId>> = use_signal(|| None);
+    let mut head_event_id: Signal<Option<EventId>> = use_signal(|| None);
+    let mut last_move_at: Signal<u64> = use_signal(|| 0);
+    let mut abandonment_anchor_at: Signal<u64> = use_signal(|| 0);
+    let mut opponent_has_participated: Signal<bool> = use_signal(|| false);
+    let mut white_player_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
+    let mut black_player_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
+    let mut opponent_pubkey: Signal<Option<PublicKey>> = use_signal(|| None);
+    let mut publish_error: Signal<Option<String>> = use_signal(|| None);
+    let mut desync_warning: Signal<Option<String>> = use_signal(|| None);
     let mut show_resign_confirm = use_signal(|| false);
     let mut draw_offered_by_opponent: Signal<bool> = use_signal(|| false);
     let mut game_events: Signal<Vec<nostr::event::Event>> = use_signal(Vec::new);
-    let observed_timestamps: Signal<HashMap<EventId, u64>> = use_signal(HashMap::new);
+    let mut observed_timestamps: Signal<HashMap<EventId, u64>> = use_signal(HashMap::new);
+    let mut last_loaded_event_id: Signal<Option<EventId>> = use_signal(|| None);
 
     let mut poll_task: Signal<Option<Task>> = use_signal(|| None);
     let guard = use_stale_guard();
@@ -278,10 +295,17 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         .pubkey
         .clone()
         .and_then(|pk| PublicKey::from_hex(&pk).ok());
+    let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
 
-    let move_count = game_state.read().san_list().len();
-    let side_to_move = game_state.read().side_to_move();
-    let is_game_over = game_state.read().is_game_over() || *terminal_game_over.read();
+    let (move_count, side_to_move, head_game_over) = {
+        let gs_r = game_state.read();
+        (
+            gs_r.san_list().len(),
+            gs_r.head_side_to_move(),
+            gs_r.head_is_game_over(),
+        )
+    };
+    let is_game_over = head_game_over || *terminal_game_over.read();
     let is_interactive = !matches!(*viewer_role.read(), ViewerRole::Spectator) && !is_game_over;
     let both_seats_bound =
         white_player_pubkey.read().is_some() && black_player_pubkey.read().is_some();
@@ -326,13 +350,29 @@ pub fn ChessGameDetail(game_id: String) -> Element {
     });
 
     use_relay_subscription_to(sub_filter, None, chess_relay_urls(), move |event| {
+        let Some(eid) = event_id else {
+            return;
+        };
+        if *last_loaded_event_id.peek() != Some(eid) {
+            return;
+        }
+        let eid_hex = eid.to_hex();
+        let belongs_to_game = event.id == eid
+            || event
+                .tags
+                .iter()
+                .any(|t| t.kind() == "e" && t.content().is_some_and(|c| c.eq_ignore_ascii_case(&eid_hex)));
+        if !belongs_to_game {
+            return;
+        }
         if JesterContent::parse(&event.content).is_none() {
             return;
         }
+        let live_my_pk = active_chess_pubkey_peek();
         merge_and_reconstruct(
             std::slice::from_ref(event),
-            event_id,
-            my_pubkey,
+            Some(eid),
+            live_my_pk,
             true,
             game_events,
             observed_timestamps,
@@ -353,107 +393,51 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         );
     });
 
-    use_effect(move || {
-        let mut is_loading = is_loading;
-        let mut game_title = game_title;
-        let event_id = event_id;
-        let my_pubkey = my_pubkey;
-
-        if let Some(t) = poll_task.write().take() {
-            t.cancel();
-        }
-
-        let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-
-        let stamp = guard.bump();
-        let task = spawn(async move {
-            let Some(eid) = event_id else {
-                is_loading.set(false);
-                return;
-            };
-
-            let filters = crate::stores::chess::filter_builder::game_events_filter(&eid);
-            let mut all_events = vec![];
-            for f in filters {
-                let fallback_filter = f.clone();
-                match crate::stores::nostr_client::fetching::fetch_chess_events(
-                    f,
-                    std::time::Duration::from_secs(10),
-                )
-                .await
-                {
-                    Ok(events) => all_events.extend(events),
-                    Err(e) => {
-                        log::warn!("Chess relay fetch failed, trying connected relays: {}", e);
-                        if let Ok(fallback) = crate::stores::nostr_client::fetching::fetch_events_from_connected_relays(
-                            fallback_filter,
-                            std::time::Duration::from_secs(10),
-                        )
-                        .await
-                        {
-                            all_events.extend(fallback);
-                        }
-                    }
-                }
+    use_effect(use_reactive(
+        (&event_id, &my_pubkey, &client_initialized),
+        move |(next_event_id, next_my_pubkey, ready)| {
+            if let Some(t) = poll_task.write().take() {
+                t.cancel();
             }
 
-            if guard.is_stale(stamp) {
-                return;
-            }
+            let stamp = guard.bump();
+            let session_gen = crate::stores::auth_store::session_generation();
+            let event_id_changed = *last_loaded_event_id.peek() != next_event_id;
 
-            let reconstructed_ok = merge_and_reconstruct(
-                &all_events,
-                Some(eid),
-                my_pubkey,
-                false,
-                game_events,
-                observed_timestamps,
-                game_state,
-                terminal_game_over,
-                viewer_role,
-                start_event_id,
-                head_event_id,
-                last_move_at,
-                abandonment_anchor_at,
-                opponent_has_participated,
-                white_player_pubkey,
-                black_player_pubkey,
-                opponent_pubkey,
-                draw_offered_by_opponent,
-                desync_warning,
-                game_title,
-            );
-            if !reconstructed_ok {
-                game_title.set("Failed to reconstruct game".to_string());
-            }
-            is_loading.set(false);
-
-            loop {
-                crate::platform::timer::sleep(std::time::Duration::from_secs(POLL_INTERVAL_SECS))
-                    .await;
-                if guard.is_stale(stamp) {
-                    return;
-                }
-                let poll_filters = crate::stores::chess::filter_builder::game_events_filter(&eid);
-                let mut poll_events = vec![];
-                for f in poll_filters {
-                    if let Ok(events) = crate::stores::nostr_client::fetching::fetch_chess_events(
-                        f,
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await
-                    {
-                        poll_events.extend(events);
-                    }
-                }
-                if !poll_events.is_empty() && !guard.is_stale(stamp) {
-                    merge_and_reconstruct(
-                        &poll_events,
-                        Some(eid),
-                        my_pubkey,
+            if event_id_changed {
+                last_loaded_event_id.set(next_event_id);
+                game_events.write().clear();
+                observed_timestamps.write().clear();
+                game_state.set(GameState::new_game());
+                terminal_game_over.set(false);
+                viewer_role.set(ViewerRole::Spectator);
+                game_title.set(String::new());
+                start_event_id.set(None);
+                head_event_id.set(None);
+                last_move_at.set(0);
+                abandonment_anchor_at.set(0);
+                opponent_has_participated.set(false);
+                white_player_pubkey.set(None);
+                black_player_pubkey.set(None);
+                opponent_pubkey.set(None);
+                publish_error.set(None);
+                desync_warning.set(None);
+                show_resign_confirm.set(false);
+                draw_offered_by_opponent.set(false);
+                is_loading.set(next_event_id.is_some());
+            } else {
+                // Same game, account or readiness changed: reset account-scoped UI immediately
+                // and re-evaluate viewer role against any already-fetched events.
+                viewer_role.set(ViewerRole::Spectator);
+                opponent_pubkey.set(None);
+                draw_offered_by_opponent.set(false);
+                publish_error.set(None);
+                show_resign_confirm.set(false);
+                if !game_events.peek().is_empty() {
+                    let _ = merge_and_reconstruct(
+                        &[],
+                        next_event_id,
+                        next_my_pubkey,
                         false,
                         game_events,
                         observed_timestamps,
@@ -474,9 +458,129 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                     );
                 }
             }
-        });
-        poll_task.set(Some(task));
-    });
+
+            if !ready {
+                return;
+            }
+
+            let Some(eid) = next_event_id else {
+                is_loading.set(false);
+                return;
+            };
+
+            let task = spawn(async move {
+                let filters = crate::stores::chess::filter_builder::game_events_filter(&eid);
+                let mut all_events = vec![];
+                for f in filters {
+                    let fallback_filter = f.clone();
+                    match crate::stores::nostr_client::fetching::fetch_chess_events(
+                        f,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await
+                    {
+                        Ok(events) => all_events.extend(events),
+                        Err(e) => {
+                            log::warn!("Chess relay fetch failed, trying connected relays: {}", e);
+                            if let Ok(fallback) = crate::stores::nostr_client::fetching::fetch_events_from_connected_relays(
+                                fallback_filter,
+                                std::time::Duration::from_secs(10),
+                            )
+                            .await
+                            {
+                                all_events.extend(fallback);
+                            }
+                        }
+                    }
+                    if guard.is_stale(stamp) || !crate::stores::auth_store::session_current(session_gen) {
+                        return;
+                    }
+                }
+
+                if guard.is_stale(stamp) || !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+
+                let reconstructed_ok = merge_and_reconstruct(
+                    &all_events,
+                    Some(eid),
+                    next_my_pubkey,
+                    false,
+                    game_events,
+                    observed_timestamps,
+                    game_state,
+                    terminal_game_over,
+                    viewer_role,
+                    start_event_id,
+                    head_event_id,
+                    last_move_at,
+                    abandonment_anchor_at,
+                    opponent_has_participated,
+                    white_player_pubkey,
+                    black_player_pubkey,
+                    opponent_pubkey,
+                    draw_offered_by_opponent,
+                    desync_warning,
+                    game_title,
+                );
+                if !reconstructed_ok {
+                    game_title.set("Failed to reconstruct game".to_string());
+                }
+                is_loading.set(false);
+
+                loop {
+                    crate::platform::timer::sleep(std::time::Duration::from_secs(POLL_INTERVAL_SECS))
+                        .await;
+                    if guard.is_stale(stamp) || !crate::stores::auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    let poll_filters = crate::stores::chess::filter_builder::game_events_filter(&eid);
+                    let mut poll_events = vec![];
+                    for f in poll_filters {
+                        if let Ok(events) = crate::stores::nostr_client::fetching::fetch_chess_events(
+                            f,
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await
+                        {
+                            poll_events.extend(events);
+                        }
+                        if guard.is_stale(stamp) || !crate::stores::auth_store::session_current(session_gen) {
+                            return;
+                        }
+                    }
+                    if !poll_events.is_empty()
+                        && !guard.is_stale(stamp)
+                        && crate::stores::auth_store::session_current(session_gen)
+                    {
+                        merge_and_reconstruct(
+                            &poll_events,
+                            Some(eid),
+                            next_my_pubkey,
+                            false,
+                            game_events,
+                            observed_timestamps,
+                            game_state,
+                            terminal_game_over,
+                            viewer_role,
+                            start_event_id,
+                            head_event_id,
+                            last_move_at,
+                            abandonment_anchor_at,
+                            opponent_has_participated,
+                            white_player_pubkey,
+                            black_player_pubkey,
+                            opponent_pubkey,
+                            draw_offered_by_opponent,
+                            desync_warning,
+                            game_title,
+                        );
+                    }
+                }
+            });
+            poll_task.set(Some(task));
+        },
+    ));
 
     let perspective = match *viewer_role.read() {
         ViewerRole::BlackPlayer => rschess::Color::Black,
@@ -506,7 +610,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             ViewerRole::Spectator => false,
         };
         if !turn_matches
-            || game_state.peek().is_game_over()
+            || game_state.peek().head_is_game_over()
             || *terminal_game_over.peek()
         {
             return;
@@ -518,6 +622,12 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         let (Some(start_eid), Some(head_eid)) = (start, head) else {
             publish_error.set(Some("Cannot publish move: missing game context".to_string()));
             return;
+        };
+        // Per Jester v0, ply 1 always emits `[start_id, start_id]`.
+        let parent_eid = if current_moves == 0 {
+            start_eid
+        } else {
+            head_eid
         };
         // Only ply 1 on an open challenge is allowed without a bound opponent.
         if opponent.is_none() && current_moves > 0 {
@@ -531,6 +641,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             let gs = game_state.peek();
             (gs.snapshot(), gs.san_list().to_vec())
         };
+        let prev_draw_offered = *draw_offered_by_opponent.peek();
 
         let (fen, is_over, is_checkmate, is_stalemate, game_result) = {
             let mut gs = game_state.write();
@@ -539,11 +650,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 return;
             }
             (
-                gs.fen(),
-                gs.is_game_over(),
-                gs.is_checkmate(),
-                gs.is_stalemate(),
-                gs.game_result(),
+                gs.head_fen(),
+                gs.head_is_game_over(),
+                gs.head_is_checkmate(),
+                gs.head_is_stalemate(),
+                gs.head_game_result(),
             )
         };
 
@@ -568,22 +679,28 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             content.termination = Some(termination.to_string());
         }
 
-        let current_my_pk = crate::stores::auth_store::AUTH_STATE
-            .peek()
-            .pubkey
-            .clone()
-            .and_then(|pk| PublicKey::from_hex(&pk).ok());
+        let current_my_pk = active_chess_pubkey_peek();
+        let session_gen = crate::stores::auth_store::session_generation();
+        let move_stamp = guard.current();
 
         spawn(async move {
+            if guard.is_stale(move_stamp) || !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             match crate::stores::chess::publish::publish_move(
                 &start_eid,
-                &head_eid,
+                &parent_eid,
                 opponent.as_ref(),
                 content,
             )
             .await
             {
                 Ok(new_event_id) => {
+                    if guard.is_stale(move_stamp)
+                        || !crate::stores::auth_store::session_current(session_gen)
+                    {
+                        return;
+                    }
                     let now = crate::platform::timestamp::now_secs();
                     head_event_id.set(Some(new_event_id));
                     last_move_at.set(now);
@@ -603,13 +720,24 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 }
                 Err(e) => {
                     log::warn!("Failed to publish move: {}", e);
+                    if guard.is_stale(move_stamp)
+                        || !crate::stores::auth_store::session_current(session_gen)
+                    {
+                        return;
+                    }
                     game_state.write().restore_snapshot(snapshot);
+                    draw_offered_by_opponent.set(prev_draw_offered);
                     publish_error.set(Some(format!("Failed to publish move: {}", e)));
                     return;
                 }
             }
 
             if is_over {
+                if guard.is_stale(move_stamp)
+                    || !crate::stores::auth_store::session_current(session_gen)
+                {
+                    return;
+                }
                 let result_str = match game_result {
                     Some(r) => format!("{}", r),
                     None => "*".to_string(),
@@ -645,6 +773,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
 
                 let pgn_res = game_state.peek().to_pgn(tags);
                 if let Ok(pgn_text) = pgn_res {
+                    if guard.is_stale(move_stamp)
+                        || !crate::stores::auth_store::session_current(session_gen)
+                    {
+                        return;
+                    }
                     let _ = crate::stores::chess::publish::publish_pgn_game(
                         pgn_text,
                         opponent,
@@ -666,20 +799,22 @@ pub fn ChessGameDetail(game_id: String) -> Element {
     let on_draw_offer = {
         let mut publish_error = publish_error;
         move |_| {
-            let start = *start_event_id.read();
-            let opponent = *opponent_pubkey.read();
+            let start = *start_event_id.peek();
+            let opponent = *opponent_pubkey.peek();
             let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
                 publish_error.set(Some("Cannot offer draw: missing game context".to_string()));
                 return;
             };
-            let gs = game_state.read();
-            let fen = gs.fen();
-            let history = gs.san_list().to_vec();
-            drop(gs);
+            let (fen, history) = {
+                let gs = game_state.peek();
+                (gs.head_fen(), gs.san_list().to_vec())
+            };
 
             // Upstream Jester v0 compatible standalone draw offer (`content.kind = 2`,
             // single `start_event_id` `e`-tag — never a move event missing `"move"`).
             let content = JesterContent::new_draw_offer(&fen, &history);
+            let session_gen = crate::stores::auth_store::session_generation();
+            let action_stamp = guard.current();
 
             spawn(async move {
                 if let Err(e) = crate::stores::chess::publish::publish_game_control(
@@ -688,6 +823,8 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                     content,
                 )
                 .await
+                    && !guard.is_stale(action_stamp)
+                    && crate::stores::auth_store::session_current(session_gen)
                 {
                     publish_error.set(Some(format!("Failed to offer draw: {}", e)));
                 }
@@ -700,9 +837,9 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         let mut terminal_game_over = terminal_game_over;
         let mut publish_error = publish_error;
         move |_| {
-            let start = *start_event_id.read();
-            let opponent = *opponent_pubkey.read();
-            let role = *viewer_role.read();
+            let start = *start_event_id.peek();
+            let opponent = *opponent_pubkey.peek();
+            let role = *viewer_role.peek();
             let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
                 publish_error.set(Some(
                     "Cannot claim abandonment: missing game context".to_string(),
@@ -714,12 +851,14 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 ViewerRole::BlackPlayer => "0-1",
                 ViewerRole::Spectator => return,
             };
-            let gs = game_state.read();
-            let fen = gs.fen();
-            let history = gs.san_list().to_vec();
-            drop(gs);
+            let (fen, history) = {
+                let gs = game_state.peek();
+                (gs.head_fen(), gs.san_list().to_vec())
+            };
 
             let content = JesterContent::new_terminal(&fen, &history, win_result, "abandonment");
+            let session_gen = crate::stores::auth_store::session_generation();
+            let action_stamp = guard.current();
             spawn(async move {
                 match crate::stores::chess::publish::publish_game_end(
                     &start_eid,
@@ -729,6 +868,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 .await
                 {
                     Ok(_) => {
+                        if guard.is_stale(action_stamp)
+                            || !crate::stores::auth_store::session_current(session_gen)
+                        {
+                            return;
+                        }
                         if !*terminal_game_over.peek() {
                             terminal_game_over.set(true);
                             let title = game_title.peek().clone();
@@ -736,7 +880,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                         }
                     }
                     Err(e) => {
-                        publish_error.set(Some(format!("Failed to claim victory: {}", e)));
+                        if !guard.is_stale(action_stamp)
+                            && crate::stores::auth_store::session_current(session_gen)
+                        {
+                            publish_error.set(Some(format!("Failed to claim victory: {}", e)));
+                        }
                     }
                 }
             });
@@ -808,7 +956,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                         h3 { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2", "Moves" }
                         div { class: "text-sm text-foreground/90 font-mono leading-relaxed",
                             {
-                                let movetext = game_state.read().movetext();
+                                let movetext = game_state.read().head_movetext();
                                 if movetext.is_empty() {
                                     "No moves yet".to_string()
                                 } else {
@@ -824,14 +972,15 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                             p { class: "text-sm text-amber-600 dark:text-amber-400", {warning.clone()} }
                             {
                                 let game_id_for_resync = game_id.clone();
-                                let my_pubkey_for_resync = my_pubkey;
                                 rsx! {
                                     button {
                                         class: "px-3 py-1.5 rounded-lg border border-amber-500/30 text-amber-600 dark:text-amber-400 text-xs hover:bg-amber-500/10 transition cursor-pointer",
                                         onclick: move |_| {
                                             let eid = crate::utils::nips::chess::parse_game_id(&game_id_for_resync)
                                                 .and_then(|hex| EventId::from_hex(&hex).ok());
-                                            let my_pk = my_pubkey_for_resync;
+                                            let my_pk = active_chess_pubkey_peek();
+                                            let session_gen = crate::stores::auth_store::session_generation();
+                                            let action_stamp = guard.current();
                                             spawn(async move {
                                                 let Some(event_id) = eid else { return };
                                                 let resync_filters = crate::stores::chess::filter_builder::game_events_filter(&event_id);
@@ -843,6 +992,16 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                     ).await {
                                                         resync_events.extend(events);
                                                     }
+                                                    if guard.is_stale(action_stamp)
+                                                        || !crate::stores::auth_store::session_current(session_gen)
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                                if guard.is_stale(action_stamp)
+                                                    || !crate::stores::auth_store::session_current(session_gen)
+                                                {
+                                                    return;
                                                 }
                                                 game_events.write().clear();
                                                 merge_and_reconstruct(
@@ -889,16 +1048,16 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                         let mut terminal_game_over = terminal_game_over;
                                         let mut publish_error = publish_error;
                                         move |_| {
-                                            draw_offered_by_opponent.set(false);
-                                            let start = *start_event_id.read();
-                                            let opponent = *opponent_pubkey.read();
+                                            let start = *start_event_id.peek();
+                                            let opponent = *opponent_pubkey.peek();
                                             let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
+                                                publish_error.set(Some("Cannot accept draw: missing game context".to_string()));
                                                 return;
                                             };
-                                            let gs = game_state.read();
-                                            let fen = gs.fen();
-                                            let history = gs.san_list().to_vec();
-                                            drop(gs);
+                                            let (fen, history) = {
+                                                let gs = game_state.peek();
+                                                (gs.head_fen(), gs.san_list().to_vec())
+                                            };
 
                                             let content = JesterContent::new_terminal(
                                                 &fen,
@@ -907,21 +1066,37 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                 "draw_agreement",
                                             );
 
-                                            if !*terminal_game_over.peek() {
-                                                terminal_game_over.set(true);
-                                                let title = game_title.peek().clone();
-                                                game_title.set(format!("{} — Game Over: 1/2-1/2", title));
-                                            }
-
+                                            draw_offered_by_opponent.set(false);
+                                            let session_gen = crate::stores::auth_store::session_generation();
+                                            let action_stamp = guard.current();
                                             spawn(async move {
-                                                if let Err(e) = crate::stores::chess::publish::publish_game_end(
+                                                match crate::stores::chess::publish::publish_game_end(
                                                     &start_eid,
                                                     &opp_pk,
                                                     content,
                                                 )
                                                 .await
                                                 {
-                                                    publish_error.set(Some(format!("Failed to accept draw: {}", e)));
+                                                    Ok(_) => {
+                                                        if guard.is_stale(action_stamp)
+                                                            || !crate::stores::auth_store::session_current(session_gen)
+                                                        {
+                                                            return;
+                                                        }
+                                                        if !*terminal_game_over.peek() {
+                                                            terminal_game_over.set(true);
+                                                            let title = game_title.peek().clone();
+                                                            game_title.set(format!("{} — Game Over: 1/2-1/2", title));
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        if !guard.is_stale(action_stamp)
+                                                            && crate::stores::auth_store::session_current(session_gen)
+                                                        {
+                                                            draw_offered_by_opponent.set(true);
+                                                            publish_error.set(Some(format!("Failed to accept draw: {}", e)));
+                                                        }
+                                                    }
                                                 }
                                             });
                                         }
@@ -1001,9 +1176,9 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                         let mut publish_error = publish_error;
                                         move |_| {
                                             show_resign_confirm.set(false);
-                                            let start = *start_event_id.read();
-                                            let opponent = *opponent_pubkey.read();
-                                            let role = *viewer_role.read();
+                                            let start = *start_event_id.peek();
+                                            let opponent = *opponent_pubkey.peek();
+                                            let role = *viewer_role.peek();
 
                                             let (Some(start_eid), Some(opp_pk)) = (start, opponent) else {
                                                 publish_error.set(Some("Cannot resign: missing game context".to_string()));
@@ -1016,10 +1191,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                 ViewerRole::Spectator => return,
                                             };
 
-                                            let gs = game_state.read();
-                                            let fen = gs.fen();
-                                            let history = gs.san_list().to_vec();
-                                            drop(gs);
+                                            let (fen, history) = {
+                                                let gs = game_state.peek();
+                                                (gs.head_fen(), gs.san_list().to_vec())
+                                            };
 
                                             let end_content = JesterContent::new_terminal(
                                                 &fen,
@@ -1028,6 +1203,8 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                 "resignation",
                                             );
 
+                                            let session_gen = crate::stores::auth_store::session_generation();
+                                            let action_stamp = guard.current();
                                             spawn(async move {
                                                 match crate::stores::chess::publish::publish_game_end(
                                                     &start_eid,
@@ -1037,6 +1214,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                 .await
                                                 {
                                                     Ok(_) => {
+                                                        if guard.is_stale(action_stamp)
+                                                            || !crate::stores::auth_store::session_current(session_gen)
+                                                        {
+                                                            return;
+                                                        }
                                                         if !*terminal_game_over.peek() {
                                                             terminal_game_over.set(true);
                                                             let title = game_title.peek().clone();
@@ -1044,7 +1226,11 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                         }
                                                     }
                                                     Err(e) => {
-                                                        publish_error.set(Some(format!("Failed to resign: {}", e)));
+                                                        if !guard.is_stale(action_stamp)
+                                                            && crate::stores::auth_store::session_current(session_gen)
+                                                        {
+                                                            publish_error.set(Some(format!("Failed to resign: {}", e)));
+                                                        }
                                                     }
                                                 }
                                             });

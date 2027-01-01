@@ -884,6 +884,9 @@ pub async fn publish_verified_replaceable_with_options(
         Base::Verified(event) | Base::Unverified(event) => Some((**event).clone()),
         Base::VerifiedEmpty => None,
     };
+    if let Some(ref base_ev) = base_event {
+        crate::stores::list_backup_guard::observe_inbound_event(base_ev, None);
+    }
 
     let (tags, content, changed) = apply_mutation(base_event.as_ref(), &mutation, d_tag.as_deref());
     if !changed
@@ -933,6 +936,7 @@ pub async fn publish_verified_replaceable_with_options(
         );
     }
     remember_published(&key, &event);
+    crate::stores::list_backup_guard::observe_outbound_event(&event, None);
     let mut metadata = HashMap::new();
     if options.allow_write_fallback {
         metadata.insert(
@@ -1109,6 +1113,12 @@ pub async fn publish_verified_private_list_mutation(
         }
         _ => Vec::new(),
     };
+    if let Some(ref base_ev) = base_event {
+        crate::stores::list_backup_guard::observe_inbound_event(
+            base_ev,
+            Some(original_private.len()),
+        );
+    }
 
     let (public_tags, private_tags, changed) = apply_private_list_mutation(
         &original_public,
@@ -1174,6 +1184,7 @@ pub async fn publish_verified_private_list_mutation(
         record_rebase(&key, &added, &mutation.remove);
     }
     remember_published(&key, &event);
+    crate::stores::list_backup_guard::observe_outbound_event(&event, Some(private_tags.len()));
     if rebased {
         let removed_keys: std::collections::HashSet<String> = original_public
             .iter()
@@ -1471,6 +1482,12 @@ where
         }
         _ => Vec::new(),
     };
+    if let Some(ref base_ev) = base_event {
+        crate::stores::list_backup_guard::observe_inbound_event(
+            base_ev,
+            Some(original_private.len()),
+        );
+    }
 
     let (public_tags, private_tags, changed) = transform(
         &original_public,
@@ -1527,6 +1544,7 @@ where
         return Err(VerifiedPublishError::SessionChanged);
     }
     remember_published(&key, &event);
+    crate::stores::list_backup_guard::observe_outbound_event(&event, Some(private_tags.len()));
     if rebased {
         let removed_keys: std::collections::HashSet<String> = original_public
             .iter()

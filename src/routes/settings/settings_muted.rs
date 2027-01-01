@@ -13,6 +13,7 @@ use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
     publish_verified_private_list_mutation, ListMutation,
 };
+use crate::stores::ui::i18n::tr;
 use crate::stores::ui::settings_store::{self, SETTINGS};
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
@@ -283,8 +284,8 @@ pub fn SettingsMuted() -> Element {
     rsx! {
         SettingsShell {
             active_category: SettingsCategory::TrustSafety,
-            page_title: "Muted Content".to_string(),
-            page_subtitle: Some("Hidden words, muted hashtags, threads, and automated moderation filters".to_string()),
+            page_title: tr("settings.content_moderation"),
+            page_subtitle: Some(tr("settings.content_moderation_desc")),
             back_to: Some(Route::SettingsSafety {}),
 
             // 1. Muted Words

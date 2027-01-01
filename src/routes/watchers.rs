@@ -13,7 +13,7 @@ static DESKTOP_CMD_RX: std::sync::LazyLock<
 /// `PROFILE_QUEUE_VERSION`, `CREATION_LEDGER_VERSION`, `MOSTRO_KEYS_VERSION`,
 /// or Mostro restore state never re-render the app shell or `<Outlet />`.
 #[component]
-pub(super) fn LayoutBackgroundWatchers() -> Element {
+pub(super) fn LayoutBackgroundWatchers(command_palette_open: Signal<bool>) -> Element {
     // Drain PROFILE_REQUEST_QUEUE via a single Notify-driven coalescing task
     // gated directly on `wait_until_coalescers_active()` (no double-debouncing,
     // zero component re-renders, zero stacked timers).
@@ -77,11 +77,16 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
               function sendState() {
                 dioxus.send(document.hidden === true);
               }
+              function sendHidden() {
+                dioxus.send(true);
+              }
               document.addEventListener('visibilitychange', sendState);
+              window.addEventListener('pagehide', sendHidden);
               sendState();
               return new Promise((resolve) => {
                 window.__nbVisibilityCleanup = () => {
                   document.removeEventListener('visibilitychange', sendState);
+                  window.removeEventListener('pagehide', sendHidden);
                   delete window.__nbVisibilityCleanup;
                   resolve();
                 };
@@ -94,6 +99,8 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             let next_gen = hidden_gen.get().wrapping_add(1);
             hidden_gen.set(next_gen);
             if hidden {
+                #[cfg(not(feature = "mobile_platform"))]
+                crate::stores::privacy_lock::lock_on_background_if_enabled();
                 let gen_ref = std::rc::Rc::clone(&hidden_gen);
                 spawn(async move {
                     crate::platform::timer::sleep(std::time::Duration::from_secs(60)).await;
@@ -105,6 +112,109 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                 });
             }
         }
+    });
+
+    // 5-second throttled capture-phase global activity watcher so active user
+    // interactions (including inside modals calling `stop_propagation()`) keep
+    // Privacy Lock's inactivity timer alive without per-event IPC overhead.
+    let _activity_watcher = use_future(|| async move {
+        let mut eval = document::eval(
+            r#"
+            (function() {
+              if (window.__nbActivityCleanup) window.__nbActivityCleanup();
+              let lastSent = 0;
+              const THROTTLE_MS = 5000;
+              const opts = { capture: true, passive: true };
+              function onActivity() {
+                const now = Date.now();
+                if (now - lastSent >= THROTTLE_MS) {
+                  lastSent = now;
+                  dioxus.send(true);
+                }
+              }
+              const events = ['pointerdown', 'keydown', 'touchstart', 'wheel'];
+              for (const ev of events) {
+                window.addEventListener(ev, onActivity, opts);
+              }
+              return new Promise((resolve) => {
+                window.__nbActivityCleanup = () => {
+                  for (const ev of events) {
+                    window.removeEventListener(ev, onActivity, opts);
+                  }
+                  delete window.__nbActivityCleanup;
+                  resolve();
+                };
+              });
+            })();
+            "#,
+        );
+        while eval.recv::<bool>().await.is_ok() {
+            crate::stores::privacy_lock::record_user_activity();
+        }
+    });
+
+    // Global capture-phase `Cmd/Ctrl+K` Command Palette listener.
+    // Calls `e.preventDefault()` + `e.stopPropagation()` synchronously in JS so
+    // the browser address bar / search shortcut is suppressed, and checks
+    // `privacy_lock::is_scope_locked_sync(LockScope::App)` before opening.
+    let _command_palette_shortcut = use_future(move || {
+        let mut palette_open = command_palette_open;
+        async move {
+            let mut eval = document::eval(
+                r#"
+                (function() {
+                  if (window.__nbCommandPaletteCleanup) window.__nbCommandPaletteCleanup();
+                  function onKeyDown(e) {
+                    if (e.isComposing) return;
+                    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && typeof e.key === 'string' && e.key.toLowerCase() === 'k') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      dioxus.send(true);
+                    }
+                  }
+                  window.addEventListener('keydown', onKeyDown, true);
+                  return new Promise((resolve) => {
+                    window.__nbCommandPaletteCleanup = () => {
+                      window.removeEventListener('keydown', onKeyDown, true);
+                      delete window.__nbCommandPaletteCleanup;
+                      resolve();
+                    };
+                  });
+                })();
+                "#,
+            );
+            while eval.recv::<bool>().await.is_ok() {
+                let currently_open = *palette_open.peek();
+                let app_locked = crate::stores::privacy_lock::is_scope_locked_sync(
+                    crate::stores::privacy_lock::LockScope::App,
+                );
+                let next = crate::routes::command_palette::next_palette_open_state(
+                    currently_open,
+                    app_locked,
+                );
+                if next != currently_open {
+                    if next {
+                        crate::stores::back_navigation::close_create_launcher();
+                        let all_apps_was_open = *crate::stores::back_navigation::ALL_APPS_OPEN.peek();
+                        if all_apps_was_open {
+                            *crate::stores::back_navigation::ALL_APPS_OPEN.write() = false;
+                        }
+                        let switcher_was_open =
+                            *crate::stores::back_navigation::ACCOUNT_SWITCHER_OPEN.peek();
+                        if switcher_was_open {
+                            *crate::stores::back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
+                        }
+                    }
+                    palette_open.set(next);
+                }
+            }
+        }
+    });
+
+    use_drop(move || {
+        let _ = document::eval(
+            "if (window.__nbActivityCleanup) window.__nbActivityCleanup(); if (window.__nbVisibilityCleanup) window.__nbVisibilityCleanup(); if (window.__nbCommandPaletteCleanup) window.__nbCommandPaletteCleanup();",
+        );
     });
 
     // Drain unified desktop commands (WebView proxy updates, notification clicks,
@@ -200,7 +310,10 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
 
         // Persist window geometry on resize/move/close (Dioxus built-in persistence is debug-only).
         // Debounce move/resize writes and flush immediately on close while preserving unmaximized bounds.
-        dioxus::desktop::use_wry_event_handler(|event, _| {
+        // When hiding to the system tray (`WindowHides`), also engage Privacy Lock background re-lock
+        // (explicitly excluding `WindowEvent::Focused(false)` so OS dialogs/keyrings don't falsely lock).
+        let hides_on_close = _tray_handle.is_some();
+        dioxus::desktop::use_wry_event_handler(move |event, _| {
             use dioxus::desktop::tao::event::{Event, WindowEvent};
             let is_close = matches!(
                 event,
@@ -209,6 +322,9 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                     ..
                 }
             );
+            if is_close && hides_on_close {
+                crate::stores::privacy_lock::lock_on_background_if_enabled();
+            }
             if is_close
                 || matches!(
                     event,
@@ -288,6 +404,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                         DesktopCommand::ToggleWindow => {
                             let win = dioxus::desktop::window();
                             if win.is_visible() {
+                                crate::stores::privacy_lock::lock_on_background_if_enabled();
                                 win.set_visible(false);
                             } else {
                                 win.set_visible(true);
@@ -375,6 +492,36 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                 loop {
                     let batch = crate::platform::android_intents::wait_for_incoming_share().await;
                     open_batch(batch);
+                }
+            }
+        });
+    }
+
+    // Drain Web `Notification.onclick` navigation requests inside the Dioxus
+    // component scope (mirroring `DesktopCommand::Navigate` and Android's
+    // notification bridge) so clicks never invoke router APIs outside a scope
+    // or hard-reload the tab, while respecting Privacy Lock `LockScope::App`.
+    #[cfg(feature = "web")]
+    {
+        let nav = use_navigator();
+        let _web_notif_nav = use_future(move || {
+            let nav = nav;
+            async move {
+                loop {
+                    let path = match crate::platform::os_notify::take_pending_notification_route() {
+                        Some(p) => p,
+                        None => {
+                            crate::platform::os_notify::wait_for_pending_notification_route().await
+                        }
+                    };
+                    if crate::stores::privacy_lock::is_scope_locked_sync(
+                        crate::stores::privacy_lock::LockScope::App,
+                    ) {
+                        crate::platform::os_notify::push_pending_notification_route(path);
+                        crate::platform::timer::sleep_ms(500).await;
+                        continue;
+                    }
+                    nav.push(NavigationTarget::<String>::Internal(path));
                 }
             }
         });
@@ -837,6 +984,7 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
                     break;
                 }
                 let _ = crate::stores::social::marmot_store::sweep_expired_messages().await;
+                let _ = crate::stores::dms::sweep_expired_messages();
                 crate::stores::social::marmot_store::run_maintenance_pass_if_due(
                     session_gen,
                     false,
@@ -862,10 +1010,13 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
                     return;
                 };
                 for r in &target_urls {
-                    crate::services::admission_policy::record_relay_purpose(
-                        r,
-                        crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
-                    );
+                    let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(r);
+                    if crate::stores::relay::coverage::is_connectable_public_relay_url(&upgraded) {
+                        crate::services::admission_policy::record_relay_purpose(
+                            &upgraded,
+                            crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
+                        );
+                    }
                 }
                 let mut next = crate::stores::relay::coverage::ensure_gossip_relays_connected(
                     &client,

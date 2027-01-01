@@ -307,13 +307,57 @@ fn native_store_fail_closed_wrong_key_tampered_aad_and_chat_messages() {
             origin_commit_id: None,
             media_secret_hex: None,
         };
-        store.upsert_chat_messages(&[msg_keep, msg_expired]).unwrap();
+        let msg_expired_edit = DecryptedMarmotMessage {
+            event_id: "ev2_edit".into(),
+            outer_event_id: "out2_edit".into(),
+            mls_group_id_hex: "g1".into(),
+            nostr_group_id_hex: "h1".into(),
+            sender_pubkey_hex: pk.clone(),
+            kind: nostrblue_protocol::marmot_types::KIND_INNER_EDIT,
+            tags: vec![vec!["e".into(), "ev2".into()]],
+            content: "edited secret".into(),
+            created_at: T0 - 50,
+            epoch: 1,
+            expires_at: None,
+            retention_seconds: 0,
+            moderation_grant: None,
+            invalidated: false,
+            origin_commit_id: None,
+            media_secret_hex: None,
+        };
+        store
+            .upsert_chat_messages(&[msg_keep, msg_expired.clone(), msg_expired_edit])
+            .unwrap();
         let pruned = store.prune_expired_chat_messages(T0).unwrap();
-        assert_eq!(pruned, 1);
+        assert_eq!(pruned, 2, "expired message + targeting edit modifier must be scrubbed");
         let remaining = store.load_all_chat_messages().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].event_id, "ev1");
-        assert_eq!(remaining[0].content, "persisted hello");
+        let kept = remaining.iter().find(|m| m.event_id == "ev1").expect("ev1 kept");
+        assert_eq!(kept.content, "persisted hello");
+        assert!(!kept.is_content_scrubbed());
+        let scrubbed = remaining
+            .iter()
+            .find(|m| m.event_id == "ev2")
+            .expect("ev2 scrubbed tombstone kept to prevent replay resurrection");
+        assert!(scrubbed.is_content_scrubbed());
+        assert!(scrubbed.content.is_empty());
+        assert!(scrubbed.tags.is_empty());
+        let scrubbed_edit = remaining
+            .iter()
+            .find(|m| m.event_id == "ev2_edit")
+            .expect("targeting edit scrubbed");
+        assert!(scrubbed_edit.is_content_scrubbed());
+        assert!(scrubbed_edit.content.is_empty());
+
+        // W2-P1-14: Re-upserting the expired message via relay backfill MUST NOT
+        // resurrect its content over the durable scrubbed tombstone.
+        store.upsert_chat_messages(&[msg_expired]).unwrap();
+        let after_replay = store.load_all_chat_messages().unwrap();
+        let still_scrubbed = after_replay
+            .iter()
+            .find(|m| m.event_id == "ev2")
+            .expect("ev2 still present as tombstone");
+        assert!(still_scrubbed.is_content_scrubbed());
+        assert!(still_scrubbed.content.is_empty());
     }
 
     // Wrong DEK must fail closed.
@@ -3199,12 +3243,31 @@ fn phase2_pending_confirmation_state_machine_replay_guard_accept_and_decline() {
             || declined.queued_intent_id_hex.is_some(),
         "declining a pending group invitation should stage MLS Leave"
     );
+    // W2-P1-11: Phase 1 keeps the invitation durably Declined (leave_pending=true,
+    // projected as pending_confirmation=true — NEVER promoted to Accepted) until
+    // relay Leave settles and `finalize_declined_group_invitation` runs.
+    let carol_mid = carol
+        .list_groups()
+        .into_iter()
+        .find(|g| g.mls_group_id_hex == gid)
+        .expect("carol group record before finalize");
+    assert!(
+        carol_mid.pending_confirmation,
+        "declining must NEVER clear pending_confirmation before Leave settles"
+    );
+    let _ = carol
+        .finalize_declined_group_invitation(&gid, T0 + 7)
+        .expect("carol finalizes declined invitation after Leave confirmed");
     let carol_after = carol
         .list_groups()
         .into_iter()
         .find(|g| g.mls_group_id_hex == gid)
-        .expect("carol group record");
+        .expect("carol group record after finalize");
     assert!(!carol_after.pending_confirmation);
+    assert!(
+        carol_after.is_removed,
+        "finalized declined invitation must project as removed/declined, never active Known chat"
+    );
 }
 
 #[test]
@@ -4175,4 +4238,276 @@ fn wave3_p1_33_and_p2_39_reinit_phase2_external_tree_and_confirmation_parity() {
         !bob_joined.summary.pending_confirmation,
         "accepted predecessor + explicit accept with no PQ conflict must clear pending_confirmation"
     );
+}
+
+#[test]
+fn p0_27_pending_confirmation_emits_zero_maintenance_and_refuses_mutators() {
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let (mut bob, _) = init_ready_session(&bob_keys, T0);
+
+    let (bob_kps, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 1)
+        .unwrap();
+    let bob_kp_ev = bob_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+
+    let created = alice
+        .create_group(
+            "Zero-Fetch Privacy Wall".to_string(),
+            String::new(),
+            vec!["wss://attacker-relay.example".to_string()],
+            Vec::new(),
+            vec![bob_kp_ev],
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            Vec::new(),
+            T0 + 2,
+        )
+        .expect("alice creates group");
+    let gid = created.summary.mls_group_id_hex.clone();
+    let bob_welcome = created.welcomes[0].clone();
+    let bob_ingest = deliver_welcome_to_session(&alice_keys, &bob_keys, &mut bob, bob_welcome, T0 + 3);
+    assert!(
+        bob_ingest
+            .auto_joined_group
+            .as_ref()
+            .is_some_and(|g| g.pending_confirmation),
+        "unsolicited inline Welcome must enter pending_confirmation=true"
+    );
+
+    // Advance clock well past Post-Join quiet window + jitter AND 30d periodic window.
+    let plan_early = bob
+        .run_maintenance_pass(T0 + 3_600)
+        .expect("maintenance pass +1h");
+    assert!(
+        plan_early.due_self_update_groups.is_empty(),
+        "P0-27: pending_confirmation group must emit ZERO scheduled SelfUpdate rotations"
+    );
+    let plan_late = bob
+        .run_maintenance_pass(T0 + 40 * 86_400)
+        .expect("maintenance pass +40d");
+    assert!(
+        plan_late.due_self_update_groups.is_empty(),
+        "P0-27: pending_confirmation group must NEVER schedule periodic rotation while unaccepted"
+    );
+
+    // Every outbound group mutator & MIP-05 push gossip must refuse while pending.
+    assert!(bob.stage_self_update(&gid, T0 + 40 * 86_400 + 1).is_err());
+    assert!(bob.get_epoch_pin(&gid).is_err());
+    assert!(
+        bob.encrypt_group_app_event(
+            &gid,
+            KIND_INNER_CHAT_RUMOR,
+            "should fail".to_string(),
+            Vec::new(),
+            T0 + 40 * 86_400 + 2,
+            None,
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        bob.stage_update_group_metadata(
+            &gid,
+            Some("renamed".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            T0 + 40 * 86_400 + 3,
+        )
+        .is_err()
+    );
+    assert!(
+        !bob.can_gossip_push_tokens_for_group(&gid)
+            .expect("push policy check"),
+        "P0-27: MIP-05 push token gossip must stay disabled while pending_confirmation=true"
+    );
+
+    // Once accepted at T_accept, enrollment starts fresh from T_accept (no instant trigger
+    // during the Post-Join grace window, then becomes due after grace window elapses).
+    let t_accept = T0 + 40 * 86_400 + 100;
+    let accepted = bob
+        .accept_pending_group_invitation(&gid, t_accept)
+        .expect("bob accepts invitation");
+    assert!(!accepted.summary.pending_confirmation);
+    let plan_immediate = bob
+        .run_maintenance_pass(t_accept + 10)
+        .expect("maintenance immediately after accept");
+    assert!(
+        plan_immediate.due_self_update_groups.is_empty(),
+        "Post-Join grace window must start at acceptance time, not Welcome receipt time"
+    );
+    let plan_after_grace = bob
+        .run_maintenance_pass(t_accept + 3_600)
+        .expect("maintenance after post-join grace");
+    assert!(
+        plan_after_grace.due_self_update_groups.contains(&gid),
+        "accepted group should schedule Post-Join rotation once grace window elapses"
+    );
+}
+
+#[test]
+fn w2_p1_11_admin_step_down_confirmation_and_zero_contact_local_decline() {
+    use nostrblue_protocol::marmot_types::MarmotDeclinePendingResult;
+
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let carol_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let (mut bob, _) = init_ready_session(&bob_keys, T0);
+    let (mut carol, _) = init_ready_session(&carol_keys, T0);
+
+    let (bob_kps, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 1)
+        .unwrap();
+    let bob_kp_ev = bob_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+    let (carol_kps, _) = carol
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 1)
+        .unwrap();
+    let carol_kp_ev = carol_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&carol_keys)
+        .unwrap();
+
+    // Alice invites Bob as a co-admin (`extra_admins = [bob]`) and Carol as a regular member.
+    let bob_hex = bob_keys.public_key().to_hex();
+    let carol_hex = carol_keys.public_key().to_hex();
+    let created = alice
+        .create_group(
+            "Admin Decline Test".to_string(),
+            String::new(),
+            vec!["wss://relay.example".to_string()],
+            vec![bob_hex.clone()],
+            vec![bob_kp_ev, carol_kp_ev],
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            Vec::new(),
+            T0 + 2,
+        )
+        .expect("alice creates group with bob co-admin");
+    let gid = created.summary.mls_group_id_hex.clone();
+
+    let bob_welcome = created
+        .welcomes
+        .iter()
+        .find(|w| w.recipient_pubkey_hex().eq_ignore_ascii_case(&bob_hex))
+        .unwrap()
+        .clone();
+    let carol_welcome = created
+        .welcomes
+        .iter()
+        .find(|w| w.recipient_pubkey_hex().eq_ignore_ascii_case(&carol_hex))
+        .unwrap()
+        .clone();
+
+    let _ = deliver_welcome_to_session(&alice_keys, &bob_keys, &mut bob, bob_welcome, T0 + 3);
+    let _ = deliver_welcome_to_session(&alice_keys, &carol_keys, &mut carol, carol_welcome, T0 + 3);
+
+    // 1. Bob (live co-admin alongside Alice) must receive `AdminStepDownRequired`
+    //    unless `confirm_admin_step_down == true`.
+    let first_attempt = bob
+        .stage_decline_pending_group_invitation(&gid, false, T0 + 4)
+        .expect("first decline attempt");
+    match first_attempt {
+        MarmotDeclinePendingResult::AdminStepDownRequired {
+            active_admin_count, ..
+        } => {
+            assert_eq!(active_admin_count, 2);
+        }
+        other => panic!("expected AdminStepDownRequired, got {other:?}"),
+    }
+
+    // Confirming admin step-down stages Leave and keeps durable Declined state.
+    let confirmed_attempt = bob
+        .stage_decline_pending_group_invitation(&gid, true, T0 + 5)
+        .expect("confirmed admin step-down decline");
+    assert!(matches!(
+        confirmed_attempt,
+        MarmotDeclinePendingResult::StagedLeave { .. }
+    ));
+
+    // 2. Carol uses zero-contact local "Ignore & Forget" without touching relays.
+    let local_res = carol
+        .decline_pending_group_invitation_local(&gid, T0 + 6)
+        .expect("carol zero-contact local decline");
+    assert!(
+        local_res
+            .groups
+            .as_ref()
+            .is_some_and(|gs| gs.iter().all(|g| g.mls_group_id_hex != gid)),
+        "zero-contact local decline must forget group locally via Engine::forget_group_local"
+    );
+}
+
+#[test]
+fn w2_p1_15_worker_dispatch_validates_mip05_xwing_and_reinit_external_tree() {
+    use nostrblue_marmot::worker_dispatch::dispatch_worker_request;
+    use nostrblue_protocol::marmot_types::{MarmotWorkerRequest, MarmotWorkerResponse};
+
+    let server_pk = Keys::generate().public_key().to_hex();
+    let mut slot: Option<MdkAccountSession> = None;
+
+    // 1. Malformed ML-KEM-768 coefficients (`0xFF` >= 3329) MUST fail trial X-Wing seal via RPC.
+    let bad_kem_hex = "ff".repeat(1_216);
+    let bad_res = dispatch_worker_request(
+        &mut slot,
+        MarmotWorkerRequest::ValidateMip05ServerConfig {
+            server_pubkey_hex: server_pk.clone(),
+            server_kem_pk_hex: bad_kem_hex,
+            server_key_id_hex: String::new(),
+            relay_hint: Some("wss://push.example.org".to_string()),
+        },
+    );
+    assert!(
+        bad_res.is_err(),
+        "malformed ML-KEM-768 key must be rejected fail-closed by ValidateMip05ServerConfig"
+    );
+
+    // 2. Valid X-Wing KEM key passes trial HPKE seal (`enc.len() == 1120`) and derives key ID.
+    let (_sk, valid_pk) = nostrblue_marmot::push_v2::generate_xwing_server_keypair()
+        .expect("generate X-Wing server keypair");
+    let ok_res = dispatch_worker_request(
+        &mut slot,
+        MarmotWorkerRequest::ValidateMip05ServerConfig {
+            server_pubkey_hex: server_pk.clone(),
+            server_kem_pk_hex: hex::encode(&valid_pk),
+            server_key_id_hex: String::new(),
+            relay_hint: Some("wss://push.example.org".to_string()),
+        },
+    )
+    .expect("valid X-Wing config must validate");
+    match ok_res {
+        MarmotWorkerResponse::Mip05ServerConfigValidated {
+            server_pubkey_hex,
+            server_key_id_hex,
+            relay_hint,
+        } => {
+            assert_eq!(server_pubkey_hex, server_pk);
+            assert_eq!(server_key_id_hex.len(), 16);
+            assert_eq!(relay_hint.as_deref(), Some("wss://push.example.org"));
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
 }

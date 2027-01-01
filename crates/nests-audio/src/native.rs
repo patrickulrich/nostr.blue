@@ -460,6 +460,224 @@ fn strip_quic_varint_prefix(frame: &[u8]) -> &[u8] {
     &frame[varint_len..]
 }
 
+/// Safe RAII wrapper around pure-Rust `unsafe-libopus` (BSD-3-Clause) eliminating
+/// native C `libopus` / `cmake` toolchain dependencies across Linux, macOS, Windows,
+/// and Android NDK builds.
+mod opus_codec {
+    use std::fmt;
+    use std::ptr::NonNull;
+    use unsafe_libopus::{
+        OPUS_ALLOC_FAIL, OPUS_APPLICATION_AUDIO, OPUS_BAD_ARG, OPUS_BUFFER_TOO_SMALL,
+        OPUS_INTERNAL_ERROR, OPUS_INVALID_PACKET, OPUS_INVALID_STATE, OPUS_OK,
+        OPUS_SET_BITRATE_REQUEST, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE,
+        OPUS_UNIMPLEMENTED, OpusDecoder, OpusEncoder, opus_decode_float, opus_decoder_create,
+        opus_decoder_destroy, opus_encode_float, opus_encoder_create, opus_encoder_ctl,
+        opus_encoder_destroy,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct OpusError(pub(super) i32);
+
+    impl fmt::Display for OpusError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let label = match self.0 {
+                OPUS_BAD_ARG => "invalid argument",
+                OPUS_BUFFER_TOO_SMALL => "output buffer too small",
+                OPUS_INTERNAL_ERROR => "internal error",
+                OPUS_INVALID_PACKET => "invalid packet",
+                OPUS_UNIMPLEMENTED => "unimplemented",
+                OPUS_INVALID_STATE => "invalid state",
+                OPUS_ALLOC_FAIL => "memory allocation failed",
+                _ => return write!(f, "opus error ({})", self.0),
+            };
+            write!(f, "opus {label} ({})", self.0)
+        }
+    }
+
+    impl std::error::Error for OpusError {}
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Channels {
+        Mono = 1,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Application {
+        Audio = OPUS_APPLICATION_AUDIO as isize,
+    }
+
+    pub(super) struct Encoder {
+        ptr: NonNull<OpusEncoder>,
+        channels: usize,
+    }
+
+    // SAFETY: `OpusEncoder` owns its heap allocation exclusively and uses no thread-local state.
+    unsafe impl Send for Encoder {}
+
+    impl Encoder {
+        pub(super) fn new(
+            sample_rate: u32,
+            channels: Channels,
+            application: Application,
+        ) -> Result<Self, OpusError> {
+            let fs = i32::try_from(sample_rate).map_err(|_| OpusError(OPUS_BAD_ARG))?;
+            let ch = channels as i32;
+            let app = application as i32;
+            let mut err: i32 = OPUS_OK;
+            // SAFETY: `opus_encoder_create` writes status to `err` and returns an owned
+            // heap pointer on success or null on failure.
+            let raw = unsafe { opus_encoder_create(fs, ch, app, &mut err) };
+            if err != OPUS_OK {
+                if !raw.is_null() {
+                    // SAFETY: Non-null pointer returned by `opus_encoder_create`.
+                    unsafe { opus_encoder_destroy(raw) };
+                }
+                return Err(OpusError(err));
+            }
+            let ptr = NonNull::new(raw).ok_or(OpusError(OPUS_ALLOC_FAIL))?;
+            Ok(Self {
+                ptr,
+                channels: channels as usize,
+            })
+        }
+
+        pub(super) fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), OpusError> {
+            let bps = i32::try_from(bitrate_bps).map_err(|_| OpusError(OPUS_BAD_ARG))?;
+            // SAFETY: `self.ptr` is uniquely borrowed and `OPUS_SET_BITRATE_REQUEST` expects an `i32`.
+            let rc = unsafe { opus_encoder_ctl!(self.ptr.as_ptr(), OPUS_SET_BITRATE_REQUEST, bps) };
+            if rc == OPUS_OK {
+                Ok(())
+            } else {
+                Err(OpusError(rc))
+            }
+        }
+
+        pub(super) fn set_signal_voice(&mut self) -> Result<(), OpusError> {
+            // SAFETY: `self.ptr` is uniquely borrowed and `OPUS_SET_SIGNAL_REQUEST` expects an `i32`.
+            let rc = unsafe {
+                opus_encoder_ctl!(
+                    self.ptr.as_ptr(),
+                    OPUS_SET_SIGNAL_REQUEST,
+                    OPUS_SIGNAL_VOICE
+                )
+            };
+            if rc == OPUS_OK {
+                Ok(())
+            } else {
+                Err(OpusError(rc))
+            }
+        }
+
+        pub(super) fn encode_float(
+            &mut self,
+            pcm: &[f32],
+            output: &mut [u8],
+        ) -> Result<usize, OpusError> {
+            if pcm.is_empty() || !pcm.len().is_multiple_of(self.channels) || output.is_empty() {
+                return Err(OpusError(OPUS_BAD_ARG));
+            }
+            let frame_size = i32::try_from(pcm.len() / self.channels)
+                .map_err(|_| OpusError(OPUS_BAD_ARG))?;
+            let max_bytes = i32::try_from(output.len()).map_err(|_| OpusError(OPUS_BAD_ARG))?;
+            // SAFETY: `pcm` contains `frame_size * self.channels` readable `f32` samples and
+            // `output` contains `max_bytes` writable bytes; `self.ptr` is uniquely borrowed.
+            let rc = unsafe {
+                opus_encode_float(
+                    self.ptr.as_ptr(),
+                    pcm.as_ptr(),
+                    frame_size,
+                    output.as_mut_ptr(),
+                    max_bytes,
+                )
+            };
+            if rc < 0 {
+                Err(OpusError(rc))
+            } else {
+                Ok(rc as usize)
+            }
+        }
+    }
+
+    impl Drop for Encoder {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated by `opus_encoder_create` and is freed once.
+            unsafe { opus_encoder_destroy(self.ptr.as_ptr()) };
+        }
+    }
+
+    pub(super) struct Decoder {
+        ptr: NonNull<OpusDecoder>,
+        channels: usize,
+    }
+
+    // SAFETY: `OpusDecoder` owns its heap allocation exclusively and uses no thread-local state.
+    unsafe impl Send for Decoder {}
+
+    impl Decoder {
+        pub(super) fn new(sample_rate: u32, channels: Channels) -> Result<Self, OpusError> {
+            let fs = i32::try_from(sample_rate).map_err(|_| OpusError(OPUS_BAD_ARG))?;
+            let ch = channels as i32;
+            let mut err: i32 = OPUS_OK;
+            // SAFETY: `opus_decoder_create` writes status to `err` and returns an owned
+            // heap pointer on success or null on failure.
+            let raw = unsafe { opus_decoder_create(fs, ch, &mut err) };
+            if err != OPUS_OK {
+                if !raw.is_null() {
+                    // SAFETY: Non-null pointer returned by `opus_decoder_create`.
+                    unsafe { opus_decoder_destroy(raw) };
+                }
+                return Err(OpusError(err));
+            }
+            let ptr = NonNull::new(raw).ok_or(OpusError(OPUS_ALLOC_FAIL))?;
+            Ok(Self {
+                ptr,
+                channels: channels as usize,
+            })
+        }
+
+        pub(super) fn decode_float(
+            &mut self,
+            packet: &[u8],
+            output: &mut [f32],
+            fec: bool,
+        ) -> Result<usize, OpusError> {
+            if packet.is_empty() {
+                return Err(OpusError(OPUS_INVALID_PACKET));
+            }
+            if output.is_empty() || !output.len().is_multiple_of(self.channels) {
+                return Err(OpusError(OPUS_BAD_ARG));
+            }
+            let frame_size = i32::try_from(output.len() / self.channels)
+                .map_err(|_| OpusError(OPUS_BAD_ARG))?;
+            let data_len = i32::try_from(packet.len()).map_err(|_| OpusError(OPUS_BAD_ARG))?;
+            // SAFETY: `packet` is readable for `data_len` bytes, `output` is writable for
+            // `frame_size * self.channels` `f32` samples, and `self.ptr` is uniquely borrowed.
+            let rc = unsafe {
+                opus_decode_float(
+                    self.ptr.as_ptr(),
+                    packet.as_ptr(),
+                    data_len,
+                    output.as_mut_ptr(),
+                    frame_size,
+                    i32::from(fec),
+                )
+            };
+            if rc < 0 {
+                Err(OpusError(rc))
+            } else {
+                Ok((rc as usize).saturating_mul(self.channels))
+            }
+        }
+    }
+
+    impl Drop for Decoder {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated by `opus_decoder_create` and is freed once.
+            unsafe { opus_decoder_destroy(self.ptr.as_ptr()) };
+        }
+    }
+}
+
 /// Both-attempts-failed error from [`decode_with_fallback`]: records why
 /// each wire interpretation was rejected so the drop warning says which
 /// one (or both) failed.
@@ -467,12 +685,12 @@ fn strip_quic_varint_prefix(frame: &[u8]) -> &[u8] {
 struct FrameDecodeError {
     /// Decoding the varint-stripped payload (the conforming
     /// `varint(ts) ++ opus_packet` wire format) failed with this.
-    stripped: opus::Error,
+    stripped: opus_codec::OpusError,
     /// Decoding the raw frame bytes (bare-Opus publisher fallback) failed
     /// with this; `None` when the retry was skipped because nothing was
     /// stripped (the bare interpretation is byte-identical to the first
     /// attempt).
-    bare: Option<opus::Error>,
+    bare: Option<opus_codec::OpusError>,
 }
 
 impl std::fmt::Display for FrameDecodeError {
@@ -498,7 +716,7 @@ impl std::fmt::Display for FrameDecodeError {
 /// the double attempt in one iteration is state-safe. The frame is
 /// dropped only when both interpretations fail.
 fn decode_with_fallback(
-    decoder: &mut opus::Decoder,
+    decoder: &mut opus_codec::Decoder,
     frame: &[u8],
     output: &mut [f32],
 ) -> Result<usize, FrameDecodeError> {
@@ -2091,10 +2309,10 @@ impl Engine {
         let mic_level = self.mic_level.clone();
         let is_muted = self.is_muted.clone();
         std::thread::spawn(move || {
-            let mut encoder = match opus::Encoder::new(
+            let mut encoder = match opus_codec::Encoder::new(
                 SAMPLE_RATE,
-                opus::Channels::Mono,
-                opus::Application::Audio,
+                opus_codec::Channels::Mono,
+                opus_codec::Application::Audio,
             ) {
                 Ok(e) => e,
                 Err(e) => {
@@ -2102,6 +2320,12 @@ impl Engine {
                     return;
                 }
             };
+            if let Err(e) = encoder.set_bitrate(AUDIO_BITRATE_BPS) {
+                log::warn!("Opus set_bitrate({}) failed: {}", AUDIO_BITRATE_BPS, e);
+            }
+            if let Err(e) = encoder.set_signal_voice() {
+                log::warn!("Opus set_signal_voice failed: {}", e);
+            }
             let mut raw_scratch = vec![0.0f32; 4096];
             let mut mono_scratch = Vec::with_capacity(OPUS_FRAME_SIZE * 2);
             let mut resampler = LinearResampler::new(hw_sample_rate, SAMPLE_RATE);
@@ -2452,7 +2676,8 @@ impl Engine {
                 last_frame_map: last_frame_map.clone(),
                 pubkey: pubkey_for_level.clone(),
             };
-            let mut decoder = match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
+            let mut decoder =
+                match opus_codec::Decoder::new(SAMPLE_RATE, opus_codec::Channels::Mono) {
                 Ok(d) => d,
                 Err(e) => {
                     log::error!("Opus decoder init failed: {}", e);
@@ -2741,9 +2966,12 @@ mod tests {
     /// the TOC-stripped interpretation is reliably invalid (see
     /// `decode_with_fallback_*` below).
     fn noisy_opus_packet() -> Vec<u8> {
-        let mut encoder =
-            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Audio)
-                .expect("encoder init");
+        let mut encoder = opus_codec::Encoder::new(
+            SAMPLE_RATE,
+            opus_codec::Channels::Mono,
+            opus_codec::Application::Audio,
+        )
+        .expect("encoder init");
         let mut seed = 0x1234_5678u32;
         let pcm: Vec<f32> = (0..OPUS_FRAME_SIZE)
             .map(|_| {
@@ -2767,7 +2995,8 @@ mod tests {
         // (conforming) interpretation.
         let mut frame = encode_quic_varint(1_234_567);
         frame.extend_from_slice(&packet);
-        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+        let mut decoder =
+            opus_codec::Decoder::new(SAMPLE_RATE, opus_codec::Channels::Mono).unwrap();
         let len = decode_with_fallback(&mut decoder, &frame, &mut output)
             .expect("varint-prefixed frame must decode");
         assert_eq!(len, OPUS_FRAME_SIZE);
@@ -2777,13 +3006,14 @@ mod tests {
         // check first, so the fallback below is genuinely exercised
         // rather than passing through the primary path.
         let stripped = strip_quic_varint_prefix(&packet);
-        let mut probe = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+        let mut probe = opus_codec::Decoder::new(SAMPLE_RATE, opus_codec::Channels::Mono).unwrap();
         assert!(
             probe.decode_float(stripped, &mut output, false).is_err(),
             "fixture must fail the stripped interpretation, otherwise the \
              bare fallback is not exercised by this test"
         );
-        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+        let mut decoder =
+            opus_codec::Decoder::new(SAMPLE_RATE, opus_codec::Channels::Mono).unwrap();
         let len = decode_with_fallback(&mut decoder, &packet, &mut output)
             .expect("bare packet must decode via the fallback retry");
         assert_eq!(len, OPUS_FRAME_SIZE);
@@ -2791,7 +3021,8 @@ mod tests {
 
     #[test]
     fn decode_with_fallback_drops_frames_invalid_under_both_interpretations() {
-        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+        let mut decoder =
+            opus_codec::Decoder::new(SAMPLE_RATE, opus_codec::Channels::Mono).unwrap();
         let mut output = vec![0f32; MAX_DECODE_SAMPLES];
 
         // Garbage with a strippable prefix (leading 0xFF → 8-byte varint):
@@ -3528,5 +3759,51 @@ mod tests {
             teardown_events,
             vec!["release_agc", "release_ns", "release_aec", "release_audio_record"]
         );
+    }
+
+    #[test]
+    fn pure_rust_opus_codec_round_trip_and_bounds_checks() {
+        let mut encoder = opus_codec::Encoder::new(
+            SAMPLE_RATE,
+            opus_codec::Channels::Mono,
+            opus_codec::Application::Audio,
+        )
+        .expect("create encoder");
+        encoder.set_bitrate(AUDIO_BITRATE_BPS).expect("set bitrate");
+        encoder.set_signal_voice().expect("set voice signal");
+
+        // Reject invalid sample rates and empty slices cleanly.
+        assert!(
+            opus_codec::Encoder::new(
+                44_100,
+                opus_codec::Channels::Mono,
+                opus_codec::Application::Audio,
+            )
+            .is_err()
+        );
+        assert!(opus_codec::Decoder::new(44_100, opus_codec::Channels::Mono).is_err());
+
+        let pcm: Vec<f32> = (0..OPUS_FRAME_SIZE)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin() * 0.4)
+            .collect();
+        let mut packet = vec![0u8; 4000];
+        assert!(encoder.encode_float(&[], &mut packet).is_err());
+        assert!(encoder.encode_float(&pcm, &mut []).is_err());
+
+        let encoded_len = encoder
+            .encode_float(&pcm, &mut packet)
+            .expect("encode 20ms frame");
+        assert!(encoded_len > 0 && encoded_len <= packet.len());
+
+        let mut decoder = opus_codec::Decoder::new(SAMPLE_RATE, opus_codec::Channels::Mono)
+            .expect("create decoder");
+        let mut decoded = vec![0.0f32; MAX_DECODE_SAMPLES];
+        assert!(decoder.decode_float(&[], &mut decoded, false).is_err());
+        assert!(decoder.decode_float(&packet[..encoded_len], &mut [], false).is_err());
+
+        let decoded_len = decoder
+            .decode_float(&packet[..encoded_len], &mut decoded, false)
+            .expect("decode 20ms frame");
+        assert_eq!(decoded_len, OPUS_FRAME_SIZE);
     }
 }

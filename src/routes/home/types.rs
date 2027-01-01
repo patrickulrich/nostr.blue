@@ -89,6 +89,17 @@ impl FeedType {
         }
     }
 
+    /// True when this feed is DVM-backed and should preserve the DVM's rank
+    /// ordering rather than re-sorting chronologically.
+    pub fn preserves_dvm_rank(&self) -> bool {
+        match self {
+            FeedType::Custom(def) => {
+                def.has_dvm_source() && def.sort_order != FeedSortOrder::Engagement
+            }
+            _ => false,
+        }
+    }
+
     pub fn relay_urls(&self) -> Vec<String> {
         match self {
             FeedType::RelayFeed { url, .. } => vec![url.clone()],

@@ -4,7 +4,7 @@
 //! adjustments, and weight/dimension normalization.
 
 use crate::sort::CompactSortExt;
-use crate::validation::safe_external_href;
+use crate::validation::{is_public_host, safe_external_href};
 use nostr::event::Event;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -28,6 +28,31 @@ pub fn sanitize_commerce_http_url(raw: &str) -> Option<String> {
         || trimmed.len() > 2_048
         || trimmed.chars().any(|c| c.is_control())
     {
+        return None;
+    }
+    safe_external_href(trimmed)
+}
+
+/// Strictly validate an encrypted digital-delivery or public-endpoint commerce URL:
+/// requires absolute `https://`, no embedded credentials, no control characters,
+/// length `<= 2048`, and a public host per [`is_public_host`] (rejecting `http://`,
+/// loopback, RFC1918/link-local IPs, `.local`, `.internal`, etc.).
+pub fn sanitize_public_https_commerce_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2_048
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if !is_public_host(&parsed) {
         return None;
     }
     safe_external_href(trimmed)
@@ -650,6 +675,32 @@ mod tests {
         ] {
             assert!(
                 sanitize_commerce_http_url(bad).is_none(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_public_https_commerce_url_enforces_https_and_public_host() {
+        assert_eq!(
+            sanitize_public_https_commerce_url("https://downloads.example.com/book.pdf").as_deref(),
+            Some("https://downloads.example.com/book.pdf")
+        );
+        for bad in [
+            "http://downloads.example.com/book.pdf",
+            "https://127.0.0.1/book.pdf",
+            "https://localhost/book.pdf",
+            "https://10.0.0.1/book.pdf",
+            "https://192.168.1.5/book.pdf",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/book.pdf",
+            "https://printer.local/book.pdf",
+            "https://user:pass@downloads.example.com/book.pdf",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                sanitize_public_https_commerce_url(bad).is_none(),
                 "expected '{bad}' to be rejected"
             );
         }

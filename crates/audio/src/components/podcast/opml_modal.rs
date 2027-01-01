@@ -11,6 +11,7 @@ use crate::hooks::{use_file_picker, FilePicked, FileSpec};
 use crate::services::podcast_index;
 use crate::stores::{nostr_client, podcast_subscription};
 use dioxus::prelude::*;
+use nostrblue_core::stores::ui::i18n::tr;
 use nostrblue_protocol::audio::opml::{parse_opml, OpmlFeed};
 use std::collections::HashSet;
 
@@ -153,7 +154,8 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
                 && let Ok(batch) = podcast_index::get_podcasts_batch_by_guid(&missing_guids).await
             {
                 for guid in missing_guids {
-                    if let Some(feed) = batch.get(&guid)
+                    let key = guid.trim().to_ascii_lowercase();
+                    if let Some(feed) = batch.get(&key)
                         && !feed.url.is_empty()
                     {
                         opml_feeds.push(OpmlFeed {
@@ -351,7 +353,7 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
                                 r#type: "button",
                                 class: "px-4 py-2 rounded-lg text-sm hover:bg-accent transition",
                                 onclick: move |_| on_close.call(()),
-                                "Close"
+                                {tr("common.close")}
                             }
                             button {
                                 r#type: "button",
@@ -381,7 +383,7 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
                                 r#type: "button",
                                 class: "px-4 py-2 rounded-lg text-sm hover:bg-accent transition",
                                 onclick: move |_| on_close.call(()),
-                                "Close"
+                                {tr("common.close")}
                             }
                             button {
                                 r#type: "button",

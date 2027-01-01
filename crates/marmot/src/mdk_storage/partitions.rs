@@ -117,11 +117,15 @@ pub struct StoredInvitationAdmission {
 }
 
 /// Durable app-projection confirmation state matching MDK `marmot-app`
-/// (`pending_confirmation`, `via_welcome_message_id_hex`, `welcomer_account_id_hex`).
+/// (`pending_confirmation`, `declined`, `via_welcome_message_id_hex`, `welcomer_account_id_hex`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredGroupConfirmation {
     #[serde(default)]
     pub pending_confirmation: bool,
+    #[serde(default)]
+    pub declined: bool,
+    #[serde(default)]
+    pub decline_leave_pending: bool,
     #[serde(default)]
     pub via_welcome_message_id_hex: Option<String>,
     #[serde(default)]
@@ -129,12 +133,16 @@ pub struct StoredGroupConfirmation {
 }
 
 /// Transition input for [`StoredGroupConfirmation::apply_confirmation_state`],
-/// matching MDK `marmot-app/src/groups.rs` 1:1.
+/// matching MDK `marmot-app/src/groups.rs` 1:1 with explicit durable `Declined`
+/// separation (so a failed Leave can never promote a declined group to Known).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupConfirmationProjection {
     Preserve,
     PendingWithoutWelcome,
     Accepted,
+    Declined {
+        leave_pending: bool,
+    },
     ReInitAutoAccepted {
         via_welcome_message_id_hex: String,
         welcomer_account_id_hex: Option<String>,
@@ -147,6 +155,13 @@ pub enum GroupConfirmationProjection {
 }
 
 impl StoredGroupConfirmation {
+    /// Returns `true` when this group is still unaccepted (either awaiting
+    /// confirmation or durably declined) and must stay behind the zero-fetch
+    /// privacy wall.
+    pub fn is_unaccepted(&self) -> bool {
+        self.pending_confirmation || self.declined
+    }
+
     /// Apply one confirmation state transition. Returns `true` iff the host
     /// should clear local archive intent (strictly for a non-replayed
     /// consented rejoin where `explicitly_confirmed == true`).
@@ -155,10 +170,20 @@ impl StoredGroupConfirmation {
             GroupConfirmationProjection::Preserve => false,
             GroupConfirmationProjection::PendingWithoutWelcome => {
                 self.pending_confirmation = true;
+                self.declined = false;
+                self.decline_leave_pending = false;
                 false
             }
             GroupConfirmationProjection::Accepted => {
                 self.pending_confirmation = false;
+                self.declined = false;
+                self.decline_leave_pending = false;
+                false
+            }
+            GroupConfirmationProjection::Declined { leave_pending } => {
+                self.pending_confirmation = leave_pending;
+                self.declined = true;
+                self.decline_leave_pending = leave_pending;
                 false
             }
             GroupConfirmationProjection::ReInitAutoAccepted {
@@ -166,6 +191,8 @@ impl StoredGroupConfirmation {
                 welcomer_account_id_hex,
             } => {
                 self.pending_confirmation = false;
+                self.declined = false;
+                self.decline_leave_pending = false;
                 self.via_welcome_message_id_hex = Some(via_welcome_message_id_hex);
                 if let Some(welcomer) = welcomer_account_id_hex {
                     self.welcomer_account_id_hex = Some(welcomer);
@@ -178,10 +205,10 @@ impl StoredGroupConfirmation {
                 welcomer_account_id_hex,
             } => {
                 // Short-circuit only on a true replay: an already-resolved
-                // group (accepted or declined, so `pending_confirmation == false`)
-                // whose recorded welcome id matches the incoming one. A genuine
-                // re-invite carries a *different* `via_welcome` id and MUST
-                // re-surface as pending even though MLS auto-joined.
+                // group (accepted or finalized decline) whose recorded welcome
+                // id matches the incoming one. A genuine re-invite carries a
+                // *different* `via_welcome` id and MUST re-surface as pending
+                // even though MLS auto-joined.
                 if !self.pending_confirmation
                     && self.via_welcome_message_id_hex.as_deref()
                         == Some(via_welcome_message_id_hex.as_str())
@@ -189,6 +216,8 @@ impl StoredGroupConfirmation {
                     return false;
                 }
                 self.pending_confirmation = !explicitly_confirmed;
+                self.declined = false;
+                self.decline_leave_pending = false;
                 self.via_welcome_message_id_hex = Some(via_welcome_message_id_hex);
                 self.welcomer_account_id_hex = welcomer_account_id_hex;
                 explicitly_confirmed
@@ -528,6 +557,12 @@ pub struct StoredPendingRatchetTreeWelcome {
     pub reference: RatchetTreeReference,
     #[zeroize(skip)]
     pub info: MarmotPendingWelcomeInfo,
+    /// Authenticated predecessor `encrypted-media.v2` Blossom endpoints, populated
+    /// strictly when `RatchetTreeFetchInspection::Ready` matched a `ReInit`
+    /// predecessor that is already accepted (`!pending_confirmation && !declined`).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub reinit_predecessor_blossom_endpoints: Vec<String>,
 }
 
 /// Validated single-use private KeyPackage handed off by a linked sibling over

@@ -4,6 +4,7 @@
 //! Supports both V3 (cashuA) and V4 (cashuB) token formats.
 use crate::components::icons::WalletIcon;
 use crate::stores::nostr_client::HAS_SIGNER;
+use crate::stores::ui::i18n::tr;
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use dioxus::prelude::*;
 use nostrblue_protocol::cashu_types::{
@@ -316,9 +317,9 @@ pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
                         class: "px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 rounded-full text-sm font-medium transition cursor-pointer",
                         onclick: handle_copy,
                         if *copied.read() {
-                            "Copied!"
+                            {tr("common.copied")}
                         } else {
-                            "Copy"
+                            {tr("common.copy")}
                         }
                     }
                 }
@@ -345,9 +346,9 @@ pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
                         class: "px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 rounded-full text-sm font-medium transition cursor-pointer",
                         onclick: handle_copy,
                         if *copied.read() {
-                            "Copied!"
+                            {tr("common.copied")}
                         } else {
-                            "Copy"
+                            {tr("common.copy")}
                         }
                     }
                 }

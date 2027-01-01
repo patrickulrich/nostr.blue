@@ -188,10 +188,17 @@ pub fn initial_candidates(uri: &BlossomUri) -> Vec<String> {
 }
 
 /// Whether `url` is a safe remote Blossom URL (public host, no embedded
-/// credentials, `https://` or public `http://` when allowed, `.onion` HTTP
-/// gated on an active native proxy).
+/// credentials, `https://` or public `http://` when allowed, `.onion`
+/// gated on an active native Tor/SOCKS5 proxy for both `http://` and `https://`).
 pub fn is_safe_remote_blossom_url(url: &Url) -> bool {
     if is_https_page() && url.scheme() != "https" {
+        return false;
+    }
+    if url
+        .host_str()
+        .is_some_and(crate::platform::http::is_onion_host)
+        && !crate::platform::http::is_proxy_active()
+    {
         return false;
     }
     crate::platform::http::validate_media_download_url(url.as_str(), true).is_ok()
@@ -362,43 +369,68 @@ pub async fn head_probe(url: &str, expected_size: Option<u64>) -> ProbeOutcome {
             return ProbeOutcome::Unknown("Blocked private or invalid Blossom URL".to_string());
         }
     };
-    let allowed = is_allowed_local_cache_url(url) || is_safe_remote_blossom_url(&parsed_url);
+    let is_local_cache = is_allowed_local_cache_url(url);
+    let allowed = is_local_cache || is_safe_remote_blossom_url(&parsed_url);
     if !allowed {
         return ProbeOutcome::Unknown("Blocked private or invalid Blossom URL".to_string());
     }
-    let client = match http_client() {
-        Ok(c) => c,
-        Err(e) => return ProbeOutcome::Unknown(format!("http client: {e}")),
-    };
     #[cfg(not(target_arch = "wasm32"))]
-    let resp = if let Some(sha256) = bud03::extract_sha256(parsed_url.path()) {
-        match nostr_blossom::client::send_following_same_hash_redirects(
-            &client,
-            reqwest::Method::HEAD,
-            parsed_url,
-            reqwest::header::HeaderMap::new(),
-            sha256,
-            Some(nostr_blossom::client::BLOB_PROBE_TIMEOUT),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return ProbeOutcome::Unknown(e.to_string()),
-        }
-    } else {
+    let resp = if is_local_cache {
+        let client = match http_client() {
+            Ok(c) => c,
+            Err(e) => return ProbeOutcome::Unknown(format!("http client: {e}")),
+        };
         match crate::platform::http::send_with_timeout(client.head(url), "probe blossom blob")
             .await
         {
             Ok(r) => r,
             Err(e) => return ProbeOutcome::Unknown(e),
         }
+    } else if let Some(sha256) = bud03::extract_sha256(parsed_url.path()) {
+        match blossom_store::transfer::send_blossom_request_pinned_redirects(
+            reqwest::Method::HEAD,
+            parsed_url,
+            reqwest::header::HeaderMap::new(),
+            sha256,
+            nostr_blossom::client::BLOB_PROBE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return ProbeOutcome::Unknown(e),
+        }
+    } else {
+        let client = match blossom_store::transfer::blossom_http_client_for_url(
+            &parsed_url,
+            nostr_blossom::client::BLOB_PROBE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return ProbeOutcome::Unknown(e),
+        };
+        match crate::platform::http::send_with_timeout(
+            client.head(parsed_url.as_str()),
+            "probe blossom blob",
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return ProbeOutcome::Unknown(e),
+        }
     };
     #[cfg(target_arch = "wasm32")]
-    let resp = match crate::platform::http::send_with_timeout(client.head(url), "probe blossom blob")
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return ProbeOutcome::Unknown(e),
+    let resp = {
+        let client = match http_client() {
+            Ok(c) => c,
+            Err(e) => return ProbeOutcome::Unknown(format!("http client: {e}")),
+        };
+        match crate::platform::http::send_with_timeout(client.head(url), "probe blossom blob")
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return ProbeOutcome::Unknown(e),
+        }
     };
     let status = resp.status();
     if status.is_success() {
@@ -554,7 +586,9 @@ pub async fn try_reactive_read_auth_fetch(
     let Ok(parsed_url) = Url::parse(url.trim()) else {
         return ReadAuthFetchOutcome::NotApplicable;
     };
-    if !is_safe_remote_blossom_url(&parsed_url) {
+    if !is_safe_remote_blossom_url(&parsed_url)
+        || !blossom_store::auth::is_valid_read_auth_transport_url(parsed_url.as_str())
+    {
         return ReadAuthFetchOutcome::NotApplicable;
     }
     let sha256 = expected_sha256
@@ -570,6 +604,17 @@ pub async fn try_reactive_read_auth_fetch(
         return ReadAuthFetchOutcome::NotApplicable;
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let client = match blossom_store::transfer::blossom_http_client_for_url(
+        &parsed_url,
+        crate::platform::http::REQUEST_TIMEOUT,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return ReadAuthFetchOutcome::Failed(format!("http client: {e}")),
+    };
+    #[cfg(target_arch = "wasm32")]
     let client = match http_client() {
         Ok(c) => c,
         Err(e) => return ReadAuthFetchOutcome::Failed(format!("http client: {e}")),
@@ -601,7 +646,7 @@ pub async fn try_reactive_read_auth_fetch(
         return ReadAuthFetchOutcome::NotApplicable;
     }
 
-    // Step 2: Policy check — configured Blossom servers or explicitly consented hosts only.
+    // Step 2: Policy check — configured Blossom servers or explicitly consented origins only.
     let configured_servers = peek_servers();
     let consented_hosts = peek_consented_read_auth_hosts();
     if !is_host_allowed_for_read_auth(
@@ -617,7 +662,9 @@ pub async fn try_reactive_read_auth_fetch(
         };
     }
 
-    // Step 3: Sign strictly scoped BUD-11 `t=get` token and fetch verified bytes.
+    // Step 3: Sign strictly scoped BUD-11 `t=get` token and fetch verified bytes
+    // with HTTP redirects disabled (`Policy::none()` on native; `RequestRedirect::Manual`
+    // rejecting 3xx/`opaqueredirect` on WASM) so signed tokens never leak cross-origin.
     if nostr_client::get_signer().is_none() {
         return ReadAuthFetchOutcome::SignerRequired { host };
     }
@@ -626,28 +673,62 @@ pub async fn try_reactive_read_auth_fetch(
         Err(e) => return ReadAuthFetchOutcome::Failed(e),
     };
 
-    let req = client
-        .get(parsed_url.as_str())
-        .header(reqwest::header::AUTHORIZATION, auth_header);
-    let resp = match crate::platform::http::send_with_timeout(req, "fetch blossom blob with read auth").await {
-        Ok(r) => r,
-        Err(e) => return ReadAuthFetchOutcome::Failed(e),
-    };
-    if !resp.status().is_success() {
-        return ReadAuthFetchOutcome::Failed(format!("HTTP {}", resp.status()));
-    }
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let bytes =
-        match crate::platform::http::read_response_bytes_bounded(resp, MAX_READ_AUTH_BLOB_BYTES)
-            .await
+    #[cfg(not(target_arch = "wasm32"))]
+    let (content_type, bytes) = {
+        let req = client
+            .get(parsed_url.as_str())
+            .header(reqwest::header::AUTHORIZATION, auth_header);
+        let resp =
+            match crate::platform::http::send_with_timeout(req, "fetch blossom blob with read auth")
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return ReadAuthFetchOutcome::Failed(e),
+            };
+        if !resp.status().is_success() {
+            return ReadAuthFetchOutcome::Failed(format!("HTTP {}", resp.status()));
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let b = match crate::platform::http::read_response_bytes_bounded(
+            resp,
+            MAX_READ_AUTH_BLOB_BYTES,
+        )
+        .await
         {
             Ok(b) => b,
             Err(e) => return ReadAuthFetchOutcome::Failed(e),
         };
+        (ct, b)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (content_type, bytes) = {
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(reqwest::header::AUTHORIZATION, auth_header);
+        let (status, resp_headers, b) = match nostr_blossom::client::fetch_no_redirect_bounded(
+            reqwest::Method::GET,
+            parsed_url.clone(),
+            hdrs,
+            Some(crate::platform::http::REQUEST_TIMEOUT),
+            MAX_READ_AUTH_BLOB_BYTES as u64,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => return ReadAuthFetchOutcome::Failed(e.to_string()),
+        };
+        if !status.is_success() {
+            return ReadAuthFetchOutcome::Failed(format!("HTTP {status}"));
+        }
+        let ct = resp_headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (ct, b)
+    };
     let actual_sha = blossom_store::calculate_sha256(&bytes);
     if !actual_sha.eq_ignore_ascii_case(&sha256) {
         return ReadAuthFetchOutcome::Failed(format!(
@@ -804,5 +885,31 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, ReadAuthFetchOutcome::NotApplicable);
+    }
+
+    #[tokio::test]
+    async fn reactive_read_auth_refuses_cleartext_http_and_unproxied_onion_before_network() {
+        for blocked in [
+            format!("http://media.example.com/{HASH}.png"),
+            format!("http://example123456.onion/{HASH}.png"),
+            format!("https://example123456.onion/{HASH}.png"),
+        ] {
+            let outcome =
+                try_reactive_read_auth_fetch(&blocked, Some(HASH), ReadAuthContext::PublicMedia)
+                    .await;
+            assert_eq!(
+                outcome,
+                ReadAuthFetchOutcome::NotApplicable,
+                "reactive read-auth must refuse {blocked} before network"
+            );
+        }
+        assert!(
+            !is_safe_remote_blossom_url(&Url::parse(&format!("https://example123456.onion/{HASH}.png")).unwrap()),
+            "unproxied https://*.onion must be blocked by is_safe_remote_blossom_url"
+        );
+        assert!(
+            !is_safe_remote_blossom_url(&Url::parse(&format!("http://example123456.onion/{HASH}.png")).unwrap()),
+            "unproxied http://*.onion must be blocked by is_safe_remote_blossom_url"
+        );
     }
 }

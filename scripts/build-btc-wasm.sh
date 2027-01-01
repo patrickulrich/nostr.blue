@@ -13,6 +13,7 @@ mkdir -p "$OUT_DIR"
 echo "==> Building nostrblue-btc-wasm (wasm32-unknown-unknown, release)..."
 export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
 cargo build \
+  --locked \
   --manifest-path "$BTC_WASM_DIR/Cargo.toml" \
   --target wasm32-unknown-unknown \
   --release
