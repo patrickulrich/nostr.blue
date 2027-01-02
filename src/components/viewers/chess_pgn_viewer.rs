@@ -51,49 +51,64 @@ pub fn ChessPgnViewer(note_id: String) -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut show_comment_composer = use_signal(|| false);
+    let guard = crate::hooks::use_stale_guard::use_stale_guard();
     let thread = use_comment_thread(use_memo(move || {
         chess_event.read().clone().map(|event| event.id)
     }));
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
-    use_effect(use_reactive!(|note_id| {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        spawn(async move {
+    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    use_effect(use_reactive(
+        (&note_id, &client_initialized),
+        move |(note_id, initialized)| {
+            if !initialized {
+                return;
+            }
+            let stamp = guard.bump();
             loading.set(true);
             error.set(None);
-            let resolved_id = crate::utils::nips::chess::parse_game_id(&note_id)
-                .and_then(|hex| EventId::from_hex(&hex).ok());
-            let Some(eid) = resolved_id else {
-                error.set(Some("Invalid note ID".to_string()));
-                loading.set(false);
-                return;
-            };
-            match fetch_chess_pgn_by_id(eid).await {
-                Ok(Some(event)) => {
-                    match GameState::from_pgn(&event.content) {
-                        Ok((gs, tags)) => {
-                            game_state.set(gs);
-                            pgn_headers.set(tags);
-                            chess_event.set(Some(event));
-                        }
-                        Err(e) => error.set(Some(e)),
+            chess_event.set(None);
+            spawn(async move {
+                let resolved_id = crate::utils::nips::chess::parse_game_id(&note_id)
+                    .and_then(|hex| EventId::from_hex(&hex).ok());
+                let Some(eid) = resolved_id else {
+                    if !guard.is_stale(stamp) {
+                        error.set(Some("Invalid note ID".to_string()));
+                        loading.set(false);
                     }
-                    loading.set(false);
+                    return;
+                };
+                match fetch_chess_pgn_by_id(eid).await {
+                    Ok(Some(event)) => {
+                        if guard.is_stale(stamp) {
+                            return;
+                        }
+                        match GameState::from_pgn(&event.content) {
+                            Ok((gs, tags)) => {
+                                game_state.set(gs);
+                                pgn_headers.set(tags);
+                                chess_event.set(Some(event));
+                            }
+                            Err(e) => error.set(Some(e)),
+                        }
+                        loading.set(false);
+                    }
+                    Ok(None) => {
+                        if !guard.is_stale(stamp) {
+                            // Leave `error` as `None` so `ViewerShell` renders `ViewerNotFound`.
+                            loading.set(false);
+                        }
+                    }
+                    Err(e) => {
+                        if !guard.is_stale(stamp) {
+                            error.set(Some(e));
+                            loading.set(false);
+                        }
+                    }
                 }
-                Ok(None) => {
-                    error.set(Some("Chess game not found".to_string()));
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(e));
-                    loading.set(false);
-                }
-            }
-        });
-    }));
+            });
+        },
+    ));
 
     let headers = pgn_headers.read();
     let white = pgn_tag_value(&headers, "White").unwrap_or_else(|| "?".to_string());

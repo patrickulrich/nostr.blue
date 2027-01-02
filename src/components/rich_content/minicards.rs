@@ -9,16 +9,17 @@ use crate::stores::ui::emoji_store::EmojiSet;
 use crate::stores::social::channel_store::{get_channel_display_info, parse_channel_creation};
 use crate::utils::article_meta::{get_image, get_summary, get_title};
 use crate::utils::nips::nip19_urls::note_route_id_with_kind;
+#[cfg(feature = "code_hosting")]
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest};
 use crate::utils::nip58::BadgeDefinition;
 use crate::utils::nip99::{Product, ProductCollection, ProductReview};
 use crate::utils::nkbip03::Citation;
-use crate::utils::radio::{get_ranked_stream_urls, RadioStation};
+use crate::utils::radio::RadioStation;
 use crate::utils::recipe::RecipeMetadata;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::hover_card::{HoverCard, HoverCardContent, HoverCardTrigger};
-use dioxus_primitives::ContentSide;
+use nostrblue_ui::hover_card::{HoverCard, HoverCardContent, HoverCardTrigger};
+use nostrblue_ui::ContentSide;
 use nostr::nips::nip10::Nip10Tag;
 use nostr::prelude::{Event, Metadata, ToBech32};
 
@@ -143,7 +144,7 @@ pub(super) fn render_wiki_minicard(
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -165,27 +166,30 @@ pub(super) fn render_wiki_minicard(
 /// Render a product minicard with HoverCard preview
 pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &Event) -> Element {
     let title = product.title.clone();
-    let price_display = if product.price.is_sats() {
-        Some(format!("{}", product.price.amount as u64))
-    } else {
-        None
-    };
+    let price_display = product.price.display();
+    let status = product.listing_status();
     let image_url = product
         .images
         .first()
         .map(|i| i.url.clone())
         .filter(|u| is_valid_http_url(u));
     let naddr_owned = naddr.to_string();
+    #[cfg(feature = "marketplace")]
+    let dest = Route::ShopProductDetail {
+        naddr: naddr_owned.clone(),
+    };
+    #[cfg(not(feature = "marketplace"))]
+    let dest = Route::AddressViewer {
+        address: naddr_owned.clone(),
+    };
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             Link {
-                to: Route::ShopProductDetail {
-                    naddr: naddr_owned.clone(),
-                },
-                class: "flex items-center gap-2 p-2 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
-                div { class: "w-10 h-10 rounded bg-muted shrink-0 overflow-hidden",
+                to: dest,
+                class: "flex items-center gap-2.5 p-2 bg-card border border-border rounded-xl hover:bg-accent/50 transition",
+                div { class: "w-11 h-11 rounded-lg bg-muted shrink-0 overflow-hidden",
                     if let Some(ref img) = image_url {
                         img {
                             src: "{img}",
@@ -200,29 +204,32 @@ pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &E
                     }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm truncate", "{title}" }
-                    if let Some(ref price) = price_display {
-                        p { class: "text-xs text-primary font-semibold", "⚡ {price} sats" }
+                    div { class: "flex items-center gap-1.5",
+                        p { class: "font-medium text-sm text-foreground truncate", "{title}" }
+                        if let Some(lbl) = status.badge_label() {
+                            span { class: "px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0",
+                                "{lbl}"
+                            }
+                        }
                     }
+                    p { class: "text-xs text-primary font-semibold tabular-nums", "{price_display}" }
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
-                        class: "w-80 p-4 bg-popover border border-border rounded-lg shadow-lg",
+                        class: "w-80 p-4 bg-popover border border-border rounded-xl shadow-lg",
                         if let Some(ref img) = image_url {
                             img {
                                 src: "{img}",
                                 alt: "{title}",
-                                class: "w-full aspect-square object-cover rounded mb-2",
+                                class: "w-full aspect-square object-cover rounded-lg mb-2",
                             }
                         }
-                        h4 { class: "font-bold mb-1", "{title}" }
-                        if let Some(ref price) = price_display {
-                            p { class: "text-lg text-primary font-semibold", "⚡ {price} sats" }
-                        }
+                        h4 { class: "font-bold text-foreground mb-1", "{title}" }
+                        p { class: "text-base text-primary font-semibold tabular-nums", "{price_display}" }
                         if let Some(summary) = &product.summary {
                             p { class: "text-sm text-muted-foreground mt-2 line-clamp-2",
                                 "{summary}"
@@ -266,7 +273,7 @@ pub(super) fn render_badge_minicard(badge: &BadgeDefinition, naddr: &str) -> Ele
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -433,7 +440,7 @@ pub(super) fn render_track_minicard(track: &NostrTrack, naddr: &str) -> Element 
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -496,7 +503,7 @@ pub(super) fn render_playlist_minicard(playlist: &NostrPlaylist, naddr: &str) ->
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -590,22 +597,14 @@ pub(super) fn render_radio_station_minicard(station: &RadioStation, naddr: &str)
     let station_id = station.coordinate.clone();
     let handle_play = move |_: MouseEvent| {
         let player_state = MUSIC_PLAYER.read();
-        if let Some(ref current) = player_state.current_track {
-            if current.id == station_id && player_state.is_playing {
+        if let Some(ref current) = player_state.current_track
+            && current.id == station_id && player_state.is_playing {
                 drop(player_state);
                 music_player::toggle_play();
                 return;
             }
-        }
         drop(player_state);
-        let ranked_streams = get_ranked_stream_urls(&station_for_play.streams);
-        if ranked_streams.is_empty() {
-            log::warn!("Station has no available streams: {}", station_for_play.name);
-            return;
-        }
-        music_player::set_available_streams(ranked_streams);
-        let music_track = station_for_play.clone().into();
-        music_player::play_track(music_track, None, None);
+        music_player::play_radio_station(&station_for_play, None);
     };
     rsx! {
         div {
@@ -639,7 +638,7 @@ pub(super) fn render_radio_station_minicard(station: &RadioStation, naddr: &str)
                 button {
                     class: "shrink-0 w-9 h-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center hover:bg-primary/90 transition",
                     onclick: handle_play,
-                    span { class: "w-4 h-4", dangerous_inner_html: icons::PLAY }
+                    icons::PlayIcon { class: "w-4 h-4" }
                 }
             }
         }
@@ -694,7 +693,7 @@ pub(super) fn render_recipe_minicard(
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -815,7 +814,7 @@ pub(super) fn render_publication_minicard(pub_index: &PublicationIndex, naddr: &
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -880,7 +879,7 @@ pub(super) fn render_pinboard_minicard(board: &Pinboard, naddr: &str) -> Element
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -910,31 +909,47 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
     let title = collection.title.clone();
     let description = collection.description.clone();
     let product_count = collection.products.len();
+    let image_url = collection.image.clone().filter(|u| is_valid_http_url(u));
     let naddr_owned = naddr.to_string();
+    #[cfg(feature = "marketplace")]
+    let dest = Route::ShopCollection {
+        naddr: naddr_owned.clone(),
+    };
+    #[cfg(not(feature = "marketplace"))]
+    let dest = Route::AddressViewer {
+        address: naddr_owned.clone(),
+    };
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             Link {
-                to: Route::ShopCollection {
-                    naddr: naddr_owned.clone(),
-                },
-                class: "flex items-center gap-2 p-2 border border-border rounded-lg hover:bg-accent/50 transition",
-                div { class: "w-10 h-10 rounded bg-accent/20 shrink-0 flex items-center justify-center",
-                    icons::ShoppingBagIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
+                to: dest,
+                class: "flex items-center gap-2.5 p-2 bg-card border border-border rounded-xl hover:bg-accent/50 transition",
+                div { class: "w-10 h-10 rounded-lg bg-muted shrink-0 overflow-hidden flex items-center justify-center",
+                    if let Some(ref img) = image_url {
+                        img {
+                            src: "{img}",
+                            alt: "{title}",
+                            class: "w-full h-full object-cover",
+                            loading: "lazy",
+                        }
+                    } else {
+                        icons::ShoppingBagIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
+                    }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm truncate", "🛍️ {title}" }
-                    p { class: "text-xs text-muted-foreground", "{product_count} products" }
+                    p { class: "font-medium text-sm text-foreground truncate", "{title}" }
+                    p { class: "text-xs text-muted-foreground", "Collection · {product_count} products" }
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
-                        class: "w-64 p-4 bg-popover border border-border rounded-lg shadow-lg",
-                        h4 { class: "font-bold mb-1", "{title}" }
+                        class: "w-64 p-4 bg-popover border border-border rounded-xl shadow-lg",
+                        h4 { class: "font-bold text-foreground mb-1", "{title}" }
                         p { class: "text-sm text-primary font-medium", "{product_count} products" }
                         if let Some(ref desc) = description {
                             p { class: "text-sm text-muted-foreground mt-1 line-clamp-2",
@@ -951,32 +966,37 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
 /// Render a product review minicard with HoverCard preview
 pub(super) fn render_review_minicard(review: &ProductReview, _naddr: &str) -> Element {
     let content = review.content.clone();
-    let rating = review.thumb_rating;
-    let rating_display = if rating >= 0.5 { "👍" } else { "👎" };
-    let quality_str = review.quality_rating.map(|q| format!("{:.0}%", q * 100.0));
-    let value_str = review.value_rating.map(|v| format!("{:.0}%", v * 100.0));
+    let stars = (review.total_score() * 5.0).clamp(0.0, 5.0);
+    let stars_str = format!("{stars:.1}/5");
+    let quality_str = review.quality_rating.map(|q| format!("{:.1}/5", q * 5.0));
+    let value_str = review.value_rating.map(|v| format!("{:.1}/5", v * 5.0));
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
-            div { class: "flex items-center gap-2 p-2 border border-border rounded-lg bg-card",
-                div { class: "w-8 h-8 rounded bg-muted shrink-0 flex items-center justify-center",
-                    span { class: "text-lg", "{rating_display}" }
+            div { class: "flex items-center gap-2.5 p-2 border border-border rounded-xl bg-card",
+                div { class: "w-9 h-9 rounded-lg bg-amber-500/12 text-amber-500 shrink-0 flex flex-col items-center justify-center",
+                    icons::StarIcon { class: "w-4 h-4".to_string() }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm", "Product Review" }
+                    div { class: "flex items-center gap-2",
+                        p { class: "font-medium text-sm text-foreground", "Product Review" }
+                        span { class: "text-xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums",
+                            "{stars_str}"
+                        }
+                    }
                     p { class: "text-xs text-muted-foreground truncate", "{content}" }
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
                         class: "w-64 p-4 bg-popover border border-border rounded-lg shadow-lg",
                         div { class: "flex items-center gap-2 mb-2",
-                            span { class: "text-2xl", "{rating_display}" }
-                            span { class: "font-bold", "Product Review" }
+                            icons::StarIcon { class: "w-5 h-5 text-amber-500".to_string() }
+                            span { class: "font-bold text-foreground", "Product Review · {stars_str}" }
                         }
                         if !content.is_empty() {
                             p { class: "text-sm text-muted-foreground line-clamp-4",
@@ -997,6 +1017,7 @@ pub(super) fn render_review_minicard(review: &ProductReview, _naddr: &str) -> El
 }
 
 /// Render a Git Issue minicard with HoverCard preview
+#[cfg(feature = "code_hosting")]
 pub(super) fn render_issue_minicard(issue: &Issue) -> Element {
     let title = issue.display_title();
     let status = issue.status;
@@ -1030,7 +1051,7 @@ pub(super) fn render_issue_minicard(issue: &Issue) -> Element {
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -1055,6 +1076,7 @@ pub(super) fn render_issue_minicard(issue: &Issue) -> Element {
 }
 
 /// Render a Git PR minicard with HoverCard preview
+#[cfg(feature = "code_hosting")]
 pub(super) fn render_pr_minicard(pr: &PullRequest) -> Element {
     let title = if pr.is_cover_letter {
         pr.content
@@ -1095,7 +1117,7 @@ pub(super) fn render_pr_minicard(pr: &PullRequest) -> Element {
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -1204,7 +1226,7 @@ pub(super) fn render_comment_minicard(event: &Event, metadata: Option<&Metadata>
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -1259,7 +1281,7 @@ pub(super) fn render_channel_minicard(event: &Event, channel_id: &str) -> Elemen
                     }
                 }
                 div { class: "absolute bottom-1 right-1",
-                    HoverCard { open: Signal::new(None),
+                    HoverCard {
                         HoverCardTrigger { NostrBlueMiniLogo {} }
                         HoverCardContent {
                             side: ContentSide::Top,
@@ -1300,39 +1322,59 @@ pub(super) fn render_channel_minicard(event: &Event, channel_id: &str) -> Elemen
     }
 }
 
-/// Render a citation minicard with HoverCard preview
+/// Render a citation minicard with HoverCard preview and click-through to `Route::CitationDetail`.
 pub(super) fn render_citation_minicard(citation: &Citation) -> Element {
     let base = citation.base();
     let title = base.title.clone();
     let author = base.author.clone();
     let citation_type = citation.citation_type();
     let style = get_citation_style(&citation_type);
-    let type_icon = style.emoji;
     let type_text = style.label;
     let type_color = style.text_class;
+    let target_id = nostr_sdk::prelude::EventId::from_hex(&base.event_id)
+        .ok()
+        .and_then(|id| {
+            let mut nev = nostr::nips::nip19::Nip19Event::new(id)
+                .kind(nostr_sdk::prelude::Kind::Custom(citation.kind()));
+            if let Ok(pk) = nostr_sdk::prelude::PublicKey::from_hex(&base.pubkey) {
+                nev = nev.author(pk);
+            }
+            nev.to_bech32().ok()
+        })
+        .unwrap_or_else(|| base.event_id.clone());
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
-            div { class: "flex items-center gap-2 p-2 border border-border rounded-lg bg-card",
-                div { class: "w-8 h-8 rounded bg-muted shrink-0 flex items-center justify-center",
-                    span { class: "text-sm", "{type_icon}" }
+            Link {
+                to: Route::CitationDetail { naddr: target_id },
+                class: "flex items-center gap-2.5 p-2.5 border border-border/70 rounded-xl bg-card hover:border-primary/40 transition",
+                div { class: "w-8 h-8 rounded-lg shrink-0 flex items-center justify-center {style.badge_class()}",
+                    crate::components::citation::card::CitationTypeIcon {
+                        citation_type: citation_type.clone(),
+                        class: "w-4 h-4".to_string(),
+                    }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm truncate", "{title}" }
+                    p { class: "font-medium text-sm text-foreground truncate",
+                        if title.is_empty() { "Untitled Citation" } else { "{title}" }
+                    }
                     if !author.is_empty() {
                         p { class: "text-xs text-muted-foreground truncate", "by {author}" }
                     }
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
-                        class: "w-72 p-4 bg-popover border border-border rounded-lg shadow-lg",
-                        div { class: "flex items-center gap-2 mb-2",
-                            span { class: "text-lg", "{type_icon}" }
+                        class: "w-72 p-4 bg-popover border border-border rounded-xl shadow-lg",
+                        div { class: "flex items-center gap-1.5 mb-2",
+                            crate::components::citation::card::CitationTypeIcon {
+                                citation_type,
+                                class: "w-4 h-4".to_string(),
+                            }
                             span { class: "text-xs font-medium {type_color}", "{type_text}" }
                         }
                         h4 { class: "font-bold mb-1", "{title}" }

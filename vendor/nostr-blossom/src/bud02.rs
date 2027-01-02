@@ -22,6 +22,16 @@ pub struct BlobDescriptor {
     /// Optional NIP-94 file metadata tags returned according to BUD-08.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nip94: Option<Vec<Tag>>,
+    // nostr.blue: BUD-02 optional extra protocol descriptors (`magnet`, `infohash`, `ipfs`).
+    /// Optional BitTorrent magnet URI advertised by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<String>,
+    /// Optional BitTorrent infohash advertised by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infohash: Option<String>,
+    /// Optional IPFS CID advertised by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipfs: Option<String>,
 }
 
 #[cfg(test)]

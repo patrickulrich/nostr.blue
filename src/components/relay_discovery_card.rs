@@ -1,3 +1,4 @@
+use crate::components::icons::{CheckIcon, PlusIcon};
 use crate::components::RttBadge;
 use crate::routes::Route;
 use crate::stores::{nostr_client, relay};
@@ -11,11 +12,11 @@ pub struct RelayDiscoveryCardProps {
 
 fn network_badge_class(nt: &str) -> &'static str {
     match nt {
-        "clearnet" => "bg-blue-500/20 text-blue-400 border-blue-500/30",
-        "tor" => "bg-purple-500/20 text-purple-400 border-purple-500/30",
-        "i2p" => "bg-indigo-500/20 text-indigo-400 border-indigo-500/30",
-        "loki" => "bg-orange-500/20 text-orange-400 border-orange-500/30",
-        _ => "bg-muted text-muted-foreground border-border",
+        "clearnet" => "bg-blue-500/12 text-blue-600 dark:text-blue-400 border-blue-500/25",
+        "tor" => "bg-violet-500/12 text-violet-600 dark:text-violet-400 border-violet-500/25",
+        "i2p" => "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 border-indigo-500/25",
+        "loki" => "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25",
+        _ => "bg-muted text-muted-foreground border-border/70",
     }
 }
 
@@ -41,7 +42,7 @@ pub fn RelayDiscoveryCard(props: RelayDiscoveryCardProps) -> Element {
         if let Ok(parsed) = nostr::types::url::Url::parse(&relay_url) {
             let host = parsed.host_str().unwrap_or(&relay_url);
             match parsed.port() {
-                Some(port) => format!("{}:{}", host, port),
+                Some(port) => format!("{host}:{port}"),
                 None => host.to_string(),
             }
         } else {
@@ -55,7 +56,7 @@ pub fn RelayDiscoveryCard(props: RelayDiscoveryCardProps) -> Element {
     let reqs = requirement_display(&d.requirements);
 
     let handle_add = move |_| {
-        if *adding.read() || *added.read() {
+        if *adding.peek() || *added.peek() {
             return;
         }
         let url = relay_url.clone();
@@ -70,52 +71,65 @@ pub fn RelayDiscoveryCard(props: RelayDiscoveryCardProps) -> Element {
     };
 
     rsx! {
-        div { class: "bg-card border border-border rounded-lg p-4 hover:border-foreground/20 transition",
-            div { class: "flex items-start justify-between gap-2 mb-3",
+        div { class: "bg-card border border-border/70 rounded-2xl p-4 shadow-xs hover:border-border transition flex flex-col gap-2.5",
+            div { class: "flex items-start justify-between gap-2",
                 Link {
                     to: route,
-                    class: "min-w-0",
-                    p { class: "font-mono text-sm text-foreground hover:underline truncate", "{display_url}" }
+                    class: "min-w-0 flex-1",
+                    p { class: "font-mono text-sm font-semibold text-foreground hover:text-blue-500 transition truncate",
+                        "{display_url}"
+                    }
                 }
                 if *added.read() {
-                    span { class: "text-xs text-green-400 shrink-0", "Added" }
+                    span { class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 text-xs font-semibold shrink-0",
+                        CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Added"
+                    }
                 } else if *adding.read() {
-                    span { class: "text-xs text-muted-foreground shrink-0", "Adding..." }
+                    span { class: "px-2.5 py-1 rounded-full bg-muted text-muted-foreground text-xs font-medium shrink-0",
+                        "Adding…"
+                    }
                 } else {
                     button {
-                        class: "text-xs text-blue-600 dark:text-blue-400 hover:underline shrink-0",
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 text-xs font-semibold transition shrink-0 cursor-pointer",
                         onclick: handle_add,
+                        PlusIcon { class: "w-3.5 h-3.5".to_string() }
                         "Add"
                     }
                 }
             }
 
             if d.network_type.is_some() || !d.relay_types.is_empty() {
-                div { class: "flex flex-wrap gap-1.5 mb-2",
+                div { class: "flex flex-wrap gap-1.5",
                     if let Some(ref nt) = d.network_type {
-                        span { class: "px-1.5 py-0.5 rounded text-xs border {network_badge_class(nt)}", "{nt}" }
+                        span { class: "px-2 py-0.5 rounded-full text-[11px] font-medium border {network_badge_class(nt)}",
+                            "{nt}"
+                        }
                     }
                     for rt in &d.relay_types {
-                        span { key: "{rt}", class: "px-1.5 py-0.5 rounded text-xs border bg-muted text-muted-foreground border-border", "{rt}" }
+                        span { key: "{rt}", class: "px-2 py-0.5 rounded-full text-[11px] font-medium border bg-muted text-muted-foreground border-border/60",
+                            "{rt}"
+                        }
                     }
                 }
             }
 
-            div { class: "flex flex-wrap gap-1.5 mb-2",
+            div { class: "flex flex-wrap gap-1.5",
                 RttBadge { label: "Open".to_string(), ms: d.rtt_open }
                 RttBadge { label: "Read".to_string(), ms: d.rtt_read }
                 RttBadge { label: "Write".to_string(), ms: d.rtt_write }
             }
 
             if !reqs.is_empty() {
-                div { class: "flex flex-wrap gap-1.5 mb-2",
+                div { class: "flex flex-wrap gap-1.5",
                     for req in &reqs {
                         span {
                             key: "{req}",
                             class: if req.starts_with('!') {
-                                "px-1.5 py-0.5 rounded text-xs border bg-muted/50 text-muted-foreground border-border"
+                                "px-2 py-0.5 rounded-full text-[11px] border bg-muted/50 text-muted-foreground border-border/60"
                             } else {
-                                "px-1.5 py-0.5 rounded text-xs border bg-amber-500/20 text-amber-400 border-amber-500/30"
+                                "px-2 py-0.5 rounded-full text-[11px] font-medium border bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25"
                             },
                             "{req}"
                         }
@@ -124,8 +138,8 @@ pub fn RelayDiscoveryCard(props: RelayDiscoveryCardProps) -> Element {
             }
 
             if nip_count > 0 {
-                div { class: "mb-2",
-                    span { class: "px-1.5 py-0.5 rounded text-xs bg-primary/20 text-primary border border-primary/30",
+                div {
+                    span { class: "px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-500/12 text-blue-600 dark:text-blue-400 border border-blue-500/20",
                         "{nip_count} NIPs"
                     }
                 }
@@ -134,7 +148,9 @@ pub fn RelayDiscoveryCard(props: RelayDiscoveryCardProps) -> Element {
             if !d.topics.is_empty() {
                 div { class: "flex flex-wrap gap-1",
                     for topic in &d.topics {
-                        span { key: "{topic}", class: "px-1.5 py-0.5 rounded text-xs bg-muted text-muted-foreground", "#{topic}" }
+                        span { key: "{topic}", class: "px-2 py-0.5 rounded-full text-[11px] bg-muted text-muted-foreground",
+                            "#{topic}"
+                        }
                     }
                 }
             }

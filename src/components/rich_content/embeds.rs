@@ -1,16 +1,27 @@
 use crate::components::icons;
-use crate::components::live::stream_card::LiveStreamCard;
-use crate::routes::Route;
+use crate::components::live::LiveStreamCoordRenderer;
+use crate::components::{CopyButton, QrCodeSvg};
+use crate::routes::{MapQuery, Route};
+use crate::services::payments::asset::PaymentAsset;
+use crate::services::payments::coordinator::{
+    self, AvailableRailOption, CoordinatorPayOutcome, PaymentTarget,
+};
 use crate::services::podcast_index;
 use crate::services::wavlake::WavlakeAPI;
 use crate::stores::music_player::{self, MusicTrack};
 use crate::stores::nostr_client;
 use crate::stores::nostr_music::TrackSource;
+use crate::stores::nwc_store;
+use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
 use crate::utils::markdown::sanitize_html;
 use crate::utils::recipe::{extract_metadata as extract_recipe_metadata, is_recipe_event};
 use dioxus::prelude::*;
+use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef};
 use nostr::nips::nip19::Nip19;
 use nostr_sdk::prelude::{Event, FromBech32};
+use nostrblue_protocol::nip99_commerce::format_sats_exact;
+use nostrblue_protocol::nips::bolt12;
+use nostrblue_protocol::wallet_keys::rail_ids;
 use std::rc::Rc;
 use url::Url;
 
@@ -18,18 +29,41 @@ use super::minicards::render_recipe_minicard;
 
 #[component]
 pub(super) fn TwitterTweetRenderer(tweet_id: String) -> Element {
-    let tweet_url = format!("https://twitter.com/i/status/{}", tweet_id);
+    let clean_id: String = tweet_id
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let tweet_url = if clean_id.is_empty() {
+        "https://x.com".to_string()
+    } else {
+        format!("https://x.com/i/status/{clean_id}")
+    };
+    let safe_href = crate::utils::validation::safe_external_href(&tweet_url);
     rsx! {
         div {
-            class: "my-2 rounded-lg overflow-hidden border border-border bg-card p-4",
+            class: "my-2 rounded-xl overflow-hidden border border-border bg-card p-3.5 flex items-center justify-between gap-3 text-sm",
             onclick: move |e: MouseEvent| e.stop_propagation(),
-            "data-tweet-id": "{tweet_id}",
-            blockquote {
-                class: "twitter-tweet",
-                "data-theme": "dark",
-                "data-dnt": "true",
-                p { "Loading tweet..." }
-                a { href: "{tweet_url}", "View tweet" }
+            "data-tweet-id": "{clean_id}",
+            div { class: "min-w-0 space-y-0.5",
+                p { class: "font-medium text-foreground truncate",
+                    if clean_id.is_empty() {
+                        "X / Twitter Post"
+                    } else {
+                        "X / Twitter Post · #{clean_id}"
+                    }
+                }
+                p { class: "text-xs text-muted-foreground",
+                    "Third-party embed scripts are disabled to protect your privacy."
+                }
+            }
+            if let Some(href) = safe_href {
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-muted/60 hover:bg-accent text-foreground transition shrink-0",
+                    "Open post ↗"
+                }
             }
         }
     }
@@ -40,6 +74,32 @@ enum TwitchEmbedType {
     Stream { channel: String },
     Clip { clip_slug: String },
     Vod { vod_id: String },
+}
+
+#[component]
+fn ProxyBlockedEmbedCard(provider: &'static str, external_url: String) -> Element {
+    let safe_href = crate::utils::validation::safe_external_href(&external_url);
+    rsx! {
+        div {
+            class: "my-2 rounded-lg border border-border bg-muted/50 p-4 flex items-center justify-between gap-3 text-sm",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            div { class: "min-w-0",
+                p { class: "font-medium text-foreground", "{provider} embed paused" }
+                p { class: "text-xs text-muted-foreground",
+                    "Blocked in full proxy mode to prevent direct WebView clearnet requests."
+                }
+            }
+            if let Some(href) = safe_href {
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-card hover:bg-accent text-foreground shrink-0",
+                    "Open externally ↗"
+                }
+            }
+        }
+    }
 }
 
 #[component]
@@ -58,23 +118,30 @@ fn TwitchEmbedRenderer(embed_type: TwitchEmbedType) -> Element {
         }
     };
 
-    let (embed_url, title, subtitle) = match &embed_type {
+    let (embed_url, external_url, title, subtitle) = match &embed_type {
         TwitchEmbedType::Stream { channel } => (
             format!("https://player.twitch.tv/?channel={channel}&parent={parent_domain}"),
+            format!("https://www.twitch.tv/{channel}"),
             format!("Watch {channel} on Twitch"),
             "Click to load stream",
         ),
         TwitchEmbedType::Clip { clip_slug } => (
             format!("https://clips.twitch.tv/embed?clip={clip_slug}&parent={parent_domain}"),
+            format!("https://clips.twitch.tv/{clip_slug}"),
             "Watch Twitch Clip".to_string(),
             "Click to load clip",
         ),
         TwitchEmbedType::Vod { vod_id } => (
             format!("https://player.twitch.tv/?video={vod_id}&parent={parent_domain}"),
+            format!("https://www.twitch.tv/videos/{vod_id}"),
             "Watch Twitch VOD".to_string(),
             "Click to load video",
         ),
     };
+
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Twitch", external_url } };
+    }
 
     rsx! {
         div {
@@ -82,10 +149,24 @@ fn TwitchEmbedRenderer(embed_type: TwitchEmbedType) -> Element {
             onclick: move |e: MouseEvent| e.stop_propagation(),
             "data-twitch-visible": "{is_visible}",
             if *is_visible.read() {
-                iframe {
-                    src: "{embed_url}",
-                    class: "w-full aspect-video",
-                    allowfullscreen: true,
+                div {
+                    iframe {
+                        src: "{embed_url}",
+                        class: "w-full aspect-video",
+                        allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; autoplay; encrypted-media; fullscreen; picture-in-picture",
+                        allowfullscreen: true,
+                        referrerpolicy: "no-referrer",
+                    }
+                    div { class: "px-3 py-1.5 bg-muted/60 border-t border-border flex items-center justify-between text-xs",
+                        span { class: "text-muted-foreground", "Twitch" }
+                        a {
+                            href: "{external_url}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "text-primary hover:underline font-medium",
+                            "Open on Twitch ↗"
+                        }
+                    }
                 }
             } else {
                 div {
@@ -128,10 +209,73 @@ pub(super) fn TwitchVodRenderer(vod_id: String) -> Element {
 }
 
 #[component]
+pub(super) fn KickStreamRenderer(channel: String) -> Element {
+    let mut is_visible = use_signal(|| false);
+    let embed_url = format!("https://player.kick.com/{channel}");
+    let external_url = format!("https://kick.com/{channel}");
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Kick", external_url } };
+    }
+    let url_valid = Url::parse(&embed_url)
+        .map(|u| u.scheme() == "https" && u.host_str() == Some("player.kick.com"))
+        .unwrap_or(false);
+    rsx! {
+        div {
+            class: "my-2 rounded-lg overflow-hidden border border-border",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            if *is_visible.read() && url_valid {
+                div {
+                    iframe {
+                        src: "{embed_url}",
+                        class: "w-full aspect-video",
+                        allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; autoplay; encrypted-media; fullscreen; picture-in-picture",
+                        allowfullscreen: true,
+                        referrerpolicy: "no-referrer",
+                    }
+                    div { class: "px-3 py-1.5 bg-muted/60 border-t border-border flex items-center justify-between text-xs",
+                        span { class: "text-muted-foreground", "Kick" }
+                        a {
+                            href: "{external_url}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "text-primary hover:underline font-medium",
+                            "Open on Kick ↗"
+                        }
+                    }
+                }
+            } else {
+                div {
+                    class: "w-full aspect-video bg-card flex items-center justify-center cursor-pointer",
+                    role: "button",
+                    tabindex: "0",
+                    onclick: move |_| { if url_valid { is_visible.set(true); } },
+                    onkeydown: move |evt: KeyboardEvent| {
+                        let activate = matches!(evt.key(), Key::Enter)
+                            || matches!(evt.key(), Key::Character(ref ch) if ch == " ");
+                        if activate && url_valid {
+                            evt.prevent_default();
+                            is_visible.set(true);
+                        }
+                    },
+                    div { class: "text-center",
+                        div { class: "text-emerald-500 text-4xl mb-2", "▶" }
+                        div { class: "text-lg font-medium", "Watch {channel} on Kick" }
+                        div { class: "text-sm text-muted-foreground mt-1", "Click to load stream" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 pub(super) fn WavlakeTrackRenderer(track_id: String) -> Element {
     let track_resource = use_resource(move || {
         let id = track_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake track ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_track(&id).await
         }
@@ -185,7 +329,7 @@ pub(super) fn WavlakeTrackRenderer(track_id: String) -> Element {
                                 class: "absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover:opacity-100 transition",
                                 aria_label: "Play track",
                                 onclick: handle_play,
-                                dangerous_inner_html: icons::PLAY,
+                                icons::PlayIcon { class: "w-5 h-5" }
                             }
                         }
                         div { class: "flex-1 min-w-0",
@@ -236,6 +380,9 @@ pub(super) fn WavlakeAlbumRenderer(album_id: String) -> Element {
     let album_resource = use_resource(move || {
         let id = album_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake album ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_album(&id).await
         }
@@ -374,7 +521,7 @@ pub(super) fn WavlakeAlbumRenderer(album_id: String) -> Element {
                                             span { class: "group-hover:hidden", "{index + 1}" }
                                             div {
                                                 class: "hidden group-hover:flex items-center justify-center",
-                                                dangerous_inner_html: icons::PLAY,
+                                                icons::PlayIcon { class: "w-5 h-5" }
                                             }
                                         }
                                         div { class: "flex-1 min-w-0",
@@ -406,6 +553,9 @@ pub(super) fn WavlakeArtistRenderer(artist_id: String) -> Element {
     let artist_resource = use_resource(move || {
         let id = artist_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake artist ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_artist(&id).await
         }
@@ -506,7 +656,7 @@ pub(super) fn WavlakeArtistRenderer(artist_id: String) -> Element {
                         }
                         div {
                             class: "shrink-0 text-muted-foreground",
-                            dangerous_inner_html: r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-5 h-5"><path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5" /></svg>"#,
+                            icons::ChevronRightAltIcon { class: "w-5 h-5" }
                         }
                     }
                 }
@@ -520,6 +670,9 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
     let playlist_resource = use_resource(move || {
         let id = playlist_id.clone();
         async move {
+            if !crate::services::wavlake::is_valid_wavlake_id(&id) {
+                return Err("Invalid Wavlake playlist ID".to_string());
+            }
             let api = WavlakeAPI::new();
             api.get_playlist(&id).await
         }
@@ -593,7 +746,7 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
                     {
                         let tracks_rc = Rc::new(tracks);
                         rsx! {
-                    div { class: "divide-y divide-border max-h-96 overflow-y-auto",
+                    div { class: "divide-y divide-border max-h-96 overflow-y-auto scrollbar-styled",
                         for (index , track_data) in playlist.tracks.iter().enumerate() {
                             {
                                 let track_clone = tracks_rc[index].clone();
@@ -637,7 +790,7 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
                                             }
                                             div {
                                                 class: "absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover:opacity-100 transition",
-                                                dangerous_inner_html: icons::PLAY_SMALL,
+                                                icons::PlaySolidIcon { class: "w-3 h-3" }
                                             }
                                         }
                                         div { class: "flex-1 min-w-0",
@@ -669,6 +822,14 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
 pub(super) fn YouTubeRenderer(video_id: String) -> Element {
     let mut is_visible = use_signal(|| false);
     let mut tried_fallback = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! {
+            ProxyBlockedEmbedCard {
+                provider: "YouTube",
+                external_url: format!("https://www.youtube.com/watch?v={video_id}"),
+            }
+        };
+    }
     let video_id_for_fallback = video_id.clone();
     let thumbnail_url = format!("https://img.youtube.com/vi/{}/maxresdefault.jpg", video_id,);
     let fallback_url = format!("https://img.youtube.com/vi/{}/hqdefault.jpg", video_id);
@@ -681,9 +842,10 @@ pub(super) fn YouTubeRenderer(video_id: String) -> Element {
                 iframe {
                     src: "{embed_url}",
                     class: "w-full aspect-video",
-                    allow: "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture",
+                    allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture",
                     allowfullscreen: true,
                     frame_border: "0",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -731,6 +893,14 @@ pub(super) fn YouTubeRenderer(video_id: String) -> Element {
 #[component]
 pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! {
+            ProxyBlockedEmbedCard {
+                provider: "Spotify",
+                external_url: format!("https://open.spotify.com/{content_type}/{content_id}"),
+            }
+        };
+    }
     let embed_url = format!(
         "https://open.spotify.com/embed/{}/{}?utm_source=generator&theme=0",
         content_type, content_id,
@@ -749,7 +919,8 @@ pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Eleme
                     width: "100%",
                     height: "{height}",
                     frame_border: "0",
-                    allow: "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture",
+                    allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -780,7 +951,7 @@ pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Eleme
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -792,6 +963,9 @@ pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Eleme
 #[component]
 pub(super) fn SoundCloudRenderer(url: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "SoundCloud", external_url: url } };
+    }
     let encoded_url = urlencoding::encode(&url);
     let embed_url = format!(
         "https://w.soundcloud.com/player/?url={}&color=%23ff5500&auto_play=false&hide_related=false&show_comments=true&show_user=true&show_reposts=false&show_teaser=true&visual=true",
@@ -807,8 +981,9 @@ pub(super) fn SoundCloudRenderer(url: String) -> Element {
                     width: "100%",
                     height: "166",
                     frame_border: "0",
-                    allow: "autoplay",
+                    allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; autoplay",
                     scrolling: "no",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -841,7 +1016,7 @@ pub(super) fn SoundCloudRenderer(url: String) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -853,6 +1028,9 @@ pub(super) fn SoundCloudRenderer(url: String) -> Element {
 #[component]
 pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Apple Music", external_url: embed_url } };
+    }
     let final_embed_url = if embed_url.contains("embed.music.apple.com") {
         embed_url.clone()
     } else {
@@ -872,8 +1050,9 @@ pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
                     width: "100%",
                     height: "{height}",
                     frame_border: "0",
-                    allow: "autoplay *; encrypted-media *; fullscreen *; clipboard-write",
+                    allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; autoplay *; encrypted-media *; fullscreen *; clipboard-write",
                     style: "border-radius: 10px;",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -906,7 +1085,7 @@ pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -918,6 +1097,14 @@ pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
 #[component]
 pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! {
+            ProxyBlockedEmbedCard {
+                provider: "MixCloud",
+                external_url: format!("https://www.mixcloud.com/{username}/{mix_name}/"),
+            }
+        };
+    }
     let path = format!("/{}/{}/", username, mix_name);
     let encoded_path = urlencoding::encode(&path);
     let embed_url = format!(
@@ -934,6 +1121,8 @@ pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
                     width: "100%",
                     height: "120",
                     frame_border: "0",
+                    allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; autoplay",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -964,7 +1153,7 @@ pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -976,6 +1165,9 @@ pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
 #[component]
 pub(super) fn RumbleRenderer(embed_url: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Rumble", external_url: embed_url } };
+    }
     let final_embed_url = if embed_url.contains("/embed/") {
         embed_url.clone()
     } else if let Some(start) = embed_url.find("/v") {
@@ -1004,7 +1196,9 @@ pub(super) fn RumbleRenderer(embed_url: String) -> Element {
                     src: "{final_embed_url}",
                     class: "w-full aspect-video",
                     frame_border: "0",
+                    allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; autoplay; encrypted-media; fullscreen; picture-in-picture",
                     allowfullscreen: true,
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -1036,6 +1230,9 @@ pub(super) fn RumbleRenderer(embed_url: String) -> Element {
 #[component]
 pub(super) fn TidalRenderer(embed_url: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Tidal", external_url: embed_url } };
+    }
     let final_embed_url = if embed_url.contains("embed.tidal.com") {
         embed_url.clone()
     } else if embed_url.contains("tidal.com/browse/track/") {
@@ -1061,7 +1258,8 @@ pub(super) fn TidalRenderer(embed_url: String) -> Element {
                     width: "100%",
                     height: "96",
                     frame_border: "0",
-                    allow: "encrypted-media",
+                    allow: "camera 'none'; microphone 'none'; display-capture 'none'; geolocation 'none'; encrypted-media",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -1090,7 +1288,7 @@ pub(super) fn TidalRenderer(embed_url: String) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -1098,70 +1296,11 @@ pub(super) fn TidalRenderer(embed_url: String) -> Element {
     }
 }
 
-/// Renders a zap.stream live event card
+/// Renders an embedded NIP-53 live stream web link via the coalesced coordinate resolver.
 #[component]
 pub(super) fn ZapStreamRenderer(naddr: String) -> Element {
-    let mut event = use_signal(|| None::<Event>);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    use_effect(move || {
-        let naddr_clone = naddr.clone();
-        spawn(async move {
-            match Nip19::from_bech32(&naddr_clone) {
-                Ok(Nip19::Coordinate(coord)) => {
-                    let relay_hints: Vec<String> =
-                        coord.relays.iter().map(|r| r.to_string()).collect();
-                    match nostr_client::fetch_event_by_coordinate_with_relays(
-                        coord.kind.as_u16(),
-                        coord.public_key.to_hex(),
-                        coord.identifier.clone(),
-                        relay_hints,
-                    )
-                    .await
-                    {
-                        Ok(Some(e)) => {
-                            event.set(Some(e));
-                        }
-                        Ok(None) => {
-                            error.set(Some("Live event not found".to_string()));
-                        }
-                        Err(e) => {
-                            error.set(Some(e));
-                        }
-                    }
-                    loading.set(false);
-                }
-                Ok(_) => {
-                    error.set(Some("Invalid naddr format".to_string()));
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(format!("Failed to parse naddr: {}", e)));
-                    loading.set(false);
-                }
-            }
-        });
-    });
     rsx! {
-        div { class: "my-2",
-            if *loading.read() {
-                div { class: "flex items-center gap-3 p-4 bg-purple-500/10 border border-purple-500/30 rounded-lg animate-pulse",
-                    div { class: "w-12 h-12 bg-purple-500/30 rounded-full" }
-                    div { class: "flex-1",
-                        div { class: "h-4 bg-purple-500/30 rounded w-32 mb-2" }
-                        div { class: "h-3 bg-purple-500/20 rounded w-24" }
-                    }
-                }
-            } else if let Some(err) = error.read().as_ref() {
-                div { class: "p-4 bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-200 rounded-lg text-sm",
-                    "{err}"
-                }
-            } else if let Some(ev) = event.read().as_ref() {
-                div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                    LiveStreamCard { event: ev.clone() }
-                }
-            }
-        }
+        LiveStreamCoordRenderer { address: naddr }
     }
 }
 
@@ -1370,50 +1509,67 @@ pub(super) fn PodcastFeedRenderer(guid: String) -> Element {
                 .get_image()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
-                    format!(
-                        "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                        urlencoding::encode(&podcast.title),
-                    )
+                    nostrblue_protocol::identicon::shapes_data_url(&podcast.title)
                 });
             let podcast_id = podcast.id;
-            rsx! {
-                Link {
-                    to: Route::PodcastRssFeedDetail {
-                        podcast_id: podcast_id.to_string(),
-                    },
-                    class: "my-2 border border-border rounded-lg overflow-hidden hover:bg-accent/10 transition bg-card block",
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    div { class: "flex items-center gap-4 p-4",
-                        div { class: "relative w-16 h-16 shrink-0 rounded overflow-hidden bg-muted",
-                            img {
-                                src: "{image}",
-                                alt: "Podcast cover",
-                                class: "w-full h-full object-cover",
+            let card_inner = rsx! {
+                div { class: "flex items-center gap-4 p-4",
+                    div { class: "relative w-16 h-16 shrink-0 rounded overflow-hidden bg-muted",
+                        img {
+                            src: "{image}",
+                            alt: "Podcast cover",
+                            class: "w-full h-full object-cover",
+                        }
+                    }
+                    div { class: "flex-1 min-w-0",
+                        div { class: "font-semibold text-sm truncate", "{podcast.title}" }
+                        if let Some(ref author) = podcast.author {
+                            div { class: "text-xs text-muted-foreground truncate",
+                                "{author}"
                             }
                         }
-                        div { class: "flex-1 min-w-0",
-                            div { class: "font-semibold text-sm truncate", "{podcast.title}" }
-                            if let Some(ref author) = podcast.author {
-                                div { class: "text-xs text-muted-foreground truncate",
-                                    "{author}"
-                                }
-                            }
-                            if let Some(count) = podcast.episode_count {
-                                div { class: "text-xs text-muted-foreground/80 mt-1",
-                                    "{count} episodes"
-                                }
+                        if let Some(count) = podcast.episode_count {
+                            div { class: "text-xs text-muted-foreground/80 mt-1",
+                                "{count} episodes"
                             }
                         }
-                        div { class: "flex flex-col items-end gap-1 shrink-0",
-                            div {
-                                class: "flex items-center gap-1 text-xs text-green-500",
-                                dangerous_inner_html: icons::PODCAST,
-                                "Podcast"
-                            }
-                            if podcast.has_v4v() {
-                                div { class: "text-xs text-amber-500", "V4V" }
-                            }
+                    }
+                    div { class: "flex flex-col items-end gap-1 shrink-0",
+                        div {
+                            class: "flex items-center gap-1 text-xs text-green-500",
+                            icons::PodcastIcon { class: "w-5 h-5" }
+                            "Podcast"
                         }
+                        if podcast.has_v4v() {
+                            div { class: "text-xs text-amber-500", "V4V" }
+                        }
+                    }
+                }
+            };
+            #[cfg(feature = "podcasts")]
+            {
+                rsx! {
+                    Link {
+                        to: Route::PodcastRssFeedDetail {
+                            podcast_id: podcast_id.to_string(),
+                        },
+                        class: "my-2 border border-border rounded-lg overflow-hidden hover:bg-accent/10 transition bg-card block",
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        {card_inner}
+                    }
+                }
+            }
+            #[cfg(not(feature = "podcasts"))]
+            {
+                let href = format!("https://podcastindex.org/podcast/{podcast_id}");
+                rsx! {
+                    a {
+                        href: "{href}",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        class: "my-2 border border-border rounded-lg overflow-hidden hover:bg-accent/10 transition bg-card block",
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        {card_inner}
                     }
                 }
             }
@@ -1467,10 +1623,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                 .get_image()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
-                    format!(
-                        "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                        urlencoding::encode(&episode.title),
-                    )
+                    nostrblue_protocol::identicon::shapes_data_url(&episode.title)
                 });
             let episode_clone = episode.clone();
             let podcast_clone = podcast.clone();
@@ -1495,8 +1648,14 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                         d as u32
                     }
                 });
+                let feed_url = ep.feed_url.clone().unwrap_or_default();
+                let canonical_id = crate::stores::downloads::identity::canonical_rss_podcast_id(
+                    &feed_url,
+                    ep.feed_id,
+                    &guid,
+                );
                 let track = MusicTrack {
-                    id: format!("pi-ep-{}", ep.id),
+                    id: canonical_id,
                     title: ep.title.clone(),
                     artist: ep.feed_title.clone().unwrap_or_else(|| {
                         pod.as_ref().map(|p| p.title.clone()).unwrap_or_default()
@@ -1510,7 +1669,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                     duration,
                     media_url,
                     source: TrackSource::RssPodcast {
-                        feed_url: ep.feed_url.clone().unwrap_or_default(),
+                        feed_url,
                         podcast_id: ep.feed_id,
                         episode_guid: guid.clone(),
                         podcast_title: ep.feed_title.clone().unwrap_or_default(),
@@ -1522,6 +1681,8 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                     value_block: None,
                     chapters_url: ep.chapters_url.clone(),
                     transcripts: Vec::new(),
+                    description: ep.description.clone(),
+                    alternate_enclosures: Vec::new(),
                 };
                 music_player::play_track(track, None, None);
             };
@@ -1547,7 +1708,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                                 class: "absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover:opacity-100 transition",
                                 aria_label: "Play episode",
                                 onclick: handle_play,
-                                dangerous_inner_html: icons::PLAY,
+                                icons::PlayIcon { class: "w-5 h-5" }
                             }
                         }
                         div { class: "flex-1 min-w-0",
@@ -1570,7 +1731,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                             }
                             div {
                                 class: "flex items-center gap-1 text-xs text-green-500",
-                                dangerous_inner_html: icons::PODCAST,
+                                icons::PodcastIcon { class: "w-5 h-5" }
                                 "Episode"
                             }
                             if has_v4v {
@@ -1588,19 +1749,25 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
 #[component]
 pub(super) fn BitcoinTxRenderer(txid: String) -> Element {
     let mempool_endpoint = crate::stores::settings_store::get_mempool_endpoint();
-    let base_url = mempool_endpoint
-        .trim_end_matches("/api")
-        .trim_end_matches('/');
-    let tx_url = format!("{}/tx/{}", base_url, txid);
+    let tx_url = crate::services::mempool::build_mempool_web_url(&mempool_endpoint, "tx", &txid)
+        .and_then(|u| crate::utils::validation::safe_external_href(&u));
     let truncated = crate::services::mempool::truncate_bitcoin_id(&txid);
-    rsx! {
-        a {
-            href: "{tx_url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
-            onclick: move |e: MouseEvent| e.stop_propagation(),
-            span { "TX: {truncated}" }
+    if let Some(href) = tx_url {
+        rsx! {
+            a {
+                href: "{href}",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                span { "TX: {truncated}" }
+            }
+        }
+    } else {
+        rsx! {
+            span { class: "inline-flex items-center gap-1.5 px-2 py-1 bg-muted text-muted-foreground rounded text-sm font-mono",
+                span { "TX: {truncated}" }
+            }
         }
     }
 }
@@ -1609,19 +1776,26 @@ pub(super) fn BitcoinTxRenderer(txid: String) -> Element {
 #[component]
 pub(super) fn BitcoinAddressRenderer(address: String) -> Element {
     let mempool_endpoint = crate::stores::settings_store::get_mempool_endpoint();
-    let base_url = mempool_endpoint
-        .trim_end_matches("/api")
-        .trim_end_matches('/');
-    let addr_url = format!("{}/address/{}", base_url, address);
+    let addr_url =
+        crate::services::mempool::build_mempool_web_url(&mempool_endpoint, "address", &address)
+            .and_then(|u| crate::utils::validation::safe_external_href(&u));
     let truncated = crate::services::mempool::truncate_bitcoin_id(&address);
-    rsx! {
-        a {
-            href: "{addr_url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
-            onclick: move |e: MouseEvent| e.stop_propagation(),
-            span { "Addr: {truncated}" }
+    if let Some(href) = addr_url {
+        rsx! {
+            a {
+                href: "{href}",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                class: "inline-flex items-center gap-1.5 px-2 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-200 rounded hover:bg-orange-200 dark:hover:bg-orange-800/40 transition text-sm font-mono",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                span { "Addr: {truncated}" }
+            }
+        }
+    } else {
+        rsx! {
+            span { class: "inline-flex items-center gap-1.5 px-2 py-1 bg-muted text-muted-foreground rounded text-sm font-mono",
+                span { "Addr: {truncated}" }
+            }
         }
     }
 }
@@ -1629,15 +1803,701 @@ pub(super) fn BitcoinAddressRenderer(address: String) -> Element {
 /// Render geohash location reference
 #[component]
 pub(super) fn GeohashRenderer(hash: String) -> Element {
-    let geohash_url = format!("https://geohash.org/{}", hash);
+    if nostrblue_protocol::places::Bounds::decode(&hash).is_some() {
+        let query = MapQuery::geohash(&hash);
+        return rsx! {
+            Link {
+                to: Route::Maps { query },
+                class: "inline-flex items-center gap-1.5 px-2 py-1 bg-teal-100 dark:bg-teal-900/30 text-teal-800 dark:text-teal-200 rounded hover:bg-teal-200 dark:hover:bg-teal-800/40 transition text-sm",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                icons::MapPinIcon { class: "w-3.5 h-3.5" }
+                span { "Location: {hash}" }
+            }
+        };
+    }
     rsx! {
-        a {
-            href: "{geohash_url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "inline-flex items-center gap-1.5 px-2 py-1 bg-teal-100 dark:bg-teal-900/30 text-teal-800 dark:text-teal-200 rounded hover:bg-teal-200 dark:hover:bg-teal-800/40 transition text-sm",
-            onclick: move |e: MouseEvent| e.stop_propagation(),
+        span { class: "inline-flex items-center gap-1.5 px-2 py-1 bg-muted text-muted-foreground rounded text-sm",
             span { "Location: {hash}" }
         }
+    }
+}
+
+fn shorten_payment_string(raw: &str) -> String {
+    if raw.is_ascii() && raw.len() > 30 {
+        format!("{}…{}", &raw[..16], &raw[raw.len() - 10..])
+    } else {
+        raw.to_string()
+    }
+}
+
+fn format_bolt11_amount_label(amount_msat: Option<u64>) -> String {
+    match amount_msat {
+        Some(msat) if msat.is_multiple_of(1_000) => format_sats_exact(msat / 1_000),
+        Some(msat) => format!("{:.3} sats", msat as f64 / 1_000.0),
+        None => "Any amount".to_string(),
+    }
+}
+
+fn format_bolt11_expiry_label(expires_at_secs: Option<u64>, now_secs: u64) -> (bool, Option<String>) {
+    match expires_at_secs {
+        Some(exp) if exp <= now_secs => (true, Some("Expired".to_string())),
+        Some(exp) => {
+            let rem = exp - now_secs;
+            let label = if rem >= 86_400 {
+                format!("Expires in {}d", rem / 86_400)
+            } else if rem >= 3_600 {
+                format!("Expires in {}h {}m", rem / 3_600, (rem % 3_600) / 60)
+            } else if rem >= 60 {
+                format!("Expires in {}m", rem / 60)
+            } else {
+                format!("Expires in {rem}s")
+            };
+            (false, Some(label))
+        }
+        None => (false, None),
+    }
+}
+
+fn format_bolt12_amount_label(summary: &bolt12::Bolt12OfferSummary) -> String {
+    if let Some(msats) = summary.amount_msat {
+        if msats.is_multiple_of(1_000) {
+            format_sats_exact(msats / 1_000)
+        } else {
+            format!("{msats} msat")
+        }
+    } else if let (Some(curr), Some(raw_amt)) = (&summary.currency, summary.raw_amount) {
+        format!("{raw_amt} {curr}")
+    } else {
+        "Any amount".to_string()
+    }
+}
+
+#[cfg(feature = "external_payment_uris")]
+fn render_bolt11_external_wallet_button(
+    invoice: String,
+    disabled: bool,
+    mut pay_error: Signal<Option<String>>,
+) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            disabled,
+            class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent text-foreground transition disabled:opacity-50 cursor-pointer",
+            onclick: move |e: MouseEvent| {
+                e.stop_propagation();
+                let inv = invoice.clone();
+                pay_error.set(None);
+                spawn(async move {
+                    if let Err(reason) = validate_invoice(&inv, InvoiceExpectation::default()) {
+                        pay_error.set(Some(reason));
+                        return;
+                    }
+                    if let Err(err) = crate::platform::lightning::open_lightning_invoice(&inv).await
+                    {
+                        pay_error.set(Some(err));
+                    }
+                });
+            },
+            icons::ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+            "Wallet"
+        }
+    }
+}
+
+#[cfg(not(feature = "external_payment_uris"))]
+fn render_bolt11_external_wallet_button(
+    _invoice: String,
+    _disabled: bool,
+    _pay_error: Signal<Option<String>>,
+) -> Element {
+    rsx! {}
+}
+
+#[cfg(feature = "external_payment_uris")]
+fn render_bolt12_external_wallet_button(
+    offer: String,
+    disabled: bool,
+    mut pay_error: Signal<Option<String>>,
+) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            disabled,
+            class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent text-foreground transition disabled:opacity-50 cursor-pointer",
+            onclick: move |e: MouseEvent| {
+                e.stop_propagation();
+                let uri = format!("lightning:{offer}");
+                pay_error.set(None);
+                spawn(async move {
+                    if let Err(err) = crate::platform::payto::open_payment_uri(&uri).await {
+                        pay_error.set(Some(err));
+                    }
+                });
+            },
+            icons::ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+            "Wallet"
+        }
+    }
+}
+
+#[cfg(not(feature = "external_payment_uris"))]
+fn render_bolt12_external_wallet_button(
+    _offer: String,
+    _disabled: bool,
+    _pay_error: Signal<Option<String>>,
+) -> Element {
+    rsx! {}
+}
+
+/// Interactive BOLT11 Lightning invoice card rendered inline in note content.
+#[component]
+pub(super) fn Bolt11InvoiceCard(invoice: String) -> Element {
+    let mut show_qr = use_signal(|| false);
+    let mut paying = use_signal(|| false);
+    let mut paid = use_signal(|| false);
+    let mut ambiguous_warning = use_signal(|| Option::<String>::None);
+    let mut pay_error = use_signal(|| Option::<String>::None);
+
+    let parsed = invoice.parse::<Bolt11Invoice>().ok();
+    let amount_msat = parsed.as_ref().and_then(|inv| inv.amount_milli_satoshis());
+    let amount_sats = amount_msat.map(|m| m.div_ceil(1_000));
+    let amount_label = format_bolt11_amount_label(amount_msat);
+    let description = parsed.as_ref().and_then(|inv| match inv.description() {
+        Bolt11InvoiceDescriptionRef::Direct(d) => {
+            let trimmed = d.as_inner().0.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Bolt11InvoiceDescriptionRef::Hash(_) => None,
+    });
+    let now = crate::platform::timestamp::now_secs();
+    let expires_at_secs = parsed
+        .as_ref()
+        .and_then(|inv| inv.expires_at().map(|d| d.as_secs()));
+    let (is_expired, expiry_label) = format_bolt11_expiry_label(expires_at_secs, now);
+    let short_invoice = shorten_payment_string(&invoice);
+
+    let target_sats = amount_sats.unwrap_or(0);
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let instant_rail: Option<AvailableRailOption> = if parsed.is_some()
+        && !is_expired
+        && target_sats > 0
+    {
+        let eval_target = PaymentTarget {
+            asset: PaymentAsset::BtcSats,
+            amount_sats: target_sats,
+            bolt11: Some(invoice.clone()),
+            ..Default::default()
+        };
+        coordinator::evaluate_available_rails(&eval_target)
+            .into_iter()
+            .find(|opt| {
+                opt.readiness.is_ready()
+                    && (opt.rail_id != rail_ids::CLINK_DEBIT || has_signer)
+                    && matches!(
+                        opt.rail_id.as_str(),
+                        rail_ids::SPARK
+                            | rail_ids::NWC
+                            | rail_ids::CLINK_DEBIT
+                            | rail_ids::CASHU_LIGHTNING
+                            | rail_ids::WEBLN
+                    )
+            })
+    } else {
+        None
+    };
+
+    let is_paying = *paying.read();
+    let is_paid = *paid.read();
+    let is_locked = ambiguous_warning.read().is_some();
+    let qr_open = *show_qr.read();
+
+    rsx! {
+        div {
+            class: "my-2 rounded-xl border border-amber-500/30 bg-card/80 p-3.5 space-y-2.5",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            div { class: "flex flex-wrap items-start justify-between gap-2",
+                div { class: "min-w-0 flex-1 space-y-1",
+                    div { class: "flex flex-wrap items-center gap-2",
+                        span { class: "inline-flex items-center gap-1 text-xs font-semibold text-amber-600 dark:text-amber-400",
+                            icons::BoltIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Lightning Invoice"
+                        }
+                        span { class: "px-2 py-0.5 rounded-full text-xs font-semibold font-mono bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                            "{amount_label}"
+                        }
+                        if let Some(ref exp_lbl) = expiry_label {
+                            span {
+                                class: if is_expired {
+                                    "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-destructive/15 text-destructive"
+                                } else {
+                                    "inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+                                },
+                                icons::ClockIcon { class: "w-3 h-3".to_string() }
+                                "{exp_lbl}"
+                            }
+                        }
+                        if is_paid {
+                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                                icons::CheckCircleIcon { class: "w-3 h-3".to_string() }
+                                "Paid"
+                            }
+                        }
+                    }
+                    if let Some(ref desc) = description {
+                        p { class: "text-sm text-foreground break-words", "{desc}" }
+                    }
+                    p { class: "text-xs font-mono text-muted-foreground truncate", title: "{invoice}",
+                        "{short_invoice}"
+                    }
+                    if parsed.is_none() {
+                        p { class: "text-[11px] text-destructive",
+                            "Invoice signature could not be verified — copy carefully."
+                        }
+                    }
+                }
+                div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
+                    CopyButton {
+                        value: invoice.clone(),
+                        label: Some("Copy".to_string()),
+                        icon: true,
+                        class: Some("inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent text-foreground transition cursor-pointer".to_string()),
+                        copied_class: Some("inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 transition".to_string()),
+                    }
+                    button {
+                        r#type: "button",
+                        class: if qr_open {
+                            "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-primary text-primary-foreground transition cursor-pointer"
+                        } else {
+                            "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent text-foreground transition cursor-pointer"
+                        },
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let next = !*show_qr.peek();
+                            show_qr.set(next);
+                        },
+                        icons::QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                        if qr_open { "Hide QR" } else { "QR" }
+                    }
+                    if let Some(rail) = instant_rail
+                        && !is_paid
+                    {
+                        {
+                            let rail_id = rail.rail_id.clone();
+                            let rail_label = rail.short_label.clone();
+                            let rail_mint = rail.selected_mint.clone();
+                            let inv_for_pay = invoice.clone();
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    disabled: is_paying || is_locked,
+                                    class: "inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-amber-500 hover:bg-amber-600 text-white transition disabled:opacity-50 cursor-pointer",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        if *paying.peek() || *paid.peek() || ambiguous_warning.peek().is_some() {
+                                            return;
+                                        }
+                                        let inv = inv_for_pay.clone();
+                                        let rid = rail_id.clone();
+                                        let mint = rail_mint.clone();
+                                        paying.set(true);
+                                        pay_error.set(None);
+                                        spawn(async move {
+                                            let exp_res = match amount_msat {
+                                                Some(msats) => InvoiceExpectation::for_msats(msats),
+                                                None => InvoiceExpectation::for_sats(target_sats),
+                                            };
+                                            if let Err(reason) = exp_res.and_then(|exp| {
+                                                validate_invoice(&inv, exp).map(|_| ())
+                                            }) {
+                                                pay_error.set(Some(reason));
+                                                paying.set(false);
+                                                return;
+                                            }
+                                            let pay_target = PaymentTarget {
+                                                asset: PaymentAsset::BtcSats,
+                                                amount_sats: target_sats,
+                                                bolt11: Some(inv),
+                                                ..Default::default()
+                                            };
+                                            match coordinator::pay_via_rail(
+                                                &rid,
+                                                &pay_target,
+                                                mint.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                CoordinatorPayOutcome::Paid { .. } => {
+                                                    paid.set(true);
+                                                }
+                                                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                                    ambiguous_warning.set(Some(format!(
+                                                        "Payment outcome could not be confirmed ({reason}). Check your wallet before retrying."
+                                                    )));
+                                                }
+                                                CoordinatorPayOutcome::Failed { reason, .. } => {
+                                                    pay_error.set(Some(reason));
+                                                }
+                                            }
+                                            paying.set(false);
+                                        });
+                                    },
+                                    icons::ZapIcon { class: "w-3.5 h-3.5".to_string() }
+                                    if is_paying {
+                                        "Paying…"
+                                    } else {
+                                        "Pay ({rail_label})"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if parsed.is_some() && !is_expired && !is_paid {
+                        {render_bolt11_external_wallet_button(
+                            invoice.clone(),
+                            is_paying || is_locked,
+                            pay_error,
+                        )}
+                    }
+                }
+            }
+            if qr_open {
+                div { class: "pt-1 flex justify-center",
+                    div { class: "bg-white p-2.5 rounded-lg border border-border inline-block",
+                        QrCodeSvg {
+                            value: invoice.clone(),
+                            label: Some("Lightning invoice QR code".to_string()),
+                            class: Some("w-44 h-44".to_string()),
+                        }
+                    }
+                }
+            }
+            if let Some(ref warn) = *ambiguous_warning.read() {
+                div { class: "p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 space-y-1.5",
+                    p { "{warn}" }
+                    button {
+                        r#type: "button",
+                        class: "px-2 py-0.5 rounded border border-amber-500/40 hover:bg-amber-500/20 font-medium transition cursor-pointer",
+                        onclick: move |_| ambiguous_warning.set(None),
+                        "I Checked My Wallet — Unlock Retry"
+                    }
+                }
+            }
+            if let Some(ref err) = *pay_error.read() {
+                p { class: "text-xs text-destructive", "{err}" }
+            }
+        }
+    }
+}
+
+/// Interactive BOLT12 offer (`lno1…`) card rendered inline in note content.
+#[component]
+pub(super) fn Bolt12OfferCard(offer: String) -> Element {
+    let mut show_qr = use_signal(|| false);
+    let mut show_amount_form = use_signal(|| false);
+    let mut custom_sats_input = use_signal(|| "21".to_string());
+    let mut paying = use_signal(|| false);
+    let mut paid = use_signal(|| false);
+    let mut ambiguous_warning = use_signal(|| Option::<String>::None);
+    let mut pay_error = use_signal(|| Option::<String>::None);
+
+    let decoded = bolt12::decode_mainnet_bolt12_offer(&offer).ok();
+    let now = crate::platform::timestamp::now_secs();
+    let is_expired = decoded
+        .as_ref()
+        .is_some_and(|summary| summary.is_expired_at(now));
+    let amount_label = decoded
+        .as_ref()
+        .map(format_bolt12_amount_label)
+        .unwrap_or_else(|| "Offer".to_string());
+    let description = decoded.as_ref().and_then(|s| {
+        s.description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(str::to_string)
+    });
+    let issuer_badge = decoded.as_ref().and_then(|s| {
+        if let Some(pk) = s.issuer_id {
+            let h = hex::encode(pk);
+            Some(format!("Node {}…{}", &h[..8], &h[h.len() - 6..]))
+        } else if s.has_paths {
+            Some("Blinded path".to_string())
+        } else {
+            None
+        }
+    });
+    let fixed_msat = decoded.as_ref().and_then(|s| s.amount_msat);
+    let is_fiat = decoded
+        .as_ref()
+        .is_some_and(|s| s.currency.is_some() && s.amount_msat.is_none());
+    let short_offer = shorten_payment_string(&offer);
+
+    let nwc_bolt12_ready = decoded.is_some()
+        && !is_expired
+        && !is_fiat
+        && nwc_store::is_connected()
+        && nwc_store::supports_bolt12_pay_tracked();
+
+    let is_paying = *paying.read();
+    let is_paid = *paid.read();
+    let is_locked = ambiguous_warning.read().is_some();
+    let qr_open = *show_qr.read();
+    let amount_form_open = *show_amount_form.read();
+
+    rsx! {
+        div {
+            class: "my-2 rounded-xl border border-amber-500/30 bg-card/80 p-3.5 space-y-2.5",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            div { class: "flex flex-wrap items-start justify-between gap-2",
+                div { class: "min-w-0 flex-1 space-y-1",
+                    div { class: "flex flex-wrap items-center gap-2",
+                        span { class: "inline-flex items-center gap-1 text-xs font-semibold text-amber-600 dark:text-amber-400",
+                            icons::BoltIcon { class: "w-3.5 h-3.5".to_string() }
+                            "BOLT12 Offer"
+                        }
+                        span { class: "px-2 py-0.5 rounded-full text-xs font-semibold font-mono bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                            "{amount_label}"
+                        }
+                        if let Some(ref issuer) = issuer_badge {
+                            span { class: "px-2 py-0.5 rounded-full text-[11px] font-mono bg-muted text-muted-foreground",
+                                "{issuer}"
+                            }
+                        }
+                        if is_expired {
+                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-destructive/15 text-destructive",
+                                icons::ClockIcon { class: "w-3 h-3".to_string() }
+                                "Expired"
+                            }
+                        }
+                        if is_paid {
+                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                                icons::CheckCircleIcon { class: "w-3 h-3".to_string() }
+                                "Paid"
+                            }
+                        }
+                    }
+                    if let Some(ref desc) = description {
+                        p { class: "text-sm text-foreground break-words", "{desc}" }
+                    }
+                    p { class: "text-xs font-mono text-muted-foreground truncate", title: "{offer}",
+                        "{short_offer}"
+                    }
+                }
+                div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
+                    CopyButton {
+                        value: offer.clone(),
+                        label: Some("Copy".to_string()),
+                        icon: true,
+                        class: Some("inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent text-foreground transition cursor-pointer".to_string()),
+                        copied_class: Some("inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 transition".to_string()),
+                    }
+                    button {
+                        r#type: "button",
+                        class: if qr_open {
+                            "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-primary text-primary-foreground transition cursor-pointer"
+                        } else {
+                            "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-border bg-background hover:bg-accent text-foreground transition cursor-pointer"
+                        },
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let next = !*show_qr.peek();
+                            show_qr.set(next);
+                        },
+                        icons::QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                        if qr_open { "Hide QR" } else { "QR" }
+                    }
+                    if nwc_bolt12_ready && !is_paid {
+                        {
+                            let offer_for_pay = offer.clone();
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    disabled: is_paying || is_locked,
+                                    class: "inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-amber-500 hover:bg-amber-600 text-white transition disabled:opacity-50 cursor-pointer",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        if *paying.peek() || *paid.peek() || ambiguous_warning.peek().is_some() {
+                                            return;
+                                        }
+                                        let Some(msats) = fixed_msat else {
+                                            let next = !*show_amount_form.peek();
+                                            show_amount_form.set(next);
+                                            pay_error.set(None);
+                                            return;
+                                        };
+                                        let offer_str = offer_for_pay.clone();
+                                        paying.set(true);
+                                        pay_error.set(None);
+                                        spawn(async move {
+                                            match nwc_store::pay_bolt12_offer_outcome(
+                                                &offer_str, msats, None, None,
+                                            )
+                                            .await
+                                            {
+                                                nwc_store::NwcBolt12PayOutcome::Paid(_) => {
+                                                    paid.set(true);
+                                                }
+                                                nwc_store::NwcBolt12PayOutcome::Ambiguous(msg) => {
+                                                    ambiguous_warning.set(Some(msg));
+                                                }
+                                                nwc_store::NwcBolt12PayOutcome::Failed(err) => {
+                                                    pay_error.set(Some(err));
+                                                }
+                                            }
+                                            paying.set(false);
+                                        });
+                                    },
+                                    icons::ZapIcon { class: "w-3.5 h-3.5".to_string() }
+                                    if is_paying {
+                                        "Paying…"
+                                    } else {
+                                        "Pay (NWC)"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if decoded.is_some() && !is_expired && !is_paid {
+                        {render_bolt12_external_wallet_button(
+                            offer.clone(),
+                            is_paying || is_locked,
+                            pay_error,
+                        )}
+                    }
+                }
+            }
+            if nwc_bolt12_ready && fixed_msat.is_none() && amount_form_open && !is_paid {
+                {
+                    let offer_custom = offer.clone();
+                    rsx! {
+                        div { class: "flex items-center gap-2 pt-1",
+                            input {
+                                r#type: "number",
+                                min: "1",
+                                class: "w-32 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-border bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-amber-500",
+                                placeholder: "Amount (sats)",
+                                value: "{custom_sats_input}",
+                                disabled: is_paying || is_locked,
+                                oninput: move |e| {
+                                    custom_sats_input.set(e.value());
+                                    pay_error.set(None);
+                                },
+                            }
+                            span { class: "text-xs text-muted-foreground", "sats" }
+                            button {
+                                r#type: "button",
+                                disabled: is_paying || is_locked,
+                                class: "px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500 hover:bg-amber-600 text-white transition disabled:opacity-50 cursor-pointer",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    if *paying.peek() || *paid.peek() || ambiguous_warning.peek().is_some() {
+                                        return;
+                                    }
+                                    let raw_sats = custom_sats_input.peek().trim().parse::<u64>().ok();
+                                    let Some(msats) = raw_sats.filter(|&s| s > 0).and_then(|s| s.checked_mul(1_000)) else {
+                                        pay_error.set(Some("Enter a valid amount in sats".to_string()));
+                                        return;
+                                    };
+                                    let offer_str = offer_custom.clone();
+                                    paying.set(true);
+                                    pay_error.set(None);
+                                    spawn(async move {
+                                        match nwc_store::pay_bolt12_offer_outcome(
+                                            &offer_str, msats, None, None,
+                                        )
+                                        .await
+                                        {
+                                            nwc_store::NwcBolt12PayOutcome::Paid(_) => {
+                                                paid.set(true);
+                                                show_amount_form.set(false);
+                                            }
+                                            nwc_store::NwcBolt12PayOutcome::Ambiguous(msg) => {
+                                                ambiguous_warning.set(Some(msg));
+                                            }
+                                            nwc_store::NwcBolt12PayOutcome::Failed(err) => {
+                                                pay_error.set(Some(err));
+                                            }
+                                        }
+                                        paying.set(false);
+                                    });
+                                },
+                                if is_paying { "Sending…" } else { "Confirm Pay" }
+                            }
+                        }
+                    }
+                }
+            }
+            if qr_open {
+                div { class: "pt-1 flex justify-center",
+                    div { class: "bg-white p-2.5 rounded-lg border border-border inline-block",
+                        QrCodeSvg {
+                            value: offer.clone(),
+                            label: Some("BOLT12 offer QR code".to_string()),
+                            class: Some("w-44 h-44".to_string()),
+                        }
+                    }
+                }
+            }
+            if let Some(ref warn) = *ambiguous_warning.read() {
+                div { class: "p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 space-y-1.5",
+                    p { "{warn}" }
+                    button {
+                        r#type: "button",
+                        class: "px-2 py-0.5 rounded border border-amber-500/40 hover:bg-amber-500/20 font-medium transition cursor-pointer",
+                        onclick: move |_| ambiguous_warning.set(None),
+                        "I Checked My Wallet — Unlock Retry"
+                    }
+                }
+            }
+            if let Some(ref err) = *pay_error.read() {
+                p { class: "text-xs text-destructive", "{err}" }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lightning_card_tests {
+    use super::*;
+
+    #[test]
+    fn bolt11_amount_and_expiry_formatting() {
+        assert_eq!(format_bolt11_amount_label(None), "Any amount");
+        assert_eq!(format_bolt11_amount_label(Some(21_000)), "21 sats");
+        assert_eq!(format_bolt11_amount_label(Some(1_000)), "1 sat");
+        assert_eq!(format_bolt11_amount_label(Some(1_500)), "1.500 sats");
+
+        assert_eq!(format_bolt11_expiry_label(None, 1_000), (false, None));
+        assert_eq!(
+            format_bolt11_expiry_label(Some(1_000), 1_000),
+            (true, Some("Expired".to_string()))
+        );
+        assert_eq!(
+            format_bolt11_expiry_label(Some(1_045), 1_000),
+            (false, Some("Expires in 45s".to_string()))
+        );
+        assert_eq!(
+            format_bolt11_expiry_label(Some(1_000 + 3_720), 1_000),
+            (false, Some("Expires in 1h 2m".to_string()))
+        );
+    }
+
+    #[test]
+    fn bolt12_amount_formatting_and_shortening() {
+        let fixed = bolt12::decode_mainnet_bolt12_offer(
+            "lno1pqpzwyq2p32x2um5ypmx2cm5dae8x93pqthvwfzadd7jejes8q9lhc4rvjxd022zv5l44g6qah82ru5rdpnpj",
+        )
+        .unwrap();
+        assert!(!format_bolt12_amount_label(&fixed).is_empty());
+
+        let amountless = bolt12::decode_mainnet_bolt12_offer(
+            "lno1pgx9getnwss8vetrw3hhyuckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg",
+        )
+        .unwrap();
+        assert_eq!(format_bolt12_amount_label(&amountless), "Any amount");
+
+        let short = shorten_payment_string("lno1pqpzwyq2p32x2um5ypmx2cm5dae8x93pqthvwfzadd7jejes8q9lhc4rvjxd022zv5l44g6qah82ru5rdpnpj");
+        assert!(short.contains('…'));
+        assert_eq!(shorten_payment_string("short"), "short");
     }
 }

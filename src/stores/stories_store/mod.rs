@@ -10,6 +10,7 @@
 //! watched what leaves the device unless view receipts are enabled
 //! ([`receipts`]), which is off by default.
 
+use nostrblue_protocol::CompactSortExt;
 pub mod loader;
 pub mod receipts;
 pub mod seen;
@@ -18,7 +19,7 @@ use crate::utils::event::{imeta_fields, parse_dimensions};
 use crate::utils::stories as wire;
 use dioxus::prelude::*;
 use nostr::event::Event;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use crate::platform::timestamp::now_secs;
 
@@ -27,12 +28,23 @@ use crate::platform::timestamp::now_secs;
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoryMedia {
     pub url: String,
+    /// Optional validated public `imeta` `fallback` URLs for retry on load failure/timeout.
+    pub fallbacks: Vec<String>,
     pub mime: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     /// Poster/thumbnail image for videos.
     pub preview: Option<String>,
     pub is_video: bool,
+    pub blurhash: Option<String>,
+    pub thumbhash: Option<String>,
+    pub sha256: Option<String>,
+    pub plain_sha256: Option<String>,
+    /// Present for E2E-encrypted Close Friends stories.
+    pub encryption: Option<nostrblue_protocol::close_friends::MediaEncryption>,
+    pub preview_encryption: Option<nostrblue_protocol::close_friends::MediaEncryption>,
+    pub preview_sha256: Option<String>,
+    pub preview_plain_sha256: Option<String>,
 }
 
 impl StoryMedia {
@@ -47,8 +59,8 @@ impl StoryMedia {
         if let Some(m) = mime {
             return m.starts_with("video/");
         }
-        static VIDEO_EXT: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r"(?i)\.(mp4|mov|webm|m4v|mkv)([?#]|$)").unwrap());
+        static VIDEO_EXT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\.(mp4|mov|webm|m4v|mkv)([?#]|$)").unwrap());
         VIDEO_EXT.is_match(url)
     }
 
@@ -60,7 +72,7 @@ impl StoryMedia {
     }
 }
 
-/// A single story, parsed from a kind 20/22 event.
+/// A single story, parsed from a kind 20/22 event or unwrapped Close Friends rumor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoryPost {
     pub id: String,
@@ -73,16 +85,25 @@ pub struct StoryPost {
     /// NIP-36: `None` = no tag, `Some(None)` = tag without a reason,
     /// `Some(Some(r))` = tag with reason `r`.
     pub content_warning: Option<Option<String>>,
+    /// True when delivered via NIP-59 gift wrap for Close Friends.
+    pub is_private: bool,
+    /// Recipient pubkeys (`p` tags) on private Close Friends stories.
+    pub recipients: Vec<String>,
 }
 
 impl StoryPost {
     pub fn is_expired(&self, now: u64) -> bool {
         matches!(self.expires_at, Some(exp) if exp <= now)
+            || self.created_at.saturating_add(wire::STORY_WINDOW_SECS) <= now
     }
 
-    /// Extracts the story of an event, when it is one that has not expired.
+    /// Extracts the story of a public signed event, when it is one that has not expired.
     pub fn parse(event: &Event) -> Option<Self> {
         if !wire::is_story_event(event) {
+            return None;
+        }
+        // Fail-closed: never treat a Close Friends-tagged event as a public story.
+        if nostrblue_protocol::close_friends::has_close_friends_audience(&event.tags) {
             return None;
         }
         let now = now_secs();
@@ -111,11 +132,49 @@ impl StoryPost {
             overlays: wire::overlays(event),
             expires_at,
             content_warning: crate::utils::nips::nip36::get_content_warning(&event.tags),
+            is_private: false,
+            recipients: Vec::new(),
         };
         if post.is_expired(now) {
             return None;
         }
         Some(post)
+    }
+
+    /// Convert an unwrapped Close Friends story rumor into a renderable [`StoryPost`].
+    pub fn from_private_rumor(r: &crate::stores::close_friends_store::PrivateStoryRumor) -> Self {
+        Self {
+            id: r.id.clone(),
+            author: r.author.clone(),
+            created_at: r.created_at,
+            media: StoryMedia {
+                url: r.media.url.clone(),
+                fallbacks: r.media.fallbacks.clone(),
+                mime: Some(r.media.mime.clone()),
+                width: r.media.dim.map(|(w, _)| w),
+                height: r.media.dim.map(|(_, h)| h),
+                preview: if r.is_video {
+                    r.media.preview_url.clone()
+                } else {
+                    None
+                },
+                is_video: r.is_video,
+                blurhash: r.media.blurhash.clone(),
+                thumbhash: r.media.thumbhash.clone(),
+                sha256: r.media.ciphertext_sha256.clone(),
+                plain_sha256: r.media.plaintext_sha256.clone(),
+                encryption: Some(r.media.encryption.clone()),
+                preview_encryption: r.media.preview_encryption.clone(),
+                preview_sha256: r.media.preview_ciphertext_sha256.clone(),
+                preview_plain_sha256: r.media.preview_plaintext_sha256.clone(),
+            },
+            caption: r.caption.clone(),
+            overlays: r.overlays.clone(),
+            expires_at: Some(r.expires_at),
+            content_warning: r.content_warning.clone(),
+            is_private: true,
+            recipients: r.recipients.clone(),
+        }
     }
 }
 
@@ -140,23 +199,41 @@ fn parse_media(event: &Event) -> Option<StoryMedia> {
     {
         return Some(StoryMedia {
             url: url.to_string(),
+            fallbacks: Vec::new(),
             mime: None,
             width: None,
             height: None,
             preview: None,
             is_video: StoryMedia::is_video(kind, url, None),
+            blurhash: None,
+            thumbhash: None,
+            sha256: None,
+            plain_sha256: None,
+            encryption: None,
+            preview_encryption: None,
+            preview_sha256: None,
+            preview_plain_sha256: None,
         });
     }
-    static CONTENT_URL: Lazy<Regex> = Lazy::new(|| {
+    static CONTENT_URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)https?://\S+\.(jpe?g|png|gif|webp|avif|mp4|mov|webm)").unwrap()
     });
     CONTENT_URL.find(&event.content).map(|m| StoryMedia {
         url: m.as_str().to_string(),
+        fallbacks: Vec::new(),
         mime: None,
         width: None,
         height: None,
         preview: None,
         is_video: StoryMedia::is_video(kind, m.as_str(), None),
+        blurhash: None,
+        thumbhash: None,
+        sha256: None,
+        plain_sha256: None,
+        encryption: None,
+        preview_encryption: None,
+        preview_sha256: None,
+        preview_plain_sha256: None,
     })
 }
 
@@ -164,10 +241,15 @@ fn parse_media(event: &Event) -> Option<StoryMedia> {
 /// renders. Returns `None` when the tag has no usable `url`.
 fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
     let mut url = None;
+    let mut fallbacks: Vec<String> = Vec::new();
     let mut mime = None;
     let mut width = None;
     let mut height = None;
     let mut preview = None;
+    let mut blurhash = None;
+    let mut thumbhash = None;
+    let mut sha256 = None;
+    let mut plain_sha256 = None;
     for (key, value) in imeta_fields(tag) {
         let value = value.trim();
         match key {
@@ -176,6 +258,12 @@ fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
                     url = Some(value.to_string());
                 }
             }
+            "fallback"
+                if crate::utils::validation::is_public_media_url(value)
+                    && !fallbacks.iter().any(|existing| existing == value) =>
+            {
+                fallbacks.push(value.to_string());
+            }
             "m" => mime = Some(value.to_string()),
             "dim" => {
                 if let Some((w, h)) = parse_dimensions(value) {
@@ -183,23 +271,40 @@ fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
                     height = u32::try_from(h).ok();
                 }
             }
-            "image" | "thumb" if preview.is_none() && value.starts_with("http") => {
+            "image" | "thumb"
+                if preview.is_none()
+                    && crate::utils::validation::is_public_media_url(value) =>
+            {
                 preview = Some(value.to_string());
             }
+            "blurhash" if !value.is_empty() => blurhash = Some(value.to_string()),
+            "thumbhash" if !value.is_empty() => thumbhash = Some(value.to_string()),
+            "x" if !value.is_empty() => sha256 = Some(value.to_ascii_lowercase()),
+            "ox" if !value.is_empty() => plain_sha256 = Some(value.to_ascii_lowercase()),
             _ => {}
         }
     }
     let url = url.filter(|u| u.starts_with("http"))?;
+    fallbacks.retain(|fb| fb != &url);
     let is_video = StoryMedia::is_video(kind, &url, mime.as_deref());
     // A photo's poster is meaningless; a video without one is still fine.
     let preview = if is_video { preview } else { None };
     Some(StoryMedia {
         url,
+        fallbacks,
         mime,
         width,
         height,
         preview,
         is_video,
+        blurhash,
+        thumbhash,
+        sha256,
+        plain_sha256,
+        encryption: None,
+        preview_encryption: None,
+        preview_sha256: None,
+        preview_plain_sha256: None,
     })
 }
 
@@ -233,11 +338,60 @@ pub static STORIES: GlobalSignal<Vec<StoryGroup>> = Signal::global(Vec::new);
 /// Whether at least one fetch has completed (successfully or not).
 pub static STORIES_LOADED: GlobalSignal<bool> = Signal::global(|| false);
 
-/// Reset the stories rail (logout): stories and view receipts are per
-/// account (the receipts are cleared by `receipts::clear`).
+/// Monotonic session epoch bumped on logout/reset so in-flight story fetches
+/// and view-receipt flushes cannot mutate signals or storage after sign-out.
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn session_generation() -> u64 {
+    SESSION_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn bump_session_generation() {
+    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Reset the stories rail (logout): pure-memory reset (no I/O). Per-pubkey
+/// storage keys are removed separately by `receipts::clear(pubkey)`.
 pub fn reset() {
+    bump_session_generation();
     *STORIES.write() = Vec::new();
     *STORIES_LOADED.write() = false;
+    seen::reset();
+    receipts::reset_memory();
+}
+
+/// Merge public stories with active Close Friends stories (subscribing reactively
+/// to both `STORIES` and `CLOSE_FRIENDS_REVISION`, filtering out expired/blocked items).
+pub fn merged_story_groups() -> Vec<StoryGroup> {
+    let _rev = *crate::stores::close_friends_store::CLOSE_FRIENDS_REVISION.read();
+    let _tick = *STORIES_TICK.read();
+    let now = now_secs();
+    let mut posts: Vec<StoryPost> = STORIES
+        .read()
+        .iter()
+        .flat_map(|g| g.stories.iter().cloned())
+        .filter(|s| !s.is_expired(now) && !crate::stores::social::content_policy::is_author_blocked_cached(&s.author))
+        .collect();
+    for priv_story in crate::stores::close_friends_store::snapshot_active_private_stories() {
+        posts.push(StoryPost::from_private_rumor(&priv_story));
+    }
+    group_stories(posts)
+}
+
+/// Remove a story locally (e.g. after deleting one's own story via NIP-09).
+pub fn remove_story(story_id: &str) {
+    STORIES.with_mut(|groups| {
+        for g in groups.iter_mut() {
+            g.stories.retain(|s| s.id != story_id);
+        }
+        groups.retain(|g| !g.stories.is_empty());
+    });
+    crate::stores::close_friends_store::remove_private_story_local(story_id);
+}
+
+/// Route an unwrapped `kind 1417` story view receipt into `receipts`.
+pub fn ingest_unwrapped_view_receipt(unwrapped: &nostr::nips::nip59::UnwrappedGift) {
+    receipts::ingest_unwrapped_receipt(unwrapped);
 }
 /// Bumped once a minute so time-dependent UI (expiry) re-renders by itself.
 pub static STORIES_TICK: GlobalSignal<u64> = Signal::global(|| 0);
@@ -265,11 +419,11 @@ pub fn group_stories(posts: Vec<StoryPost>) -> Vec<StoryGroup> {
         .into_iter()
         .map(|author| {
             let mut stories = by_author.remove(&author).unwrap_or_default();
-            stories.sort_by_key(|s| s.created_at);
+            stories.sort_compact_by_key(|s| s.created_at);
             StoryGroup { author, stories }
         })
         .collect();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.latest_timestamp()));
+    groups.sort_compact_by_key(|g| std::cmp::Reverse(g.latest_timestamp()));
     groups
 }
 
@@ -310,7 +464,7 @@ pub fn rail_model(
             others.push(group);
         }
     }
-    others.sort_by(|a, b| {
+    others.sort_compact_by(|a, b| {
         let unseen = b
             .has_unseen(seen)
             .cmp(&a.has_unseen(seen));
@@ -351,16 +505,27 @@ mod tests {
             created_at,
             media: StoryMedia {
                 url: "https://cdn.example/x.jpg".to_string(),
+                fallbacks: Vec::new(),
                 mime: None,
                 width: Some(100),
                 height: Some(200),
                 preview: None,
                 is_video: false,
+                blurhash: None,
+                thumbhash: None,
+                sha256: None,
+                plain_sha256: None,
+                encryption: None,
+                preview_encryption: None,
+                preview_sha256: None,
+                preview_plain_sha256: None,
             },
             caption: String::new(),
             overlays: Vec::new(),
             expires_at: Some(created_at + wire::STORY_WINDOW_SECS),
             content_warning: None,
+            is_private: false,
+            recipients: Vec::new(),
         }
     }
 
@@ -429,7 +594,7 @@ mod tests {
     fn expired_stories_are_dropped_at_parse_time() {
         use nostr::event::{EventBuilder, Tag};
         let keys = nostr::prelude::Keys::generate();
-        let expired = (chrono::Utc::now().timestamp() - 10) as u64;
+        let expired = crate::platform::timestamp::now_secs().saturating_sub(10);
         let event = EventBuilder::new(nostr::event::Kind::Custom(wire::KIND_PICTURE), "")
             .tags(vec![
                 Tag::custom("L", vec![wire::STORY_LABEL]),
@@ -445,7 +610,7 @@ mod tests {
     fn unexpired_story_parses_with_media_and_overlays() {
         use nostr::event::{EventBuilder, Tag};
         let keys = nostr::prelude::Keys::generate();
-        let expires = chrono::Utc::now().timestamp() as u64 + 3600;
+        let expires = crate::platform::timestamp::now_secs() + 3600;
         let overlay = wire::StoryText {
             text: "hi #there".to_string(),
             ..Default::default()
@@ -631,5 +796,49 @@ mod tests {
         assert_eq!(group.first_unseen(&seen_none), 0);
         let all_seen = |_: &str| true;
         assert_eq!(group.first_unseen(&all_seen), 0);
+    }
+
+    #[test]
+    fn non_public_preview_urls_are_dropped_while_valid_story_keeps_playing() {
+        for bad_preview in [
+            "http://cdn.example/poster.jpg",
+            "https://127.0.0.1/poster.jpg",
+            "https://169.254.169.254/latest/meta-data",
+            "https://192.168.1.10/poster.jpg",
+            "https://user:pass@cdn.example/poster.jpg",
+        ] {
+            let event = story_event(
+                wire::KIND_SHORT_VIDEO,
+                vec![
+                    "url https://cdn.example/video.mp4".to_string(),
+                    format!("image {bad_preview}"),
+                ],
+                vec![],
+                60,
+            );
+            let post = StoryPost::parse(&event).expect("story itself is valid");
+            assert_eq!(
+                post.media.preview, None,
+                "bad preview {bad_preview} must be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn story_post_is_expired_enforces_24h_window_even_without_expires_at() {
+        let mut p = post("s1", "author", 1_000);
+        p.expires_at = None;
+        assert!(!p.is_expired(1_000 + wire::STORY_WINDOW_SECS - 1));
+        assert!(p.is_expired(1_000 + wire::STORY_WINDOW_SECS));
+        assert!(p.is_expired(1_000 + wire::STORY_WINDOW_SECS + 10));
+
+        // Explicit earlier NIP-40 expiration still expires early.
+        p.expires_at = Some(2_000);
+        assert!(!p.is_expired(1_999));
+        assert!(p.is_expired(2_000));
+
+        // Explicit far-future expiration cannot extend a story past 24h.
+        p.expires_at = Some(1_000 + wire::STORY_WINDOW_SECS * 10);
+        assert!(p.is_expired(1_000 + wire::STORY_WINDOW_SECS));
     }
 }

@@ -1,0 +1,4 @@
+use std::collections::HashMap;
+pub static BAD_MAP: GlobalSignal<HashMap<String, String>> = Signal::global(HashMap::new);
+pub static BAD_BTREE: GlobalSignal<std::collections::BTreeMap<String, u64>> = GlobalSignal::new(std::collections::BTreeMap::new);
+pub static BAD_LRU: GlobalSignal<lru::LruCache<String, String>> = Signal::global(|| todo!());

@@ -1,0 +1,164 @@
+//! Nostr client types
+//!
+//! Shared types used across the nostr_client module.
+/// Result of publishing an event, including relay success/failure tracking
+/// Enables debugging which relays accepted/rejected events
+#[derive(Clone, Debug)]
+pub struct PublishResult {
+    pub event_id: String,
+    pub queued: bool,
+    pub successful_relays: Vec<String>,
+    pub failed_relays: Vec<(String, String)>,
+    pub event: Option<nostr::event::Event>,
+}
+impl PublishResult {
+    pub fn queued(_queue_id: String, event_id: String) -> Self {
+        Self {
+            event_id,
+            queued: true,
+            successful_relays: vec![],
+            failed_relays: vec![],
+            event: None,
+        }
+    }
+    pub fn queued_with_event(_queue_id: String, event: nostr::event::Event) -> Self {
+        Self {
+            event_id: event.id.to_hex(),
+            queued: true,
+            successful_relays: vec![],
+            failed_relays: vec![],
+            event: Some(event),
+        }
+    }
+    pub fn total_attempted(&self) -> usize {
+        self.successful_relays.len() + self.failed_relays.len()
+    }
+    pub fn success_count(&self) -> usize {
+        self.successful_relays.len()
+    }
+    pub fn is_success(&self) -> bool {
+        self.queued || !self.successful_relays.is_empty()
+    }
+    pub fn has_failures(&self) -> bool {
+        !self.queued && !self.failed_relays.is_empty()
+    }
+
+    /// Get success rate as percentage (0.0 - 100.0)
+    pub fn success_rate(&self) -> f32 {
+        let total = self.total_attempted();
+        if total == 0 {
+            0.0
+        } else {
+            (self.successful_relays.len() as f32 / total as f32) * 100.0
+        }
+    }
+}
+
+/// Convert raw string tags to nostr::event::Tag with NIP-10 marker support
+/// Follows nostr-sdk pattern: handles flexible field detection for backward compat
+pub fn convert_raw_tags(tags: Vec<Vec<String>>) -> Vec<nostr::event::Tag> {
+    use nostr::nips::nip10::{Marker, Nip10Tag};
+    tags.into_iter()
+        .filter_map(|tag_vec| {
+            if tag_vec.is_empty() {
+                return None;
+            }
+            match tag_vec[0].as_str() {
+                "e" if tag_vec.len() >= 4 && !tag_vec[3].is_empty() => {
+                    let event_id = nostr::event::EventId::from_hex(&tag_vec[1]).ok()?;
+                    let marker = match tag_vec[3].as_str() {
+                        "root" => Some(Marker::Root),
+                        "reply" => Some(Marker::Reply),
+                        _ => None,
+                    };
+                    if let Some(m) = marker {
+                        let relay_url = if !tag_vec[2].is_empty() {
+                            nostr::types::url::RelayUrl::parse(&tag_vec[2]).ok()
+                        } else {
+                            None
+                        };
+                        // NIP-10: the fifth element is the event's author.
+                        let public_key = tag_vec
+                            .get(4)
+                            .filter(|pk| !pk.is_empty())
+                            .and_then(|pk| nostr::key::PublicKey::from_hex(pk).ok());
+                        Some(nostr::event::Tag::from(Nip10Tag::Event {
+                            id: event_id,
+                            relay_hint: relay_url,
+                            marker: Some(m),
+                            public_key,
+                        }))
+                    } else {
+                        Some(nostr::event::Tag::custom("e", tag_vec[1..].to_vec()))
+                    }
+                }
+                "e" if tag_vec.len() >= 2 => {
+                    if tag_vec.len() > 2 {
+                        Some(nostr::event::Tag::custom("e", tag_vec[1..].to_vec()))
+                    } else {
+                        nostr::event::EventId::from_hex(&tag_vec[1])
+                            .ok()
+                            .map(nostr::event::Tag::event)
+                    }
+                }
+                "p" if tag_vec.len() >= 2 => {
+                    if tag_vec.len() > 2 {
+                        Some(nostr::event::Tag::custom("p", tag_vec[1..].to_vec()))
+                    } else {
+                        nostr::key::PublicKey::from_hex(&tag_vec[1])
+                            .ok()
+                            .map(nostr::event::Tag::public_key)
+                    }
+                }
+                "t" if tag_vec.len() >= 2 => Some(nostr::event::Tag::hashtag(&tag_vec[1])),
+                _ => Some(nostr::event::Tag::custom(
+                    tag_vec[0].clone(),
+                    tag_vec[1..].to_vec(),
+                )),
+            }
+        })
+        .collect()
+}
+/// Detect MIME type from URL file extension (images and audio)
+/// For video types, use detect_video_mime_type()
+pub fn detect_mime_type(url: &str) -> Option<String> {
+    let url_lower = url.to_lowercase();
+    let path = url_lower.split('?').next()?.split('#').next()?;
+    let extension = path.split('.').next_back()?;
+    match extension {
+        "jpg" | "jpeg" => Some("image/jpeg".to_string()),
+        "png" => Some("image/png".to_string()),
+        "gif" => Some("image/gif".to_string()),
+        "webp" => Some("image/webp".to_string()),
+        "svg" => Some("image/svg+xml".to_string()),
+        "bmp" => Some("image/bmp".to_string()),
+        "ico" => Some("image/x-icon".to_string()),
+        "tiff" | "tif" => Some("image/tiff".to_string()),
+        "avif" => Some("image/avif".to_string()),
+        "heic" | "heif" => Some("image/heic".to_string()),
+        "mp3" => Some("audio/mpeg".to_string()),
+        "m4a" | "aac" => Some("audio/mp4".to_string()),
+        "ogg" | "opus" => Some("audio/ogg".to_string()),
+        "wav" => Some("audio/wav".to_string()),
+        "weba" => Some("audio/webm".to_string()),
+        "flac" => Some("audio/flac".to_string()),
+        _ => None,
+    }
+}
+/// Detect video MIME type from URL file extension
+pub fn detect_video_mime_type(url: &str) -> Option<String> {
+    let url_lower = url.to_lowercase();
+    let path = url_lower.split('?').next()?.split('#').next()?;
+    let extension = path.split('.').next_back()?;
+    match extension {
+        "mp4" | "m4v" => Some("video/mp4".to_string()),
+        "webm" => Some("video/webm".to_string()),
+        "mov" => Some("video/quicktime".to_string()),
+        "avi" => Some("video/x-msvideo".to_string()),
+        "mkv" => Some("video/x-matroska".to_string()),
+        "ogv" => Some("video/ogg".to_string()),
+        "3gp" => Some("video/3gpp".to_string()),
+        "flv" => Some("video/x-flv".to_string()),
+        _ => None,
+    }
+}

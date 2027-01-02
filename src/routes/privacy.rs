@@ -1,9 +1,47 @@
+use crate::components::icons::ArrowLeftIcon;
+use crate::components::PublishQueueIndicator;
+use crate::routes::Route;
 use dioxus::prelude::*;
+
+#[cfg(feature = "cashu")]
+const LOCAL_CASHU_PRIVACY_ITEM: Option<&str> = Some(
+    "Cashu wallet data and related local state; on web this uses browser storage such as IndexedDB, and on native builds wallet data uses a native database",
+);
+#[cfg(not(feature = "cashu"))]
+const LOCAL_CASHU_PRIVACY_ITEM: Option<&str> = None;
+
+#[cfg(feature = "cashu")]
+const NOSTR_CASHU_PRIVACY_ITEM: Option<&str> = Some(
+    "If you use Cashu wallet features, nostr.blue publishes encrypted wallet state events (NIP-60 kinds 7374, 7375, 7376) and deletion events to your relays — all encrypted with NIP-44 before publishing",
+);
+#[cfg(not(feature = "cashu"))]
+const NOSTR_CASHU_PRIVACY_ITEM: Option<&str> = None;
+
+#[cfg(feature = "cashu")]
+const WALLET_SERVICES_PRIVACY_COPY: &str = "WebLN wallets, Nostr Wallet Connect (NWC) wallets, LNURL endpoints, zap receivers, and Cashu mints if you use payments or wallet features. NWC wallet URIs you save are stored locally with restricted permissions. When you use zap features, your signer creates zap request events that are sent to relays and LNURL endpoints.";
+#[cfg(not(feature = "cashu"))]
+const WALLET_SERVICES_PRIVACY_COPY: &str = "WebLN wallets, Nostr Wallet Connect (NWC) wallets, LNURL endpoints, and zap receivers if you use payments or wallet features. NWC wallet URIs you save are stored locally with restricted permissions. When you use zap features, your signer creates zap request events that are sent to relays and LNURL endpoints.";
+
 #[component]
 pub fn Privacy() -> Element {
     rsx! {
-        div { class: "max-w-4xl mx-auto px-6 py-12",
-            h1 { class: "text-4xl font-bold mb-8", "Privacy Policy" }
+        div { class: "min-h-screen",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/85 backdrop-blur-xl border-b border-border",
+                div { class: "max-w-4xl mx-auto px-4 sm:px-6 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        Link {
+                            to: Route::About {},
+                            aria_label: "Back to About",
+                            class: "p-2 -ml-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                            ArrowLeftIcon { class: "w-5 h-5".to_string() }
+                        }
+                        span { class: "text-base sm:text-lg font-bold text-foreground truncate", "Privacy Policy" }
+                    }
+                    PublishQueueIndicator {}
+                }
+            }
+            div { class: "max-w-4xl mx-auto px-4 sm:px-6 py-8 sm:py-10",
+                h1 { class: "text-3xl sm:text-4xl font-bold mb-6", "Privacy Policy" }
             div { class: "prose dark:prose-invert max-w-none space-y-6",
                 p { class: "text-lg text-muted-foreground", "Last updated: May 18, 2026" }
                 section { class: "space-y-4",
@@ -41,7 +79,9 @@ pub fn Privacy() -> Element {
                         li { "If you sign in with an nsec, nostr.blue stores an encrypted `ncryptsec` locally after you protect it with a password" }
                         li { "Your public key, login method, relay preferences, theme, sidebar settings, and other app preferences" }
                         li { "Notification state and other optional settings that may also be synced to Nostr using NIP-78 if you enable those features" }
-                        li { "Cashu wallet data and related local state; on web this uses browser storage such as IndexedDB, and on native builds wallet data uses a native database" }
+                        if let Some(copy) = LOCAL_CASHU_PRIVACY_ITEM {
+                            li { "{copy}" }
+                        }
                         li { "AI provider settings, API keys, and AI chat history when you use AI features" }
                         li { "Cached content, offline/service-worker assets on web, and other local performance caches" }
                         li { "On native builds, some settings are stored in local app files, and saved NWC wallet URIs may be written to a restricted local file" }
@@ -187,7 +227,9 @@ pub fn Privacy() -> Element {
                         li { "Your public key is associated with events you publish" }
                         li { "Relays and other clients may copy, cache, index, or mirror data you publish" }
                         li { "If you enable NIP-78 sync, some app settings such as notification read state or preferences may be published to your relays" }
-                        li { "If you use Cashu wallet features, nostr.blue publishes encrypted wallet state events (NIP-60 kinds 7374, 7375, 7376) and deletion events to your relays — all encrypted with NIP-44 before publishing" }
+                        if let Some(copy) = NOSTR_CASHU_PRIVACY_ITEM {
+                            li { "{copy}" }
+                        }
                     }
                     p {
                         "Direct messages and other encrypted events are not published as public plaintext, but they still travel through relays and depend on the privacy properties of the relays and signer methods you use."
@@ -207,7 +249,7 @@ pub fn Privacy() -> Element {
                         }
                         li {
                             strong { "Lightning And Wallet Services: " }
-                            "WebLN wallets, Nostr Wallet Connect (NWC) wallets, LNURL endpoints, zap receivers, and Cashu mints if you use payments or wallet features. NWC wallet URIs you save are stored locally with restricted permissions. When you use zap features, your signer creates zap request events that are sent to relays and LNURL endpoints."
+                            "{WALLET_SERVICES_PRIVACY_COPY}"
                         }
                         li {
                             strong { "Signer Apps And Extensions: " }
@@ -222,8 +264,8 @@ pub fn Privacy() -> Element {
                             "PPQ (api.ppq.ai) or any custom OpenAI-compatible or Anthropic-compatible provider you configure. Your chat messages, conversation history, and any data fetched by AI tools (such as Nostr events from your relays) are sent to the AI provider you select. PPQ account credentials (a created account key, an imported Credit ID, or a managed API key) are stored locally and synced only through your encrypted Nostr preferences. If you enable NWC auto-topup with PPQ, your NWC wallet connection URI is shared with PPQ's servers."
                         }
                         li {
-                            strong { "Geocoding Services (Web Only): " }
-                            "Location search queries are sent to Photon (komoot.io) and Nominatim (openstreetmap.org) when you use location features. Results are cached locally. These services receive your search terms and IP address."
+                            strong { "Maps and location services: " }
+                            "Location search queries are sent to Photon (komoot.io) and Nominatim (openstreetmap.org) when you use location features. Results are cached locally. These services receive your search terms and IP address. OpenFreeMap, OpenStreetMap or your chosen map server receives tile requests for the visible area. Offline .pmtiles map packs you import or download are stored locally on your device and rendered with zero network tile requests when selected as your basemap. Directions send the start and destination to Valhalla, OSRM or your chosen server. Sharing a location sends it to the app you select. Place searches send approximate map areas to Nostr relays. The Places directory sends nearby areas and categories to Overpass and searches to Nominatim. BTCMap or your configured provider receives area and merchant searches, requests for details, nearby communities, comments and images. Bitcoin pins are cached on this device. Connecting to BTCMap shares your public key and a signed NIP-98 request. Your session is stored in secure storage and cleared on logout. If you contribute, BTCMap receives the saves, reports, photos, listings, comments or boost orders you submit. Public place guides, reviews and tips can reveal locations to relay readers. Camera searches send the visible area to Overpass unless you configure a mirror. Radar requests tiles from Iowa Environmental Mesonet, RainViewer or your chosen provider."
                         }
                         li {
                             strong { "Wavlake: " }
@@ -249,7 +291,7 @@ pub fn Privacy() -> Element {
                         li { "The Android app uses Google Play Services (CredentialManager and AuthorizationClient) for Google Sign-In when you use the cloud backup feature" }
                     }
                     p {
-                        "Based on the current Android manifest, nostr.blue does not request location, contacts, camera, or microphone permissions on Android."
+                        "Android may request approximate or precise location for location features, camera access for scanning, and microphone access for recording. You can search or set a starting point on the map without granting location access."
                     }
                 }
                 section { class: "space-y-4",
@@ -341,6 +383,28 @@ pub fn Privacy() -> Element {
                     }
                 }
             }
+        }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cashu_privacy_copy_respects_cashu_feature_gate() {
+        #[cfg(feature = "cashu")]
+        {
+            assert!(LOCAL_CASHU_PRIVACY_ITEM.is_some());
+            assert!(NOSTR_CASHU_PRIVACY_ITEM.is_some());
+            assert!(WALLET_SERVICES_PRIVACY_COPY.contains("Cashu mints"));
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            assert!(LOCAL_CASHU_PRIVACY_ITEM.is_none());
+            assert!(NOSTR_CASHU_PRIVACY_ITEM.is_none());
+            assert!(!WALLET_SERVICES_PRIVACY_COPY.contains("Cashu"));
         }
     }
 }

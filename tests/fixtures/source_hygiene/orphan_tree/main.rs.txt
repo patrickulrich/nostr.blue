@@ -1,0 +1,5 @@
+mod wired;
+
+fn main() {
+    wired::hello();
+}

@@ -2,7 +2,7 @@
 //! Shows a notification when a new service worker version is available
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
 
@@ -21,6 +21,16 @@ pub fn PwaUpdateBanner() -> Element {
             let Some(window) = web_sys::window() else {
                 return;
             };
+            if js_sys::Reflect::get(
+                window.as_ref(),
+                &wasm_bindgen::JsValue::from_str("__nbSwUpdateAvailable"),
+            )
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            {
+                update_available.set(true);
+            }
             let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move || {
                 log::info!("[PWA] Update available - showing banner");
                 update_available.set(true);
@@ -35,22 +45,33 @@ pub fn PwaUpdateBanner() -> Element {
             sw_closure.set(Some(callback));
         });
         use_drop(move || {
-            if let Some(callback) = sw_closure.write().take() {
-                if let Some(window) = web_sys::window() {
+            if let Some(callback) = sw_closure.write().take()
+                && let Some(window) = web_sys::window() {
                     let _ = window.remove_event_listener_with_callback(
                         "sw-update-available",
                         callback.as_ref().unchecked_ref(),
                     );
                 }
                 // callback drops here AFTER removeEventListener — slot safe to reclaim
-            }
         });
     }
 
     let handle_refresh = move |_| {
         #[cfg(feature = "web")]
         if let Some(window) = web_sys::window() {
-            let _ = window.location().reload();
+            // Invoke the `sw-register.js` helper so the waiting SW receives
+            // `{ type: 'SKIP_WAITING' }` and activates before reload.
+            let applied = js_sys::Reflect::get(
+                window.as_ref(),
+                &wasm_bindgen::JsValue::from_str("__nbApplySwUpdate"),
+            )
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(window.as_ref()).ok())
+            .is_some();
+            if !applied {
+                let _ = window.location().reload();
+            }
         }
     };
     let handle_dismiss = move |_| {

@@ -1,0 +1,152 @@
+[package]
+name = "nostrblue-audio"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Audio vertical (Music, Podcasts 2.0, Radio, Persistent Player, V4V streaming, and Offline Media Downloads) for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web", "podcasts"]
+podcasts = ["nostrblue-core/podcasts", "nostrblue-shared-ui/podcasts"]
+scripture = ["nostrblue-core/scripture", "nostrblue-shared-ui/scripture"]
+android_auto = [
+    "nostrblue-platform/android_auto",
+    "nostrblue-core/android_auto",
+    "nostrblue-shared-ui/android_auto",
+]
+external_payment_uris = [
+    "nostrblue-platform/external_payment_uris",
+    "nostrblue-core/external_payment_uris",
+    "nostrblue-shared-ui/external_payment_uris",
+]
+cashu = ["nostrblue-core/cashu", "nostrblue-shared-ui/cashu"]
+spark = ["nostrblue-core/spark", "nostrblue-shared-ui/spark"]
+mobile_platform = [
+    "nostrblue-core/mobile_platform",
+    "nostrblue-shared-ui/mobile_platform",
+    "nostrblue-platform/mobile_platform",
+    "nostrblue-services-api/mobile_platform",
+]
+web = [
+    "nostrblue-core/web",
+    "nostrblue-shared-ui/web",
+    "nostrblue-platform/web",
+    "nostrblue-services-api/web",
+    "dioxus/web",
+    "uuid/js",
+    "chrono/wasmbind",
+    "getrandom/js",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+    "external_payment_uris",
+]
+native = [
+    "nostrblue-core/native",
+    "nostrblue-shared-ui/native",
+    "nostrblue-platform/native",
+    "nostrblue-services-api/native",
+    "dep:rusqlite",
+    "tokio/rt-multi-thread",
+    "tokio/fs",
+    "tokio/net",
+    "tokio/io-util",
+    "getrandom/std",
+]
+desktop = [
+    "nostrblue-core/desktop",
+    "nostrblue-shared-ui/desktop",
+    "nostrblue-platform/desktop",
+    "nostrblue-services-api/desktop",
+    "dioxus/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-core/mobile",
+    "nostrblue-shared-ui/mobile",
+    "nostrblue-platform/mobile",
+    "nostrblue-services-api/mobile",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-core/playstore",
+    "nostrblue-shared-ui/playstore",
+    "nostrblue-platform/playstore",
+    "nostrblue-services-api/playstore",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+    "android_auto",
+]
+
+[dependencies]
+nostrblue-core = { path = "../core", default-features = false }
+nostrblue-shared-ui = { path = "../shared-ui", default-features = false }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-services-api = { path = "../services-api", default-features = false }
+nostrblue-icons = { path = "../icons" }
+nostrblue-ui = { path = "../ui" }
+
+ammonia = { workspace = true }
+bech32 = { workspace = true }
+chrono = { workspace = true, default-features = true }
+dioxus = { workspace = true, features = ["router", "lib"] }
+dioxus-stores = { workspace = true }
+futures = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+js-sys = { workspace = true, optional = true }
+log = { workspace = true }
+lru = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-sdk = { workspace = true }
+nwc = "0.45.3"
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+universal-time = { workspace = true }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlAudioElement",
+    "HtmlInputElement",
+    "Event",
+    "MouseEvent",
+    "Navigator",
+    "StorageManager",
+    "FileSystemDirectoryHandle",
+    "FileSystemFileHandle",
+    "FileSystemWritableFileStream",
+    "FileSystemGetDirectoryOptions",
+    "FileSystemGetFileOptions",
+    "FileSystemRemoveOptions",
+    "File",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "Response",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+] }
+
+[dev-dependencies]
+nostrblue-core = { path = "../core", default-features = false, features = ["test-support"] }

@@ -1,0 +1,86 @@
+[package]
+name = "nostrblue-knowledge-base"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Knowledge Base vertical (Articles, Wiki, Publications, Citations, Directories, NIPs/NBIPs/NKBIPs Specs) for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web"]
+ai_chat = ["nostrblue-core/ai_chat", "nostrblue-shared-ui/ai_chat"]
+mobile_platform = [
+    "nostrblue-core/mobile_platform",
+    "nostrblue-shared-ui/mobile_platform",
+    "nostrblue-platform/mobile_platform",
+]
+web = [
+    "nostrblue-core/web",
+    "nostrblue-shared-ui/web",
+    "nostrblue-platform/web",
+    "nostrblue-services-api/web",
+    "dioxus/web",
+    "uuid/js",
+    "dep:wasm-bindgen",
+    "dep:web-sys",
+]
+native = [
+    "nostrblue-core/native",
+    "nostrblue-shared-ui/native",
+    "nostrblue-platform/native",
+    "nostrblue-services-api/native",
+]
+desktop = [
+    "nostrblue-core/desktop",
+    "nostrblue-shared-ui/desktop",
+    "nostrblue-platform/desktop",
+    "nostrblue-services-api/desktop",
+    "dioxus/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-core/mobile",
+    "nostrblue-shared-ui/mobile",
+    "nostrblue-platform/mobile",
+    "nostrblue-services-api/mobile",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-core/playstore",
+    "nostrblue-shared-ui/playstore",
+    "nostrblue-platform/playstore",
+    "nostrblue-services-api/playstore",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+
+[dependencies]
+nostrblue-core = { path = "../core", default-features = false }
+nostrblue-shared-ui = { path = "../shared-ui", default-features = false }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-services-api = { path = "../services-api", default-features = false }
+nostrblue-icons = { path = "../icons" }
+nostrblue-ui = { path = "../ui" }
+
+chrono = { workspace = true, default-features = true }
+dioxus = { workspace = true, features = ["router", "lib"] }
+dioxus-stores = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-sdk = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["Window", "Document", "Element", "HtmlTextAreaElement"] }

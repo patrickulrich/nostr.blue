@@ -19,7 +19,6 @@
 //! # Submodules
 //! - `counting`: Count computation, batch fetching, NIP-45 support, sync
 //! - `streaming`: Real-time interaction streaming via subscriptions
-#![allow(unused_imports)]
 
 mod counting;
 mod streaming;
@@ -27,86 +26,15 @@ mod streaming;
 pub use counting::*;
 pub use streaming::*;
 
-use instant::{Duration, Instant};
+use std::time::Duration;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr_sdk::prelude::{EventId, Kind};
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 
-/// Aggregated interaction counts for a single event
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct InteractionCounts {
-    pub replies: usize,
-    pub likes: usize,
-    pub reposts: usize,
-    pub zaps: usize,
-    pub zap_amount_sats: u64,
-    /// Whether the current user has liked this event (None if not checked)
-    pub user_liked: Option<bool>,
-    /// The current user's reaction emoji if they reacted (None if not checked or no reaction)
-    pub user_reaction: Option<String>,
-    /// The URL for custom emoji reactions (NIP-30) - only set if user_reaction is a custom emoji
-    pub user_reaction_url: Option<String>,
-    /// Whether the current user has reposted this event (None if not checked)
-    pub user_reposted: Option<bool>,
-    /// The event ID of the current user's repost (for undo)
-    pub user_repost_id: Option<String>,
-    /// Whether the current user has zapped this event (None if not checked)
-    pub user_zapped: Option<bool>,
-}
-
-impl InteractionCounts {
-    /// Merge another (fresher or partial) observation into this one.
-    ///
-    /// Counter fields take the max — both sides are under-counts of relay
-    /// reality, so the larger observation is the better estimate. This
-    /// protects freshly painted counts (e.g. local-DB rows landing after a
-    /// thread's author-inbox sweep) from being wiped by a later batch
-    /// result whose L2-cached rows lag behind (cached zeros).
-    ///
-    /// User-state fields prefer `other` when set: an explicit `Some` —
-    /// including `Some(false)` from a `-` unlike — is a stronger signal
-    /// than a stale `None`.
-    pub fn merge_max(&mut self, other: &Self) {
-        self.replies = self.replies.max(other.replies);
-        self.likes = self.likes.max(other.likes);
-        self.reposts = self.reposts.max(other.reposts);
-        self.zaps = self.zaps.max(other.zaps);
-        self.zap_amount_sats = self.zap_amount_sats.max(other.zap_amount_sats);
-        if other.user_liked.is_some() {
-            self.user_liked = other.user_liked;
-        }
-        if other.user_reaction.is_some() {
-            self.user_reaction = other.user_reaction.clone();
-        }
-        if other.user_reaction_url.is_some() {
-            self.user_reaction_url = other.user_reaction_url.clone();
-        }
-        if other.user_reposted.is_some() {
-            self.user_reposted = other.user_reposted;
-        }
-        if other.user_repost_id.is_some() {
-            self.user_repost_id = other.user_repost_id.clone();
-        }
-        if other.user_zapped.is_some() {
-            self.user_zapped = other.user_zapped;
-        }
-    }
-
-    /// Add another observation's counters into this one (R4 review).
-    ///
-    /// Used to re-apply post-partition stream deltas on top of a
-    /// relay-truth baseline (see [`merge_counts_batch_into`]). User-state
-    /// fields are ignored — stream deltas never carry them.
-    pub fn add_counters(&mut self, other: &Self) {
-        self.replies += other.replies;
-        self.likes += other.likes;
-        self.reposts += other.reposts;
-        self.zaps += other.zaps;
-        self.zap_amount_sats += other.zap_amount_sats;
-    }
-}
+pub use nostrblue_core::services::interaction_counts::InteractionCounts;
 
 /// R3 review merge policy for a counts batch landing on a painted signal
 /// map (the note viewer's flow): rows the batch re-observed from relays
@@ -176,6 +104,7 @@ pub fn merge_counts_batch_into(
 /// decrease, so relay-side deletions stay high until a real remount.
 /// User-state fields still propagate — `merge_max` prefers an explicit
 /// `Some`, so un-like/un-repost toggles work.
+#[cfg(test)]
 pub fn merge_counts_monotonic(
     map: &mut HashMap<String, InteractionCounts>,
     incoming: HashMap<String, InteractionCounts>,
@@ -190,24 +119,33 @@ pub fn merge_counts_monotonic(
     }
 }
 
-/// Cache entry with TTL tracking
+/// Cache entry with TTL and session-generation tracking so per-user interaction
+/// flags (`user_liked`, `user_reposted`, `user_zapped`) never leak across
+/// account switches or logouts.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedCounts {
     pub(crate) counts: InteractionCounts,
     pub(crate) cached_at: Instant,
+    pub(crate) session_gen: u64,
 }
 
 impl CachedCounts {
     pub(crate) fn new(counts: InteractionCounts) -> Self {
+        Self::new_for_session(counts, crate::stores::auth_store::session_generation())
+    }
+
+    pub(crate) fn new_for_session(counts: InteractionCounts, session_gen: u64) -> Self {
         Self {
             counts,
             cached_at: Instant::now(),
+            session_gen,
         }
     }
 
-    /// Check if cache entry is still valid (within TTL)
+    /// Check if cache entry is still valid (within TTL and matching current session)
     pub(crate) fn is_valid(&self, ttl: Duration) -> bool {
-        self.cached_at.elapsed() < ttl
+        self.session_gen == crate::stores::auth_store::session_generation()
+            && self.cached_at.elapsed() < ttl
     }
 }
 
@@ -232,17 +170,32 @@ impl CountsCache {
 
     /// Get cached counts if they exist and are still valid
     pub(crate) fn get(&mut self, event_id: &str) -> Option<InteractionCounts> {
-        if let Some(cached) = self.cache.get(event_id) {
-            if cached.is_valid(self.ttl) {
+        if let Some(cached) = self.cache.get(event_id)
+            && cached.is_valid(self.ttl) {
                 return Some(cached.counts.clone());
             }
-        }
         // Pop expired entry outside the borrow
         self.cache.pop(event_id);
         None
     }
 
+    /// Cache counts for an event under `session_gen`, dropping stale writes if
+    /// the session switched while the fetch was in flight.
+    pub(crate) fn insert_for_session(
+        &mut self,
+        event_id: String,
+        counts: InteractionCounts,
+        session_gen: u64,
+    ) {
+        if session_gen != crate::stores::auth_store::session_generation() {
+            return;
+        }
+        self.cache
+            .put(event_id, CachedCounts::new_for_session(counts, session_gen));
+    }
+
     /// Cache counts for an event
+    #[allow(dead_code)]
     pub(crate) fn insert(&mut self, event_id: String, counts: InteractionCounts) {
         self.cache.put(event_id, CachedCounts::new(counts));
     }
@@ -262,17 +215,24 @@ impl CountsCache {
         result
     }
 
-    /// Cache multiple counts at once
-    pub(crate) fn insert_batch(&mut self, counts_map: HashMap<String, InteractionCounts>) {
+    /// Cache multiple counts at once, tagged with the session captured before
+    /// the fetch started so cross-account races are discarded.
+    pub(crate) fn insert_batch_for_session(
+        &mut self,
+        counts_map: HashMap<String, InteractionCounts>,
+        session_gen: u64,
+    ) {
+        if session_gen != crate::stores::auth_store::session_generation() {
+            return;
+        }
         for (event_id, counts) in counts_map {
-            self.insert(event_id, counts);
+            self.insert_for_session(event_id, counts, session_gen);
         }
     }
 
     /// Invalidate (remove) cached counts for an event
     ///
     /// Useful when user publishes a new interaction (like, repost, etc.)
-    #[allow(dead_code)]
     pub(crate) fn invalidate(&mut self, event_id: &str) {
         self.cache.pop(event_id);
     }
@@ -281,7 +241,7 @@ impl CountsCache {
     ///
     /// Updates an existing cache entry with new interaction data.
     /// If the event isn't cached, this is a no-op.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn increment(
         &mut self,
         event_id: &str,
@@ -329,23 +289,6 @@ impl CountsCache {
             }
         }
     }
-
-    /// Get mutable counts for incremental update during sync
-    #[allow(dead_code)]
-    pub(crate) fn get_or_create_mut(&mut self, event_id: &str) -> &mut InteractionCounts {
-        let needs_create = self
-            .cache
-            .get(event_id)
-            .map(|c| !c.is_valid(self.ttl))
-            .unwrap_or(true);
-        if needs_create {
-            self.cache.put(
-                event_id.to_string(),
-                CachedCounts::new(InteractionCounts::default()),
-            );
-        }
-        &mut self.cache.get_mut(event_id).unwrap().counts
-    }
 }
 
 /// Cache configuration:
@@ -362,6 +305,17 @@ pub(crate) fn is_reply_kind(kind: Kind) -> bool {
     matches!(kind, Kind::TextNote | Kind::Comment)
 }
 
+/// Clear all entries in the L2 interaction counts cache (called on logout /
+/// account switch so per-user `user_liked`/`user_reposted`/`user_zapped` flags
+/// never bleed across accounts).
+pub fn clear_interaction_counts_cache() {
+    let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
+        log::warn!("Counts cache mutex was poisoned, recovering");
+        poisoned.into_inner()
+    });
+    cache.cache.clear();
+}
+
 /// Invalidate cached counts for an event
 ///
 /// Call this when the user publishes a new interaction (like, repost, reply)
@@ -373,7 +327,6 @@ pub(crate) fn is_reply_kind(kind: Kind) -> bool {
 /// publish_reaction(event_id, content).await?;
 /// invalidate_interaction_counts(&event_id);
 /// ```
-#[allow(dead_code)]
 pub fn invalidate_interaction_counts(event_id: &str) {
     {
         let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
@@ -656,8 +609,8 @@ mod tests {
     fn test_cache_ttl_expiration() {
         let mut cache = CountsCache::new(10, Duration::from_secs(300));
         cache.insert("key".to_string(), InteractionCounts::default());
-        // Set cached_at to the past so the entry is expired
-        cache.cache.get_mut("key").unwrap().cached_at = Instant::now() - Duration::from_secs(600);
+        // Expire the entry by dropping the TTL to zero (elapsed >= 0 is never < 0)
+        cache.ttl = Duration::ZERO;
         assert!(cache.get("key").is_none());
         // Verify the expired entry was removed from the cache
         assert!(cache.cache.peek("key").is_none());

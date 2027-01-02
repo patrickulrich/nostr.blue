@@ -12,13 +12,14 @@ pub fn use_background_scheduler() {
 
 async fn run_stale_profile_cleanup() {
     use crate::stores::profiles::{CACHE_TTL_SECONDS, PROFILE_CACHE};
-    let mut cache = PROFILE_CACHE.write();
+    let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let before = cache.len();
+    let now_secs = crate::platform::timestamp::now_secs() as i64;
     let stale_keys: Vec<String> = cache
         .iter()
         .filter(|(_, profile)| {
-            let age = chrono::Utc::now().signed_duration_since(profile.fetched_at);
-            age.num_seconds() >= CACHE_TTL_SECONDS
+            let age_secs = now_secs.saturating_sub(profile.fetched_at.timestamp());
+            age_secs >= CACHE_TTL_SECONDS
         })
         .map(|(k, _)| k.clone())
         .collect();

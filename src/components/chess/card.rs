@@ -34,7 +34,7 @@ pub fn ChessCard(props: ChessCardProps) -> Element {
                 }
                 if let Some(black) = props.game.black_pubkey {
                     div { class: "flex items-center gap-2",
-                        div { class: "w-3 h-3 rounded-full bg-gray-800 border border-border" }
+                        div { class: "w-3 h-3 rounded-full bg-foreground/90 border border-border" }
                         span { class: "text-xs text-muted-foreground",
                             { crate::utils::format::truncate_pubkey(&black.to_hex()) }
                         }

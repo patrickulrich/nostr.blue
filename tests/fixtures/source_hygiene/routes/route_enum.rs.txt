@@ -1,0 +1,10 @@
+pub enum Route {
+    RegisteredNew {},
+    UnregisteredNew {},
+}
+
+impl Route {
+    pub fn is_composer(&self) -> bool {
+        matches!(self, Route::RegisteredNew {})
+    }
+}

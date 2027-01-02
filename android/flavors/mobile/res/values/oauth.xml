@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dedicated Google OAuth 2.0 Android Client ID (GCP project 665414552910,
+         package com.nostr.blue.foss, custom URI scheme enabled).
+         Populate here or override at build time via ANDROID_GOOGLE_OAUTH_CLIENT_ID. -->
+    <string name="google_android_oauth_client_id" translatable="false"></string>
+</resources>

@@ -1,16 +1,19 @@
-//! Create New Recipe Page
-//! Form for creating and publishing a new recipe
-use crate::components::{ClientInitializing, RecipeForm, RecipeFormData};
+//! Create New Recipe Page (Kind 30023 · Recipe schema).
+//!
+//! Modernized on `ComposerShell` with `CreateAction::Recipe` orb header.
+
+use crate::components::{ComposerShell, ComposerWidth, RecipeForm, RecipeFormData};
 use crate::routes::Route;
-use crate::stores::nostr_client::{self, HAS_SIGNER};
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::recipe_store;
 use dioxus::prelude::*;
-use crate::components::ApiAuthRequiredState;
+
 #[component]
 pub fn RecipeNew() -> Element {
     let navigator = use_navigator();
     let mut is_submitting = use_signal(|| false);
     let mut errors = use_signal(|| None::<Vec<String>>);
+
     let handle_submit = move |form_data: RecipeFormData| {
         if let Err(validation_errors) = form_data.validate() {
             errors.set(Some(validation_errors));
@@ -25,12 +28,18 @@ pub fn RecipeNew() -> Element {
             } else {
                 Some(form_data.summary.as_str())
             };
-            match recipe_store::publish_recipe(
+            let soundtrack = (!form_data.soundtrack_coord.trim().is_empty())
+                .then(|| form_data.soundtrack_coord.trim().to_string());
+            match recipe_store::publish_recipe_with_extras(
                 &form_data.title,
                 summary,
                 &form_data.image_urls,
                 &content,
                 form_data.tags.clone(),
+                recipe_store::RecipePublishExtras {
+                    soundtrack_coord: soundtrack,
+                    ..Default::default()
+                },
             )
             .await
             {
@@ -44,38 +53,19 @@ pub fn RecipeNew() -> Element {
             }
         });
     };
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-4",
-                    Link {
-                        to: Route::RecipesHome {},
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        span { class: "text-2xl", "🍳" }
-                        "Create Recipe"
-                    }
-                }
-            }
-            if !*nostr_client::CLIENT_INITIALIZED.read() {
-                ClientInitializing {}
-            } else if !*HAS_SIGNER.read() {
-                ApiAuthRequiredState {
-                    description: Some("You need to sign in to create a recipe".to_string()),
-                    back_to: Some(Route::RecipesHome {}),
-                    back_label: "Back to Recipes".to_string(),
-                }
-            } else {
-                div { class: "p-4 max-w-2xl mx-auto",
-                    RecipeForm {
-                        submit_text: "Publish Recipe".to_string(),
-                        on_submit: handle_submit,
-                        is_submitting: *is_submitting.read(),
-                        errors: errors.read().clone(),
-                    }
-                }
+        ComposerShell {
+            action: Some(CreateAction::Recipe),
+            title: "Create Recipe".to_string(),
+            subtitle: Some("Kind 30023 · Structured Markdown recipe".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::RecipesHome {}),
+            RecipeForm {
+                submit_text: "Publish Recipe".to_string(),
+                on_submit: handle_submit,
+                is_submitting: *is_submitting.read(),
+                errors: errors.read().clone(),
             }
         }
     }

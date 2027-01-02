@@ -1,8 +1,5 @@
-pub mod chess_config;
-pub mod filter_builder;
-pub mod game_state;
-pub mod jester;
+pub use nostrblue_chess::{
+    chess_config, filter_builder, game_state, jester, state_reconstructor, types,
+};
 pub mod lobby_state;
 pub mod publish;
-pub mod state_reconstructor;
-pub mod types;

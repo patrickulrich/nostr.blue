@@ -1,0 +1,72 @@
+[package]
+name = "nostrblue-spark"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Cross-platform Spark Bitcoin L2 + Lightning + Hosted Lightning Address wallet engine wrapping breez-sdk-spark with unified encrypted storage"
+license = "MIT"
+
+[features]
+default = []
+# Pulls in `breez-sdk-spark` and the full in-process `SparkWalletEngine`.
+# Enabled on native targets (`desktop`, `mobile`) and inside `crates/spark-wasm`
+# (the lazy Web Worker sidecar), while left OFF in the main `nostrblue` Web WASM
+# bundle so initial page load pays 0 KB for Spark.
+sdk = [
+    "dep:bitcoin",
+    "dep:breez-sdk-spark",
+    "dep:chacha20poly1305",
+    "dep:getrandom",
+    "dep:getrandom_04",
+    "dep:hex",
+    "dep:log",
+    "dep:platform-utils",
+    "dep:rand",
+    "dep:serde_json",
+    "dep:spark-wallet",
+    "dep:tokio",
+    "dep:universal-time",
+    "dep:uuid",
+]
+# Smaller libsecp256k1 precomputed tables for the lazy Web Worker WASM sidecar.
+secp-lowmemory = ["sdk", "breez-sdk-spark/secp-lowmemory", "getrandom/js"]
+# Native-only transport extras (SOCKS5 proxy wiring on Desktop & FOSS Android).
+native = ["sdk"]
+
+[dependencies]
+async-trait = "0.1"
+bip39 = { version = "2.2", features = ["zeroize"] }
+bitcoin = { version = "0.32", features = ["serde"], optional = true }
+blake3 = { version = "1.5", features = ["pure"] }
+# breez-sdk-spark, platform-utils, spark-wallet (MIT, verified in breez/spark-sdk LICENSE).
+# default-features = false avoids rusqlite 0.32 (`links = "sqlite3"` conflict with
+# nostr.blue's rusqlite 0.38) and keeps storage unified via our pure-Rust encrypted
+# `SparkStoreEngine` + `EncryptedSparkTreeStore` passed to `PrebuiltBackend`.
+breez-sdk-spark = { git = "https://github.com/breez/spark-sdk.git", tag = "0.32.0", default-features = false, optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
+getrandom = { version = "0.2", optional = true }
+hex = { version = "0.4", optional = true }
+log = { version = "0.4", features = ["std"], optional = true }
+platform-utils = { git = "https://github.com/breez/spark-sdk.git", tag = "0.32.0", default-features = false, optional = true }
+rand = { version = "0.8", features = ["getrandom"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", optional = true }
+spark-wallet = { git = "https://github.com/breez/spark-sdk.git", tag = "0.32.0", default-features = false, features = ["tokens"], optional = true }
+thiserror = "2.0"
+tokio = { version = "1", default-features = false, features = ["sync", "time"], optional = true }
+universal-time = { version = "0.3", features = ["std"], optional = true }
+uuid = { version = "1.0", features = ["v4"], optional = true }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Transitive `breez-sdk-spark` / `uuid` dependencies pull in `getrandom 0.4`,
+# which requires `wasm_js` on `wasm32-unknown-unknown` when `sdk` is active
+# (inside `crates/spark-wasm`). Kept optional so main Web WASM (`default = []`)
+# does not pull in an unused `getrandom 0.4` dependency.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"], optional = true }
+
+[dev-dependencies]
+# Enable breez-sdk-spark's official `storage_tests` conformance suite for native unit tests.
+breez-sdk-spark = { git = "https://github.com/breez/spark-sdk.git", tag = "0.32.0", default-features = false, features = ["test-utils"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }

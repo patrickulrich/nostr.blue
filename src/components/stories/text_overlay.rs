@@ -12,7 +12,7 @@
 use super::media_measure;
 use crate::utils::stories as wire;
 use dioxus::prelude::*;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 
 /// The frame: the exact rectangle the media occupies inside a
@@ -200,8 +200,8 @@ pub fn contrast_color(rgb: u32) -> String {
 
 /// Splits a sticker's text into `(chunk, is_hashtag)` segments.
 pub fn split_hashtags(text: &str) -> Vec<(String, bool)> {
-    static HASHTAG: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?u)#[\p{L}\p{M}\p{N}_]+").unwrap());
+    static HASHTAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?u)#[\p{L}\p{M}\p{N}_]+").unwrap());
     let mut out = Vec::new();
     let mut last = 0;
     for m in HASHTAG.find_iter(text) {

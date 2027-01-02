@@ -1,0 +1,36 @@
+[package]
+name = "nostrblue-btc"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Cross-platform pure-Rust Dual Bitcoin L1 wallet engine: BIP-84 Native SegWit v0 Funding Key, NIP-BC BIP-341 Taproot, BIP-352 Silent Payments sender, hardened BIP-174 PSBT, Esplora REST client, RBF/CPFP, and ChaCha20-Poly1305 encrypted vault"
+license = "MIT"
+
+[dependencies]
+async-trait = "0.1"
+base64 = { workspace = true }
+bech32 = { workspace = true }
+bip39 = { workspace = true }
+bitcoin = "0.32"
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+secp256k1 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = "2.0"
+zeroize = { workspace = true, features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

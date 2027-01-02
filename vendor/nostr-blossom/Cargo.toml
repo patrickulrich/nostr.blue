@@ -37,10 +37,10 @@ bytes = "1"
 # origin check (different-origin descriptors are spec-legal; the scheme
 # whitelist stays a hard error). Already in nostr.blue's graph.
 log = "0.4"
-# Must match nostr 0.45.5's bitcoin_hashes requirement so `Sha256Hash`
+# Must match nostr 0.45.12's bitcoin_hashes requirement so `Sha256Hash`
 # unifies with `nostr::hashes::sha256::Hash` across the graph.
 bitcoin_hashes = { version = "1.1", default-features = false, features = ["serde"] }
-nostr = { version = "0.45.5", default-features = false, features = ["std"] }
+nostr = { version = "0.45.12", default-features = false, features = ["std"] }
 opaquerr = { version = "0.2", default-features = false, features = ["alloc"] }
 # nostr.blue: "stream" enables `Response::bytes_stream()` (wasm backend of
 # the bounded body reads in client.rs); matches the feature nostr.blue's root
@@ -52,8 +52,31 @@ reqwest = { version = "0.12", default-features = false, features = ["http2", "js
 # standalone crate builds without relying on nostr.blue's feature unification.
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
+# nostr.blue: parse bounded 64 KiB descriptor JSON bodies (ported from upstream 2e367417).
+serde_json = "1.0"
+
+# nostr.blue: Web WASM Fetch API bindings so `BlossomClient` enforces
+# `RequestRedirect::Manual` and rejects 3xx/opaque redirects on wasm32,
+# preventing browsers from silently forwarding `X-Cashu`/`X-Lightning` or
+# `Authorization` bearer headers across redirects.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "RequestRedirect",
+    "Response",
+    "ResponseType",
+] }
 
 [dev-dependencies]
-nostr = { version = "0.45.5", features = ["std", "os-rng"] }
-serde_json = "1.0"
+nostr = { version = "0.45.12", features = ["std", "os-rng"] }
 tokio = { version = "1", features = ["full"] }

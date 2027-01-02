@@ -1,0 +1,6 @@
+fn self_overlapping_writes() {
+    *LOADING_EVENTS.write() = LOADING_EVENTS.peek().saturating_add(1);
+    *FLAG.write() =
+        !*FLAG.read();
+    COUNT.set(*COUNT.peek() + 1);
+}

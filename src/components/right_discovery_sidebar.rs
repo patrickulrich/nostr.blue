@@ -1,12 +1,13 @@
 use crate::components::icons::{ArrowLeftIcon, TrendingUpIcon};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::search::sidebar_discovery::{
     self, load_hot_post_source, load_trend_source, save_hot_post_source, save_trend_source,
-    HotPostItem, HotPostSource, NostrarchivesNote, TrendItem, TrendSource,
+    HotPostItem, HotPostSource, TrendItem, TrendSource,
 };
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, EventId, Kind, ToBech32};
+use nostr_sdk::prelude::{Event, ToBech32};
 
 const MAX_TAGS: usize = 5;
 const MAX_HOT_POSTS: usize = 5;
@@ -23,23 +24,40 @@ pub fn RightDiscoverySidebar() -> Element {
     let mut tag_sparklines = use_signal(std::collections::HashMap::<String, Vec<u32>>::new);
     let mut tags_loading = use_signal(|| true);
     let mut tags_error = use_signal(|| None::<String>);
+    let hot_guard = use_stale_guard();
+    let trend_guard = use_stale_guard();
 
     use_effect(move || {
         if !*nostr_client::CLIENT_INITIALIZED.read() {
             return;
         }
         let source = *hot_post_source.read();
+        let stamp = hot_guard.bump();
         spawn(async move {
             hot_posts_loading.set(true);
             hot_posts_error.set(None);
             match sidebar_discovery::get_hot_posts(source, MAX_HOT_POSTS).await {
                 Ok(items) => {
+                    if hot_guard.is_stale(stamp) {
+                        return;
+                    }
                     sidebar_discovery::prefetch_author_profiles(&items).await;
-                    hot_posts.set(filter_hot_posts(items).await);
+                    let filtered = filter_hot_posts(items).await;
+                    if hot_guard.is_stale(stamp) {
+                        return;
+                    }
+                    hot_posts.set(filtered);
                 }
-                Err(err) => hot_posts_error.set(Some(err)),
+                Err(err) => {
+                    if hot_guard.is_stale(stamp) {
+                        return;
+                    }
+                    hot_posts_error.set(Some(format_sidebar_error(source.label(), &err)));
+                }
             }
-            hot_posts_loading.set(false);
+            if !hot_guard.is_stale(stamp) {
+                hot_posts_loading.set(false);
+            }
         });
     });
 
@@ -48,6 +66,7 @@ pub fn RightDiscoverySidebar() -> Element {
             return;
         }
         let source = *trend_source.read();
+        let stamp = trend_guard.bump();
         spawn(async move {
             tags_loading.set(true);
             tags_error.set(None);
@@ -55,6 +74,9 @@ pub fn RightDiscoverySidebar() -> Element {
                 TrendSource::Ditto => {
                     match sidebar_discovery::get_ditto_trending_tags(MAX_TAGS).await {
                         Ok(result) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             let tag_names: Vec<String> =
                                 result.tags.iter().map(|tag| tag.tag.clone()).collect();
                             let sparklines = sidebar_discovery::get_ditto_tag_sparklines(
@@ -63,6 +85,9 @@ pub fn RightDiscoverySidebar() -> Element {
                             )
                             .await
                             .unwrap_or_default();
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             tag_sparklines.set(sparklines);
                             trend_items.set(
                                 result
@@ -72,29 +97,81 @@ pub fn RightDiscoverySidebar() -> Element {
                                     .collect(),
                             );
                         }
-                        Err(err) => tags_error.set(Some(err)),
+                        Err(err) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
+                            tags_error.set(Some(format_sidebar_error(source.label(), &err)));
+                        }
                     }
                 }
                 TrendSource::Nostrarchives => {
                     tag_sparklines.set(std::collections::HashMap::new());
                     match sidebar_discovery::get_nostrarchives_trending_tags(MAX_TAGS).await {
                         Ok(tags) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
                             trend_items.set(
                                 tags.into_iter()
                                     .map(TrendItem::Nostrarchives)
                                     .collect(),
                             );
                         }
-                        Err(err) => tags_error.set(Some(err)),
+                        Err(err) => {
+                            if trend_guard.is_stale(stamp) {
+                                return;
+                            }
+                            log::warn!(
+                                "Nostrarchives trends unavailable ({err}); falling back to Ditto"
+                            );
+                            match sidebar_discovery::get_ditto_trending_tags(MAX_TAGS).await {
+                                Ok(result) if !result.tags.is_empty() => {
+                                    if trend_guard.is_stale(stamp) {
+                                        return;
+                                    }
+                                    let tag_names: Vec<String> =
+                                        result.tags.iter().map(|tag| tag.tag.clone()).collect();
+                                    let sparklines = sidebar_discovery::get_ditto_tag_sparklines(
+                                        &tag_names,
+                                        result.label_created_at,
+                                    )
+                                    .await
+                                    .unwrap_or_default();
+                                    if trend_guard.is_stale(stamp) {
+                                        return;
+                                    }
+                                    tag_sparklines.set(sparklines);
+                                    trend_items.set(
+                                        result
+                                            .tags
+                                            .into_iter()
+                                            .map(TrendItem::Ditto)
+                                            .collect(),
+                                    );
+                                }
+                                _ => {
+                                    if trend_guard.is_stale(stamp) {
+                                        return;
+                                    }
+                                    tags_error.set(Some(format_sidebar_error(
+                                        source.label(),
+                                        &err,
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
             }
-            tags_loading.set(false);
+            if !trend_guard.is_stale(stamp) {
+                tags_loading.set(false);
+            }
         });
     });
 
     rsx! {
-        div { class: "h-full min-h-0 overflow-y-auto scrollbar-hide pr-1 space-y-3",
+        div { class: "h-full min-h-0 overflow-y-auto scrollbar-minimal pr-1 space-y-3",
             HotPostsPanel {
                 source: *hot_post_source.read(),
                 items: hot_posts.read().clone(),
@@ -157,7 +234,7 @@ fn HotPostsPanel(
             if loading {
                 SidebarLoading {}
             } else if let Some(err) = error {
-                SidebarError { message: err }
+                SidebarError { message: err, on_switch_source: on_toggle }
             } else if items.is_empty() {
                 SidebarEmpty { message: "No hot posts right now".to_string() }
             } else {
@@ -165,13 +242,10 @@ fn HotPostsPanel(
                     for item in items {
                         match item {
                             HotPostItem::NostrWine(note) => rsx! {
-                                NostrWineHotPostCard { key: "{note.event.id}", note }
+                                DittoHotPostCard { key: "{note.event.id}", event: note.event }
                             },
-                            HotPostItem::Ditto(event) => rsx! {
+                            HotPostItem::Ditto(event) | HotPostItem::Nostrarchives(event) => rsx! {
                                 DittoHotPostCard { key: "{event.id}", event }
-                            },
-                            HotPostItem::Nostrarchives(note) => rsx! {
-                                NostrarchivesHotPostCard { key: "{note.id}", note }
                             },
                         }
                     }
@@ -208,7 +282,7 @@ fn TrendsPanel(
             if loading {
                 SidebarLoading {}
             } else if let Some(err) = error {
-                SidebarError { message: err }
+                SidebarError { message: err, on_switch_source: on_toggle }
             } else if items.is_empty() {
                 SidebarEmpty { message: "No trends available".to_string() }
             } else {
@@ -278,37 +352,6 @@ fn NostrarchivesTrendRow(hashtag: String, count: u64) -> Element {
 }
 
 #[component]
-fn NostrWineHotPostCard(note: crate::services::trending::TrendingNote) -> Element {
-    let author_name = sidebar_discovery::profile_display_name(&note.event.pubkey);
-    let picture = sidebar_discovery::profile_avatar(&note.event.pubkey);
-    let content = crate::services::trending::truncate_content(&note.event.content, 100);
-    let note_bech32 = EventId::from_hex(&note.event.id)
-        .ok()
-        .and_then(|id| id.to_bech32().ok())
-        .unwrap_or_else(|| note.event.id.clone());
-    let author_pk = note.event.pubkey.clone();
-
-    rsx! {
-        Link {
-            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.event.kind))) },
-            class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
-            div { class: "flex gap-3",
-                img {
-                    src: "{picture}",
-                    alt: "{author_name}",
-                    class: "h-10 w-10 rounded-full object-cover shrink-0",
-                    loading: "lazy",
-                }
-                div { class: "min-w-0 flex-1",
-                    p { class: "truncate text-sm font-semibold", "{author_name}" }
-                    p { class: "mt-1 line-clamp-2 text-sm text-muted-foreground", "{content}" }
-                }
-            }
-        }
-    }
-}
-
-#[component]
 fn DittoHotPostCard(event: Event) -> Element {
     let pubkey_hex = event.pubkey.to_hex();
     let author_name = sidebar_discovery::profile_display_name(&pubkey_hex);
@@ -337,37 +380,6 @@ fn DittoHotPostCard(event: Event) -> Element {
 }
 
 #[component]
-fn NostrarchivesHotPostCard(note: NostrarchivesNote) -> Element {
-    let author_name = sidebar_discovery::profile_display_name(&note.pubkey);
-    let picture = sidebar_discovery::profile_avatar(&note.pubkey);
-    let content = truncate_content_str(&note.content, 100);
-    let note_bech32 = EventId::from_hex(&note.id)
-        .ok()
-        .and_then(|id| id.to_bech32().ok())
-        .unwrap_or_else(|| note.id.clone());
-    let author_pk = note.pubkey.clone();
-
-    rsx! {
-        Link {
-            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.kind as u16))) },
-            class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
-            div { class: "flex gap-3",
-                img {
-                    src: "{picture}",
-                    alt: "{author_name}",
-                    class: "h-10 w-10 rounded-full object-cover shrink-0",
-                    loading: "lazy",
-                }
-                div { class: "min-w-0 flex-1",
-                    p { class: "truncate text-sm font-semibold", "{author_name}" }
-                    p { class: "mt-1 line-clamp-2 text-sm text-muted-foreground", "{content}" }
-                }
-            }
-        }
-    }
-}
-
-#[component]
 fn SidebarLoading() -> Element {
     rsx! {
         div { class: "flex items-center justify-center py-6",
@@ -377,8 +389,37 @@ fn SidebarLoading() -> Element {
 }
 
 #[component]
-fn SidebarError(message: String) -> Element {
-    rsx! { p { class: "py-3 text-sm text-muted-foreground", "{message}" } }
+fn SidebarError(message: String, on_switch_source: EventHandler<MouseEvent>) -> Element {
+    rsx! {
+        div { class: "py-2 space-y-1.5",
+            p { class: "text-xs text-muted-foreground", "{message}" }
+            button {
+                r#type: "button",
+                class: "text-xs font-medium text-primary hover:underline",
+                onclick: move |evt| on_switch_source.call(evt),
+                "Try another source"
+            }
+        }
+    }
+}
+
+fn format_sidebar_error(source_label: &str, raw: &str) -> String {
+    log::warn!("Discovery sidebar ({source_label}) error: {raw}");
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("tor/socks5 proxy") || lower.contains("proxy is active") {
+        format!("{source_label} is disabled while Tor/SOCKS5 proxy is active.")
+    } else if lower.contains("jsvalue")
+        || lower.contains("typeerror")
+        || lower.contains("failed to fetch")
+        || lower.contains("network")
+        || lower.contains("ssl")
+        || lower.contains("timeout")
+        || lower.contains("reqwest")
+    {
+        format!("{source_label} is temporarily unavailable.")
+    } else {
+        format!("Couldn't load from {source_label} right now.")
+    }
 }
 
 #[component]
@@ -458,10 +499,8 @@ fn truncate_event_content(event: &Event) -> String {
         .join(" ");
     if clean.is_empty() {
         "(media)".to_string()
-    } else if clean.len() > 100 {
-        format!("{}...", &clean[..100])
     } else {
-        clean
+        truncate_content_str(&clean, 100)
     }
 }
 
@@ -483,21 +522,44 @@ async fn filter_hot_posts(items: Vec<HotPostItem>) -> Vec<HotPostItem> {
     let mute_data = nostr_client::get_mute_list_data().await.unwrap_or_default();
     items
         .into_iter()
-        .filter(|item| match item {
-            HotPostItem::NostrWine(note) => {
-                !mute_data.blocked_users.contains(&note.event.pubkey)
-                    && !mute_data.muted_posts.contains(&note.event.id)
-            }
-            HotPostItem::Ditto(event) => {
-                let event_id = event.id.to_hex();
-                let pubkey = event.pubkey.to_hex();
-                !mute_data.blocked_users.contains(&pubkey)
-                    && !mute_data.muted_posts.contains(&event_id)
-            }
-            HotPostItem::Nostrarchives(note) => {
-                !mute_data.blocked_users.contains(&note.pubkey)
-                    && !mute_data.muted_posts.contains(&note.id)
-            }
+        .filter(|item| {
+            let event = item.event();
+            let event_id = event.id.to_hex();
+            let pubkey = event.pubkey.to_hex();
+            !mute_data.blocked_users.contains(&pubkey)
+                && !mute_data.muted_posts.contains(&event_id)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_sidebar_error_hides_raw_wasm_jsvalue_strings() {
+        let msg = format_sidebar_error(
+            "Nostrarchives",
+            "Fetch failed: JsValue(TypeError: Failed to fetch)",
+        );
+        assert_eq!(msg, "Nostrarchives is temporarily unavailable.");
+    }
+
+    #[test]
+    fn format_sidebar_error_uses_generic_copy_for_other_errors() {
+        let msg = format_sidebar_error("Ditto", "HTTP 500 internal error");
+        assert_eq!(msg, "Couldn't load from Ditto right now.");
+    }
+
+    #[test]
+    fn format_sidebar_error_surfaces_proxy_disabled_notice() {
+        let msg = format_sidebar_error(
+            "nostr.wine",
+            "Third-party trending API disabled while Tor/SOCKS5 proxy is active",
+        );
+        assert_eq!(
+            msg,
+            "nostr.wine is disabled while Tor/SOCKS5 proxy is active."
+        );
+    }
 }

@@ -1,37 +1,19 @@
-use crate::components::article_card::ArticleCard;
-use crate::components::board::card::PinBoardCardCompact;
-use crate::components::code::repo_card::CodeRepoCardCompact;
 use crate::components::icons;
-use crate::components::live::stream_card::LiveStreamCard;
-use crate::components::music::radio_card::RadioCard;
-use crate::components::podcast::episode_card::{DisplayEpisode, PodcastEpisodeCard};
-use crate::components::podcast::show_card::{PodcastShow, PodcastShowCard};
-use crate::components::publication::card::PublicationCardCompact;
-use crate::components::recipe::card::RecipeCard;
-use crate::components::wiki::card::WikiCardCompact;
-use crate::components::{EventCardCompact, PhotoCard, VideoCard, VoiceMessageCard};
+use crate::components::{PhotoCard, VoiceMessageCard};
 use crate::hooks::use_fetch_event_by_id;
-use crate::components::viewers::music_track_viewer::fetch_track;
 use crate::routes::Route;
-use crate::services::{podcast_index, wavlake};
-use crate::stores::calendar_store::UnifiedEvent;
-use crate::stores::music_player::{self, MusicTrack};
+use crate::services::wavlake;
 use crate::stores::nostr_music::parse_playlist_event;
-use crate::stores::pin_boards_store::parse_pinboard_event;
 use crate::stores::profiles;
-use crate::stores::publication_store::parse_publication_index;
-use crate::utils::nip34::Repository;
-use crate::utils::nip52::parse_calendar_event;
-use crate::utils::nip54::parse_wiki_article;
+use crate::utils::nip52::{
+    parse_availability_template, parse_calendar, parse_calendar_event, parse_calendar_rsvp,
+};
+use crate::utils::nip53::{parse_meeting_room_event, parse_meeting_space};
 use crate::utils::nip58::parse_badge_definition;
 use crate::utils::nip99::parse_product;
-use crate::utils::podcast::{parse_any_episode, parse_any_podcast_metadata};
-use crate::utils::radio::RadioStation;
-use crate::utils::recipe::extract_metadata as extract_recipe_metadata;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use nostr::nips::nip01::Coordinate;
-use nostr_sdk::prelude::{Event, Kind, PublicKey, ToBech32};
+use nostr_sdk::prelude::{Event, PublicKey};
 
 use super::minicards::{render_channel_minicard, render_playlist_minicard};
 
@@ -57,20 +39,11 @@ pub(super) fn nostr_blue_error(message: &str) -> Element {
     }
 }
 
-/// Renders a nostr.blue livestream link as a LiveStreamCard
+/// Renders a nostr.blue livestream link via the coalesced coordinate resolver.
 #[component]
 pub(super) fn NostrBlueLiveStreamRenderer(id: String) -> Element {
-    let fetch = use_fetch_event_by_id(id, &[], "Livestream not found");
     rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            if fetch.is_loading() {
-                {nostr_blue_loading_skeleton()}
-            } else if let Some(err) = fetch.error().as_ref() {
-                {nostr_blue_error(err)}
-            } else if let Some(ev) = fetch.event().as_ref() {
-                LiveStreamCard { event: ev.clone() }
-            }
-        }
+        crate::routes::video_live_split::LiveStreamCoordRendererLazy { address: id }
     }
 }
 
@@ -85,7 +58,7 @@ pub(super) fn NostrBlueVideoRenderer(id: String) -> Element {
             } else if let Some(err) = fetch.error().as_ref() {
                 {nostr_blue_error(err)}
             } else if let Some(ev) = fetch.event().as_ref() {
-                VideoCard { event: ev.clone() }
+                crate::routes::video_live_split::VideoCardLazy { event: Box::new(ev.clone()) }
             }
         }
     }
@@ -111,7 +84,7 @@ pub(super) fn NostrBluePhotoRenderer(id: String) -> Element {
 /// Renders a nostr.blue voice message link
 #[component]
 pub(super) fn NostrBlueVoiceRenderer(id: String) -> Element {
-    let fetch = use_fetch_event_by_id(id, &[1040], "Voice message not found");
+    let fetch = use_fetch_event_by_id(id, &[1222, 1244], "Voice message not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -144,23 +117,26 @@ pub(super) fn NostrBluePodcastShowRenderer(id: String) -> Element {
 }
 
 fn render_podcast_show_card(event: &Event, naddr: &str) -> Element {
-    match parse_any_podcast_metadata(event) {
-        Ok(metadata) => {
-            let show = PodcastShow::from_nostr_metadata(&metadata);
-            rsx! {
-                PodcastShowCard { show, compact: true }
+    #[cfg(feature = "podcasts")]
+    {
+        rsx! {
+            crate::routes::audio_split::PodcastShowCardFromEventLazy {
+                event: Box::new(event.clone()),
+                naddr: naddr.to_string(),
             }
         }
-        Err(_) => {
-            rsx! {
-                Link {
-                    to: Route::PodcastNostrDetail {
-                        naddr: naddr.to_string(),
-                    },
-                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                    icons::MusicIcon { class: "w-4 h-4" }
-                    "View Podcast"
-                }
+    }
+    #[cfg(not(feature = "podcasts"))]
+    {
+        let _ = event;
+        rsx! {
+            Link {
+                to: Route::AddressViewer {
+                    address: naddr.to_string(),
+                },
+                class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                icons::MusicIcon { class: "w-4 h-4" }
+                "View Podcast"
             }
         }
     }
@@ -185,24 +161,26 @@ pub(super) fn NostrBluePodcastEpisodeRenderer(id: String) -> Element {
 }
 
 fn render_podcast_episode_card(event: &Event, naddr: &str) -> Element {
-    match parse_any_episode(event) {
-        Ok(episode) => {
-            let display_episode =
-                DisplayEpisode::from_nostr_episode(&episode, "Podcast Episode", None);
-            rsx! {
-                PodcastEpisodeCard { episode: display_episode, show_description: false }
+    #[cfg(feature = "podcasts")]
+    {
+        rsx! {
+            crate::routes::audio_split::PodcastEpisodeCardFromEventLazy {
+                event: Box::new(event.clone()),
+                naddr: naddr.to_string(),
             }
         }
-        Err(_) => {
-            rsx! {
-                Link {
-                    to: Route::PodcastNostrEpisodeDetail {
-                        naddr: naddr.to_string(),
-                    },
-                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                    icons::MusicIcon { class: "w-4 h-4" }
-                    "View Episode"
-                }
+    }
+    #[cfg(not(feature = "podcasts"))]
+    {
+        let _ = event;
+        rsx! {
+            Link {
+                to: Route::AddressViewer {
+                    address: naddr.to_string(),
+                },
+                class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                icons::MusicIcon { class: "w-4 h-4" }
+                "View Episode"
             }
         }
     }
@@ -214,129 +192,30 @@ pub(super) fn NostrBlueRssPodcastEpisodeRenderer(
     podcast_id: String,
     episode_id: String,
 ) -> Element {
-    let podcast_id_for_link = podcast_id.clone();
-    let episode_id_for_link = episode_id.clone();
-    let resource: Resource<Result<DisplayEpisode, String>> = use_resource(move || {
-        let podcast_id = podcast_id.clone();
-        let episode_id = episode_id.clone();
-        async move {
-            let decoded_episode_id = urlencoding::decode(&episode_id)
-                .map(|s| s.into_owned())
-                .unwrap_or(episode_id);
-            let feed_id = podcast_id
-                .parse::<u64>()
-                .map_err(|_| "Invalid podcast ID format".to_string())?;
-            let create_minimal_feed =
-                |ep: &podcast_index::Episode, feed_id: u64| -> podcast_index::PodcastFeed {
-                    podcast_index::PodcastFeed {
-                        id: feed_id,
-                        title: ep.feed_title.clone().unwrap_or_default(),
-                        url: ep.feed_url.clone().unwrap_or_default(),
-                        original_url: None,
-                        link: None,
-                        description: None,
-                        author: None,
-                        owner_name: None,
-                        image: ep.feed_image.clone(),
-                        artwork: None,
-                        language: None,
-                        itunes_id: None,
-                        podcast_guid: ep.podcast_guid.clone(),
-                        categories: None,
-                        episode_count: None,
-                        trending_score: None,
-                        value: None,
-                    }
-                };
-            if let Ok(ep_id) = decoded_episode_id.parse::<u64>() {
-                if let Ok(ep) = podcast_index::get_episode_by_id(ep_id).await {
-                    let feed = podcast_index::get_podcast_by_id(feed_id)
-                        .await
-                        .unwrap_or_else(|e| {
-                            log::warn!("Feed fetch failed but episode found: {}", e);
-                            create_minimal_feed(&ep, feed_id)
-                        });
-                    return Ok(DisplayEpisode::from_podcast_index_episode(&ep, &feed));
-                }
-                log::debug!("Direct episode fetch failed, falling back to search");
-            } else if let Ok((ep, feed_opt)) =
-                podcast_index::get_episode_by_guid(&decoded_episode_id, None).await
-            {
-                if ep.feed_id == Some(feed_id) {
-                    let feed = match feed_opt {
-                        Some(f) => f,
-                        None => podcast_index::get_podcast_by_id(feed_id)
-                            .await
-                            .unwrap_or_else(|_| create_minimal_feed(&ep, feed_id)),
-                    };
-                    return Ok(DisplayEpisode::from_podcast_index_episode(&ep, &feed));
-                } else {
-                    log::debug!(
-                        "GUID lookup returned episode from different feed, falling back to search"
-                    );
-                }
-            } else {
-                log::debug!("GUID-based episode fetch failed, falling back to search");
-            }
-            let feed = podcast_index::get_podcast_by_id(feed_id)
-                .await
-                .map_err(|e| format!("Failed to fetch podcast: {}", e))?;
-            const MAX_PAGES: u32 = 5;
-            const PAGE_SIZE: u32 = 100;
-            for page in 0..MAX_PAGES {
-                let fetch_count = PAGE_SIZE * (page + 1);
-                let episodes =
-                    podcast_index::get_episodes_by_feed_id(feed_id, Some(fetch_count), None)
-                        .await
-                        .map_err(|e| format!("Failed to fetch episodes: {}", e))?;
-                let start_idx = if page == 0 {
-                    0
-                } else {
-                    (PAGE_SIZE * page) as usize
-                };
-                let episodes_to_check = if start_idx < episodes.len() {
-                    &episodes[start_idx..]
-                } else {
-                    break;
-                };
-                if let Some(ep) = episodes_to_check
-                    .iter()
-                    .find(|e| e.id.to_string() == decoded_episode_id)
-                {
-                    return Ok(DisplayEpisode::from_podcast_index_episode(ep, &feed));
-                }
-                if episodes.len() < fetch_count as usize {
-                    break;
+    #[cfg(not(feature = "podcasts"))]
+    {
+        let href = format!(
+            "https://podcastindex.org/podcast/{}",
+            urlencoding::encode(&podcast_id)
+        );
+        let _ = episode_id;
+        rsx! {
+            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                    icons::MusicIcon { class: "w-4 h-4" }
+                    "View Episode"
                 }
             }
-            Err(format!(
-                "Episode not found (searched {} episodes)",
-                MAX_PAGES * PAGE_SIZE,
-            ))
         }
-    });
-    rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            match resource.read_unchecked().as_ref() {
-                None => nostr_blue_loading_skeleton(),
-                Some(Err(err)) => rsx! {
-                    div { class: "p-3 border border-border rounded-lg bg-card",
-                        p { class: "text-sm text-muted-foreground mb-2", "{err}" }
-                        Link {
-                            to: Route::PodcastRssEpisodeDetail {
-                                podcast_id: podcast_id_for_link.clone(),
-                                episode_id: episode_id_for_link.clone(),
-                            },
-                            class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                            icons::MusicIcon { class: "w-4 h-4" }
-                            "View Episode"
-                        }
-                    }
-                },
-                Some(Ok(display)) => rsx! {
-                    PodcastEpisodeCard { episode: display.clone(), show_description: false }
-                },
-            }
+    }
+    #[cfg(feature = "podcasts")]
+    {
+        rsx! {
+            crate::routes::audio_split::RssPodcastEpisodeEmbedLazy { podcast_id, episode_id }
         }
     }
 }
@@ -344,88 +223,29 @@ pub(super) fn NostrBlueRssPodcastEpisodeRenderer(
 /// Renders a nostr.blue RSS podcast show link
 #[component]
 pub(super) fn NostrBlueRssPodcastShowRenderer(podcast_id: String) -> Element {
-    let podcast_id_for_link = podcast_id.clone();
-    let resource: Resource<Result<PodcastShow, String>> = use_resource(move || {
-        let podcast_id = podcast_id.clone();
-        async move {
-            let feed_id = podcast_id
-                .parse::<u64>()
-                .map_err(|_| "Invalid podcast ID format".to_string())?;
-            let feed = podcast_index::get_podcast_by_id(feed_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            let value = feed.value.as_ref().and_then(|v| {
-                let model = v.model.as_ref()?;
-                Some(crate::utils::podcast::ValueBlock {
-                    value_type: model
-                        .model_type
-                        .clone()
-                        .unwrap_or_else(|| "lightning".to_string()),
-                    method: model
-                        .method
-                        .clone()
-                        .unwrap_or_else(|| "keysend".to_string()),
-                    suggested: model.suggested.as_ref().and_then(|s| s.parse().ok()),
-                    recipients: v
-                        .destinations
-                        .iter()
-                        .filter_map(|d| {
-                            Some(crate::utils::podcast::ValueRecipient {
-                                name: d.name.clone(),
-                                custom_key: None,
-                                custom_value: None,
-                                recipient_type: d
-                                    .dest_type
-                                    .clone()
-                                    .unwrap_or_else(|| "node".to_string()),
-                                address: d.address.clone()?,
-                                split: d.split.unwrap_or(0),
-                                fee: None,
-                            })
-                        })
-                        .collect(),
-                })
-            });
-            Ok(PodcastShow {
-                id: feed.id.to_string(),
-                title: feed.title.clone(),
-                author: feed.author.clone().or(feed.owner_name.clone()),
-                description: feed.description.clone(),
-                image: feed.get_image().map(|s| s.to_string()),
-                episode_count: feed.episode_count.map(|c| c as usize),
-                source: crate::utils::podcast::PodcastSource::Rss {
-                    feed_url: feed.url.clone(),
-                    guid: feed.podcast_guid.clone().unwrap_or_default(),
-                    podcast_id: Some(feed.id),
-                },
-                value,
-                categories: feed
-                    .categories
-                    .as_ref()
-                    .map(|c| c.values().cloned().collect())
-                    .unwrap_or_default(),
-                explicit: false,
-            })
-        }
-    });
-    rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            match resource.read_unchecked().as_ref() {
-                None => nostr_blue_loading_skeleton(),
-                Some(Err(_)) => rsx! {
-                    Link {
-                        to: Route::PodcastRssFeedDetail {
-                            podcast_id: podcast_id_for_link.clone(),
-                        },
-                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                        icons::MusicIcon { class: "w-4 h-4" }
-                        "View Podcast"
-                    }
-                },
-                Some(Ok(show)) => rsx! {
-                    PodcastShowCard { show: show.clone(), compact: true }
-                },
+    #[cfg(not(feature = "podcasts"))]
+    {
+        let href = format!(
+            "https://podcastindex.org/podcast/{}",
+            urlencoding::encode(&podcast_id)
+        );
+        rsx! {
+            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                    icons::MusicIcon { class: "w-4 h-4" }
+                    "View Podcast"
+                }
             }
+        }
+    }
+    #[cfg(feature = "podcasts")]
+    {
+        rsx! {
+            crate::routes::audio_split::RssPodcastShowEmbedLazy { podcast_id }
         }
     }
 }
@@ -478,23 +298,10 @@ pub(super) fn NostrBlueRadioStationRenderer(id: String) -> Element {
 }
 
 fn render_radio_station_card(event: &Event, naddr: &str) -> Element {
-    match RadioStation::from_event(event) {
-        Ok(station) => {
-            rsx! {
-                RadioCard { station }
-            }
-        }
-        Err(_) => {
-            rsx! {
-                Link {
-                    to: Route::RadioStation {
-                        naddr: naddr.to_string(),
-                    },
-                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                    icons::RssIcon { class: "w-4 h-4" }
-                    "View Radio Station"
-                }
-            }
+    rsx! {
+        crate::routes::audio_split::RadioCardFromEventLazy {
+            event: Box::new(event.clone()),
+            naddr: naddr.to_string(),
         }
     }
 }
@@ -510,7 +317,7 @@ pub(super) fn NostrBlueArticleRenderer(id: String) -> Element {
             } else if let Some(err) = fetch.error().as_ref() {
                 {nostr_blue_error(err)}
             } else if let Some(ev) = fetch.event().as_ref() {
-                ArticleCard { event: ev.clone() }
+                crate::routes::knowledge_base_split::ArticleCardLazy { event: Box::new(ev.clone()) }
             }
         }
     }
@@ -528,36 +335,12 @@ pub(super) fn NostrBlueRecipeRenderer(id: String) -> Element {
             } else if let Some(err) = fetch.error().as_ref() {
                 {nostr_blue_error(err)}
             } else if let Some(ev) = fetch.event().as_ref() {
-                {render_recipe_from_event(ev, &id_for_link)}
+                crate::routes::extras_split::RecipeCardFromEventLazy {
+                    event: Box::new(ev.clone()),
+                    naddr: id_for_link.clone(),
+                }
             }
         }
-    }
-}
-
-fn render_recipe_from_event(event: &Event, naddr: &str) -> Element {
-    use crate::stores::recipe_store::CachedRecipe;
-    let metadata = extract_recipe_metadata(event);
-    let identifier = metadata
-        .identifier
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            log::debug!(
-                "Recipe event {} has empty identifier, using event ID as fallback",
-                event.id
-            );
-            event.id.to_hex()
-        });
-    let a_tag = format!("30023:{}:{}", event.pubkey.to_hex(), identifier);
-    let cached = CachedRecipe {
-        event: event.clone(),
-        metadata,
-        parsed: None,
-        naddr: naddr.to_string(),
-        a_tag,
-    };
-    rsx! {
-        RecipeCard { recipe: cached }
     }
 }
 
@@ -696,7 +479,7 @@ fn render_profile_minicard(
     }
 }
 
-/// Renders a nostr.blue calendar event link
+/// Renders a nostr.blue calendar event / collection / RSVP / meeting link
 #[component]
 pub(super) fn NostrBlueCalendarEventRenderer(id: String) -> Element {
     let id_for_link = id.clone();
@@ -708,14 +491,119 @@ pub(super) fn NostrBlueCalendarEventRenderer(id: String) -> Element {
             } else if let Some(err) = fetch.error().as_ref() {
                 {nostr_blue_error(err)}
             } else if let Some(ev) = fetch.event().as_ref() {
-                if let Ok(cal_event) = parse_calendar_event(ev) {
-                    EventCardCompact { event: UnifiedEvent::Calendar(cal_event) }
-                } else {
-                    Link {
-                        to: Route::AddressViewer { address: id_for_link.clone() },
-                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                        "View Event"
+                match ev.kind.as_u16() {
+                    31922 | 31923 => {
+                        if parse_calendar_event(ev).is_ok() {
+                            rsx! {
+                                crate::routes::events_places_split::CalendarEventEmbedCardLazy {
+                                    event: Box::new(ev.clone()),
+                                    compact: false,
+                                    show_rsvp_row: true,
+                                    show_save: true,
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                                    "View Event"
+                                }
+                            }
+                        }
                     }
+                    31924 => {
+                        if parse_calendar(ev).is_ok() {
+                            rsx! {
+                                crate::routes::events_places_split::CalendarCollectionCardLazy {
+                                    event: Box::new(ev.clone()),
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View Calendar"
+                                }
+                            }
+                        }
+                    }
+                    31925 => {
+                        if parse_calendar_rsvp(ev).is_ok() {
+                            rsx! {
+                                crate::routes::events_places_split::CalendarRsvpCardLazy {
+                                    event: Box::new(ev.clone()),
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View RSVP"
+                                }
+                            }
+                        }
+                    }
+                    31926 => {
+                        if parse_availability_template(ev).is_ok() {
+                            rsx! {
+                                crate::routes::events_places_split::AvailabilityEmbedCardLazy {
+                                    event: Box::new(ev.clone()),
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-emerald-100 dark:bg-emerald-900/30 text-emerald-800 dark:text-emerald-200 rounded-lg text-sm",
+                                    "Book Time"
+                                }
+                            }
+                        }
+                    }
+                    30312 => {
+                        if parse_meeting_space(ev).is_ok() {
+                            rsx! {
+                                crate::routes::events_places_split::MeetingSpaceEmbedCardLazy {
+                                    event: Box::new(ev.clone()),
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View Meeting Space"
+                                }
+                            }
+                        }
+                    }
+                    30313 => {
+                        if parse_meeting_room_event(ev).is_ok() {
+                            rsx! {
+                                crate::routes::events_places_split::MeetingRoomEmbedCardLazy {
+                                    event: Box::new(ev.clone()),
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View Meeting Room"
+                                }
+                            }
+                        }
+                    }
+                    _ => rsx! {
+                        Link {
+                            to: Route::AddressViewer { address: id_for_link.clone() },
+                            class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                            "View Event"
+                        }
+                    },
                 }
             }
         }
@@ -744,6 +632,7 @@ fn NostrBlueWikiTopicRenderer(id: String) -> Element {
             Link {
                 to: Route::WikiSlug {
                     slug: id.clone(),
+                    prefer: None,
                 },
                 class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
                 "Wiki: {id}"
@@ -771,34 +660,45 @@ fn NostrBlueWikiNaddrRenderer(id: String) -> Element {
 }
 
 fn render_wiki_card(event: &Event, identifier: &str) -> Element {
-    use crate::stores::wiki_store::CachedWikiPage;
-    if let Ok(article) = parse_wiki_article(event) {
-        let coord =
-            Coordinate::new(Kind::from(30818), event.pubkey).identifier(&article.identifier);
-        let naddr = coord.to_bech32().unwrap_or_else(|_| identifier.to_string());
-        let a_tag = format!("30818:{}:{}", event.pubkey.to_hex(), article.identifier);
-        let cached = CachedWikiPage {
-            event: event.clone(),
-            article: article.clone(),
-            naddr,
-            a_tag,
-            forward_links: article.forward_links.clone(),
-            backward_links: vec![],
-            mime_type: None,
-        };
-        rsx! {
-            WikiCardCompact { page: cached }
+    rsx! {
+        crate::routes::knowledge_base_split::WikiCardCompactLazy {
+            event: Box::new(event.clone()),
+            identifier: identifier.to_string(),
         }
+    }
+}
+
+/// Renders a nostr.blue protocol spec link (`/nips/<id>`)
+#[component]
+pub(super) fn NostrBlueNipRenderer(id: String) -> Element {
+    let spec = crate::utils::nips_registry::registry::find(&id);
+    let badge = spec
+        .map(|s| s.badge())
+        .unwrap_or_else(|| id.to_ascii_uppercase());
+    let title = spec
+        .map(|s| s.title.to_string())
+        .unwrap_or_else(|| "Protocol Specification".to_string());
+    let kinds = spec.and_then(|s| s.kinds);
+    let target = if id.starts_with("naddr1") {
+        Route::AddressViewer { address: id }
     } else {
-        let npub = event.pubkey.to_bech32().unwrap_or_else(|_| identifier.to_string());
-        rsx! {
+        Route::NipDetail { nip_id: id }
+    };
+    rsx! {
+        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             Link {
-                to: Route::WikiDetail {
-                    npub,
-                    identifier: identifier.to_string(),
-                },
-                class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                "View Wiki Page"
+                to: target,
+                class: "bg-card border border-border rounded-xl p-3.5 flex items-center gap-3 hover:bg-accent/50 transition",
+                div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
+                    crate::components::icons::FileTextIcon { class: "w-5 h-5" }
+                }
+                div { class: "flex-1 min-w-0",
+                    p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary font-mono", "{badge}" }
+                    p { class: "font-semibold text-sm text-foreground truncate", "{title}" }
+                    if let Some(k) = kinds {
+                        p { class: "text-xs font-mono text-muted-foreground truncate", "Kinds: {k}" }
+                    }
+                }
             }
         }
     }
@@ -816,16 +716,9 @@ pub(super) fn NostrBluePublicationRenderer(id: String) -> Element {
             } else if let Some(err) = fetch.error().as_ref() {
                 {nostr_blue_error(err)}
             } else if let Some(ev) = fetch.event().as_ref() {
-                if let Some(pub_index) = parse_publication_index(ev) {
-                    PublicationCardCompact { publication: pub_index }
-                } else {
-                    Link {
-                        to: Route::PublicationDetail {
-                            naddr: id_for_link.clone(),
-                        },
-                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                        "View Publication"
-                    }
+                crate::routes::knowledge_base_split::PublicationCardCompactLazy {
+                    event: Box::new(ev.clone()),
+                    naddr: id_for_link.clone(),
                 }
             }
         }
@@ -844,16 +737,9 @@ pub(super) fn NostrBluePinboardRenderer(id: String) -> Element {
             } else if let Some(err) = fetch.error().as_ref() {
                 {nostr_blue_error(err)}
             } else if let Some(ev) = fetch.event().as_ref() {
-                if let Some(pinboard) = parse_pinboard_event(ev, None) {
-                    PinBoardCardCompact { board: pinboard }
-                } else {
-                    Link {
-                        to: Route::PinBoardDetail {
-                            naddr: id_for_link.clone(),
-                        },
-                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                        "View Pinboard"
-                    }
+                crate::routes::extras_split::PinBoardCardFromEventLazy {
+                    event: Box::new(ev.clone()),
+                    naddr: id_for_link.clone(),
                 }
             }
         }
@@ -945,29 +831,44 @@ pub(super) fn NostrBlueProductRenderer(id: String) -> Element {
 }
 
 fn render_product_card(event: &Event, naddr: &str) -> Element {
+    #[cfg(feature = "marketplace")]
+    let dest = Route::ShopProductDetail {
+        naddr: naddr.to_string(),
+    };
+    #[cfg(not(feature = "marketplace"))]
+    let dest = Route::AddressViewer {
+        address: naddr.to_string(),
+    };
     if let Ok(product) = parse_product(event) {
         let title = product.title.clone();
         let image_url = product.images.first().map(|img| img.url.clone());
-        let price_display = format!("{} {}", product.price.amount, product.price.currency,);
+        let price_display = product.price.display();
+        let status = product.listing_status();
         rsx! {
             Link {
-                to: Route::ShopProductDetail {
-                    naddr: naddr.to_string(),
-                },
-                class: "flex items-center gap-3 p-3 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
+                to: dest,
+                class: "flex items-center gap-3 p-3 bg-card border border-border rounded-xl hover:bg-accent/50 transition",
                 if let Some(img_url) = image_url {
                     img {
                         src: "{img_url}",
+                        alt: "{title}",
                         class: "w-16 h-16 rounded-lg object-cover shrink-0",
                     }
                 } else {
-                    div { class: "w-16 h-16 rounded-lg bg-muted flex items-center justify-center shrink-0",
-                        "🛍️"
+                    div { class: "w-16 h-16 rounded-lg bg-muted flex items-center justify-center shrink-0 text-muted-foreground",
+                        crate::components::icons::ShoppingBagIcon { class: "w-6 h-6" }
                     }
                 }
-                div { class: "flex-1 min-w-0",
-                    div { class: "font-medium text-foreground truncate", "{title}" }
-                    div { class: "text-sm font-medium text-green-600 dark:text-green-400",
+                div { class: "flex-1 min-w-0 space-y-0.5",
+                    div { class: "flex items-center gap-1.5",
+                        div { class: "font-medium text-foreground truncate", "{title}" }
+                        if let Some(lbl) = status.badge_label() {
+                            span { class: "px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0",
+                                "{lbl}"
+                            }
+                        }
+                    }
+                    div { class: "text-sm font-semibold text-primary tabular-nums",
                         "{price_display}"
                     }
                 }
@@ -976,10 +877,8 @@ fn render_product_card(event: &Event, naddr: &str) -> Element {
     } else {
         rsx! {
             Link {
-                to: Route::ShopProductDetail {
-                    naddr: naddr.to_string(),
-                },
-                class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                to: dest,
+                class: "inline-flex items-center gap-2 px-3 py-2 bg-primary/10 text-primary rounded-lg hover:bg-primary/15 transition text-sm font-medium",
                 "View Product"
             }
         }
@@ -989,24 +888,32 @@ fn render_product_card(event: &Event, naddr: &str) -> Element {
 /// Renders a nostr.blue code repo link
 #[component]
 pub(super) fn NostrBlueCodeRepoRenderer(id: String) -> Element {
-    let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_id(id, &[], "Repository not found");
-    rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            if fetch.is_loading() {
-                {nostr_blue_loading_skeleton()}
-            } else if let Some(err) = fetch.error().as_ref() {
-                {nostr_blue_error(err)}
-            } else if let Some(ev) = fetch.event().as_ref() {
-                if let Some(repo) = Repository::from_event(ev) {
-                    CodeRepoCardCompact { repo }
-                } else {
-                    Link {
-                        to: Route::AddressViewer {
-                            address: id_for_link.clone(),
-                        },
-                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                        "View Repository"
+    #[cfg(not(feature = "code_hosting"))]
+    {
+        return rsx! {
+            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                Link {
+                    to: Route::AddressViewer { address: id },
+                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                    "View Repository"
+                }
+            }
+        };
+    }
+    #[cfg(feature = "code_hosting")]
+    {
+        let id_for_link = id.clone();
+        let fetch = use_fetch_event_by_id(id, &[], "Repository not found");
+        rsx! {
+            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                if fetch.is_loading() {
+                    {nostr_blue_loading_skeleton()}
+                } else if let Some(err) = fetch.error().as_ref() {
+                    {nostr_blue_error(err)}
+                } else if let Some(ev) = fetch.event().as_ref() {
+                    crate::routes::code_split::CodeRepoCardCompactLazy {
+                        event: Box::new(ev.clone()),
+                        fallback_naddr: Some(id_for_link.clone()),
                     }
                 }
             }
@@ -1014,36 +921,11 @@ pub(super) fn NostrBlueCodeRepoRenderer(id: String) -> Element {
     }
 }
 
-/// Renders a nostr.blue community link
+/// Renders a nostr.blue community link hydrated into a rich `CommunityEmbedCard`.
 #[component]
 pub(super) fn NostrBlueCommunityRenderer(id: String) -> Element {
-    let naddr = if id.starts_with("naddr1") {
-        id.clone()
-    } else {
-        nostr_sdk::prelude::Coordinate::parse(&id)
-            .ok()
-            .and_then(|c| c.to_bech32().ok())
-            .unwrap_or_else(|| id.clone())
-    };
-    let is_valid = naddr.starts_with("naddr1");
     rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            if is_valid {
-                Link {
-                    to: Route::CommunityPage {
-                        naddr: naddr.clone(),
-                    },
-                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                    icons::UsersIcon { class: "w-4 h-4" }
-                    "View Community"
-                }
-            } else {
-                span { class: "inline-flex items-center gap-2 px-3 py-2 bg-muted text-muted-foreground rounded-lg text-sm",
-                    icons::UsersIcon { class: "w-4 h-4" }
-                    "Invalid Community"
-                }
-            }
-        }
+        crate::routes::social_spaces_split::CommunityEmbedByNaddrLazy { naddr: id }
     }
 }
 
@@ -1068,47 +950,6 @@ fn is_nostr_pubkey(id: &str) -> bool {
     id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn render_music_compact_card(
-    image: Option<&str>,
-    title: &str,
-    subtitle: &str,
-    on_play: impl FnMut(MouseEvent) + 'static,
-    _fallback_link: Route,
-) -> Element {
-    let image = image.map(|s| s.to_string());
-    let title = title.to_string();
-    let subtitle = subtitle.to_string();
-    rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            div { class: "flex items-center gap-3 p-3 border border-border rounded-lg bg-card hover:bg-accent/10 transition",
-                div { class: "w-12 h-12 rounded bg-muted shrink-0 overflow-hidden",
-                    if let Some(ref img) = image {
-                        img {
-                            src: "{img}",
-                            alt: "{title}",
-                            class: "w-full h-full object-cover",
-                            loading: "lazy",
-                        }
-                    } else {
-                        div { class: "w-full h-full flex items-center justify-center",
-                            icons::MusicIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
-                        }
-                    }
-                }
-                div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm truncate", "{title}" }
-                    p { class: "text-xs text-muted-foreground truncate", "{subtitle}" }
-                }
-                button {
-                    class: "shrink-0 w-9 h-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center hover:bg-primary/90 transition",
-                    onclick: on_play,
-                    span { class: "w-4 h-4", dangerous_inner_html: icons::PLAY }
-                }
-            }
-        }
-    }
-}
-
 fn render_music_error_card(err: &str, label: &str, route: Route) -> Element {
     rsx! {
         div { class: "my-2 p-3 border border-border rounded-lg bg-card",
@@ -1123,150 +964,24 @@ fn render_music_error_card(err: &str, label: &str, route: Route) -> Element {
     }
 }
 
-#[allow(clippy::type_complexity)]
 #[component]
 pub(super) fn NostrBlueRssMusicAlbumRenderer(feed_id: String) -> Element {
-    let feed_id_for_link = feed_id.clone();
-    let resource: Resource<Result<(podcast_index::PodcastFeed, Vec<podcast_index::Episode>), String>> =
-        use_resource(move || {
-        let fid = feed_id.clone();
-        async move {
-            let id = fid.parse::<u64>().map_err(|_| "Invalid album ID".to_string())?;
-            let feed = podcast_index::get_podcast_by_id(id)
-                .await
-                .map_err(|e| e.to_string())?;
-            let episodes = podcast_index::get_episodes_by_feed_id(id, Some(100), None)
-                .await
-                .unwrap_or_default();
-            Ok((feed, episodes))
-        }
-    });
     rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            match resource.read_unchecked().as_ref() {
-                None => nostr_blue_loading_skeleton(),
-                Some(Err(err)) => render_music_error_card(
-                    err,
-                    "Album",
-                    Route::MusicRssAlbum { feed_id: feed_id_for_link.parse().unwrap_or(0) },
-                ),
-                Some(Ok((feed, episodes))) => {
-                    let title = feed.title.clone();
-                    let image = feed.get_image().map(String::from);
-                    let artist = feed.author.clone().unwrap_or_else(|| "Unknown Artist".to_string());
-                    let count = episodes.len() as u64;
-                    rsx! {
-                        {
-                            render_music_compact_card(
-                                image.as_deref(),
-                                &title,
-                                &format!("{} · {} {}", artist, count, if count == 1 { "track" } else { "tracks" }),
-                                move |_: MouseEvent| {
-                                    if let Some(Ok((f, eps))) = resource.read_unchecked().as_ref() {
-                                        let tracks: Vec<MusicTrack> = eps
-                                            .iter()
-                                            .map(|ep| MusicTrack::from_rss_music_track(ep, f, None))
-                                            .collect();
-                                        if let Some(first) = tracks.first().cloned() {
-                                            music_player::play_track(first, Some(tracks), Some(0));
-                                        }
-                                    }
-                                },
-                                Route::MusicRssAlbum { feed_id: feed_id_for_link.parse().unwrap_or(0) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        crate::routes::audio_split::RssMusicAlbumEmbedLazy { feed_id }
     }
 }
 
 #[component]
 pub(super) fn NostrBlueTrackRenderer(track_id: String) -> Element {
-    let track_id_for_play = track_id.clone();
-    let track_id_for_link = track_id.clone();
-    let resource: Resource<Result<MusicTrack, String>> = use_resource(move || {
-        let id = track_id.clone();
-        async move { fetch_track(&id).await }
-    });
     rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            match resource.read_unchecked().as_ref() {
-                None => nostr_blue_loading_skeleton(),
-                Some(Err(err)) => render_music_error_card(
-                    err,
-                    "Track",
-                    Route::MusicTrackDetail { track_id: track_id_for_link },
-                ),
-                Some(Ok(track)) => {
-                    let title = track.title.clone();
-                    let artist = track.artist.clone();
-                    let image = track.album_art_url.clone();
-                    let track_clone = track.clone();
-                    rsx! {
-                        {
-                            render_music_compact_card(
-                                image.as_deref(),
-                                &title,
-                                &artist,
-                                move |_: MouseEvent| {
-                                    music_player::play_track(track_clone.clone(), None, None);
-                                },
-                                Route::MusicTrackDetail { track_id: track_id_for_play.clone() },
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        crate::routes::audio_split::MusicTrackEmbedLazy { track_id }
     }
 }
 
 #[component]
 pub(super) fn NostrBlueAlbumRenderer(album_id: String) -> Element {
-    let album_id_for_link = album_id.clone();
-    let resource: Resource<Result<wavlake::WavlakeAlbum, String>> =
-        use_resource(move || {
-        let id = album_id.clone();
-        async move { wavlake::get_album(&id).await }
-    });
     rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            match resource.read_unchecked().as_ref() {
-                None => nostr_blue_loading_skeleton(),
-                Some(Err(err)) => render_music_error_card(
-                    err,
-                    "Album",
-                    Route::MusicAlbum { album_id: album_id_for_link },
-                ),
-                Some(Ok(album)) => {
-                    let title = album.title.clone();
-                    let image = album.album_art_url.clone();
-                    let artist = album.artist.clone();
-                    let count = album.tracks.len();
-                    rsx! {
-                        {
-                            render_music_compact_card(
-                                image.as_deref(),
-                                &title,
-                                &format!("{} · {} {}", artist, count, if count == 1 { "track" } else { "tracks" }),
-                                move |_: MouseEvent| {
-                                    if let Some(Ok(a)) = resource.read_unchecked().as_ref() {
-                                        let tracks: Vec<MusicTrack> =
-                                            a.tracks.iter().map(|t| t.clone().into()).collect();
-                                        if let Some(first) = tracks.first().cloned() {
-                                            music_player::play_track(first, Some(tracks), Some(0));
-                                        }
-                                    }
-                                },
-                                Route::MusicAlbum { album_id: album_id_for_link.clone() },
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        crate::routes::audio_split::MusicAlbumEmbedLazy { album_id }
     }
 }
 
@@ -1339,6 +1054,59 @@ pub(super) fn NostrBlueArtistRenderer(artist_id: String) -> Element {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Renders an in-note nostr.blue `/maps` or `/map` link as an internal map card.
+#[component]
+pub(super) fn NostrBlueMapRenderer(query: String) -> Element {
+    let route = if query.is_empty() {
+        Route::Maps {
+            query: crate::routes::MapQuery::default(),
+        }
+    } else if let Ok(Route::Maps { query: parsed }) = format!("/maps?{query}").parse::<Route>() {
+        Route::Maps { query: parsed }
+    } else {
+        Route::Maps {
+            query: <crate::routes::MapQuery as dioxus::router::FromQuery>::from_query(&query),
+        }
+    };
+    let (title, subtitle) = match &route {
+        Route::Maps { query: q } => {
+            let title = q
+                .label
+                .clone()
+                .or_else(|| q.q.clone())
+                .or_else(|| q.g.as_ref().map(|g| format!("Location {g}")))
+                .unwrap_or_else(|| "Map location".to_string());
+            let subtitle = if let Some(pt) = q.point {
+                format!("{:.4}, {:.4}", pt.lat, pt.lon)
+            } else if let Some(ref g) = q.g {
+                format!("Geohash {g}")
+            } else if let Some(ref layers) = q.layer {
+                format!("{} layer(s)", layers.len())
+            } else {
+                "Interactive map".to_string()
+            };
+            (title, subtitle)
+        }
+        _ => ("Map location".to_string(), "Interactive map".to_string()),
+    };
+    rsx! {
+        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+            Link {
+                to: route,
+                class: "flex items-center gap-3 p-3 border border-border rounded-lg bg-card hover:bg-accent/10 transition max-w-sm",
+                div { class: "w-10 h-10 rounded-lg bg-primary/10 text-primary shrink-0 flex items-center justify-center",
+                    icons::MapPinIcon { class: "w-5 h-5" }
+                }
+                div { class: "flex-1 min-w-0",
+                    p { class: "font-medium text-sm truncate", "{title}" }
+                    p { class: "text-xs text-muted-foreground truncate", "{subtitle}" }
+                    span { class: "text-xs text-primary", "Open in Maps →" }
                 }
             }
         }

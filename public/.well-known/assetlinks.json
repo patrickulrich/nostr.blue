@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.nostr.blue.foss",
+      "sha256_cert_fingerprints": [
+        "62:33:D2:14:EB:2B:32:D2:5A:E9:CC:95:66:FE:1B:7F:BE:2E:69:85:E1:BA:C3:49:20:74:CB:D6:16:72:CB:D6"
+      ]
+    }
+  }
+]

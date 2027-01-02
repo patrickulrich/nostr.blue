@@ -1,17 +1,13 @@
-//! Live streaming components (NIP-53)
-//!
-//! This module contains components for live video/audio streaming
-//! including stream cards, player, chat, and sharing.
-pub mod channel_chat;
-pub mod chat;
-pub mod mini_stream_card;
-pub mod player;
-pub mod status;
-pub mod stream_card;
-pub use channel_chat::ChannelChat;
-pub use chat::LiveChat;
-pub use mini_stream_card::MiniLiveStreamCard;
-pub use player::LiveStreamPlayer;
-pub use status::StreamStatus;
+//! Live streaming components (NIP-53), re-exported from `nostrblue-video-live`,
+//! plus `channel_chat` re-exported from `nostrblue-social-spaces`.
+
 #[allow(unused_imports)]
-pub use stream_card::LiveStreamCard;
+pub use nostrblue_social_spaces::components::chat::channel_chat;
+#[allow(unused_imports)]
+pub use channel_chat::ChannelChat;
+#[allow(unused_imports)]
+pub use nostrblue_video_live::components::live::{
+    chat, extra_cards, mini_player, mini_stream_card, player, status, stream_card, HomeLiveNowRail,
+    LiveChat, LiveChatContextCard, LiveClipCard, LiveMiniPlayer, LiveRaidCard, LiveStreamBubble,
+    LiveStreamCard, LiveStreamCoordRenderer, LiveStreamPlayer, MiniLiveStreamCard, StreamStatus,
+};

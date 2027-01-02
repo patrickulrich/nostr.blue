@@ -1,0 +1,44 @@
+[package]
+name = "nostrblue-marmot"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Marmot MLS group messaging, PQ/classical CGKA engine (MDK), and encrypted media engine for nostr.blue"
+license = "MIT"
+
+[dependencies]
+base64 = { workspace = true }
+cgka-engine = { git = "https://github.com/marmot-protocol/mdk.git", rev = "b07a8abc6077cf53b4e8339fb94c34168491ab85" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk.git", rev = "b07a8abc6077cf53b4e8339fb94c34168491ab85" }
+chacha20poly1305 = { workspace = true }
+futures = { workspace = true, features = ["executor"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+marmot-pairing = { git = "https://github.com/marmot-protocol/mdk.git", rev = "b07a8abc6077cf53b4e8339fb94c34168491ab85" }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562" }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
+rmp-serde = "1.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tls_codec = { version = "0.5", features = ["std"] }
+transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk.git", rev = "b07a8abc6077cf53b4e8339fb94c34168491ab85" }
+url = { workspace = true }
+web-time = "1.1"
+zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["js", "extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+nostr-sdk = { workspace = true, features = ["local-relay"] }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process"] }

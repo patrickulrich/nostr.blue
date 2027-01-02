@@ -1,0 +1,52 @@
+[package]
+name = "nostrblue-protocol"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Pure Nostr protocol, NIP/NKBIP parsers, content parsing, validation, and formatting for nostr.blue"
+license = "MIT"
+
+[features]
+default = []
+cashu = ["dep:ur"]
+chess = []
+
+[dependencies]
+aes = "0.8"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+ammonia = { workspace = true }
+base64 = { workspace = true }
+bech32 = { workspace = true }
+bip39 = { workspace = true }
+bitcoin_hashes = { workspace = true }
+blake3 = { workspace = true }
+cbc = "0.1"
+chacha20poly1305 = { workspace = true }
+chrono = { workspace = true, default-features = true }
+geohash = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+# HMAC-SHA512 for BIP-32 wallet HD key derivation (MIT OR Apache-2.0, verified in registry LICENSE-MIT).
+hmac = "0.13"
+jotdown = { workspace = true }
+log = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-blossom = { workspace = true }
+pulldown-cmark = "0.13"
+# MIT-licensed pull parser converting LaTeX equations to MathML Core (verified in registry LICENSE).
+pulldown-latex = "0.8"
+rand = { workspace = true }
+regex = { workspace = true }
+secp256k1 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+url = { workspace = true }
+# MIT-licensed Uniform Resources (BC-UR) fountain codec for NUT-16 animated Cashu QR codes (verified in registry LICENSE).
+ur = { version = "0.5.2", optional = true }
+urlencoding = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }

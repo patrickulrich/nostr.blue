@@ -54,49 +54,46 @@
 
 // Phase 0: foundational infrastructure not yet wired into the app.
 // These items become live in Phase 1 (dual-read migration).
-#![allow(dead_code)]
 
 pub mod apply;
 pub mod blob;
 pub mod encrypt;
 pub mod load;
 pub mod migration;
+#[cfg(feature = "mostro")]
 pub mod mostro_blob;
 pub mod save;
 pub mod sidecar;
 #[cfg(test)]
 mod tests;
 
-use dioxus::prelude::*;
+use std::collections::VecDeque;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+use dioxus::prelude::*;
 
 use apply::BlobSource;
 
-/// Re-export `Nip78LoadState` for convenience. Defined in `sidebar_store`
-/// today; will be hoisted here during Phase 4 cleanup.
-pub use crate::stores::ui::sidebar_store::Nip78LoadState;
+pub use nostrblue_core::prefs_types::{
+    AUTH_RESTORING, MOSTRO_PREFS_CACHE_PREFIX, Nip78LoadState, PREFS_CACHE_PREFIX,
+    USER_PREFS_CREATED_AT, USER_PREFS_STATE,
+};
 
 /// d-tag for the main unified preference blob.
 pub const PREFS_D_TAG: &str = "nostr.blue/prefs";
 /// d-tag for the Mostro unified preference blob.
 pub const MOSTRO_PREFS_D_TAG: &str = "nostr.blue/p2p";
-/// d-tag for archival trade spillover (overflow beyond the bounded 50).
-pub const TRADES_ARCHIVE_D_TAG: &str = "nostr.blue/p2p/trades-archive";
-/// Maximum number of trades kept in the active Mostro blob. Older trades
-/// spill to [`TRADES_ARCHIVE_D_TAG`]. This is the UI-visible cap on the
-/// synced trade history (`MostroPrefsBlob::bound_trades` bounds with it).
+/// Maximum number of trades kept in the active Mostro blob.
+/// This is the UI-visible cap on the synced trade history
+/// (`MostroPrefsBlob::bound_trades` bounds with it).
+#[cfg_attr(not(any(feature = "mostro", test)), allow(dead_code))]
 pub const MAX_RECENT_TRADES: usize = 50;
 
 /// Sidebar schema version written into new blobs. Matches
-/// `SidebarPreferencesData::default()` / `migrate_to_v2` (the v2 format
-/// lists every sidebar item); the snapshot previously copied the unrelated
-/// app-settings version here.
-pub const SIDEBAR_SCHEMA_VERSION: u32 = 2;
-
-/// localStorage key prefix (namespaced with pubkey at runtime).
-pub const PREFS_CACHE_PREFIX: &str = "nostr.blue/prefs/";
-/// localStorage key prefix for Mostro blob (namespaced with pubkey).
-pub const MOSTRO_PREFS_CACHE_PREFIX: &str = "nostr.blue/p2p/";
+/// `SidebarPreferencesData::default()` / `migrate_to_latest` (v3 migrates
+/// legacy `"wallet"` wire IDs to `"cashu"`).
+pub const SIDEBAR_SCHEMA_VERSION: u32 = 3;
 
 // ─── Global signals ─────────────────────────────────────────────────────
 
@@ -107,16 +104,37 @@ pub static USER_PREFS_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Si
 /// handler checks this to skip phantom-decrypt prompts on NIP-07/46/55
 /// (self-published events echo back via the subscription).
 pub static LAST_PUBLISHED_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Signal::global(|| None);
-/// Load-state for the main blob.
-pub static USER_PREFS_STATE: GlobalSignal<Nip78LoadState> =
-    Signal::global(Nip78LoadState::default);
 
 /// Same signals for the Mostro blob.
 pub static MOSTRO_PREFS_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Signal::global(|| None);
+pub static MOSTRO_PREFS_CREATED_AT: GlobalSignal<Option<u64>> = Signal::global(|| None);
 pub static LAST_PUBLISHED_MOSTRO_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> =
     Signal::global(|| None);
 pub static MOSTRO_PREFS_LOAD_STATE: GlobalSignal<Nip78LoadState> =
     Signal::global(Nip78LoadState::default);
+
+/// Maximum number of self-published event IDs retained per slot to prevent
+/// phantom-decrypt prompts and same-second echo rollbacks when multiple saves
+/// fire back-to-back.
+const RECENT_PUBLISHED_RING_CAP: usize = 16;
+
+static RECENT_MAIN_PUBLISHED_IDS: LazyLock<Mutex<VecDeque<nostr::event::EventId>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(RECENT_PUBLISHED_RING_CAP)));
+static RECENT_MOSTRO_PUBLISHED_IDS: LazyLock<Mutex<VecDeque<nostr::event::EventId>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(RECENT_PUBLISHED_RING_CAP)));
+
+/// Clear per-slot rings of recently published event IDs (called on logout /
+/// account switch).
+pub fn clear_recent_published_ids() {
+    RECENT_MAIN_PUBLISHED_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    RECENT_MOSTRO_PUBLISHED_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 /// The live cross-device subscription of each blob (see `sidecar`).
 static MAIN_SUBSCRIPTION: GlobalSignal<
@@ -125,22 +143,6 @@ static MAIN_SUBSCRIPTION: GlobalSignal<
 static MOSTRO_SUBSCRIPTION: GlobalSignal<
     Option<crate::stores::subscription_manager::SpawnedSubscription>,
 > = Signal::global(|| None);
-
-/// True from process start until `restore_session_async` has returned
-/// (`main.rs` flips it on both the success and failure paths).
-///
-/// `auth_store::get_pubkey()` is populated from localStorage synchronously
-/// at boot, so "has a pubkey" says nothing about whether a signer will
-/// attach: that is only known once the session restore finished (or the
-/// client failed to initialise). Components that gate on a signer should
-/// wait for `!auth_restoring()` before concluding "no signer" and falling
-/// back to logged-out behaviour during the boot window.
-pub static AUTH_RESTORING: GlobalSignal<bool> = Signal::global(|| true);
-
-/// Whether the boot-time session restore is still running.
-pub fn auth_restoring() -> bool {
-    *AUTH_RESTORING.peek()
-}
 
 // ─── Slot descriptor + blob trait ───────────────────────────────────────
 
@@ -167,12 +169,45 @@ pub struct BlobSlot {
     pub debounce_task: &'static str,
     /// Event id of the last event applied from this slot.
     pub event_id: &'static GlobalSignal<Option<nostr::event::EventId>>,
+    /// Timestamp (`created_at` secs) of the newest event applied from this slot.
+    pub event_created_at: &'static GlobalSignal<Option<u64>>,
     /// Event id of the most recent event *we* published from this slot.
     pub last_published: &'static GlobalSignal<Option<nostr::event::EventId>>,
+    /// Ring buffer of the last 16 event ids published from this slot so
+    /// rapid back-to-back or same-second self-echoes never roll back newer edits.
+    pub recent_published: &'static LazyLock<Mutex<VecDeque<nostr::event::EventId>>>,
     /// Load state of this slot.
     pub load_state: &'static GlobalSignal<Nip78LoadState>,
     /// The slot's live cross-device subscription.
     pub subscription: &'static GlobalSignal<Option<crate::stores::subscription_manager::SpawnedSubscription>>,
+}
+
+impl BlobSlot {
+    /// Record an event id that we just published for this slot.
+    pub fn record_published(&self, id: nostr::event::EventId) {
+        *self.last_published.write() = Some(id);
+        let mut ring = self
+            .recent_published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !ring.contains(&id) {
+            if ring.len() >= RECENT_PUBLISHED_RING_CAP {
+                ring.pop_front();
+            }
+            ring.push_back(id);
+        }
+    }
+
+    /// Return true if `id` is one of the recent events we published in this session.
+    pub fn was_recently_published(&self, id: &nostr::event::EventId) -> bool {
+        if self.last_published.peek().as_ref() == Some(id) {
+            return true;
+        }
+        self.recent_published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
 }
 
 /// `GlobalSignal` is not `Debug` (it is only ever used through a
@@ -199,7 +234,9 @@ pub const MAIN_SLOT: BlobSlot = BlobSlot {
     debounce: Duration::from_millis(2000),
     debounce_task: "user_prefs_main_debounce",
     event_id: &USER_PREFS_EVENT_ID,
+    event_created_at: &USER_PREFS_CREATED_AT,
     last_published: &LAST_PUBLISHED_EVENT_ID,
+    recent_published: &RECENT_MAIN_PUBLISHED_IDS,
     load_state: &USER_PREFS_STATE,
     subscription: &MAIN_SUBSCRIPTION,
 };
@@ -215,7 +252,9 @@ pub const MOSTRO_SLOT: BlobSlot = BlobSlot {
     debounce: Duration::from_millis(500),
     debounce_task: "user_prefs_mostro_debounce",
     event_id: &MOSTRO_PREFS_EVENT_ID,
+    event_created_at: &MOSTRO_PREFS_CREATED_AT,
     last_published: &LAST_PUBLISHED_MOSTRO_EVENT_ID,
+    recent_published: &RECENT_MOSTRO_PUBLISHED_IDS,
     load_state: &MOSTRO_PREFS_LOAD_STATE,
     subscription: &MOSTRO_SUBSCRIPTION,
 };
@@ -231,6 +270,15 @@ pub trait PrefsBlob:
     /// Read the GlobalSignals this blob persists.
     fn snapshot() -> Self;
 
+    /// Fail-closed snapshot used by all remote NIP-78 publish paths.
+    ///
+    /// Returns `Err` if secure storage / keystore lookups fail (or Web vault is
+    /// locked) so a transient backend error can never publish an empty/wiped
+    /// recovery mnemonic or secret list over the user's remote NIP-78 blob.
+    fn try_snapshot() -> Result<Self, String> {
+        Ok(Self::snapshot())
+    }
+
     /// Write the blob back into those GlobalSignals.
     fn apply(&self, source: BlobSource);
 
@@ -240,6 +288,12 @@ pub trait PrefsBlob:
 
     /// Decrypt and parse the content of one of the slot's events.
     fn open(content: String) -> BoxFuture<Result<Self, String>>;
+
+    /// Return a copy stripped of secret credentials before writing to plaintext
+    /// `platform::storage` cache (`localStorage` / `settings.json`).
+    fn sanitized_for_local_cache(&self) -> Self {
+        self.clone()
+    }
 
     /// The slot's save queue (see [`save`]).
     fn queue() -> save::Queue<Self>;

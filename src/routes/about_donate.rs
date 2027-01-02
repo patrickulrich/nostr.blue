@@ -1,13 +1,14 @@
-use crate::components::{ZapGoalCard, ZapModal};
+use crate::components::icons::{ArrowLeftIcon, ZapIcon};
+use crate::components::{PublishQueueIndicator, QrCodeSvg, ZapGoalCard, ZapModal};
+use crate::routes::Route;
 use crate::stores::zap_goals_store::{
     self, fetch_goal_progress_batch, fetch_project_goals, PROJECT_DONATION_LUD16,
     PROJECT_DONATION_NPUB,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::use_stale_guard::StaleGuard;
-use crate::components::QrCodeSvg;
 
 fn load_project_goals(
     mut goals: Signal<Vec<zap_goals_store::ZapGoalProgress>>,
@@ -70,7 +71,25 @@ pub fn AboutDonate() -> Element {
     };
 
     rsx! {
-        div { class: "mx-auto max-w-5xl px-4 py-8",
+        div { class: "min-h-screen",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/85 backdrop-blur-xl border-b border-border",
+                div { class: "mx-auto max-w-5xl px-4 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        Link {
+                            to: Route::About {},
+                            aria_label: "Back to About",
+                            class: "p-2 -ml-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                            ArrowLeftIcon { class: "w-5 h-5".to_string() }
+                        }
+                        div { class: "w-7 h-7 rounded-full bg-sky-500/12 text-sky-500 flex items-center justify-center shrink-0",
+                            ZapIcon { class: "w-4 h-4".to_string() }
+                        }
+                        span { class: "text-base sm:text-lg font-bold text-foreground truncate", "Support nostr.blue" }
+                    }
+                    PublishQueueIndicator {}
+                }
+            }
+            div { class: "mx-auto max-w-5xl px-4 py-8",
             div { class: "rounded-3xl border border-sky-300/50 bg-linear-to-br from-sky-500/12 via-background to-cyan-500/10 p-6 shadow-sm",
                 div { class: "inline-flex rounded-full bg-sky-500/15 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300",
                     "Support nostr.blue"
@@ -106,10 +125,21 @@ pub fn AboutDonate() -> Element {
                             onclick: copy_address,
                             "Copy address"
                         }
-                        a {
-                            href: "lightning:{PROJECT_DONATION_LUD16}",
-                            class: "rounded-lg border border-border px-4 py-2 text-sm font-medium transition hover:bg-accent",
-                            "Open in wallet"
+                        {
+                            #[cfg(feature = "external_payment_uris")]
+                            {
+                                rsx! {
+                                    a {
+                                        href: "lightning:{PROJECT_DONATION_LUD16}",
+                                        class: "rounded-lg border border-border px-4 py-2 text-sm font-medium transition hover:bg-accent",
+                                        "Open in wallet"
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "external_payment_uris"))]
+                            {
+                                rsx! {}
+                            }
                         }
                     }
                 }
@@ -207,6 +237,7 @@ pub fn AboutDonate() -> Element {
                     },
                 }
             }
+        }
         }
     }
 }

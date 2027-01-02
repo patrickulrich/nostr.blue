@@ -1,3 +1,4 @@
+use crate::components::icons::PollIcon;
 use crate::components::viewers::{CommentThreadSection, ViewerShell};
 use crate::components::{PollCard, ZapPollCard};
 use crate::hooks::{use_comment_thread, use_fetch_event_by_id, use_mute_block_cache};
@@ -48,9 +49,10 @@ pub fn PollViewer(noteid: String) -> Element {
         ViewerShell {
             back_to: crate::routes::Route::Polls {},
             back_label: "Back to Polls".to_string(),
-            title: "\u{1F4CA} Poll".to_string(),
+            title: "Poll".to_string(),
+            title_icon: Some(rsx! { PollIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } }),
             what: "poll".to_string(),
-            not_found_picture: "\u{1F4CA}".to_string(),
+            not_found_picture: String::new(),
             loading: fetch.is_loading(),
             error: fetch.error(),
             content,

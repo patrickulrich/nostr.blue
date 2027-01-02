@@ -1,0 +1,8 @@
+#[component]
+pub fn UnregisteredNew() -> Element {
+    rsx! {
+        ComposerShell {
+            title: "Unregistered".to_string(),
+        }
+    }
+}

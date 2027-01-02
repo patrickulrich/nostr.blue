@@ -6,7 +6,7 @@ use crate::utils::event::{first_tag, imeta_fields, imeta_tags};
 use crate::stores::nostr_client;
 use crate::utils::url_metadata::fetch_url_metadata;
 use nostr_sdk::prelude::*;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use std::time::Duration;
 /// Unified metadata result for pin previews
@@ -130,7 +130,7 @@ fn extract_imeta_image(event: &Event) -> Option<String> {
 }
 /// Extract first image URL from note content using regex
 fn extract_first_image_from_content(content: &str) -> Option<String> {
-    static URL_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"https?://[^\s\)\]]+").unwrap());
+    static URL_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://[^\s\)\]]+").unwrap());
     for mat in URL_REGEX.find_iter(content) {
         let url = mat
             .as_str()

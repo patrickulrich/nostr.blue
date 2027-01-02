@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::hooks::{FeedPage, Paint};
 use crate::stores::nostr_client::{self, stream_events_immediate, FollowedAuthors};
 use crate::utils::debounced_collector::DebouncedCollector;
@@ -127,6 +128,7 @@ where
         }
     }
 
+    let mut raw_seen: HashSet<EventId> = first.events.iter().map(|e| e.id).collect();
     let mut oldest_cursor = raw_page_cursor(&first.events);
     let mut last_raw_full = first.full;
     let mut rounds = 1usize;
@@ -135,13 +137,23 @@ where
         let Some(cursor) = oldest_cursor else {
             break;
         };
+        if cursor == 0 {
+            last_raw_full = false;
+            break;
+        }
         rounds += 1;
         match fetch_raw(Some(cursor)).await {
             Ok(raw) => {
+                let mut new_raw = 0usize;
+                for event in &raw.events {
+                    if raw_seen.insert(event.id) {
+                        new_raw += 1;
+                    }
+                }
                 if let Some(c) = raw_page_cursor(&raw.events) {
                     oldest_cursor = Some(cursor.min(c));
                 }
-                last_raw_full = raw.full && !raw.events.is_empty();
+                last_raw_full = raw.full && !raw.events.is_empty() && new_raw > 0;
                 let mut round_kept = Vec::new();
                 for event in raw.events {
                     if keep(&event) && seen.insert(event.id) {
@@ -155,7 +167,7 @@ where
             }
             Err(e) => {
                 if !kept.is_empty() {
-                    kept.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
+                    kept.sort_compact_by_key(|ev| std::cmp::Reverse(ev.created_at));
                     return Ok(FeedPage::ending_at(kept, |ev| ev.created_at.as_secs(), Some(true))
                         .with_next(oldest_cursor));
                 }
@@ -164,7 +176,7 @@ where
         }
     }
 
-    kept.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
+    kept.sort_compact_by_key(|ev| std::cmp::Reverse(ev.created_at));
     Ok(
         FeedPage::ending_at(kept, |ev| ev.created_at.as_secs(), Some(last_raw_full))
             .with_next(oldest_cursor),
@@ -186,14 +198,14 @@ async fn load_following_polls(
         .authors(authors)
         .limit(PAGE_SIZE);
     if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts));
+        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
     }
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch polls: {}", e))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();
     let full = event_vec.len() >= PAGE_SIZE;
-    event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(RawPage {
         events: event_vec,
         full,
@@ -203,14 +215,14 @@ async fn load_following_polls(
 async fn load_global_polls(until: Option<u64>) -> Result<RawPage, String> {
     let mut filter = Filter::new().kinds(poll_kinds()).limit(PAGE_SIZE);
     if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts));
+        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
     }
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch polls: {}", e))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();
     let full = event_vec.len() >= PAGE_SIZE;
-    event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(RawPage {
         events: event_vec,
         full,
@@ -278,7 +290,7 @@ pub async fn page(
                     collector.extend([event], move |batch| {
                         let mut list = acc.borrow_mut();
                         list.extend(batch);
-                        list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                        list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                         paint_cb.call(list.clone());
                     });
                 }
@@ -291,7 +303,7 @@ pub async fn page(
         if !tail.is_empty() {
             let mut list = accumulated.borrow_mut();
             list.extend(tail);
-            list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             paint.call(list.clone());
         }
 
@@ -309,7 +321,7 @@ pub async fn page(
             move |round_kept| {
                 let mut list = acc_for_sparse.borrow_mut();
                 list.extend(round_kept);
-                list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                 paint_for_sparse.call(list.clone());
             },
             move |next_until| fetch_raw_page(authors.clone(), next_until),
@@ -330,11 +342,10 @@ pub async fn page(
         )
         .await
     };
-    if result.is_ok() {
-        if let Some(authors) = authors_for_side {
+    if result.is_ok()
+        && let Some(authors) = authors_for_side {
             paint.if_current(|| side.followed.set(Some(authors)));
         }
-    }
     result
 }
 

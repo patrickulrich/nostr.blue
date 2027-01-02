@@ -47,8 +47,8 @@ pub fn EditStatus(edit_info: edit_cache::EditInfo, event_id: String) -> Element 
 }
 
 fn render_history(event_id: &str) -> Element {
+    let _edit = edit_cache::get_latest_edit_tracked(event_id);
     let history = edit_cache::get_edit_history(event_id);
-    let _v = edit_cache::EDIT_VERSION.read();
     if history.is_empty() {
         return rsx! {
             p { class: "text-muted-foreground text-sm", "No edit history available" }

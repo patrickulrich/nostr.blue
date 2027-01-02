@@ -1,7 +1,10 @@
 //! All Recipes Page
 //! Displays all recipes with infinite scroll pagination
 //! Uses DiscoverRecipeCard component for display
-use crate::components::{DiscoverRecipeCard, DiscoverRecipeCardSkeleton};
+use crate::components::icons::{ArrowLeftIcon, UtensilsIcon};
+use crate::components::{
+    DiscoverRecipeCard, DiscoverRecipeCardSkeleton, PublishQueueIndicator,
+};
 use crate::hooks::use_infinite_scroll_with_generation;
 use crate::routes::Route;
 use crate::stores::nostr_client;
@@ -17,8 +20,10 @@ pub fn RecipesAll() -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut error = use_signal(|| None::<String>);
+    let mut refetch_trigger = use_signal(|| 0u32);
     let feed_reset_generation = use_stale_guard();
     use_effect(move || {
+        let _ = *refetch_trigger.read();
         if !*nostr_client::CLIENT_INITIALIZED.read() {
             return;
         }
@@ -98,37 +103,18 @@ pub fn RecipesAll() -> Element {
     );
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4",
-                    div { class: "flex items-center justify-between",
-                        div { class: "flex items-center gap-3",
-                            Link {
-                                to: Route::RecipesHome {},
-                                class: "p-2 hover:bg-muted rounded-full transition-colors",
-                                crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
-                            }
-                            h1 { class: "text-xl font-bold", "All Recipes" }
-                        }
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/85 backdrop-blur-md border-b border-border",
+                div { class: "h-[52px] px-4 flex items-center justify-between gap-3",
+                    div { class: "flex items-center gap-2.5 min-w-0",
                         Link {
-                            to: Route::RecipeNew {},
-                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 transition-colors flex items-center gap-2",
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M12 4v16m8-8H4",
-                                }
-                            }
-                            span { "New Recipe" }
+                            to: Route::RecipesHome {},
+                            aria_label: "Back to Recipes",
+                            class: "p-1.5 hover:bg-accent rounded-full transition text-muted-foreground hover:text-foreground shrink-0",
+                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
                         }
+                        h1 { class: "text-base sm:text-lg font-bold truncate", "All Recipes" }
                     }
+                    PublishQueueIndicator {}
                 }
             }
             div { class: "p-4",
@@ -138,9 +124,8 @@ pub fn RecipesAll() -> Element {
                         button {
                             class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg",
                             onclick: move |_| {
-                                loading.set(true);
-                                error.set(None);
-                                feed_reset_generation.bump();
+                                let n = *refetch_trigger.peek() + 1;
+                                refetch_trigger.set(n);
                             },
                             "Try Again"
                         }
@@ -152,8 +137,10 @@ pub fn RecipesAll() -> Element {
                         }
                     }
                 } else if recipes.read().is_empty() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "🍳" }
+                    div { class: "flex flex-col items-center justify-center text-center py-12",
+                        div { class: "w-16 h-16 rounded-full nb-orb-surface flex items-center justify-center mb-4",
+                            UtensilsIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
+                        }
                         h2 { class: "text-xl font-semibold mb-2", "No recipes found" }
                         p { class: "text-muted-foreground mb-4", "Be the first to share a recipe!" }
                         Link {

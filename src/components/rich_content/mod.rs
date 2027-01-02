@@ -1,20 +1,23 @@
 mod blossom_renderer;
 pub(crate) mod embeds;
+mod math_render;
 pub(crate) mod mentions;
 mod minicards;
 mod nostr_blue_renderers;
 
 pub use blossom_renderer::BlossomUriRenderer;
+use math_render::MathRenderer;
 
-use crate::utils::event::{imeta_fields, parse_dimensions};
 use crate::components::media::ImageGrid;
+use crate::components::ResilientImage;
 use embeds::{
-    AppleMusicRenderer, BitcoinAddressRenderer, BitcoinTxRenderer, DoiRenderer, GeohashRenderer,
-    IsanRenderer, IsbnRenderer, MixCloudRenderer, PodcastEpisodeRenderer, PodcastFeedRenderer,
-    RumbleRenderer, SoundCloudRenderer, SpotifyRenderer, TidalRenderer, TwitchClipRenderer,
-    TwitchStreamRenderer, TwitchVodRenderer, TwitterTweetRenderer, WavlakeAlbumRenderer,
-    WavlakeArtistRenderer, WavlakePlaylistRenderer, WavlakeTrackRenderer, YouTubeRenderer,
-    ZapCookingRecipeRenderer, ZapStreamRenderer,
+    AppleMusicRenderer, BitcoinAddressRenderer, BitcoinTxRenderer, Bolt11InvoiceCard,
+    Bolt12OfferCard, DoiRenderer, GeohashRenderer, IsanRenderer, IsbnRenderer, KickStreamRenderer,
+    MixCloudRenderer, PodcastEpisodeRenderer, PodcastFeedRenderer, RumbleRenderer,
+    SoundCloudRenderer, SpotifyRenderer, TidalRenderer, TwitchClipRenderer, TwitchStreamRenderer,
+    TwitchVodRenderer, TwitterTweetRenderer, WavlakeAlbumRenderer, WavlakeArtistRenderer,
+    WavlakePlaylistRenderer, WavlakeTrackRenderer, YouTubeRenderer, ZapCookingRecipeRenderer,
+    ZapStreamRenderer,
 };
 #[allow(unused_imports)]
 use mentions::{EventMentionRenderer, MentionRenderer, TextLinkMention};
@@ -22,7 +25,8 @@ use nostr_blue_renderers::{
     NostrBlueAlbumRenderer, NostrBlueArtistRenderer, NostrBlueArticleRenderer,
     NostrBlueBadgeRenderer, NostrBlueCalendarEventRenderer, NostrBlueChannelRenderer,
     NostrBlueCodeRepoRenderer, NostrBlueCommunityRenderer, NostrBlueLiveStreamRenderer,
-    NostrBlueMusicPlaylistRenderer, NostrBlueNoteRenderer, NostrBluePhotoRenderer,
+    NostrBlueMapRenderer, NostrBlueMusicPlaylistRenderer, NostrBlueNipRenderer,
+    NostrBlueNoteRenderer, NostrBluePhotoRenderer,
     NostrBluePinboardRenderer, NostrBluePodcastEpisodeRenderer, NostrBluePodcastShowRenderer,
     NostrBlueProductRenderer, NostrBlueProfileRenderer, NostrBluePublicationRenderer,
     NostrBlueRadioStationRenderer, NostrBlueRecipeRenderer, NostrBlueRssMusicAlbumRenderer,
@@ -30,51 +34,169 @@ use nostr_blue_renderers::{
     NostrBlueVideoRenderer, NostrBlueVoiceRenderer, NostrBlueWikiRenderer,
 };
 
-#[cfg(feature = "cashu")]
-use crate::components::CashuTokenCard;
+use crate::components::ScrupleTokenCard;
 use crate::routes::Route;
-use crate::stores::media::{self, LightboxImage};
+use crate::stores::media::{self, ImetaEntry, LightboxImage};
 use crate::utils::content_parser::{parse_content, ContentToken};
 use crate::utils::custom_emoji::render_custom_emoji_text;
 use dioxus::prelude::*;
 use nostr::event::Tag;
 use nostr::nips::nip30::Nip30Tag;
 use std::collections::HashMap;
-#[component]
-pub fn RichContent(
-    content: String,
-    tags: Vec<Tag>,
-    #[props(default = false)] collapsible: bool,
-    #[props(default = false)] interactive_media: bool,
-) -> Element {
-    let tokens = use_memo(use_reactive!(|content, tags| parse_content(&content, &tags)));
-    let emoji_map = use_memo(use_reactive!(|tags| custom_emoji_map(&tags)));
-    let video_dims = use_memo(use_reactive!(|tags| {
-        tags.iter()
-            .filter(|tag| tag.kind() == "imeta")
-            .filter_map(|tag| {
-                let mut url = None;
-                let mut dim = None;
-                for (key, value) in imeta_fields(tag) {
-                    match key {
-                        "url" => url = Some(value.to_string()),
-                        "dim" => {
-                            dim = parse_dimensions(value).and_then(|(w, h)| {
-                                u32::try_from(w).ok().zip(u32::try_from(h).ok())
-                            })
-                        }
-                        _ => {}
-                    }
-                }
-                url.zip(dim)
-            })
-            .collect::<HashMap<String, (u32, u32)>>()
-    }));
-    let mut is_expanded = use_signal(|| false);
-    let tokens_val = tokens();
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, LazyLock, Mutex};
+
+const PARSED_RICH_CONTENT_CACHE_CAPACITY: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RichContentCacheKey {
+    hash_a: u64,
+    hash_b: u64,
+    content_len: usize,
+    tags_len: usize,
+    collapsible: bool,
+}
+
+impl RichContentCacheKey {
+    fn compute(content: &str, tags: &[Tag], collapsible: bool) -> Self {
+        let mut h1 = DefaultHasher::new();
+        content.hash(&mut h1);
+        for tag in tags {
+            for item in tag.as_slice() {
+                item.hash(&mut h1);
+                0xffu8.hash(&mut h1);
+            }
+            0xfeu8.hash(&mut h1);
+        }
+        collapsible.hash(&mut h1);
+        let hash_a = h1.finish();
+
+        // Independent 64-bit FNV-1a pass over content + tag items so key
+        // collisions are practically impossible without duplicating Strings.
+        let mut hash_b: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        mix(&mut hash_b, content.as_bytes());
+        mix(&mut hash_b, &[0xff]);
+        for tag in tags {
+            for item in tag.as_slice() {
+                mix(&mut hash_b, item.as_bytes());
+                mix(&mut hash_b, &[0xfe]);
+            }
+            mix(&mut hash_b, &[0xfd]);
+        }
+        mix(&mut hash_b, &[u8::from(collapsible)]);
+
+        Self {
+            hash_a,
+            hash_b,
+            content_len: content.len(),
+            tags_len: tags.len(),
+            collapsible,
+        }
+    }
+}
+
+static PARSED_RICH_CONTENT_CACHE: LazyLock<
+    Mutex<lru::LruCache<RichContentCacheKey, Arc<ParsedRichContent>>>,
+> = LazyLock::new(|| {
+    Mutex::new(lru::LruCache::new(
+        NonZeroUsize::new(PARSED_RICH_CONTENT_CACHE_CAPACITY).expect("capacity > 0"),
+    ))
+});
+
+/// Trim or clear the parsed rich-content cache under memory pressure.
+pub fn trim_rich_content_cache(max_entries: usize) {
+    let mut cache = PARSED_RICH_CONTENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if max_entries == 0 {
+        cache.clear();
+    } else {
+        while cache.len() > max_entries {
+            cache.pop_lru();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ParsedRichContent {
+    tokens: Vec<ContentToken>,
+    emoji_map: HashMap<String, String>,
+    imeta_map: HashMap<String, ImetaEntry>,
+    is_long_content: bool,
+    first_preview_url: Option<String>,
+}
+
+fn is_direct_audio_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split('?').next().unwrap_or(&lower);
+    let path = path.split('#').next().unwrap_or(path);
+    path.ends_with(".mp3")
+        || path.ends_with(".wav")
+        || path.ends_with(".flac")
+        || path.ends_with(".m4a")
+        || path.ends_with(".aac")
+        || path.ends_with(".opus")
+        || path.ends_with(".ogg")
+}
+
+/// Select the first safe `http(s)` [`ContentToken::Link`] eligible for a single
+/// [`crate::components::LinkPreview`] below the note body, skipping URLs that
+/// are direct media/audio files or already rendered as embedded media cards.
+fn first_previewable_link_url(tokens: &[ContentToken]) -> Option<String> {
+    let mut embedded_urls: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for tok in tokens {
+        match tok {
+            ContentToken::Image(u)
+            | ContentToken::Video(u)
+            | ContentToken::SoundCloud(u)
+            | ContentToken::Rumble(u)
+            | ContentToken::Tidal(u) => {
+                embedded_urls.insert(u.as_str());
+            }
+            _ => {}
+        }
+    }
+    for tok in tokens {
+        if let ContentToken::Link(url) = tok {
+            if !crate::utils::validation::is_valid_http_url(url) {
+                continue;
+            }
+            if is_direct_audio_url(url) || embedded_urls.contains(url.as_str()) {
+                continue;
+            }
+            return Some(url.clone());
+        }
+    }
+    None
+}
+
+fn get_or_parse_rich_content(
+    content: &str,
+    tags: &[Tag],
+    collapsible: bool,
+) -> Arc<ParsedRichContent> {
+    let key = RichContentCacheKey::compute(content, tags, collapsible);
+    {
+        let mut cache = PARSED_RICH_CONTENT_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let tokens = parse_content(content, tags);
+    let emoji_map = custom_emoji_map(tags);
+    let imeta_map = media::parse_imeta_map(tags);
     let is_long_content = if collapsible {
         let char_count = content.chars().count();
-        let media_count = tokens_val
+        let media_count = tokens
             .iter()
             .filter(|t| {
                 matches!(
@@ -88,8 +210,14 @@ pub fn RichContent(
                         | ContentToken::TwitchStream(_)
                         | ContentToken::TwitchClip(_)
                         | ContentToken::TwitchVod(_)
+                        | ContentToken::KickStream(_)
+                        | ContentToken::ZapStream(_)
                         | ContentToken::EventMention(_)
                         | ContentToken::CashuToken(_)
+                        | ContentToken::ScrupleToken(_)
+                        | ContentToken::ClinkOffer(_)
+                        | ContentToken::Bolt11Invoice(_)
+                        | ContentToken::Bolt12Offer(_)
                         | ContentToken::NostrBlueLiveStream(_)
                         | ContentToken::NostrBlueVideo(_)
                         | ContentToken::NostrBluePhoto(_)
@@ -99,6 +227,7 @@ pub fn RichContent(
                         | ContentToken::NostrBlueRecipe(_)
                         | ContentToken::NostrBlueWiki(_)
                         | ContentToken::NostrBluePublication(_)
+                        | ContentToken::NostrBlueNip(_)
                         | ContentToken::NostrBluePinboard(_)
                         | ContentToken::NostrBlueProduct(_)
                         | ContentToken::NostrBlueCodeRepo(_)
@@ -116,6 +245,7 @@ pub fn RichContent(
                         | ContentToken::NostrBlueTrack(_)
                         | ContentToken::NostrBlueAlbum(_)
                         | ContentToken::NostrBlueArtist(_)
+                        | ContentToken::NostrBlueMap(_)
                 )
             })
             .count();
@@ -123,30 +253,86 @@ pub fn RichContent(
     } else {
         false
     };
-    let groups = group_tokens(&tokens_val, interactive_media);
-    let emoji_val = emoji_map();
-    let video_dims_val = video_dims();
-    if collapsible && is_long_content {
+    let first_preview_url = first_previewable_link_url(&tokens);
+    let parsed = Arc::new(ParsedRichContent {
+        tokens,
+        emoji_map,
+        imeta_map,
+        is_long_content,
+        first_preview_url,
+    });
+    PARSED_RICH_CONTENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(key, Arc::clone(&parsed));
+    parsed
+}
+
+#[component]
+pub fn RichContent(
+    content: String,
+    tags: Vec<Tag>,
+    #[props(default = false)] collapsible: bool,
+    #[props(default = false)] interactive_media: bool,
+    #[props(default)] author_pubkey: Option<String>,
+    #[props(default = 0)] quote_depth: u8,
+    #[props(default)] ancestor_event_ids: Vec<String>,
+    #[props(default = true)] show_link_preview: bool,
+) -> Element {
+    let mut is_expanded = use_signal(|| false);
+    let parsed = get_or_parse_rich_content(&content, &tags, collapsible);
+    let groups = group_tokens(&parsed.tokens, interactive_media);
+    let preview_url = if show_link_preview && quote_depth == 0 {
+        parsed.first_preview_url.clone()
+    } else {
+        None
+    };
+    let render_ctx = TokenRenderCtx {
+        emoji_map: &parsed.emoji_map,
+        imeta_map: &parsed.imeta_map,
+        author_pubkey: author_pubkey.as_deref(),
+        quote_depth,
+        ancestor_event_ids: &ancestor_event_ids,
+    };
+    if collapsible && parsed.is_long_content {
         rsx! {
             div { class: "relative",
                 div { class: if *is_expanded.read() { "whitespace-pre-wrap break-words" } else { "whitespace-pre-wrap break-words max-h-[24em] overflow-hidden" },
                     for group in groups.iter() {
                         match group {
                             TokenGroup::Inline(items) => rsx! {
-                                span { key: "inline-{items[0].0}",
-                                    for (_idx , token) in items.iter() {
-                                        {render_token(token, &emoji_val, &video_dims_val)}
+                                span { key: "inline-{items.first().map(|(i, _)| *i).unwrap_or(0)}",
+                                    for (idx, token) in items.iter() {
+                                        span { key: "{token_key(token, *idx)}",
+                                            {render_token(token, &render_ctx)}
+                                        }
                                     }
                                 }
                             },
                             TokenGroup::Block(idx, token) => rsx! {
-                                div { key: "{token_key(token, *idx)}", {render_token(token, &emoji_val, &video_dims_val)} }
+                                div { key: "{token_key(token, *idx)}",
+                                    crate::components::CardErrorBoundary {
+                                        {render_token(token, &render_ctx)}
+                                    }
+                                }
                             },
                             TokenGroup::ImageGallery(items) => rsx! {
                                 div { key: "{image_gallery_key(items)}",
-                                    {render_image_gallery(items)}
+                                    crate::components::CardErrorBoundary {
+                                        {render_image_gallery(items, &parsed.imeta_map, author_pubkey.as_deref())}
+                                    }
                                 }
                             },
+                        }
+                    }
+                    if let Some(url) = preview_url {
+                        div { class: "whitespace-normal",
+                            crate::components::CardErrorBoundary {
+                                crate::components::LinkPreview {
+                                    url,
+                                    author_pubkey: author_pubkey.clone(),
+                                }
+                            }
                         }
                     }
                 }
@@ -170,22 +356,40 @@ pub fn RichContent(
                 for group in groups.iter() {
                     match group {
                         TokenGroup::Inline(items) => rsx! {
-                                span { key: "inline-{items[0].0}",
-                                    for (_idx , token) in items.iter() {
-                                        {render_token(token, &emoji_val, &video_dims_val)}
+                                span { key: "inline-{items.first().map(|(i, _)| *i).unwrap_or(0)}",
+                                    for (idx, token) in items.iter() {
+                                        span { key: "{token_key(token, *idx)}",
+                                            {render_token(token, &render_ctx)}
+                                        }
                                     }
                                 }
                             },
                             TokenGroup::Block(idx, token) => rsx! {
-                                div { key: "{token_key(token, *idx)}", {render_token(token, &emoji_val, &video_dims_val)} }
+                                div { key: "{token_key(token, *idx)}",
+                                    crate::components::CardErrorBoundary {
+                                        {render_token(token, &render_ctx)}
+                                    }
+                                }
                             },
                             TokenGroup::ImageGallery(items) => rsx! {
                                 div { key: "{image_gallery_key(items)}",
-                                    {render_image_gallery(items)}
+                                    crate::components::CardErrorBoundary {
+                                        {render_image_gallery(items, &parsed.imeta_map, author_pubkey.as_deref())}
+                                    }
                                 }
                             },
                         }
                     }
+                if let Some(url) = preview_url {
+                    div { class: "whitespace-normal",
+                        crate::components::CardErrorBoundary {
+                            crate::components::LinkPreview {
+                                url,
+                                author_pubkey: author_pubkey.clone(),
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -199,7 +403,10 @@ fn custom_emoji_map(tags: &[Tag]) -> HashMap<String, String> {
             ..
         }) = Nip30Tag::try_from(tag)
         {
-            map.insert(shortcode.to_string(), image_url.to_string());
+            let url_str = image_url.to_string();
+            if crate::utils::validation::is_public_media_url(&url_str) {
+                map.insert(shortcode.to_string(), url_str);
+            }
         }
     }
     map
@@ -221,6 +428,7 @@ fn is_inline_token(token: &ContentToken) -> bool {
             | ContentToken::Link(_)
             | ContentToken::Mention(_)
             | ContentToken::Hashtag(_)
+            | ContentToken::Math { display: false, .. }
     )
 }
 
@@ -271,6 +479,22 @@ fn group_tokens(tokens: &[ContentToken], interactive_media: bool) -> Vec<TokenGr
                 if is_gallery_image(&tokens[idx]) {
                     gallery.push((idx, &tokens[idx]));
                     idx += 1;
+                } else if matches!(&tokens[idx], ContentToken::Text(t) if t.trim().is_empty()) {
+                    // Look ahead past consecutive whitespace-only text tokens:
+                    // absorb them ONLY if another gallery image follows (never
+                    // swallowing trailing whitespace or non-image content).
+                    let mut lookahead = idx + 1;
+                    while lookahead < tokens.len()
+                        && matches!(&tokens[lookahead], ContentToken::Text(t) if t.trim().is_empty())
+                    {
+                        lookahead += 1;
+                    }
+                    if lookahead < tokens.len() && is_gallery_image(&tokens[lookahead]) {
+                        gallery.push((lookahead, &tokens[lookahead]));
+                        idx = lookahead + 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -319,14 +543,27 @@ pub fn NostrUriRenderer(uri: String) -> Element {
     }
 }
 
-fn render_image_gallery(items: &[(usize, &ContentToken)]) -> Element {
+struct TokenRenderCtx<'a> {
+    emoji_map: &'a HashMap<String, String>,
+    imeta_map: &'a HashMap<String, ImetaEntry>,
+    author_pubkey: Option<&'a str>,
+    quote_depth: u8,
+    ancestor_event_ids: &'a [String],
+}
+
+fn render_image_gallery(
+    items: &[(usize, &ContentToken)],
+    imeta_map: &HashMap<String, ImetaEntry>,
+    author_pubkey: Option<&str>,
+) -> Element {
     let images: Vec<LightboxImage> = items
         .iter()
         .filter_map(|(_, token)| match token {
-            ContentToken::Image(url) => Some(LightboxImage {
-                url: url.clone(),
-                alt: None,
-            }),
+            ContentToken::Image(url) => Some(LightboxImage::from_imeta(
+                url.clone(),
+                imeta_map.get(url),
+                author_pubkey.map(ToOwned::to_owned),
+            )),
             ContentToken::BlossomUri(uri) => {
                 // Prefer a verified URL from the resolution cache (reading
                 // the cache signal here keeps the gallery reactive — it
@@ -339,7 +576,15 @@ fn render_image_gallery(items: &[(usize, &ContentToken)]) -> Element {
                         .into_iter()
                         .next()
                 })?;
-                Some(LightboxImage { url, alt: None })
+                let mut img = LightboxImage::from_imeta(
+                    url,
+                    imeta_map.get(&sha),
+                    author_pubkey.map(ToOwned::to_owned),
+                );
+                if img.sha256.is_none() {
+                    img.sha256 = Some(sha);
+                }
+                Some(img)
             }
             _ => None,
         })
@@ -377,6 +622,7 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::TwitchStream(ch) => format!("twitch-stream-{}-{}", idx, ch),
         ContentToken::TwitchClip(slug) => format!("twitch-clip-{}-{}", idx, slug),
         ContentToken::TwitchVod(id) => format!("twitch-vod-{}-{}", idx, id),
+        ContentToken::KickStream(ch) => format!("kick-stream-{}-{}", idx, ch),
         ContentToken::YouTube(id) => format!("yt-{}-{}", idx, id),
         ContentToken::SpotifyTrack(id) => format!("spotify-track-{}-{}", idx, id),
         ContentToken::SpotifyAlbum(id) => format!("spotify-album-{}-{}", idx, id),
@@ -407,6 +653,10 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::CashuToken(token) => format!("cashu-{}-{:x}", idx, hash_str(token)),
         #[cfg(not(feature = "cashu"))]
         ContentToken::CashuToken(token) => format!("token-{}-{:x}", idx, hash_str(token)),
+        ContentToken::ScrupleToken(token) => format!("scruple-{}-{:x}", idx, hash_str(token)),
+        ContentToken::ClinkOffer(offer) => format!("clink-offer-{}-{:x}", idx, hash_str(offer)),
+        ContentToken::Bolt11Invoice(inv) => format!("bolt11-{}-{:x}", idx, hash_str(inv)),
+        ContentToken::Bolt12Offer(offer) => format!("bolt12-{}-{:x}", idx, hash_str(offer)),
         ContentToken::Isbn(isbn) => format!("isbn-{}-{}", idx, isbn),
         ContentToken::Doi(doi) => format!("doi-{}-{:x}", idx, hash_str(doi)),
         ContentToken::Isan(isan) => format!("isan-{}-{}", idx, isan),
@@ -463,6 +713,9 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::NostrBluePublication(id) => {
             format!("nb-pub-{}-{:x}", idx, hash_str(id))
         }
+        ContentToken::NostrBlueNip(id) => {
+            format!("nb-nip-{}-{:x}", idx, hash_str(id))
+        }
         ContentToken::NostrBluePinboard(id) => {
             format!("nb-pinboard-{}-{:x}", idx, hash_str(id))
         }
@@ -499,107 +752,254 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::NostrBlueArtist(id) => {
             format!("nb-artist-{}-{:x}", idx, hash_str(id))
         }
+        ContentToken::NostrBlueMap(query) => {
+            format!("nb-map-{}-{:x}", idx, hash_str(query))
+        }
+        ContentToken::Math { tex, display } => {
+            format!(
+                "math-{}-{}-{:x}",
+                idx,
+                if *display { "b" } else { "i" },
+                hash_str(tex)
+            )
+        }
     }
 }
 #[cfg(feature = "cashu")]
 fn render_cashu_token(token: &str) -> Element {
-    rsx! { CashuTokenCard { token: token.to_string() } }
+    if let Some(el) = nostrblue_shared_ui::render_cashu_token_card(token.to_string()) {
+        return el;
+    }
+    rsx! { crate::routes::wallets_split::CashuTokenCardLazy { token: token.to_string() } }
 }
 
 #[cfg(not(feature = "cashu"))]
 fn render_cashu_token(token: &str) -> Element {
+    if let Some(el) = nostrblue_shared_ui::render_cashu_token_card(token.to_string()) {
+        return el;
+    }
     rsx! { span { class: "text-xs text-muted-foreground font-mono break-all", "{token}" } }
+}
+
+#[component]
+fn ClinkOfferFallbackChip(offer: String) -> Element {
+    #[cfg(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
+    let mut sheet_open = use_signal(|| false);
+
+    let summary = match nostrblue_protocol::clink::ClinkPointerParser::parse_offer(&offer) {
+        Some(parsed) => match (parsed.price_type, parsed.price_sats) {
+            (nostrblue_protocol::clink::OfferPriceType::Fixed, Some(sats)) => {
+                format!("CLINK Offer · {sats} sats")
+            }
+            (nostrblue_protocol::clink::OfferPriceType::Variable, _) => {
+                "CLINK Offer · Variable amount".to_string()
+            }
+            _ => "CLINK Offer · Lightning tip".to_string(),
+        },
+        None => "CLINK Offer".to_string(),
+    };
+    let short_offer: String = if offer.len() > 28 {
+        format!("{}…{}", &offer[..14], &offer[offer.len() - 8..])
+    } else {
+        offer.clone()
+    };
+
+    rsx! {
+        div {
+            class: "my-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-orange-500/25 bg-card/70 px-3.5 py-2.5",
+            onclick: move |evt| evt.stop_propagation(),
+            div { class: "min-w-0",
+                div { class: "text-sm font-semibold text-foreground", "{summary}" }
+                div { class: "text-xs font-mono text-muted-foreground truncate", "{short_offer}" }
+            }
+            div { class: "flex items-center gap-1.5 shrink-0",
+                crate::components::CopyButton {
+                    value: offer.clone(),
+                    label: Some("Copy".to_string()),
+                    class: "px-2.5 py-1 text-xs rounded-lg border border-border bg-background hover:bg-accent transition".to_string(),
+                }
+                {
+                    #[cfg(any(
+                        feature = "cashu",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "spark"
+                    ))]
+                    {
+                        rsx! {
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-500 text-white transition cursor-pointer",
+                                onclick: move |_| sheet_open.set(true),
+                                "Pay Offer"
+                            }
+                        }
+                    }
+                    #[cfg(not(any(
+                        feature = "cashu",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "spark"
+                    )))]
+                    {
+                        rsx! {}
+                    }
+                }
+            }
+            {
+                #[cfg(any(
+                    feature = "cashu",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                ))]
+                {
+                    if *sheet_open.read() {
+                        rsx! {
+                            crate::routes::wallets_split::ClinkOfferPaySheetLazy {
+                                open: sheet_open,
+                                offer_bech32: offer.clone(),
+                                on_close: move |_| sheet_open.set(false),
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
+                #[cfg(not(any(
+                    feature = "cashu",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                )))]
+                {
+                    rsx! {}
+                }
+            }
+        }
+    }
+}
+
+fn render_clink_offer(offer: &str) -> Element {
+    if let Some(el) = nostrblue_shared_ui::render_clink_offer_card(offer.to_string()) {
+        return el;
+    }
+    rsx! { ClinkOfferFallbackChip { offer: offer.to_string() } }
 }
 
 #[component]
 fn InlineVideoPlayer(
     url: String,
-    imeta_width: Option<u32>,
-    imeta_height: Option<u32>,
+    #[props(default)] imeta: Option<ImetaEntry>,
 ) -> Element {
     let video_src = format!("{}#t=0.1", url);
-    let url_hash = {
-        use std::hash::Hasher;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&url, &mut hasher);
-        format!("{:x}", hasher.finish())
-    };
-    let video_id = format!("iv-{}", url_hash);
-    let mut captured_poster: Signal<Option<String>> = use_signal(|| None);
-    let is_tall_from_imeta = match (imeta_width, imeta_height) {
-        (Some(w), Some(h)) if h > 0 => Some(h > w),
-        _ => None,
-    };
+    let video_id = use_hook(|| format!("iv-{}", uuid::Uuid::new_v4().simple()));
+    let effective_dim = imeta
+        .as_ref()
+        .and_then(|m| m.dim)
+        .or_else(|| media::get_cached_aspect_tracked(&url));
+    let is_tall_from_imeta = effective_dim.map(|(w, h)| h > w);
     #[cfg_attr(not(feature = "web"), allow(unused_mut))]
     let mut is_tall: Signal<bool> = use_signal(|| is_tall_from_imeta.unwrap_or(false));
     let mut expanded = use_signal(|| false);
-    // Reset the expand/collapse + tall-detection state when the component is
-    // reused for a different video URL (common in scrolling feeds). Without
-    // this, `expanded` persists from the previously-rendered video.
-    // `use_reactive!` makes the prop change observable to the effect.
+    let mut metadata_loaded = use_signal(|| false);
+
+    // Pure-Rust BlurHash / ThumbHash placeholder background via synchronous
+    // thread-local LRU (zero `use_memo` task overhead, zero CLS).
+    let bg_url = crate::components::resilient_image::cached_placeholder_data_url(
+        imeta.as_ref().and_then(|m| m.thumbhash.as_deref()),
+        imeta.as_ref().and_then(|m| m.blurhash.as_deref()),
+    );
+
+    let mut prev_url = use_signal(|| url.clone());
+    let vid_for_url_change = video_id.clone();
+    // Reset state ONLY when reused for a different video URL in scrolling feeds.
     use_effect(use_reactive!(|url| {
-        // `url` is the reactive dependency (prop); we don't need its value,
-        // only the side effect of resetting state when it changes.
-        let _ = url;
-        expanded.set(false);
-        is_tall.set(is_tall_from_imeta.unwrap_or(false));
-    }));
-    let vid_for_capture = video_id.clone();
-    use_effect(move || {
-        if captured_poster.read().is_some() {
+        if *prev_url.peek() == url {
             return;
         }
-        let vid = vid_for_capture.clone();
-        spawn(async move {
-            crate::platform::timer::sleep_ms(1500).await;
-            let js = crate::platform::dom::video_poster_frame_script(&vid);
-            if let Some(data_url) = document::eval(&js)
-                .await
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-            {
-                captured_poster.set(Some(data_url));
-            }
-        });
+        prev_url.set(url);
+        expanded.set(false);
+        metadata_loaded.set(false);
+        is_tall.set(is_tall_from_imeta.unwrap_or(false));
+        media::register_inline_video(&vid_for_url_change);
+    }));
+
+    let vid_for_drop = video_id.clone();
+    use_drop(move || {
+        media::unregister_inline_video(&vid_for_drop);
     });
+
+    let has_exact_dim = effective_dim.is_some_and(|(w, h)| w > 0 && h > 0);
+    let aspect_style = effective_dim
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map(|(w, h)| format!("aspect-ratio: {w} / {h};"))
+        .unwrap_or_default();
+    let container_sizing_class = if *is_tall.read() && !*expanded.read() {
+        "relative max-h-[24em] overflow-hidden"
+    } else if has_exact_dim {
+        "relative"
+    } else {
+        // Reserve a stable fallback aspect box when NIP-92 `imeta` `dim` is
+        // absent so lazy `preload="none"` hydration never causes CLS.
+        "relative aspect-video min-h-[12rem]"
+    };
+    let vid_for_mount = video_id.clone();
+    #[cfg(feature = "web")]
+    let url_for_meta = url.clone();
+
     rsx! {
         div {
             class: "my-2 rounded-lg overflow-hidden border border-border relative bg-black",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             div {
-                class: if *is_tall.read() && !*expanded.read() {
-                    "max-h-[24em] overflow-hidden"
-                } else {
-                    ""
-                },
-                if let Some(ref bg) = *captured_poster.read() {
-                    img {
-                        src: "{bg}",
-                        class: "absolute inset-0 w-full h-full object-contain",
+                class: "{container_sizing_class}",
+                style: "{aspect_style}",
+                if let Some(ref bg) = bg_url {
+                    if !*metadata_loaded.read() {
+                        img {
+                            src: "{bg}",
+                            alt: "",
+                            aria_hidden: "true",
+                            class: "absolute inset-0 w-full h-full object-cover scale-105 blur-sm pointer-events-none select-none",
+                        }
                     }
                 }
                 video {
                     id: "{video_id}",
-                    src: "{video_src}",
+                    "data-nb-inline-video": "true",
+                    "data-nb-video-src": "{video_src}",
                     controls: true,
-                    preload: "metadata",
-                    class: "max-w-full h-auto",
+                    muted: true,
+                    playsinline: true,
+                    preload: "none",
+                    class: "relative w-full h-full max-w-full object-contain",
+                    onmounted: move |_| {
+                        media::register_inline_video(&vid_for_mount);
+                    },
                     onloadedmetadata: move |_evt| {
-                        if is_tall_from_imeta.is_none() {
-                            #[cfg(feature = "web")]
-                            {
-                                use dioxus::web::WebEventExt;
-                                use wasm_bindgen::JsCast;
-                                if let Some(target) = _evt.data.as_web_event().target() {
-                                    if let Some(video_el) = target.dyn_ref::<web_sys::HtmlVideoElement>() {
-                                        let w = video_el.video_width();
-                                        let h = video_el.video_height();
-                                        if w > 0 && h > 0 {
+                        metadata_loaded.set(true);
+                        #[cfg(feature = "web")]
+                        {
+                            use dioxus::web::WebEventExt;
+                            use wasm_bindgen::JsCast;
+                            if let Some(target) =
+                                _evt.data.try_as_web_event().and_then(|e| e.target())
+                                && let Some(video_el) = target.dyn_ref::<web_sys::HtmlVideoElement>() {
+                                    let w = video_el.video_width();
+                                    let h = video_el.video_height();
+                                    if w > 0 && h > 0 {
+                                        media::record_aspect_ratio(&url_for_meta, w, h);
+                                        if is_tall_from_imeta.is_none() {
                                             is_tall.set(h > w);
                                         }
                                     }
                                 }
-                            }
                         }
                     },
                     "Your browser does not support the video tag."
@@ -622,11 +1022,8 @@ fn InlineVideoPlayer(
     }
 }
 
-fn render_token(
-    token: &ContentToken,
-    emoji_map: &HashMap<String, String>,
-    video_dims: &HashMap<String, (u32, u32)>,
-) -> Element {
+fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
+    let emoji_map = ctx.emoji_map;
     match token {
         ContentToken::Text(text) => {
             rsx! { span { {render_custom_emoji_text(text, emoji_map, "inline-block h-6 w-6 align-text-bottom mx-0.5 object-contain")} } }
@@ -653,30 +1050,31 @@ fn render_token(
             }
         }
         ContentToken::Image(url) => {
-            let url_for_error = url.clone();
+            let imeta = ctx.imeta_map.get(url);
             rsx! {
                 div {
                     class: "my-2 rounded-lg overflow-hidden border border-border",
                     onclick: move |e: MouseEvent| e.stop_propagation(),
-                    img {
-                        src: "{url}",
-                        alt: "Image",
-                        class: "max-w-full h-auto",
-                        loading: "lazy",
-                        onerror: move |_| {
-                            log::warn!("Failed to load image: {}", url_for_error);
-                        },
+                    ResilientImage {
+                        url: url.clone(),
+                        alt: imeta.and_then(|m| m.alt.clone()).unwrap_or_else(|| "Image".to_string()),
+                        class: "w-full h-full max-h-[36rem] object-contain".to_string(),
+                        container_class: "w-full max-h-[36rem] flex items-center justify-center".to_string(),
+                        dim: imeta.and_then(|m| m.dim),
+                        blurhash: imeta.and_then(|m| m.blurhash.clone()),
+                        thumbhash: imeta.and_then(|m| m.thumbhash.clone()),
+                        fallbacks: imeta.map(|m| m.fallbacks.clone()).unwrap_or_default(),
+                        sha256: imeta.and_then(|m| m.sha256.clone()),
+                        author_pubkey: ctx.author_pubkey.map(ToOwned::to_owned),
                     }
                 }
             }
         }
         ContentToken::Video(url) => {
-            let dims = video_dims.get(url).copied();
             rsx! {
                 InlineVideoPlayer {
                     url: url.clone(),
-                    imeta_width: dims.map(|(w, _)| w),
-                    imeta_height: dims.map(|(_, h)| h),
+                    imeta: ctx.imeta_map.get(url).cloned(),
                 }
             }
         }
@@ -687,7 +1085,11 @@ fn render_token(
         }
         ContentToken::EventMention(mention) => {
             rsx! {
-                EventMentionRenderer { mention: mention.clone() }
+                EventMentionRenderer {
+                    mention: mention.clone(),
+                    quote_depth: ctx.quote_depth,
+                    ancestor_event_ids: ctx.ancestor_event_ids.to_vec(),
+                }
             }
         }
         ContentToken::Hashtag(tag) => {
@@ -738,6 +1140,11 @@ fn render_token(
         ContentToken::TwitchVod(vod_id) => {
             rsx! {
                 TwitchVodRenderer { vod_id: vod_id.clone() }
+            }
+        }
+        ContentToken::KickStream(channel) => {
+            rsx! {
+                KickStreamRenderer { channel: channel.clone() }
             }
         }
         ContentToken::YouTube(video_id) => {
@@ -818,6 +1225,24 @@ fn render_token(
             }
         }
         ContentToken::CashuToken(token) => render_cashu_token(token),
+        ContentToken::ScrupleToken(token) => {
+            if let Some(el) = nostrblue_shared_ui::render_scruple_token_card(token.clone()) {
+                el
+            } else {
+                rsx! { ScrupleTokenCard { token: token.clone() } }
+            }
+        }
+        ContentToken::ClinkOffer(offer) => render_clink_offer(offer),
+        ContentToken::Bolt11Invoice(invoice) => {
+            rsx! {
+                Bolt11InvoiceCard { invoice: invoice.clone() }
+            }
+        }
+        ContentToken::Bolt12Offer(offer) => {
+            rsx! {
+                Bolt12OfferCard { offer: offer.clone() }
+            }
+        }
         ContentToken::Isbn(isbn) => {
             rsx! {
                 IsbnRenderer { isbn: isbn.clone() }
@@ -938,6 +1363,11 @@ fn render_token(
                 NostrBluePublicationRenderer { id: id.clone() }
             }
         }
+        ContentToken::NostrBlueNip(id) => {
+            rsx! {
+                NostrBlueNipRenderer { id: id.clone() }
+            }
+        }
         ContentToken::NostrBluePinboard(id) => {
             rsx! {
                 NostrBluePinboardRenderer { id: id.clone() }
@@ -1001,6 +1431,16 @@ fn render_token(
                 NostrBlueArtistRenderer { artist_id: artist_id.clone() }
             }
         }
+        ContentToken::NostrBlueMap(query) => {
+            rsx! {
+                NostrBlueMapRenderer { query: query.clone() }
+            }
+        }
+        ContentToken::Math { tex, display } => {
+            rsx! {
+                MathRenderer { tex: tex.clone(), display: *display }
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -1025,6 +1465,7 @@ mod tests {
             ContentToken::TwitchStream("channel".to_string()),
             ContentToken::TwitchClip("slug".to_string()),
             ContentToken::TwitchVod("12345".to_string()),
+            ContentToken::KickStream("kickchan".to_string()),
             ContentToken::Mention("npub1test".to_string()),
             ContentToken::EventMention("note1test".to_string()),
             ContentToken::Hashtag("nostr".to_string()),
@@ -1044,6 +1485,8 @@ mod tests {
             ContentToken::ZapCookingRecipe("naddr1test".to_string()),
             #[cfg(feature = "cashu")]
             ContentToken::CashuToken("cashuAtest".to_string()),
+            ContentToken::Bolt11Invoice("lnbc1test".to_string()),
+            ContentToken::Bolt12Offer("lno1test".to_string()),
             ContentToken::Isbn("9780765382030".to_string()),
             ContentToken::Doi("10.1000/182".to_string()),
             ContentToken::Isan("0000-0000-401A-0000-7".to_string()),
@@ -1086,17 +1529,22 @@ mod tests {
             ContentToken::NostrBlueTrack("rss:7808481:12345".to_string()),
             ContentToken::NostrBlueAlbum("wavlake-uuid".to_string()),
             ContentToken::NostrBlueArtist("artist-id".to_string()),
+            ContentToken::NostrBlueMap("lat=40.7&lon=-74.0".to_string()),
+            ContentToken::Math {
+                tex: "E = mc^2".to_string(),
+                display: false,
+            },
         ];
         #[cfg(feature = "cashu")]
         assert_eq!(
             test_cases.len(),
-            66,
+            71,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         #[cfg(not(feature = "cashu"))]
         assert_eq!(
             test_cases.len(),
-            65,
+            70,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         for (idx, token) in test_cases.iter().enumerate() {
@@ -1273,5 +1721,30 @@ mod tests {
         let blossom2 = blossom_image("png");
         let key2 = image_gallery_key(&[(0, &image2), (1, &blossom2)]);
         assert_eq!(key, key2);
+    }
+
+    #[test]
+    fn test_first_previewable_link_url_skips_media_audio_and_invalid_urls() {
+        let tokens = vec![
+            ContentToken::Image("https://cdn.example.com/pic.png".to_string()),
+            ContentToken::Video("https://cdn.example.com/clip.mp4".to_string()),
+            ContentToken::Link("https://cdn.example.com/song.mp3?token=1".to_string()),
+            ContentToken::Link("javascript:alert(1)".to_string()),
+            ContentToken::Link("https://cdn.example.com/pic.png".to_string()),
+            ContentToken::Link("https://example.com/articles/nostr".to_string()),
+            ContentToken::Link("https://second.example.com/other".to_string()),
+        ];
+        assert_eq!(
+            first_previewable_link_url(&tokens).as_deref(),
+            Some("https://example.com/articles/nostr")
+        );
+
+        let media_only = vec![
+            ContentToken::Image("https://cdn.example.com/pic.png".to_string()),
+            ContentToken::EventMention("nostr:nevent1abc".to_string()),
+            ContentToken::Bolt11Invoice("lnbc1test".to_string()),
+            ContentToken::Bolt12Offer("lno1test".to_string()),
+        ];
+        assert_eq!(first_previewable_link_url(&media_only), None);
     }
 }

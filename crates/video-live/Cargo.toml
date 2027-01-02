@@ -1,0 +1,96 @@
+[package]
+name = "nostrblue-video-live"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Video, Verts, and NIP-53 Live Streaming vertical for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web"]
+marketplace = ["nostrblue-core/marketplace", "nostrblue-shared-ui/marketplace"]
+nests = ["nostrblue-core/nests", "nostrblue-shared-ui/nests"]
+external_payment_uris = [
+    "nostrblue-core/external_payment_uris",
+    "nostrblue-shared-ui/external_payment_uris",
+    "nostrblue-platform/external_payment_uris",
+]
+mobile_platform = [
+    "nostrblue-core/mobile_platform",
+    "nostrblue-shared-ui/mobile_platform",
+    "nostrblue-platform/mobile_platform",
+]
+web = [
+    "nostrblue-core/web",
+    "nostrblue-shared-ui/web",
+    "nostrblue-platform/web",
+    "dioxus/web",
+    "external_payment_uris",
+]
+native = [
+    "nostrblue-core/native",
+    "nostrblue-shared-ui/native",
+    "nostrblue-platform/native",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:hex",
+    "dep:getrandom",
+    "dep:tokio",
+    "getrandom/std",
+    "tokio/sync",
+    "tokio/time",
+    "tokio/fs",
+    "tokio/io-util",
+]
+desktop = [
+    "nostrblue-core/desktop",
+    "nostrblue-shared-ui/desktop",
+    "nostrblue-platform/desktop",
+    "dioxus/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-core/mobile",
+    "nostrblue-shared-ui/mobile",
+    "nostrblue-platform/mobile",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-core/playstore",
+    "nostrblue-shared-ui/playstore",
+    "nostrblue-platform/playstore",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+
+[dependencies]
+nostrblue-core = { path = "../core", default-features = false }
+nostrblue-shared-ui = { path = "../shared-ui", default-features = false }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-icons = { path = "../icons" }
+nostrblue-ui = { path = "../ui" }
+
+dioxus = { workspace = true, features = ["router", "lib"] }
+dioxus-stores = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-sdk = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+getrandom = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+log = { workspace = true }
+lru = { workspace = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+universal-time = { workspace = true }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }

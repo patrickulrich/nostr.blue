@@ -1,321 +1,647 @@
-use crate::components::{ActionMenuPanel, ActionMenuTrigger};
-use crate::components::icons::BookmarkIcon;
-use crate::components::SensitiveContent;
-use crate::stores::webbookmarks::{
-    delete_webbookmark, get_display_hashtags, get_domain, get_image, get_published_at, get_title,
-    get_url, is_archived, is_favorite, toggle_favorite,
+//! NIP-B0 (`kind 39701`) Web Bookmark Card component.
+//!
+//! Enforces strict owner gating: Edit / Favorite / Archive / Delete (with
+//! `ConfirmModal`) appear ONLY on the user's own bookmarks. Foreign bookmarks
+//! show a Curator Footer (`UserAvatar` + author name + optional `WotAuthorCue`)
+//! and a 1-tap "Save to My Links" button.
+use crate::components::icons::{
+    BookmarkIcon, CheckIcon, CopyIcon, EditIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, LinkIcon,
+    StarFilledIcon, StarIcon, TrashIcon,
 };
-use crate::utils::format_relative_time_or;
-use crate::utils::nip36;
+#[cfg(feature = "ai_chat")]
+use crate::components::icons::SparklesIcon;
+use crate::components::{
+    ActionMenuPanel, ActionMenuTrigger, ConfirmModal, NoteFollowReportBanner, UserAvatar,
+    WotAuthorCue,
+};
+use crate::hooks::use_author_metadata;
+use crate::platform::clipboard::copy_to_clipboard;
+use crate::routes::Route;
+use crate::stores::{auth_store, nostr_client, webbookmarks};
+use crate::utils::nips::nip19_urls::profile_route_id;
+use crate::utils::format::format_relative_time_or;
+use crate::utils::truncate_pubkey;
+use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
-#[cfg(not(feature = "web"))]
-use dioxus_primitives::toast::ToastOptions;
-use nostr::event::Event as NostrEvent;
-#[cfg(not(feature = "web"))]
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use nostr_sdk::prelude::Event as NostrEvent;
 use std::time::Duration;
-#[cfg(not(feature = "web"))]
-use url::Url;
 
-#[cfg(not(feature = "web"))]
-fn redact_url_for_log(url: &str) -> String {
-    Url::parse(url)
-        .ok()
-        .map(|parsed| {
-            let scheme = parsed.scheme();
-            let host = parsed.host_str().unwrap_or("unknown-host");
-            format!("{}://{}", scheme, host)
-        })
-        .unwrap_or_else(|| "invalid-url".to_string())
-}
 #[component]
-pub fn WebBookmarkCard(event: NostrEvent, on_edit: Option<EventHandler<NostrEvent>>) -> Element {
-    let content_warning = nip36::get_content_warning(&event.tags);
-    let url = get_url(&event);
-    let title = get_title(&event);
-    let description = if event.content.is_empty() {
-        None
-    } else {
-        Some(event.content.clone())
-    };
-    let image_url = get_image(&event);
-    let published_at = get_published_at(&event);
-    let hashtags = get_display_hashtags(&event);
-    let is_fav = is_favorite(&event);
-    let is_arch = is_archived(&event);
-    let deleting = use_signal(|| false);
-    let toggling_favorite = use_signal(|| false);
-    let mut show_actions = use_signal(|| false);
+pub fn WebBookmarkCard(
+    event: NostrEvent,
+    #[props(default)] on_edit: Option<EventHandler<NostrEvent>>,
+    #[props(default)] on_deleted: Option<EventHandler<String>>,
+    #[props(default)] on_changed: Option<EventHandler<()>>,
+    #[props(default)] on_tag_click: Option<EventHandler<String>>,
+    #[props(default = false)] compact_list: bool,
+    #[props(default = false)] show_wot_cue: bool,
+    #[props(default = false)] show_report_banner: bool,
+) -> Element {
     let toast = consume_toast();
-    let domain = url.as_ref().map(|u| get_domain(u)).unwrap_or_default();
-    let full_url = url.as_ref().map(|u| {
-        if u.starts_with("http://") || u.starts_with("https://") {
-            u.clone()
+    let mut show_menu = use_signal(|| false);
+    let mut show_delete_confirm = use_signal(|| false);
+    let mut is_deleting = use_signal(|| false);
+    let mut is_toggling_favorite = use_signal(|| false);
+    let mut is_toggling_archive = use_signal(|| false);
+    let mut local_favorite = use_signal(|| webbookmarks::is_favorite(&event));
+    let mut local_archived = use_signal(|| webbookmarks::is_archived(&event));
+    let mut saving_foreign = use_signal(|| false);
+    let mut saved_foreign = use_signal(|| false);
+
+    let author_pk = event.pubkey.to_hex();
+    let is_own = auth_store::get_pubkey()
+        .and_then(|pk| crate::utils::nips::nip19::normalize_pubkey(&pk).ok())
+        .is_some_and(|me| me.eq_ignore_ascii_case(&author_pk));
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+
+    let raw_url = webbookmarks::get_url(&event).unwrap_or_default();
+    let safe_url = webbookmarks::safe_full_url(&raw_url);
+    let domain = webbookmarks::get_domain(&raw_url);
+    let title = webbookmarks::get_title(&event).unwrap_or_else(|| {
+        if !domain.is_empty() {
+            domain.clone()
         } else {
-            format!("https://{}", u)
+            raw_url.clone()
         }
     });
-    let display_title = title
-        .or_else(|| url.clone())
-        .unwrap_or_else(|| "Untitled Bookmark".to_string());
-    let timestamp_str = published_at
-        .map(|ts| format_relative_time_or(ts.as_secs(), "Unknown"))
-        .unwrap_or_else(|| format_relative_time_or(event.created_at.as_secs(), "Unknown"));
-    let handle_delete = {
-        let event_clone = event.clone();
-        let mut deleting = deleting;
-        move |_| {
-            let event_for_delete = event_clone.clone();
-            deleting.set(true);
-            spawn(async move {
-                match delete_webbookmark(&event_for_delete).await {
-                    Ok(_) => {
-                        log::info!("Bookmark deleted successfully");
-                    }
-                    Err(e) => {
-                        log::error!("Failed to delete bookmark: {}", e);
-                        deleting.set(false);
-                    }
+    let description = event.content.clone();
+    let hashtags = webbookmarks::get_display_hashtags(&event);
+    let image_url = webbookmarks::get_image(&event).filter(|u| is_valid_http_url(u));
+    let is_fav = *local_favorite.read();
+    let is_arch = *local_archived.read();
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+
+    let author_meta = use_author_metadata(if is_own {
+        String::new()
+    } else {
+        author_pk.clone()
+    });
+    let curator_name = author_meta
+        .read()
+        .as_ref()
+        .and_then(crate::stores::profiles::display_name_or_name)
+        .unwrap_or_else(|| truncate_pubkey(&author_pk));
+    let curator_pic = author_meta.read().as_ref().and_then(|m| m.picture.clone());
+
+    let event_for_fav = event.clone();
+    let event_for_arch = event.clone();
+    let event_for_edit = event.clone();
+    let event_for_del = event.clone();
+    let event_for_save = event.clone();
+    let copy_url = safe_url.clone().unwrap_or_else(|| raw_url.clone());
+
+    let card_menu = rsx! {
+        div { class: "relative shrink-0",
+            div { class: "opacity-100 sm:opacity-0 sm:group-hover:opacity-100 pointer-coarse:opacity-100 focus-within:opacity-100 transition-opacity",
+                ActionMenuTrigger {
+                    label: "Bookmark actions".to_string(),
+                    is_open: show_menu,
                 }
-            });
-        }
-    };
-    let handle_toggle_favorite = {
-        let event_clone = event.clone();
-        let mut toggling_favorite = toggling_favorite;
-        move |_| {
-            let event_for_toggle = event_clone.clone();
-            let current_fav = is_fav;
-            toggling_favorite.set(true);
-            spawn(async move {
-                match toggle_favorite(&event_for_toggle, !current_fav).await {
-                    Ok(_) => {
-                        log::info!("Favorite toggled successfully");
-                        toggling_favorite.set(false);
-                    }
-                    Err(e) => {
-                        log::error!("Failed to toggle favorite: {}", e);
-                        toggling_favorite.set(false);
-                    }
-                }
-            });
-        }
-    };
-    let handle_edit = {
-        let event_clone = event.clone();
-        let mut show_actions_edit = show_actions;
-        move |_| {
-            if let Some(ref handler) = on_edit {
-                handler.call(event_clone.clone());
             }
-            show_actions_edit.set(false);
-        }
-    };
-    let handle_open = {
-        let full_url_clone = full_url.clone();
-        #[allow(unused_variables)]
-        let toast_api = toast;
-        move |_| {
-            if let Some(ref url) = full_url_clone {
-                #[cfg(feature = "web")]
-                {
-                    if let Some(window) = web_sys::window() {
-                        let _ = window.open_with_url_and_target_and_features(
-                            url,
-                            "_blank",
-                            "noopener,noreferrer",
-                        );
+            if *show_menu.read() {
+                ActionMenuPanel {
+                    label: "Bookmark actions".to_string(),
+                    is_open: show_menu,
+                    if let Some(ref href) = safe_url {
+                        a {
+                            href: "{href}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |_| show_menu.set(false),
+                            ExternalLinkIcon { class: "w-4 h-4".to_string() }
+                            span { class: "text-sm", "Open Link" }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
+                        onclick: move |_| {
+                            let url_copy = copy_url.clone();
+                            let toast_api = toast;
+                            show_menu.set(false);
+                            spawn(async move {
+                                match copy_to_clipboard(&url_copy).await {
+                                    Ok(_) => {
+                                        toast_api.success(
+                                            "Link copied".to_string(),
+                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        toast_api.error(
+                                            "Failed to copy link".to_string(),
+                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                        );
+                                    }
+                                }
+                            });
+                        },
+                        CopyIcon { class: "w-4 h-4".to_string() }
+                        span { class: "text-sm", "Copy URL" }
+                    }
+                    {
+                        #[cfg(feature = "ai_chat")]
+                        {
+                            let ai_title = title.clone();
+                            let ai_url = copy_url.clone();
+                            let ai_desc = description.clone();
+                            let ai_tags = hashtags.clone();
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                    "role": "menuitem",
+                                    onclick: move |_| {
+                                        show_menu.set(false);
+                                        let excerpt_source = if !ai_desc.trim().is_empty() {
+                                            ai_desc.trim().to_string()
+                                        } else {
+                                            ai_url.clone()
+                                        };
+                                        let excerpt = if excerpt_source.chars().count() > 280 {
+                                            format!("{}…", excerpt_source.chars().take(280).collect::<String>())
+                                        } else {
+                                            excerpt_source
+                                        };
+                                        let mut system_context = format!(
+                                            "Saved Web Bookmark (NIP-B0 kind 39701)\nTitle: {ai_title}\nURL: {ai_url}\n"
+                                        );
+                                        if !ai_desc.trim().is_empty() {
+                                            system_context.push_str(&format!("\nCurator note / description:\n{}\n", ai_desc.trim()));
+                                        }
+                                        if !ai_tags.is_empty() {
+                                            system_context.push_str(&format!("\nTags: {}\n", ai_tags.join(", ")));
+                                        }
+                                        crate::stores::ai_chat_seed_store::open_quick_ai(
+                                            crate::stores::ai_chat_seed_store::AiContextPayload {
+                                                kind: crate::stores::ai_chat_seed_store::AiContextKind::WebBookmark,
+                                                title: ai_title.clone(),
+                                                subtitle: Some(ai_url.clone()),
+                                                excerpt,
+                                                system_context,
+                                                source_route: Some(Route::WebBookmarks {}),
+                                                suggested_prompts: vec![
+                                                    crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                        "Summarize topic",
+                                                        "Based on the title, URL, and notes, summarize what this resource covers and why it's notable.",
+                                                    ),
+                                                    crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                        "Key questions",
+                                                        "What key questions should I look for when reading this resource?",
+                                                    ),
+                                                    crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                        "Related topics",
+                                                        "Suggest related concepts, tools, or follow-up reading tied to this link.",
+                                                    ),
+                                                ],
+                                                auto_prompt: None,
+                                            },
+                                        );
+                                    },
+                                    SparklesIcon { class: "w-4 h-4 text-blue-500".to_string() }
+                                    span { class: "text-sm", "Ask AI" }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "ai_chat"))]
+                        {
+                            rsx! {}
+                        }
+                    }
+                    if is_own && has_signer {
+                        div { class: "h-px bg-border my-1" }
+                        if let Some(edit_cb) = on_edit {
+                            button {
+                                r#type: "button",
+                                class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                "role": "menuitem",
+                                onclick: move |_| {
+                                    show_menu.set(false);
+                                    edit_cb.call(event_for_edit.clone());
+                                },
+                                EditIcon { class: "w-4 h-4".to_string() }
+                                span { class: "text-sm", "Edit" }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            disabled: *is_toggling_favorite.read(),
+                            onclick: move |_| {
+                                show_menu.set(false);
+                                if *is_toggling_favorite.peek() {
+                                    return;
+                                }
+                                let next_fav = !*local_favorite.peek();
+                                local_favorite.set(next_fav);
+                                is_toggling_favorite.set(true);
+                                let ev = event_for_fav.clone();
+                                let toast_api = toast;
+                                spawn(async move {
+                                    match webbookmarks::toggle_favorite(&ev, next_fav).await {
+                                        Ok(()) => {
+                                            if let Some(cb) = on_changed {
+                                                cb.call(());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            local_favorite.set(!next_fav);
+                                            toast_api.error(
+                                                "Failed to update favorite".to_string(),
+                                                ToastOptions::new()
+                                                    .description(e)
+                                                    .duration(Duration::from_secs(3)),
+                                            );
+                                        }
+                                    }
+                                    is_toggling_favorite.set(false);
+                                });
+                            },
+                            if is_fav {
+                                StarFilledIcon { class: "w-4 h-4 text-amber-500".to_string() }
+                                span { class: "text-sm", "Remove Favorite" }
+                            } else {
+                                StarIcon { class: "w-4 h-4".to_string() }
+                                span { class: "text-sm", "Favorite" }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            disabled: *is_toggling_archive.read(),
+                            onclick: move |_| {
+                                show_menu.set(false);
+                                if *is_toggling_archive.peek() {
+                                    return;
+                                }
+                                let next_arch = !*local_archived.peek();
+                                local_archived.set(next_arch);
+                                is_toggling_archive.set(true);
+                                let ev = event_for_arch.clone();
+                                let toast_api = toast;
+                                spawn(async move {
+                                    match webbookmarks::toggle_archived(&ev, next_arch).await {
+                                        Ok(()) => {
+                                            toast_api.success(
+                                                if next_arch {
+                                                    "Archived link".to_string()
+                                                } else {
+                                                    "Restored from archive".to_string()
+                                                },
+                                                ToastOptions::new().duration(Duration::from_secs(2)),
+                                            );
+                                            if let Some(cb) = on_changed {
+                                                cb.call(());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            local_archived.set(!next_arch);
+                                            toast_api.error(
+                                                "Failed to update archive status".to_string(),
+                                                ToastOptions::new()
+                                                    .description(e)
+                                                    .duration(Duration::from_secs(3)),
+                                            );
+                                        }
+                                    }
+                                    is_toggling_archive.set(false);
+                                });
+                            },
+                            if is_arch {
+                                EyeIcon { class: "w-4 h-4".to_string() }
+                                span { class: "text-sm", "Unarchive" }
+                            } else {
+                                EyeOffIcon { class: "w-4 h-4".to_string() }
+                                span { class: "text-sm", "Archive" }
+                            }
+                        }
+                        div { class: "h-px bg-border my-1" }
+                        button {
+                            r#type: "button",
+                            class: "w-full text-left px-4 py-2 hover:bg-destructive/10 transition-colors flex items-center gap-2 text-destructive",
+                            "role": "menuitem",
+                            disabled: *is_deleting.read(),
+                            onclick: move |_| {
+                                show_menu.set(false);
+                                show_delete_confirm.set(true);
+                            },
+                            TrashIcon { class: "w-4 h-4".to_string() }
+                            span { class: "text-sm", "Delete" }
+                        }
                     }
                 }
-                #[cfg(not(feature = "web"))]
-                {
-                    let url_to_open = url.clone();
-                    let redacted_url = redact_url_for_log(&url_to_open);
-                    let toast_for_open = toast_api;
-                    let open_script = format!(
-                        "(function() {{ const w = window.open({}, '_blank', 'noopener,noreferrer'); if (w) {{ try {{ w.opener = null; }} catch (_) {{}} }} return !!w; }})()",
-                        serde_json::to_string(&url_to_open).unwrap_or_else(|_| "\"\"".to_string())
-                    );
-                    spawn(async move {
-                        match document::eval(&open_script).await {
-                            Ok(val) if val.as_bool().unwrap_or(false) => {
-                                log::info!("Opened URL: {}", redacted_url);
+            }
+        }
+    };
+
+    let footer_bar = if !is_own {
+        rsx! {
+            div { class: "pt-2.5 mt-auto border-t border-border/50 flex items-center justify-between gap-2",
+                Link {
+                    to: Route::AddressViewer {
+                        address: profile_route_id(&author_pk),
+                    },
+                    class: "flex items-center gap-2 min-w-0 flex-1 group/author",
+                    UserAvatar {
+                        picture: curator_pic.clone(),
+                        name: curator_name.clone(),
+                        class: "w-5 h-5 rounded-full shrink-0".to_string(),
+                    }
+                    span { class: "text-xs font-medium text-muted-foreground group-hover/author:text-foreground truncate transition",
+                        "{curator_name}"
+                    }
+                    if show_wot_cue {
+                        WotAuthorCue { author_pubkey: author_pk.clone() }
+                    }
+                    span { class: "text-[11px] text-muted-foreground/70 shrink-0", "· {rel_time}" }
+                }
+                if has_signer {
+                    button {
+                        r#type: "button",
+                        class: if *saved_foreign.read() {
+                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold shrink-0"
+                        } else {
+                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 text-[11px] font-semibold shrink-0 transition cursor-pointer disabled:opacity-50"
+                        },
+                        disabled: *saving_foreign.read() || *saved_foreign.read(),
+                        onclick: move |_| {
+                            if *saving_foreign.peek() || *saved_foreign.peek() {
+                                return;
                             }
-                            _ => {
-                                toast_for_open.error(
-                                    "Unable to open URL on this platform".to_string(),
+                            saving_foreign.set(true);
+                            let ev = event_for_save.clone();
+                            let toast_api = toast;
+                            spawn(async move {
+                                match webbookmarks::save_foreign_webbookmark(&ev).await {
+                                    Ok(()) => {
+                                        saved_foreign.set(true);
+                                        toast_api.success(
+                                            "Saved to My Links".to_string(),
+                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        toast_api.error(
+                                            "Could not save link".to_string(),
+                                            ToastOptions::new()
+                                                .description(e)
+                                                .duration(Duration::from_secs(3)),
+                                        );
+                                    }
+                                }
+                                saving_foreign.set(false);
+                            });
+                        },
+                        if *saved_foreign.read() {
+                            CheckIcon { class: "w-3 h-3".to_string() }
+                            "Saved"
+                        } else if *saving_foreign.read() {
+                            "Saving..."
+                        } else {
+                            BookmarkIcon { class: "w-3 h-3".to_string() }
+                            "Save"
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        rsx! {
+            div { class: "pt-2 mt-auto border-t border-border/50 flex items-center justify-between gap-2 text-[11px] text-muted-foreground",
+                div { class: "flex items-center gap-2 min-w-0",
+                    span { "{rel_time}" }
+                    if is_arch {
+                        span { class: "px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium",
+                            "Archived"
+                        }
+                    }
+                }
+                if is_fav {
+                    StarFilledIcon { class: "w-3.5 h-3.5 text-amber-500 shrink-0".to_string() }
+                }
+            }
+        }
+    };
+
+    rsx! {
+        div { class: "group relative flex flex-col rounded-2xl bg-card border border-border/60 shadow-xs hover:border-blue-500/40 transition overflow-hidden",
+            if show_report_banner {
+                NoteFollowReportBanner {
+                    event_id: event.id.to_hex(),
+                }
+            }
+
+            if compact_list {
+                div { class: "p-3.5 flex items-center gap-3.5",
+                    if let Some(ref img) = image_url {
+                        div { class: "w-14 h-14 rounded-xl bg-muted overflow-hidden shrink-0",
+                            img {
+                                src: "{img}",
+                                alt: "{title}",
+                                class: "w-full h-full object-cover",
+                                loading: "lazy",
+                            }
+                        }
+                    } else {
+                        div { class: "w-12 h-12 rounded-xl bg-blue-500/10 text-blue-500 flex items-center justify-center shrink-0",
+                            LinkIcon { class: "w-5 h-5".to_string() }
+                        }
+                    }
+                    div { class: "flex-1 min-w-0 space-y-1",
+                        div { class: "flex items-start justify-between gap-2",
+                            if let Some(ref href) = safe_url {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "font-semibold text-sm text-foreground hover:text-blue-500 transition line-clamp-1 flex-1 min-w-0",
+                                    "{title}"
+                                }
+                            } else {
+                                span { class: "font-semibold text-sm text-foreground line-clamp-1 flex-1 min-w-0",
+                                    "{title}"
+                                }
+                            }
+                            {card_menu}
+                        }
+                        div { class: "flex items-center gap-2 text-xs text-muted-foreground flex-wrap",
+                            span { class: "truncate max-w-[14rem]", "{domain}" }
+                            if !hashtags.is_empty() {
+                                for tag in hashtags.iter().take(3) {
+                                    {
+                                        let t = tag.clone();
+                                        rsx! {
+                                            button {
+                                                key: "ltag-{t}",
+                                                r#type: "button",
+                                                class: "px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[11px] hover:bg-blue-500/20 transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    if let Some(cb) = on_tag_click {
+                                                        cb.call(t.clone());
+                                                    }
+                                                },
+                                                "#{tag}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        {footer_bar}
+                    }
+                }
+            } else {
+                if let Some(ref img) = image_url {
+                    if let Some(ref href) = safe_url {
+                        a {
+                            href: "{href}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "block aspect-[16/9] w-full bg-muted overflow-hidden",
+                            img {
+                                src: "{img}",
+                                alt: "{title}",
+                                class: "w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300",
+                                loading: "lazy",
+                            }
+                        }
+                    } else {
+                        div { class: "aspect-[16/9] w-full bg-muted overflow-hidden",
+                            img {
+                                src: "{img}",
+                                alt: "{title}",
+                                class: "w-full h-full object-cover",
+                                loading: "lazy",
+                            }
+                        }
+                    }
+                }
+
+                div { class: "p-4 flex flex-col flex-1 gap-2",
+                    div { class: "flex items-start justify-between gap-2",
+                        div { class: "flex items-center gap-1.5 min-w-0 text-xs text-muted-foreground",
+                            LinkIcon { class: "w-3.5 h-3.5 shrink-0 text-blue-500".to_string() }
+                            span { class: "truncate", "{domain}" }
+                        }
+                        {card_menu}
+                    }
+
+                    if let Some(ref href) = safe_url {
+                        a {
+                            href: "{href}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "font-semibold text-[15px] leading-snug text-foreground hover:text-blue-500 transition line-clamp-2",
+                            "{title}"
+                        }
+                    } else {
+                        h3 { class: "font-semibold text-[15px] leading-snug text-foreground line-clamp-2",
+                            "{title}"
+                        }
+                    }
+
+                    if !description.trim().is_empty() {
+                        p { class: "text-xs text-muted-foreground line-clamp-3 leading-relaxed",
+                            "{description}"
+                        }
+                    }
+
+                    if !hashtags.is_empty() {
+                        div { class: "flex flex-wrap gap-1.5 pt-0.5",
+                            for tag in hashtags.iter().take(5) {
+                                {
+                                    let t = tag.clone();
+                                    rsx! {
+                                        button {
+                                            key: "tag-{t}",
+                                            r#type: "button",
+                                            class: "px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[11px] font-medium hover:bg-blue-500/20 transition cursor-pointer",
+                                            onclick: move |_| {
+                                                if let Some(cb) = on_tag_click {
+                                                    cb.call(t.clone());
+                                                }
+                                            },
+                                            "#{tag}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    {footer_bar}
+                }
+            }
+        }
+
+        if *show_delete_confirm.read() {
+            ConfirmModal {
+                title: "Delete Web Bookmark?".to_string(),
+                message: format!("This will request deletion of \"{}\" from your relays.", title),
+                confirm_text: Some("Delete".to_string()),
+                cancel_text: Some("Cancel".to_string()),
+                on_confirm: move |_| {
+                    show_delete_confirm.set(false);
+                    is_deleting.set(true);
+                    let ev = event_for_del.clone();
+                    let ev_id_hex = ev.id.to_hex();
+                    let toast_api = toast;
+                    spawn(async move {
+                        match webbookmarks::delete_webbookmark(&ev).await {
+                            Ok(()) => {
+                                toast_api.success(
+                                    "Web bookmark deleted".to_string(),
+                                    ToastOptions::new().duration(Duration::from_secs(2)),
+                                );
+                                if let Some(cb) = on_deleted {
+                                    cb.call(ev_id_hex);
+                                }
+                            }
+                            Err(e) => {
+                                toast_api.error(
+                                    "Failed to delete bookmark".to_string(),
                                     ToastOptions::new()
-                                        .duration(Duration::from_secs(3))
-                                        .permanent(false),
+                                        .description(e)
+                                        .duration(Duration::from_secs(3)),
                                 );
                             }
                         }
+                        is_deleting.set(false);
                     });
-                }
-            }
-        }
-    };
-    if *deleting.read() {
-        return rsx! {
-            div { class: "bg-card rounded-lg border border-border p-4 opacity-50",
-                div { class: "text-center text-muted-foreground", "Deleting..." }
-            }
-        };
-    }
-    let handle_open_click = handle_open.clone();
-    let handle_open_image = handle_open.clone();
-    rsx! {
-        div {
-            class: "group bg-card rounded-lg border border-border overflow-hidden hover:border-primary/50 transition-all duration-200 hover:shadow-lg relative",
-            onmouseleave: move |_| show_actions.set(false),
-            if is_fav {
-                div { class: "absolute top-2 right-2 z-10 bg-yellow-500/90 text-white px-2 py-1 rounded-full text-xs font-medium",
-                    "⭐ Favorite"
-                }
-            }
-            if is_arch {
-                div { class: "absolute top-2 left-2 z-10 bg-muted/90 text-muted-foreground px-2 py-1 rounded-full text-xs font-medium",
-                    "📦 Archived"
-                }
-            }
-            if let Some(img_url) = image_url {
-                div {
-                    class: "aspect-video w-full bg-muted overflow-hidden cursor-pointer",
-                    onclick: handle_open_image,
-                    img {
-                        src: "{img_url}",
-                        alt: "{display_title}",
-                        class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-200",
-                        loading: "lazy",
-                    }
-                }
-            }
-            div { class: "p-4 space-y-3",
-                div { class: "flex items-center justify-between",
-                    div { class: "flex items-center gap-2 text-xs text-muted-foreground",
-                        span { "🔗" }
-                        span { class: "truncate", "{domain}" }
-                    }
-                    div { class: "relative",
-                        ActionMenuTrigger {
-                            label: "Bookmark actions".to_string(),
-                            is_open: show_actions,
-                            class: "p-1 hover:bg-accent rounded transition opacity-0 group-hover:opacity-100".to_string(),
-                            icon_class: "h-4 w-4".to_string(),
-                        }
-                        if *show_actions.read() {
-                            ActionMenuPanel {
-                                label: "Bookmark actions".to_string(),
-                                is_open: show_actions,
-                                class: "absolute right-0 top-full mt-1 bg-card border border-border rounded-lg shadow-lg min-w-[150px] z-20".to_string(),
-                                button {
-                                    class: "w-full px-4 py-2 text-left text-sm hover:bg-accent transition flex items-center gap-2",
-                                    "role": "menuitem",
-                                    onclick: handle_open,
-                                    span { "🔗" }
-                                    "Open URL"
-                                }
-                                if on_edit.is_some() {
-                                    button {
-                                        class: "w-full px-4 py-2 text-left text-sm hover:bg-accent transition flex items-center gap-2 border-t border-border",
-                                        "role": "menuitem",
-                                        onclick: handle_edit,
-                                        span { "✏️" }
-                                        "Edit"
-                                    }
-                                }
-                                button {
-                                    class: "w-full px-4 py-2 text-left text-sm hover:bg-accent transition flex items-center gap-2 border-t border-border",
-                                    "role": "menuitem",
-                                    onclick: handle_toggle_favorite,
-                                    disabled: *toggling_favorite.read(),
-                                    span {
-                                        if is_fav {
-                                            "☆"
-                                        } else {
-                                            "⭐"
-                                        }
-                                    }
-                                    if is_fav {
-                                        "Remove Favorite"
-                                    } else {
-                                        "Add Favorite"
-                                    }
-                                }
-                                button {
-                                    class: "w-full px-4 py-2 text-left text-sm hover:bg-destructive/10 text-destructive transition flex items-center gap-2 border-t border-border",
-                                    "role": "menuitem",
-                                    onclick: handle_delete,
-                                    span { "🗑️" }
-                                    "Delete"
-                                }
-                            }
-                        }
-                    }
-                }
-                if !hashtags.is_empty() {
-                    div { class: "flex flex-wrap gap-2",
-                        for tag in hashtags.iter().take(5) {
-                            span { class: "px-2 py-1 text-xs rounded-full bg-primary/10 text-primary font-medium",
-                                "#{tag}"
-                            }
-                        }
-                        if hashtags.len() > 5 {
-                            span { class: "px-2 py-1 text-xs rounded-full bg-muted text-muted-foreground font-medium",
-                                "+{hashtags.len() - 5} more"
-                            }
-                        }
-                    }
-                }
-                div { class: "cursor-pointer", onclick: handle_open_click,
-                    h3 { class: "text-lg font-bold line-clamp-2 group-hover:text-primary transition-colors",
-                        "{display_title}"
-                    }
-                }
-                if let Some(desc) = description {
-                    {
-                        let desc_el = rsx! {
-                            p { class: "text-sm text-muted-foreground line-clamp-3", "{desc}" }
-                        };
-                        if let Some(reason) = content_warning.clone() {
-                            rsx! { SensitiveContent { reason, {desc_el} } }
-                        } else {
-                            desc_el
-                        }
-                    }
-                }
-                div { class: "flex items-center justify-between pt-2 text-xs text-muted-foreground",
-                    span { "{timestamp_str}" }
-                    div { class: "flex items-center gap-1",
-                        BookmarkIcon { class: "w-4 h-4".to_string(), filled: true }
-                        span { "Saved" }
-                    }
-                }
+                },
+                on_cancel: move |_| show_delete_confirm.set(false),
             }
         }
     }
 }
-/// Skeleton loader for web bookmark cards
+
 #[component]
-pub fn WebBookmarkCardSkeleton() -> Element {
+pub fn WebBookmarkCardSkeleton(#[props(default = false)] compact_list: bool) -> Element {
+    if compact_list {
+        return rsx! {
+            div { class: "rounded-2xl bg-card border border-border/60 p-3.5 flex items-center gap-3.5 animate-pulse",
+                div { class: "w-12 h-12 rounded-xl bg-muted shrink-0" }
+                div { class: "flex-1 space-y-2",
+                    div { class: "h-4 bg-muted rounded w-3/5" }
+                    div { class: "h-3 bg-muted rounded w-2/5" }
+                }
+            }
+        };
+    }
     rsx! {
-        div { class: "bg-card rounded-lg border border-border overflow-hidden animate-pulse",
-            div { class: "aspect-video w-full bg-muted" }
-            div { class: "p-4 space-y-3",
-                div { class: "h-4 w-32 bg-muted rounded" }
-                div { class: "flex gap-2",
-                    div { class: "h-6 w-16 bg-muted rounded-full" }
-                    div { class: "h-6 w-20 bg-muted rounded-full" }
-                }
-                div { class: "h-6 bg-muted rounded w-3/4" }
-                div { class: "h-6 bg-muted rounded w-1/2" }
-                div { class: "h-4 bg-muted rounded w-full" }
-                div { class: "h-4 bg-muted rounded w-full" }
-                div { class: "h-4 bg-muted rounded w-2/3" }
-                div { class: "flex items-center justify-between pt-2",
-                    div { class: "h-4 w-24 bg-muted rounded" }
-                    div { class: "h-4 w-16 bg-muted rounded" }
-                }
+        div { class: "rounded-2xl bg-card border border-border/60 overflow-hidden animate-pulse",
+            div { class: "aspect-[16/9] bg-muted" }
+            div { class: "p-4 space-y-2.5",
+                div { class: "h-3 bg-muted rounded w-1/3" }
+                div { class: "h-4 bg-muted rounded w-4/5" }
+                div { class: "h-3 bg-muted rounded w-full" }
+                div { class: "h-3 bg-muted rounded w-2/3" }
             }
         }
     }

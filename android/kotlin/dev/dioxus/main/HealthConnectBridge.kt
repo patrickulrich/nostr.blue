@@ -38,6 +38,17 @@ object HealthConnectBridge {
     /** Platform requestPermissions code (Android 14+ path). */
     private const val PERMISSIONS_REQUEST_CODE = 4711
 
+    /** Hard bounds to prevent unbounded binder IPC pagination / N+1 exhaustion. */
+    private const val MAX_PAGES = 10
+    private const val MAX_SESSIONS = 200
+    private const val MAX_AGGREGATE_CALLS = 50
+
+    /** Minimum permission required to read finished workout sessions. */
+    val REQUIRED_PERMISSIONS = setOf(
+        androidx.health.connect.client.permission.HealthPermission
+            .getReadPermission(ExerciseSessionRecord::class),
+    )
+
     /** Read permissions for the seven record types the suggestion needs. */
     val PERMISSIONS = setOf(
         androidx.health.connect.client.permission.HealthPermission
@@ -67,8 +78,76 @@ object HealthConnectBridge {
         "com.nike.plusgps" to "Nike Run Club",
     )
 
-    fun isAvailable(context: Context): Boolean =
+    fun isAvailable(context: Context): Boolean = try {
         HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE
+    } catch (t: Throwable) {
+        android.util.Log.w(TAG, "Health Connect availability check failed", t)
+        false
+    }
+
+    /**
+     * True when the minimum required permission ([ExerciseSessionRecord]) is granted,
+     * allowing workout import even when optional metric permissions were declined.
+     */
+    fun hasMinimumPermissions(context: Context): Boolean = try {
+        val client = HealthConnectClient.getOrCreate(context)
+        runBlocking {
+            client.permissionController.getGrantedPermissions().containsAll(REQUIRED_PERMISSIONS)
+        }
+    } catch (e: Throwable) {
+        android.util.Log.w(TAG, "Health Connect minimum permission check failed", e)
+        false
+    }
+
+    /**
+     * Returns `"full"` when all 7 permissions are granted, `"partial"` when
+     * [REQUIRED_PERMISSIONS] are granted (optional metrics may be missing),
+     * or `"none"` otherwise / on OEM service-bind failure.
+     */
+    fun getPermissionStatus(context: Context): String = try {
+        val client = HealthConnectClient.getOrCreate(context)
+        runBlocking {
+            val granted = client.permissionController.getGrantedPermissions()
+            when {
+                granted.containsAll(PERMISSIONS) -> "full"
+                granted.containsAll(REQUIRED_PERMISSIONS) -> "partial"
+                else -> "none"
+            }
+        }
+    } catch (e: Throwable) {
+        android.util.Log.w(TAG, "Health Connect permission status check failed", e)
+        "none"
+    }
+
+    /**
+     * Build the subset of aggregate metrics for which the user actually granted
+     * read permission so [HealthConnectClient.aggregate] never throws
+     * [SecurityException] under partial grants.
+     */
+    private fun buildAllowedAggregateMetrics(granted: Set<String>): Set<AggregateMetric<*>> {
+        val metrics = mutableSetOf<AggregateMetric<*>>()
+        val hp = androidx.health.connect.client.permission.HealthPermission
+        if (granted.contains(hp.getReadPermission(DistanceRecord::class))) {
+            metrics.add(DistanceRecord.DISTANCE_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(ActiveCaloriesBurnedRecord::class))) {
+            metrics.add(ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(TotalCaloriesBurnedRecord::class))) {
+            metrics.add(TotalCaloriesBurnedRecord.ENERGY_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(HeartRateRecord::class))) {
+            metrics.add(HeartRateRecord.BPM_AVG)
+            metrics.add(HeartRateRecord.BPM_MAX)
+        }
+        if (granted.contains(hp.getReadPermission(StepsRecord::class))) {
+            metrics.add(StepsRecord.COUNT_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(ElevationGainedRecord::class))) {
+            metrics.add(ElevationGainedRecord.ELEVATION_GAINED_TOTAL)
+        }
+        return metrics
+    }
 
     /**
      * True when every permission in [PERMISSIONS] is granted. Also returns
@@ -105,14 +184,16 @@ object HealthConnectBridge {
             // startActivity() on it throws ActivityNotFoundException.
             // Use the platform permission dialog instead.
             val activity = context as? android.app.Activity
-            if (activity != null) {
-                val perms = PERMISSIONS.map { it.toString() }.toTypedArray()
-                activity.requestPermissions(perms, PERMISSIONS_REQUEST_CODE)
-            } else {
-                android.util.Log.e(
-                    TAG,
-                    "requestPermissions: context is not an Activity (${context.javaClass.name})",
+                ?: throw IllegalStateException(
+                    "Health Connect permission dialog requires an active Activity (got ${context.javaClass.name})"
                 )
+            val perms = PERMISSIONS.map { it.toString() }.toTypedArray()
+            activity.runOnUiThread {
+                try {
+                    activity.requestPermissions(perms, PERMISSIONS_REQUEST_CODE)
+                } catch (t: Throwable) {
+                    android.util.Log.w(TAG, "Health Connect permission request failed", t)
+                }
             }
             return
         }
@@ -122,12 +203,23 @@ object HealthConnectBridge {
             .createRequestPermissionResultContract()
             .createIntent(context, PERMISSIONS)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        val activity = context as? android.app.Activity
+        if (activity != null) {
+            activity.runOnUiThread {
+                try {
+                    activity.startActivity(intent)
+                } catch (t: Throwable) {
+                    android.util.Log.w(TAG, "Health Connect permission activity launch failed", t)
+                }
+            }
+        } else {
+            context.startActivity(intent)
+        }
     }
 
     /**
      * Read sessions that ended within `sinceEpochSeconds..now` and return
-     * them as a JSON array. Sessions whose type Amethyst-style vocabulary
+     * them as a JSON array. Sessions whose type the NIP-101e workout vocabulary
      * cannot represent, or with non-positive duration, are skipped.
      */
     fun readWorkouts(context: Context, sinceEpochSeconds: Long): String {
@@ -140,17 +232,50 @@ object HealthConnectBridge {
         }
         return try {
             runBlocking {
-                val since = Instant.ofEpochSecond(sinceEpochSeconds)
+                val granted = client.permissionController.getGrantedPermissions()
+                if (!granted.containsAll(REQUIRED_PERMISSIONS)) {
+                    return@runBlocking "[]"
+                }
+                val allowedMetrics = buildAllowedAggregateMetrics(granted)
                 val now = Instant.now()
-                val response = client.readRecords(
-                    ReadRecordsRequest(
-                        ExerciseSessionRecord::class,
-                        timeRangeFilter = TimeRangeFilter.between(since, now),
+                // Clamp since < now so clock skew or stale cursors never throw IllegalArgumentException.
+                val sinceCandidate = Instant.ofEpochSecond(sinceEpochSeconds.coerceAtLeast(0L))
+                if (!sinceCandidate.isBefore(now)) {
+                    return@runBlocking "[]"
+                }
+                val collected = mutableListOf<ExerciseSessionRecord>()
+                var pageToken: String? = null
+                var pagesRead = 0
+                while (pagesRead < MAX_PAGES && collected.size < MAX_SESSIONS) {
+                    val response = client.readRecords(
+                        ReadRecordsRequest(
+                            ExerciseSessionRecord::class,
+                            timeRangeFilter = TimeRangeFilter.between(sinceCandidate, now),
+                            pageToken = pageToken,
+                        )
                     )
-                )
+                    for (rec in response.records) {
+                        if (collected.size >= MAX_SESSIONS) break
+                        collected.add(rec)
+                    }
+                    pagesRead += 1
+                    val nextToken = response.pageToken
+                    if (nextToken.isNullOrEmpty() || nextToken == pageToken) {
+                        break
+                    }
+                    pageToken = nextToken
+                }
+                // Newest first so aggregate budget prioritizes the most recent workouts.
+                collected.sortByDescending { it.endTime }
                 val array = JSONArray()
-                for (session in response.records) {
-                    mapSession(context, client, session)?.let { array.put(it) }
+                var aggregateCount = 0
+                for (session in collected) {
+                    val allowAggregate = allowedMetrics.isNotEmpty() && aggregateCount < MAX_AGGREGATE_CALLS
+                    val mapped = mapSession(context, client, session, allowAggregate, allowedMetrics)
+                    if (mapped != null) {
+                        if (allowAggregate) aggregateCount += 1
+                        array.put(mapped)
+                    }
                 }
                 array.toString()
             }
@@ -161,26 +286,31 @@ object HealthConnectBridge {
     }
 
     /** Returns null for unmapped types / non-positive durations. */
-    private fun mapSession(
+    private suspend fun mapSession(
         context: Context,
         client: HealthConnectClient,
         session: ExerciseSessionRecord,
+        allowAggregate: Boolean,
+        allowedMetrics: Set<AggregateMetric<*>>,
     ): JSONObject? {
         val code = exerciseCode(session.exerciseType) ?: run {
-            android.util.Log.i(
+            android.util.Log.d(
                 TAG,
-                "Skipping session: unmapped exerciseType=${session.exerciseType} " +
-                    "title=${session.title} from ${session.metadata.dataOrigin.packageName}",
+                "Skipping session with unmapped exerciseType=${session.exerciseType}",
             )
             return null
         }
         val durationSeconds = java.time.Duration
             .between(session.startTime, session.endTime).seconds
         if (durationSeconds <= 0) {
-            android.util.Log.i(TAG, "Skipping session: non-positive duration ($durationSeconds s)")
+            android.util.Log.d(TAG, "Skipping session with non-positive duration")
             return null
         }
-        val totals = aggregate(client, session)
+        val totals = if (allowAggregate && allowedMetrics.isNotEmpty()) {
+            aggregate(client, session, allowedMetrics)
+        } else {
+            null
+        }
         val obj = JSONObject()
         obj.put("id", session.metadata.id)
         obj.put("exercise", code)
@@ -188,8 +318,8 @@ object HealthConnectBridge {
         obj.put("start", session.startTime.epochSecond)
         obj.put("end", session.endTime.epochSecond)
         lengthMeters(totals, DistanceRecord.DISTANCE_TOTAL)?.let { obj.put("distance", it) }
-        // Active calories match what RUNSTR publishes; total includes basal
-        // burn, so it over-reports the workout if used as the primary figure.
+        // NIP-101e workout calories report active energy burned; total includes
+        // basal burn, so it over-reports the workout if used as the primary figure.
         energyKcal(totals, ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL)
             ?.let { obj.put("activeCalories", it) }
         energyKcal(totals, TotalCaloriesBurnedRecord.ENERGY_TOTAL)
@@ -216,30 +346,24 @@ object HealthConnectBridge {
     private fun longValue(totals: AggregationResult?, metric: AggregateMetric<Long>): Long? =
         totals?.get(metric)
 
-    /** One aggregate request over the exact session window, all 7 metrics. */
-    private fun aggregate(
+    /** One aggregate request over the exact session window for granted metrics only. */
+    private suspend fun aggregate(
         client: HealthConnectClient,
         session: ExerciseSessionRecord,
-    ): AggregationResult? = try {
-        runBlocking {
+        allowedMetrics: Set<AggregateMetric<*>>,
+    ): AggregationResult? {
+        if (allowedMetrics.isEmpty()) return null
+        return try {
             client.aggregate(
                 AggregateRequest(
-                    metrics = setOf(
-                        DistanceRecord.DISTANCE_TOTAL,
-                        ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL,
-                        TotalCaloriesBurnedRecord.ENERGY_TOTAL,
-                        HeartRateRecord.BPM_AVG,
-                        HeartRateRecord.BPM_MAX,
-                        StepsRecord.COUNT_TOTAL,
-                        ElevationGainedRecord.ELEVATION_GAINED_TOTAL,
-                    ),
+                    metrics = allowedMetrics,
                     timeRangeFilter = TimeRangeFilter.between(session.startTime, session.endTime),
                 )
             )
+        } catch (e: Throwable) {
+            android.util.Log.w(TAG, "Failed to aggregate workout metrics", e)
+            null
         }
-    } catch (e: Throwable) {
-        android.util.Log.w(TAG, "Failed to aggregate workout metrics", e)
-        null
     }
 
     /**

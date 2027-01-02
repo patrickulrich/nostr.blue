@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "nostrblue-qr-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.1"
+license = "MIT"
+description = "Lazy-loaded Web Worker rqrr fallback sidecar for browsers lacking BarcodeDetector in nostr.blue"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rqrr = { version = "0.11", default-features = false }
+wasm-bindgen = "=0.2.128"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "none"

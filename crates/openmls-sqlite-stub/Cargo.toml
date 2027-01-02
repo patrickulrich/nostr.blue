@@ -1,0 +1,12 @@
+[package]
+name = "openmls_sqlite_storage"
+version = "0.4.0-rc.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Empty stub for unused optional openmls_sqlite_storage working around Cargo #10801 libsqlite3-sys conflict"
+
+[features]
+extensions-draft = []
+draft-ietf-mls-pq-ciphersuites = []
+virtual-clients-draft = []

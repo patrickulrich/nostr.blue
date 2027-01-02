@@ -1,0 +1,9 @@
+            <!-- FOSS-flavor incoming Scruple wallet deep-link handler (NEVER present in Play Store builds) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="scruple" />
+                <data android:scheme="scash" />
+                <data android:scheme="scruple-ecash" />
+            </intent-filter>

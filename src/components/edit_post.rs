@@ -1,11 +1,12 @@
-use crate::components::icons::CameraIcon;
+use crate::components::icons::{CameraIcon, XIcon};
 use crate::components::{EmojiPicker, GifPicker, MediaUploader, MentionAutocomplete, RichContent};
 use crate::hooks::use_composer_editor::{use_composer_editor, ComposerConfig};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::edit_cache;
 use crate::stores::nostr_client::{edits, HAS_SIGNER};
-use crate::utils::truncate_pubkey;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
 use crate::components::Modal;
@@ -14,6 +15,26 @@ use crate::components::modal::ModalAnchor;
 use crate::components::modal::ModalSize;
 
 const MAX_LENGTH: usize = 5000;
+const MAX_SUMMARY_LENGTH: usize = 200;
+
+fn resolve_initial_edit_content(original_content: &str, prefill_content: Option<&str>) -> String {
+    prefill_content
+        .map(str::to_string)
+        .unwrap_or_else(|| original_content.to_string())
+}
+
+fn normalize_edit_summary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(MAX_SUMMARY_LENGTH).collect())
+    }
+}
+
+fn should_apply_edit_to_cache(is_proposal: bool) -> bool {
+    !is_proposal
+}
 
 #[component]
 pub fn EditPostView(
@@ -24,19 +45,39 @@ pub fn EditPostView(
     #[props(default)] is_proposal: bool,
 ) -> Element {
     let open = use_signal(|| true);
-    let initial_content = prefill_content
-        .clone()
-        .unwrap_or_else(|| original_event.content.clone());
+    let initial_content =
+        resolve_initial_edit_content(&original_event.content, prefill_content.as_deref());
+    let mut last_seed = use_signal(|| (original_event.id, initial_content.clone()));
     let editor = use_composer_editor(ComposerConfig {
         draft_context: None,
-        initial_content,
+        initial_content: initial_content.clone(),
         initial_mentions: Vec::new(),
     });
-    let content = editor.content;
+    let mut content = editor.content;
+    let mut edit_summary = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
     let mut show_media_uploader = editor.show_media_uploader;
     let mut uploaded_media = use_signal(Vec::<String>::new);
     let toast = consume_toast();
+
+    let seed_event_id = original_event.id;
+    let seed_content = initial_content;
+    use_effect(use_reactive!(|(seed_event_id, seed_content)| {
+        let next_seed = (seed_event_id, seed_content.clone());
+        let seed_changed = *last_seed.peek() != next_seed;
+        if seed_changed {
+            last_seed.set(next_seed);
+            content.set(seed_content);
+            edit_summary.set(String::new());
+            uploaded_media.set(Vec::new());
+        }
+    }));
+
+    let content_hash = use_memo(move || {
+        let media = uploaded_media.read().join("\0");
+        calculate_multi_hash(&[&content.read(), &edit_summary.read(), &media])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     let content_len = content.read().len();
     let media_len = if !uploaded_media.read().is_empty() {
@@ -55,15 +96,15 @@ pub fn EditPostView(
     let can_publish = char_count > 0 && !is_over_limit && !*is_publishing.read() && has_signer;
 
     let counter_color = if is_over_limit {
-        "text-red-500"
+        "text-destructive"
     } else if show_warning {
-        "text-yellow-500"
+        "text-amber-500"
     } else {
-        "text-gray-500"
+        "text-muted-foreground"
     };
 
     let author_pubkey = original_event.pubkey.to_hex();
-    let short_author = truncate_pubkey(&author_pubkey);
+    let short_author = format_npub_short(&author_pubkey);
     let reply_content = original_event.content.clone();
     let reply_tags: Vec<_> = original_event.tags.iter().cloned().collect();
 
@@ -141,6 +182,7 @@ pub fn EditPostView(
         is_publishing.set(true);
 
         let content_for_publish = content_value.clone();
+        let summary_for_publish = normalize_edit_summary(&edit_summary.peek());
         let toast_for_async = toast;
         let original_event_clone = original_event.clone();
         let notify = notify_pubkey;
@@ -149,7 +191,7 @@ pub fn EditPostView(
             match edits::publish_edit(
                 &original_event_clone,
                 content_for_publish,
-                None,
+                summary_for_publish,
                 notify,
             )
             .await
@@ -157,15 +199,26 @@ pub fn EditPostView(
                 Ok(result) => {
                     if result.publish.is_success() {
                         log::info!("Edit published: {}", result.publish.event_id);
-                        // The stored original supplies the author the edit
-                        // must be checked against.
-                        edit_cache::process_edit_event(
-                            &original_event_clone.id,
-                            &result.event,
-                            original_event_clone.pubkey,
-                        );
+                        if should_apply_edit_to_cache(is_proposal) {
+                            // The stored original supplies the author the edit
+                            // must be checked against. Proposals from other users
+                            // must never overwrite the author's accepted edit cache.
+                            edit_cache::process_edit_event(
+                                &original_event_clone.id,
+                                &result.event,
+                                original_event_clone.pubkey,
+                            );
+                        } else {
+                            toast_for_async.success(
+                                "Edit proposal sent".to_string(),
+                                ToastOptions::new().duration(Duration::from_secs(3)),
+                            );
+                        }
+                        unsaved.mark_saved(*content_hash.peek());
                         editor.clear();
+                        edit_summary.set(String::new());
                         uploaded_media.set(Vec::new());
+                        unsaved.reset();
                         on_success.call(original_event_clone);
                     } else {
                         toast_for_async.error(
@@ -193,7 +246,9 @@ pub fn EditPostView(
 
     let handle_cancel = move |_| {
         editor.clear();
+        edit_summary.set(String::new());
         uploaded_media.set(Vec::new());
+        unsaved.reset();
         on_close.call(());
     };
 
@@ -202,26 +257,30 @@ pub fn EditPostView(
             open: open,
             anchor: ModalAnchor::Top,
             size: ModalSize::Xl,
-            class: "bg-white dark:bg-gray-800".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
+            on_close: move |_| {
+                unsaved.reset();
                 on_close.call(());
-            })),
+            },
             div { class: "flex items-center justify-between p-4 border-b border-border",
-                DialogTitle { class: "text-lg font-bold", "{title}" }
+                DialogTitle { class: "text-lg font-bold text-foreground", "{title}" }
                 button {
-                    class: "p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-full transition cursor-pointer",
                     onclick: handle_cancel,
-                    "✕"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-4 bg-gray-50 dark:bg-gray-900 border-b border-border",
-                div { class: "text-sm text-gray-600 dark:text-gray-400 mb-2",
+            div { class: "p-4 bg-muted/40 border-b border-border",
+                div { class: "text-sm text-muted-foreground mb-2",
                     "{subtitle}"
                 }
-                div { class: "text-sm text-gray-700 dark:text-gray-300 line-clamp-3 overflow-hidden",
+                div { class: "text-sm text-foreground/85 line-clamp-3 overflow-hidden",
                     RichContent {
                         content: reply_content.clone(),
                         tags: reply_tags.clone(),
+                        show_link_preview: false,
                     }
                 }
             }
@@ -251,6 +310,25 @@ pub fn EditPostView(
                             span { "{char_count} / {MAX_LENGTH}" }
                         }
                     }
+                    div { class: "mt-3",
+                        label {
+                            class: "block text-xs font-medium text-muted-foreground mb-1",
+                            "Edit summary (optional)"
+                        }
+                        input {
+                            r#type: "text",
+                            maxlength: "{MAX_SUMMARY_LENGTH}",
+                            disabled: *is_publishing.read(),
+                            placeholder: if is_proposal {
+                                "Explain why you're proposing this edit (optional)"
+                            } else {
+                                "Brief note on what changed (optional)"
+                            },
+                            class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50",
+                            value: "{edit_summary}",
+                            oninput: move |e| edit_summary.set(e.value()),
+                        }
+                    }
                     if *show_media_uploader.read() {
                         div { class: "mt-3",
                             MediaUploader {
@@ -278,7 +356,8 @@ pub fn EditPostView(
                                         "{url}"
                                     }
                                     button {
-                                        class: "px-2 py-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300",
+                                        r#type: "button",
+                                        class: "px-2 py-1 text-xs text-destructive hover:bg-destructive/10 rounded transition cursor-pointer",
                                         onclick: move |_| handle_remove_media(index),
                                         "Remove"
                                     }
@@ -330,5 +409,43 @@ pub fn EditPostView(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_summary_normalizes_and_bounds_length() {
+        assert_eq!(normalize_edit_summary(""), None);
+        assert_eq!(normalize_edit_summary("   \t\n  "), None);
+        assert_eq!(
+            normalize_edit_summary("  Fixed typo in link  "),
+            Some("Fixed typo in link".to_string())
+        );
+        let long = "a".repeat(MAX_SUMMARY_LENGTH + 40);
+        assert_eq!(
+            normalize_edit_summary(&long).map(|s| s.chars().count()),
+            Some(MAX_SUMMARY_LENGTH)
+        );
+    }
+
+    #[test]
+    fn proposals_do_not_update_author_edit_cache() {
+        assert!(should_apply_edit_to_cache(false));
+        assert!(!should_apply_edit_to_cache(true));
+    }
+
+    #[test]
+    fn prefill_content_overrides_original_content() {
+        assert_eq!(
+            resolve_initial_edit_content("original text", None),
+            "original text"
+        );
+        assert_eq!(
+            resolve_initial_edit_content("original text", Some("latest edited text")),
+            "latest edited text"
+        );
     }
 }

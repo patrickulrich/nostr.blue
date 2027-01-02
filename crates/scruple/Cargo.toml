@@ -1,0 +1,43 @@
+[package]
+name = "nostrblue-scruple"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Cross-platform pure-Rust Scruple (XSL) wallet engine: SIP-0002 post-quantum eCash + L1 On-Chain HD/Electrum/FSS-RBF + Bridge"
+license = "MIT"
+
+[features]
+default = []
+# Enables in-process native Winterfell FRI STARK proving (Desktop & FOSS Android).
+# Omitted on Web WASM so the main UI bundle stays small and delegates proving to
+# the lazy-loaded `public/scruple-worker.js` sidecar (`crates/scruple-wasm`).
+native-prover = ["dep:scruple-cash-zk"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = { workspace = true }
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+futures = { workspace = true, features = ["std", "async-await"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+rand = { workspace = true }
+scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "70854d04cd29fc0b244f8a9178dc338b339ff6f9" }
+scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "70854d04cd29fc0b244f8a9178dc338b339ff6f9", optional = true }
+# Pin exact SQIsign Round-3 crate version so ChaCha20Rng-driven BIP-39 HD key derivation
+# (`scruple-hd-v1` & `scruple-ecash-hd-v1`) can never drift on a patch update.
+sqisign-rs = "=0.6.1"
+sqisign-verify = "=0.6.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2.0"
+zeroize = { workspace = true, features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

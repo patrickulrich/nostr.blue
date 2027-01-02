@@ -55,6 +55,11 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::MailIcon { class: class.to_string() }
             }
         }
+        SidebarItem::Marmot => {
+            rsx! {
+                crate::components::icons::LockIcon { class: class.to_string() }
+            }
+        }
         SidebarItem::Bookmarks => {
             rsx! {
                 crate::components::icons::BookmarkIcon { class: class.to_string() }
@@ -87,7 +92,7 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::WebBookmarks => {
             rsx! {
-                crate::components::icons::BookmarkIcon { class: class.to_string() }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
         SidebarItem::Podcasts => {
@@ -100,14 +105,24 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::RadioIcon { class: class.to_string() }
             }
         }
-        #[cfg(feature = "cashu")]
-        SidebarItem::Wallet => {
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        SidebarItem::WalletHub => {
             rsx! {
                 crate::components::icons::WalletIcon { class: class.to_string() }
             }
         }
-        #[cfg(not(feature = "cashu"))]
-        SidebarItem::Wallet => {
+        #[cfg(not(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        )))]
+        SidebarItem::WalletHub => {
             rsx! { div {} }
         }
         SidebarItem::Mostro => {
@@ -160,6 +175,11 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::AwardIcon { class: class.to_string() }
             }
         }
+        SidebarItem::Attestations => {
+            rsx! {
+                crate::components::icons::ShieldIcon { class: class.to_string() }
+            }
+        }
         SidebarItem::Citations => {
             rsx! {
                 crate::components::icons::QuoteIcon { class: class.to_string() }
@@ -210,14 +230,26 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::CloudIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Bible => {
+        SidebarItem::Sites => {
             rsx! {
-                crate::components::icons::BibleIcon { class: class.to_string() }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Quran => {
-            rsx! {
-                crate::components::icons::QuranIcon { class: class.to_string() }
+        SidebarItem::Faith => {
+            use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+            let faith = SETTINGS.resolve().faith().cloned();
+            if faith.is_bible_only() {
+                rsx! {
+                    crate::components::icons::BibleIcon { class: class.to_string() }
+                }
+            } else if faith.is_quran_only() {
+                rsx! {
+                    crate::components::icons::QuranIcon { class: class.to_string() }
+                }
+            } else {
+                rsx! {
+                    crate::components::icons::BookOpenIcon { class: class.to_string() }
+                }
             }
         }
         SidebarItem::Highlights => {
@@ -255,9 +287,9 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::MapPinIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Deflock => {
+        SidebarItem::Maps => {
             rsx! {
-                crate::components::icons::EyeIcon { class: class.to_string() }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
     }

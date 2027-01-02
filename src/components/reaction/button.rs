@@ -111,36 +111,66 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
             *id = id.wrapping_add(1);
             *id
         });
+        let btn_id_json =
+            serde_json::to_string(&*button_id.peek()).unwrap_or_else(|_| "\"\"".to_string());
         spawn(async move {
-            let result = document::eval(
-                "(() => { return [window.innerWidth || 1024, window.innerHeight || 800]; })()",
-            )
-            .await;
-            let (window_width, window_height) = match result {
+            let script = format!(
+                "return (() => {{ \
+                    const w = window.innerWidth || 1024; \
+                    const h = window.innerHeight || 800; \
+                    const el = document.getElementById({btn_id_json}); \
+                    if (el) {{ \
+                        const r = el.getBoundingClientRect(); \
+                        return [w, h, r.left + r.width / 2, r.top, r.bottom]; \
+                    }} \
+                    return [w, h]; \
+                }})();"
+            );
+            let result = document::eval(&script).await;
+            let (window_width, window_height, anchor_x, anchor_top, anchor_bottom) = match result {
                 Ok(val) => {
                     if let Some(arr) = val.as_array() {
-                        let width = arr
-                            .first()
+                        let width = arr.first().and_then(|v| v.as_f64()).unwrap_or(1024.0);
+                        let height = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(800.0);
+                        let rect_anchor = arr
+                            .get(2)
                             .and_then(|v| v.as_f64())
-                            .unwrap_or(1024.0);
-                        let height = arr
-                            .get(1)
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(800.0);
-                        (width, height)
+                            .zip(arr.get(3).and_then(|v| v.as_f64()))
+                            .zip(arr.get(4).and_then(|v| v.as_f64()));
+                        if let Some(((ax, atop), abottom)) = rect_anchor {
+                            (width, height, ax, atop, abottom)
+                        } else {
+                            (
+                                width,
+                                height,
+                                coords_x,
+                                coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                                coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                            )
+                        }
                     } else {
-                        (1024.0, 800.0)
+                        (
+                            1024.0,
+                            800.0,
+                            coords_x,
+                            coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                            coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                        )
                     }
                 }
-                Err(_) => (1024.0, 800.0),
+                Err(_) => (
+                    1024.0,
+                    800.0,
+                    coords_x,
+                    coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                    coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                ),
             };
             if *picker_session_id.read() != session_id || *show_picker.read() {
                 return;
             }
-            let anchor_top = coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0);
-            let anchor_bottom = coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0);
             let (top, left, is_below) = compute_picker_position(
-                coords_x,
+                anchor_x,
                 anchor_top,
                 anchor_bottom,
                 window_width,
@@ -162,7 +192,7 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
     // fires contextmenu for touch long-press), so this is a no-op there.
     let has_signer_for_lp = props.has_signer;
     let (mut lp_touch_start, lp_touch_move, lp_touch_end, lp_touch_cancel) = use_long_press(
-        Callback::new(move |_| {
+        use_callback(move |_: ()| {
             if has_signer_for_lp && !*show_picker.peek() {
                 #[cfg(not(feature = "web"))]
                 if let Some((x, y)) = *touch_anchor.peek() {
@@ -224,9 +254,9 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                                     *id
                                 });
                                 let btn_id = button_id.read().clone();
-                                if let Some(window) = web_sys::window() {
-                                    if let Some(document) = window.document() {
-                                        if let Some(element) = document.get_element_by_id(&btn_id) {
+                                if let Some(window) = web_sys::window()
+                                    && let Some(document) = window.document()
+                                        && let Some(element) = document.get_element_by_id(&btn_id) {
                                             let rect = element.get_bounding_client_rect();
                                             let viewport_width = window
                                                 .inner_width()
@@ -258,8 +288,6 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                                             position_below.set(is_below);
                                             show_picker.set(true);
                                         }
-                                    }
-                                }
                             }
                             #[cfg(not(feature = "web"))]
                             {
@@ -278,7 +306,7 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                         let shortcode_display = format!(":{}:", shortcode);
                         rsx! {
                             if *custom_emoji_failed.read() {
-                                span { class: "{icon_class} flex items-center justify-center text-xs text-gray-500",
+                                span { class: "{icon_class} flex items-center justify-center text-xs text-muted-foreground",
                                     "{shortcode_display}"
                                 }
                             } else {
@@ -310,10 +338,8 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                 }
             }
             if *show_picker.read() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
+                crate::components::PopoverBackdrop {
+                    on_close: move |_| {
                         picker_session_id.with_mut(|id| *id = id.wrapping_add(1));
                         show_picker.set(false);
                     },

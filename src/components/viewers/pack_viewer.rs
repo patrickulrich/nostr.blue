@@ -2,12 +2,13 @@
 //!
 //! Full view of a starter pack with follow-all, edit, delete, and share actions.
 
+use crate::components::icons::{AlertTriangleIcon, LayersIcon};
 use crate::components::viewers::ViewerHeader;
 use crate::components::CopyButton;
 use std::time::Duration;
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
 
 use crate::components::{ClientInitializing, NoteCard};
@@ -67,17 +68,18 @@ pub fn PackViewer(naddr: String) -> Element {
                             log::debug!("Discarding stale pack request");
                             return;
                         }
-                        // Prefetch all member profiles
+                        // Paint pack immediately; prefetch member profiles in background
+                        // so PROFILE_REGISTRY hydrates avatars/names reactively.
                         let member_pubkeys: Vec<String> =
                             p.members.iter().map(|m| m.pubkey.clone()).collect();
                         let mut to_prefetch = vec![p.author_pubkey.clone()];
                         to_prefetch.extend(member_pubkeys);
-                        profiles::prefetch_profiles(to_prefetch).await;
-                        if pack_request_id.current() != current_id {
-                            log::debug!("Discarding stale pack request after prefetch");
-                            return;
-                        }
                         pack.set(Some(p));
+                        loading.set(false);
+                        spawn(async move {
+                            profiles::prefetch_profiles(to_prefetch).await;
+                        });
+                        return;
                     }
                     Ok(None) => {
                         if pack_request_id.current() != current_id {
@@ -120,19 +122,16 @@ pub fn PackViewer(naddr: String) -> Element {
                             return;
                         }
                         let items = process_events_to_feed_items(events);
-
-                        // Prefetch profiles for post authors
                         let author_pks: Vec<String> = items
                             .iter()
                             .map(|item| item.event().pubkey.to_hex())
                             .collect();
-                        profiles::prefetch_profiles(author_pks).await;
-
-                        if posts_request_id.current() != current_id {
-                            log::debug!("Discarding stale posts after prefetch");
-                            return;
-                        }
                         posts.set(items);
+                        posts_loading.set(false);
+                        spawn(async move {
+                            profiles::prefetch_profiles(author_pks).await;
+                        });
+                        return;
                     }
                     Err(e) => {
                         log::error!("Failed to fetch pack member posts: {}", e);
@@ -185,12 +184,14 @@ pub fn PackViewer(naddr: String) -> Element {
                     }
                 }
             } else if let Some(e) = error.read().as_ref() {
-                div { class: "flex flex-col items-center justify-center py-16 text-center p-4",
-                    div { class: "text-6xl mb-4", "⚠️" }
-                    p { class: "text-muted-foreground", "{e}" }
+                div { class: "flex flex-col items-center justify-center py-16 text-center p-4 gap-3",
+                    div { class: "w-14 h-14 rounded-full bg-destructive/12 border border-destructive/25 flex items-center justify-center text-destructive",
+                        AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                    }
+                    p { class: "text-muted-foreground text-sm", "{e}" }
                     Link {
                         to: Route::PacksHome {},
-                        class: "text-primary hover:underline mt-4 inline-block",
+                        class: "text-primary hover:underline text-sm font-medium mt-1 inline-block",
                         "← Back to Packs"
                     }
                 }
@@ -205,8 +206,10 @@ pub fn PackViewer(naddr: String) -> Element {
                                 class: "w-full h-full object-cover",
                             }
                         } else {
-                            div { class: "w-full h-full flex items-center justify-center",
-                                span { class: "text-6xl", "📦" }
+                            div { class: "w-full h-full flex items-center justify-center bg-gradient-to-br from-blue-500/10 via-primary/5 to-transparent",
+                                div { class: "w-16 h-16 rounded-full nb-orb-surface flex items-center justify-center",
+                                    LayersIcon { class: "w-8 h-8 text-blue-500".to_string() }
+                                }
                             }
                         }
                     }

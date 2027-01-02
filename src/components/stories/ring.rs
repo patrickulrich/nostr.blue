@@ -28,8 +28,10 @@ pub fn ring_arcs(count: usize) -> Vec<(f64, f64)> {
 /// What one part of a ring says about its story.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RingSegment {
-    /// Not watched yet: the brand gradient.
+    /// Not watched yet (public): the brand gradient.
     Unseen,
+    /// Not watched yet (Close Friends encrypted story): emerald accent.
+    CloseFriends,
     /// Watched: a quiet grey.
     Seen,
 }
@@ -41,32 +43,55 @@ const RING_GRADIENT: [(&str, &str); 3] = [
     ("100%", "#9B7BFF"),
 ];
 
+/// Vivid emerald stroke for unseen Close Friends stories.
+const CLOSE_FRIENDS_COLOR: &str = "#10B981";
+
 /// Colour of a watched segment, legible on light and dark backgrounds.
 const SEEN_COLOR: &str = "#8a8a97";
 
 /// One ring, drawn as SVG arcs. `gradient_id` must be unique among the
 /// gradients currently on screen (SVG ids are document-global).
+///
+/// Pass `container_class` (e.g. `"w-[106px] h-[106px] sm:w-[122px] sm:h-[122px]"`)
+/// when the ring should scale responsively via SVG `viewBox` instead of a fixed
+/// pixel inline style.
 #[component]
 pub fn StoryRing(
     segments: Vec<RingSegment>,
     gradient_id: String,
     #[props(default = 66)] size: u32,
     #[props(default = 2.5)] stroke_width: f64,
+    #[props(default)] container_class: Option<String>,
     children: Element,
 ) -> Element {
     let total = size as f64;
     let radius = (total - stroke_width) / 2.0;
     let center = total / 2.0;
     let arcs = ring_arcs(segments.len());
+    let responsive = container_class.is_some();
+    let wrapper_class = match container_class {
+        Some(cls) => format!("relative shrink-0 {cls}"),
+        None => "relative shrink-0".to_string(),
+    };
+    let wrapper_style = if responsive {
+        String::new()
+    } else {
+        format!("width:{total}px;height:{total}px;")
+    };
+    let svg_class = if responsive {
+        "absolute inset-0 w-full h-full"
+    } else {
+        "absolute inset-0"
+    };
     rsx! {
-        div { class: "relative shrink-0",
-            style: "width:{total}px;height:{total}px;",
+        div { class: "{wrapper_class}",
+            style: "{wrapper_style}",
             svg {
                 "aria-hidden": "true",
-                width: "{total}",
-                height: "{total}",
+                width: if responsive { "100%".to_string() } else { format!("{total}") },
+                height: if responsive { "100%".to_string() } else { format!("{total}") },
                 view_box: "0 0 {total} {total}",
-                class: "absolute inset-0",
+                class: "{svg_class}",
                 defs {
                     linearGradient {
                         id: "{gradient_id}",
@@ -108,6 +133,7 @@ pub fn StoryRing(
 fn segment_stroke(segment: RingSegment, gradient_id: &str) -> String {
     match segment {
         RingSegment::Unseen => format!("url(#{gradient_id})"),
+        RingSegment::CloseFriends => CLOSE_FRIENDS_COLOR.to_string(),
         RingSegment::Seen => SEEN_COLOR.to_string(),
     }
 }
@@ -183,5 +209,12 @@ mod tests {
         assert!(d.starts_with("M 33.000 3.000"), "path was {d}");
         // And one sweeping 90° clockwise ends at (cx + r, cy).
         assert!(d.ends_with("A 30 30 0 0 1 63.000 33.000"), "path was {d}");
+    }
+
+    #[test]
+    fn close_friends_segment_uses_emerald_stroke() {
+        assert_eq!(segment_stroke(RingSegment::CloseFriends, "g1"), CLOSE_FRIENDS_COLOR);
+        assert_eq!(segment_stroke(RingSegment::Unseen, "g1"), "url(#g1)");
+        assert_eq!(segment_stroke(RingSegment::Seen, "g1"), SEEN_COLOR);
     }
 }

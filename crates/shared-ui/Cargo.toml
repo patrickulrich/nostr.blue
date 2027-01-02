@@ -1,0 +1,137 @@
+[package]
+name = "nostrblue-shared-ui"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Reusable Nostr UI widgets, ComposerShell primitives, ViewerShell, Shared Reader Kit, and NostrEntityEmbedRegistry for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web"]
+marketplace = ["nostrblue-core/marketplace"]
+code_hosting = ["nostrblue-core/code_hosting"]
+scripture = ["nostrblue-core/scripture"]
+ai_chat = ["nostrblue-core/ai_chat"]
+chess = ["nostrblue-core/chess"]
+weather = ["nostrblue-core/weather"]
+places = ["nostrblue-core/places"]
+podcasts = ["nostrblue-core/podcasts"]
+nests = ["nostrblue-core/nests"]
+mostro = ["nostrblue-core/mostro"]
+play_services = ["nostrblue-core/play_services", "nostrblue-platform/play_services"]
+android_auto = ["nostrblue-core/android_auto", "nostrblue-platform/android_auto"]
+direct_digital_payments = ["nostrblue-core/direct_digital_payments"]
+external_payment_uris = ["nostrblue-core/external_payment_uris", "nostrblue-platform/external_payment_uris"]
+e2e = ["nostrblue-core/e2e"]
+cashu = ["nostrblue-core/cashu", "nostrblue-protocol/cashu"]
+scruple = ["nostrblue-core/scruple"]
+bch = ["nostrblue-core/bch"]
+btc = ["nostrblue-core/btc"]
+spark = ["nostrblue-core/spark"]
+full = [
+    "nostrblue-core/full",
+    "marketplace",
+    "code_hosting",
+    "scripture",
+    "ai_chat",
+    "chess",
+    "weather",
+    "places",
+    "podcasts",
+    "nests",
+    "mostro",
+    "direct_digital_payments",
+    "external_payment_uris",
+]
+mobile_platform = ["nostrblue-core/mobile_platform", "nostrblue-platform/mobile_platform"]
+web = [
+    "nostrblue-core/web",
+    "nostrblue-platform/web",
+    "dioxus/web",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+    "external_payment_uris",
+]
+native = ["nostrblue-core/native", "nostrblue-platform/native"]
+desktop = ["nostrblue-core/desktop", "nostrblue-platform/desktop", "dioxus/desktop", "native"]
+mobile = ["nostrblue-core/mobile", "nostrblue-platform/mobile", "dioxus/mobile", "native", "mobile_platform"]
+playstore = [
+    "nostrblue-core/playstore",
+    "nostrblue-platform/playstore",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+    "play_services",
+    "android_auto",
+]
+
+[dependencies]
+nostrblue-core = { path = "../core", default-features = false }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-services-api = { path = "../services-api", default-features = false }
+nostrblue-icons = { path = "../icons" }
+nostrblue-ui = { path = "../ui" }
+
+dioxus = { workspace = true, features = ["router", "lib"] }
+dioxus-stores = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-sdk = { workspace = true }
+nostr-blossom = { workspace = true }
+ammonia = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true, default-features = true }
+futures = { workspace = true }
+hex = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
+qrcode = { version = "0.15", default-features = false }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }
+
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "HtmlVideoElement",
+    "HtmlCanvasElement",
+    "CanvasRenderingContext2d",
+    "ImageData",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MediaTrackConstraints",
+    "Navigator",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+    "MessageEvent",
+    "ErrorEvent",
+    "File",
+    "FileList",
+    "FileReader",
+    "Blob",
+    "Event",
+    "EventTarget",
+    "KeyboardEvent",
+    "DomRect",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rqrr = "0.11"

@@ -21,7 +21,7 @@ pub fn InlineReactionPicker(props: InlineReactionPickerProps) -> Element {
     let mut failed_images: Signal<HashSet<String>> = use_signal(HashSet::new);
     rsx! {
         div {
-            class: "flex items-center gap-0.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-full shadow-lg px-2 py-1",
+            class: "flex items-center gap-0.5 bg-card border border-border rounded-full shadow-lg px-2 py-1",
             onclick: move |e| e.stop_propagation(),
             for (idx , reaction) in preferred_reactions.iter().enumerate() {
                 {
@@ -56,7 +56,7 @@ pub fn InlineReactionPicker(props: InlineReactionPickerProps) -> Element {
                                         props.on_reaction.call(reaction_for_click.to_reaction_emoji());
                                     },
                                     if url_str.is_empty() || has_error {
-                                        span { class: "text-xs text-gray-500", "{title_text}" }
+                                        span { class: "text-xs text-muted-foreground", "{title_text}" }
                                     } else {
                                         img {
                                             src: "{url_str}",
@@ -75,9 +75,10 @@ pub fn InlineReactionPicker(props: InlineReactionPickerProps) -> Element {
                 }
             }
             if let Some(on_settings) = props.on_settings {
-                div { class: "ml-1 pl-1 border-l border-gray-200 dark:border-gray-600",
+                div { class: "ml-1 pl-1 border-l border-border",
                     button {
-                        class: "p-0.5 hover:bg-gray-100 dark:hover:bg-gray-700 rounded transition text-gray-400 hover:text-gray-600 dark:hover:text-gray-300",
+                        r#type: "button",
+                        class: "p-1 hover:bg-accent rounded-full transition text-muted-foreground hover:text-foreground cursor-pointer",
                         title: "Customize reactions",
                         onclick: move |_| {
                             on_settings.call(());

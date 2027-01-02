@@ -188,7 +188,7 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
                         };
                         is_authenticated.then(move || rsx! {
                             if let Some(err) = &toggle_err {
-                                p { class: "text-sm text-red-500", "{err}" }
+                                p { class: "text-sm text-destructive", "{err}" }
                             }
                             button {
                                 class: "{button_class}",
@@ -219,7 +219,7 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
                             div {
                                 key: "{idx}-{emoji.shortcode}",
                                 class: "flex flex-col items-center gap-1",
-                                div { class: "h-12 w-12 rounded-lg bg-white flex items-center justify-center p-1.5",
+                                div { class: "h-12 w-12 rounded-lg bg-muted/60 border border-border/60 flex items-center justify-center p-1.5",
                                     img {
                                         src: "{emoji.image_url}",
                                         alt: ":{emoji.shortcode}:",

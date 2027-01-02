@@ -1,0 +1,27 @@
+use dioxus_core::Task;
+fn bad_dioxus_core() { let _ = dioxus::dioxus_core::NoOpMutations; }
+fn bad_image_data(_evt: Event<ImageData>) { let _ = _evt.load_error(); }
+fn bad_onmount() { let _ = rsx! { div { onmount: move |_| {} } }; }
+fn bad_env() { let _ = std::env::var("DIOXUS_ASSET_ROOT"); }
+pub struct Portal { pub id: u32 }
+#[derive(Clone, Store)]
+pub struct BadPubStore {
+    pub ok_field: u32,
+    private_field: u32,
+    pub(crate) crate_field: u32,
+}
+// Safe cases that must NOT be flagged:
+fn ok_cases() {
+    let _ = dioxus::core::Runtime::try_current();
+    let mut load_error = Some("Payments & Wallets Portal");
+    let _ = "ctx.getImageData(0, 0, 1, 1)";
+    let _ = rsx! { div { onmounted: move |_| {} } };
+}
+#[derive(Clone, Store)]
+struct PrivateModuleStore {
+    selected: u32,
+}
+#[derive(Clone, Store)]
+pub struct GoodPubStore {
+    pub ok: u32,
+}

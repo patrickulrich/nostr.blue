@@ -16,7 +16,14 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  DX_VERSION: 0.7.11
+  # Keep RUST_VERSION synced with `dtolnay/rust-toolchain@<version>` below.
+  RUST_VERSION: '1.100.1'
+  DX_VERSION: '0.7.12'
+  WASM_BINDGEN_VERSION: '0.2.128'
+  BINARYEN_VERSION: 'version_127'
+  ZSP_VERSION: '2.2.0'
+  # Verified SHA-256 of official zsp-2.2.0-linux-amd64.tar.gz (tag v2.2.0, commit d9193ccbb2c45e84afd6c4902bbeedcf5011067f).
+  ZSP_LINUX_AMD64_SHA256: '0e0861ee2ec8f63dad759c625e8af29be81c622141809c65b7a1b8a66cc71102'
   NODE_VERSION: '24'
   RELEASE_NOTES: "Automated release from main."
 
@@ -24,6 +31,7 @@ jobs:
   metadata:
     name: Resolve Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -46,20 +54,23 @@ jobs:
     name: Build Web
     runs-on: ubuntu-latest
     needs: metadata
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
+
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo
+      - name: Cache Cargo registry
         uses: actions/cache@v5
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -76,47 +87,93 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build CSS and JS assets
-        run: npm run build:all
+      - name: Install protobuf compiler and clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang
+
+      - name: Install wasm-bindgen and wasm-opt
+        run: ./scripts/ci/install-wasm-tools.sh
+
+      # Build all 7 sidecars on `/mnt` scratch and reclaim scratch space BEFORE
+      # allocating `/mnt/swapfile` for the main Fat LTO + wasm-split build.
+      - name: Build all 7 lazy WASM worker sidecars on scratch disk
+        run: |
+          SCRATCH_DIR="$(./scripts/ci/scratch-dir.sh sidecar-target)"
+          trap 'rm -rf "$SCRATCH_DIR"' EXIT
+          export CARGO_TARGET_DIR="$SCRATCH_DIR"
+          export CC_wasm32_unknown_unknown=clang
+          ./scripts/build-scruple-wasm.sh
+          ./scripts/build-spark-wasm.sh
+          ./scripts/build-qr-wasm.sh
+          ./scripts/build-marmot-wasm.sh
+          ./scripts/build-bch-wasm.sh
+          ./scripts/build-btc-wasm.sh
+          ./scripts/build-cashu-wasm.sh
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
+        run: ./scripts/ci/install-dx.sh
 
-      - name: Build with Dioxus
-        # --debug-symbols=false: dx 0.7.11 defaults it to true, which makes
-        # wasm-opt run with --debuginfo; binaryen then aborts parsing
-        # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
-        # silently ships the unoptimized wasm. With strip mode both the
-        # bundled binaryen v127 and newer versions succeed.
-        run: dx build --release --debug-symbols=false
+      - name: Verify e2e feature is never enabled in production
+        run: |
+          if grep -qE 'default\s*=.*"e2e"' Cargo.toml; then
+            echo "ERROR: e2e feature must never be in default features" >&2
+            exit 1
+          fi
+
+      - name: Build with Dioxus (progressive wasm-split)
+        env:
+          BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
+        run: ./scripts/build-web-split.sh
+
+      - name: Enforce WASM gzip bundle size budget & vertical leakage gate
+        # Uses the shared budget in `scripts/wasm-budget.env` (matching ci.yml).
+        run: WASM_REQUIRE_SPLIT=1 ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
 
       - name: Mirror index.html to 404.html for SPA routing
         run: cp ./target/dx/nostrblue/release/web/public/index.html ./target/dx/nostrblue/release/web/public/404.html
 
+      - name: Ensure & strictly verify Digital Asset Links in Pages output
+        run: |
+          mkdir -p ./target/dx/nostrblue/release/web/public/.well-known
+          cp ./public/.well-known/assetlinks.json ./target/dx/nostrblue/release/web/public/.well-known/assetlinks.json
+          ./scripts/verify-assetlinks.sh --strict ./target/dx/nostrblue/release/web/public/.well-known/assetlinks.json
+
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: ./target/dx/nostrblue/release/web/public
 
   linux-build:
     name: Build Linux AppImage
+    # Intentionally pinned to ubuntu-24.04 (glibc 2.39) rather than floating
+    # ubuntu-latest so shipped AppImages keep broad Linux distro compatibility.
     runs-on: ubuntu-24.04
     needs: metadata
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+      - name: Free runner disk space
+        run: ./scripts/ci/free-disk-space.sh
 
-      - name: Cache Cargo
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache Cargo registry
         uses: actions/cache@v5
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -134,6 +191,8 @@ jobs:
         run: npm ci
 
       - name: Build CSS and JS assets
+        env:
+          ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
       - name: Install Linux desktop dependencies
@@ -152,6 +211,7 @@ jobs:
             desktop-file-utils \
             cmake \
             pkg-config \
+            protobuf-compiler \
             libglib2.0-dev \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
@@ -160,6 +220,7 @@ jobs:
             libayatana-appindicator3-dev \
             libxdo-dev \
             libasound2-dev \
+            libopus-dev \
             libudev-dev \
             libatk1.0-dev \
             libcairo2-dev \
@@ -169,36 +230,13 @@ jobs:
             "$FUSE_PKG"
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Build AppImage bundle
-        id: build_appimage
-        continue-on-error: true
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
+          BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
         run: dx bundle --platform desktop --package-types appimage --out-dir dist/linux-release --release --no-default-features --features desktop
-
-      - name: Inspect linuxdeploy cache after bundle
-        if: always()
-        run: |
-          ls -l ~/.cache/tauri || true
-          file ~/.cache/tauri/linuxdeploy-x86_64.AppImage || true
-          ls -l ~/.cache/tauri/linuxdeploy-plugin-gtk.sh ~/.cache/tauri/linuxdeploy-plugin-gstreamer.sh || true
-          head -n 5 ~/.cache/tauri/linuxdeploy-plugin-gtk.sh || true
-          APPIMAGE_EXTRACT_AND_RUN=1 ~/.cache/tauri/linuxdeploy-x86_64.AppImage --list-plugins || true
-          APPDIR="$(find target/dx -type d -name '*.AppDir' | head -n1)"
-          echo "APPDIR=$APPDIR"
-          if [ -n "$APPDIR" ]; then
-            APPIMAGE_EXTRACT_AND_RUN=1 ~/.cache/tauri/linuxdeploy-x86_64.AppImage \
-              --verbosity 1 \
-              --appdir "$APPDIR" \
-              --plugin gtk \
-              --output appimage || true
-          fi
-
-      - name: Fail if AppImage bundle failed
-        if: steps.build_appimage.outcome != 'success'
-        run: exit 1
 
       - name: Stage release asset
         run: |
@@ -214,6 +252,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: linux-release
+          retention-days: 7
           path: release-assets/nostrblue-linux-x86_64.AppImage
 
   android-build:
@@ -221,9 +260,19 @@ jobs:
     runs-on: ubuntu-latest
     needs: metadata
     if: github.ref == 'refs/heads/main'
+    timeout-minutes: 90
+    env:
+      # Shared by gradle/actions/setup-gradle@v6 cache restore/save and all Android Gradle steps.
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Free runner disk space (keeping Android SDK)
+        run: ./scripts/ci/free-disk-space.sh --keep-android
+
+      - name: Configure swap headroom
+        run: ./scripts/ci/setup-swap.sh
 
       - name: Setup Java
         uses: actions/setup-java@v5
@@ -232,15 +281,14 @@ jobs:
           java-version: '17'
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
 
-      - name: Cache Cargo
+      - name: Cache Cargo registry
         uses: actions/cache@v5
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -249,7 +297,7 @@ jobs:
             ${{ runner.os }}-release-android-cargo-
 
       - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
@@ -267,7 +315,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip
+          sudo apt-get install -y unzip protobuf-compiler
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -279,10 +327,12 @@ jobs:
         run: npm ci
 
       - name: Build CSS and JS assets
+        env:
+          ALLOW_MISSING_WASM_SIDECARS: '1'
         run: npm run build:all
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
+        run: ./scripts/ci/install-dx.sh
 
       - name: Decode Android keystore
         env:
@@ -297,29 +347,33 @@ jobs:
 
       - name: Build Android release APK
         env:
-          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
           ANDROID_BUILD_MODE: release
           ANDROID_KEYSTORE_FILE: .ci-secrets/android-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_GOOGLE_OAUTH_CLIENT_ID: ${{ vars.ANDROID_GOOGLE_OAUTH_CLIENT_ID }}
+          BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/build-android.sh
 
-      - name: Verify APK metadata
+      - name: Verify FOSS APK metadata & zero-GMS compliance
         run: |
           APK=nostrblue-release.apk
           VERSION="${{ needs.metadata.outputs.version }}"
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
           "$AAPT" dump badging "$APK" > apk-metadata.txt
-          grep -q "package: name='com.nostr.blue'" apk-metadata.txt
+          grep -q "package: name='com.nostr.blue.foss'" apk-metadata.txt
           grep -q "versionName='$VERSION'" apk-metadata.txt
           grep -q "application-label:'nostr.blue'" apk-metadata.txt
+          ./scripts/verify-android-variants.sh --source-only --apk "$APK"
+
+      - name: Clean intermediate Android dx build tree
+        run: rm -rf target/dx/nostrblue/release/android
 
       - name: Build Play Store AAB
         env:
-          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
           ANDROID_BUILD_MODE: release
           ANDROID_KEYSTORE_FILE: .ci-secrets/android-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -329,17 +383,16 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/google-play.sh
 
-      - name: Verify AAB artifact
+      - name: Verify AAB artifact & Play Store compliance
         run: |
           AAB=nostrblue-android-play-store-release.aab
           test -f "$AAB"
           unzip -l "$AAB" > aab-contents.txt
           grep -q "BundleConfig.pb" aab-contents.txt
           grep -q "base/manifest/AndroidManifest.xml" aab-contents.txt
+          ./scripts/verify-android-variants.sh --no-cargo-tree --aab "$AAB"
 
       - name: Validate AAB with bundletool when available
-        env:
-          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
         run: |
           BUNDLETOOL="$(find "$GRADLE_USER_HOME" "$HOME/.gradle" "$HOME/.cache" -type f \( -name 'bundletool-all*.jar' -o -name 'bundletool*.jar' \) 2>/dev/null | head -n1)"
           if [ -n "$BUNDLETOOL" ]; then
@@ -362,6 +415,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: android-release
+          retention-days: 7
           path: |
             release-assets/nostrblue-android-arm64-release.apk
             release-assets/nostrblue-android-play-store-release.aab
@@ -371,6 +425,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [metadata, web-build, linux-build, android-build]
     if: github.ref == 'refs/heads/main'
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -425,26 +480,47 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      - name: Create release
-        id: create_release
+      - name: Create or reuse draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.metadata.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "GitHub release $TAG already exists; leaving it unchanged."
-            echo "created=false" >> "$GITHUB_OUTPUT"
+            echo "GitHub release $TAG already exists (for verified commit $GITHUB_SHA); reconciling assets."
           else
-            gh release create "$TAG" --title "$TAG" --notes "$RELEASE_NOTES" --latest
-            echo "created=true" >> "$GITHUB_OUTPUT"
+            gh release create "$TAG" --draft --title "$TAG" --notes "$RELEASE_NOTES"
+            echo "Created draft GitHub release $TAG."
           fi
 
-      - name: Upload release assets
-        if: steps.create_release.outputs.created == 'true'
+      - name: Upload release assets (idempotent reconciliation)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.metadata.outputs.tag }}
-        run: gh release upload "$TAG" release-upload/*
+        run: gh release upload "$TAG" release-upload/* --clobber
+
+      - name: Verify all expected release assets are attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          ATTACHED="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          echo "Attached assets on $TAG:"
+          printf '%s\n' "$ATTACHED"
+          for expected in \
+            nostrblue-linux-x86_64.AppImage \
+            nostrblue-android-arm64-release.apk \
+            nostrblue-android-play-store-release.aab; do
+            if ! printf '%s\n' "$ATTACHED" | grep -Fxq "$expected"; then
+              echo "ERROR: Expected release asset '$expected' is missing from release $TAG" >&2
+              exit 1
+            fi
+          done
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false --latest
 
   deploy:
     name: Deploy Website
@@ -454,7 +530,67 @@ jobs:
     runs-on: ubuntu-latest
     needs: publish-release
     if: github.ref == 'refs/heads/main'
+    timeout-minutes: 15
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+
+  publish-zapstore:
+    name: Publish FOSS APK to Zapstore
+    runs-on: ubuntu-latest
+    needs: [metadata, android-build, publish-release]
+    # Opt-in gate: set repository variable ENABLE_ZAPSTORE_PUBLISH=true and
+    # secret ZAPSTORE_SIGN_WITH after completing the one-time local `zsp` wizard
+    # and committing `zapstore.yaml` for `com.nostr.blue.foss`.
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_ZAPSTORE_PUBLISH == 'true'
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Verify zapstore.yaml exists
+        run: |
+          if [ ! -f zapstore.yaml ]; then
+            echo "ERROR: zapstore.yaml is missing — run the one-time 'zsp' setup wizard first." >&2
+            exit 1
+          fi
+
+      - name: Download signed FOSS APK artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: android-release
+          path: release-assets
+
+      - name: Install pinned Zapstore CLI (zsp)
+        run: |
+          set -euo pipefail
+          TARBALL="zsp-${ZSP_VERSION}-linux-amd64.tar.gz"
+          URL="https://github.com/zapstore/zsp/releases/download/v${ZSP_VERSION}/${TARBALL}"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 -o "${TMPDIR}/${TARBALL}" "$URL"
+          printf '%s  %s\n' "${ZSP_LINUX_AMD64_SHA256}" "${TMPDIR}/${TARBALL}" | sha256sum -c -
+          tar -xzf "${TMPDIR}/${TARBALL}" -C "${TMPDIR}" zsp
+          sudo install -m 0755 "${TMPDIR}/zsp" /usr/local/bin/zsp
+          INSTALLED_VERSION="$(/usr/local/bin/zsp --version)"
+          echo "Installed zsp: ${INSTALLED_VERSION}"
+          if ! printf '%s' "${INSTALLED_VERSION}" | grep -Fq "${ZSP_VERSION}"; then
+            echo "ERROR: Expected zsp version ${ZSP_VERSION}, got: ${INSTALLED_VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Publish release to Zapstore
+        env:
+          SIGN_WITH: ${{ secrets.ZAPSTORE_SIGN_WITH }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ZAPSTORE_RELAYS: ${{ vars.ZAPSTORE_RELAYS }}
+        run: |
+          if [ -z "$SIGN_WITH" ]; then
+            echo "ERROR: ZAPSTORE_SIGN_WITH secret is not set" >&2
+            exit 1
+          fi
+          if [ -n "${ZAPSTORE_RELAYS:-}" ]; then
+            export RELAYS="${ZAPSTORE_RELAYS}"
+          fi
+          /usr/local/bin/zsp publish zapstore.yaml

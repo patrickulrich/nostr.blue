@@ -5,6 +5,7 @@
 //! the expandable "What is this?" explainers. Keep copy edits here — never
 //! inline explainer strings in the page component.
 
+use crate::components::icons::{ChevronDownIcon, ChevronRightIcon};
 use crate::routes::Route;
 use dioxus::prelude::*;
 
@@ -191,23 +192,28 @@ pub fn SectionExplainer(kind: RelaySectionKind) -> Element {
     rsx! {
         div { class: "mt-1",
             button {
-                class: "inline-flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:underline",
+                r#type: "button",
+                class: "inline-flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
                 onclick: move |_| expanded.set(!expanded()),
-                span { class: "text-[10px]", if expanded() { "▾" } else { "▸" } },
+                if expanded() {
+                    ChevronDownIcon { class: "w-3.5 h-3.5".to_string() }
+                } else {
+                    ChevronRightIcon { class: "w-3.5 h-3.5".to_string() }
+                }
                 "What is this?"
             }
             if expanded() {
-                div { class: "mt-2 p-3 bg-blue-50 dark:bg-blue-950/30 border border-blue-100 dark:border-blue-900 rounded-lg text-sm text-gray-700 dark:text-gray-300 space-y-2",
+                div { class: "mt-2 p-3 bg-blue-500/8 border border-blue-500/20 rounded-xl text-sm text-muted-foreground space-y-2",
                     p { "{info.explainer}" }
                     if let Some(count) = info.recommended_count {
-                        p { class: "font-medium text-gray-900 dark:text-white", "{count}" }
+                        p { class: "font-medium text-foreground", "{count}" }
                     }
                     if !info.examples.is_empty() {
                         div { class: "flex flex-wrap gap-2",
                             for example in info.examples {
                                 span {
                                     key: "{example.url}",
-                                    class: "inline-flex items-center gap-1 px-2 py-0.5 bg-white dark:bg-gray-800 border border-blue-200 dark:border-blue-800 rounded text-xs",
+                                    class: "inline-flex items-center gap-1 px-2 py-0.5 bg-card border border-border rounded-lg text-xs text-foreground",
                                     span { class: "font-mono", "{example.url}" }
                                     span { class: "text-muted-foreground", "({example.note})" }
                                 }

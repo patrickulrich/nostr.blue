@@ -4,6 +4,7 @@
 use super::exercise_type_icon::ExerciseTypeIcon;
 use crate::components::icons::DumbbellIcon;
 use crate::components::{RichContent, SensitiveContent};
+use crate::hooks::use_author_metadata;
 use crate::stores::profiles;
 use crate::utils::format::format_relative_time_or;
 use crate::utils::nip36;
@@ -14,26 +15,17 @@ use nostr::event::Event as NostrEvent;
 
 #[component]
 pub fn ExerciseTemplateCard(event: NostrEvent) -> Element {
-    let template = match nip101e::parse_exercise_template(&event) {
-        Ok(t) => t,
-        Err(_) => return rsx! {},
+    let parsed_template = nip101e::parse_exercise_template(&event);
+    let author_pubkey = if parsed_template.is_ok() {
+        event.pubkey.to_string()
+    } else {
+        String::new()
     };
-    let author_pubkey = event.pubkey.to_string();
-    let author_pubkey_for_metadata = author_pubkey.clone();
     let author_pubkey_for_display = author_pubkey.clone();
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
-    let _metadata_task = use_future(move || {
-        let pubkey_str = author_pubkey_for_metadata.clone();
-        async move {
-            // Sanctioned profile pipeline (cache → DB → indexers); the old
-            // sdk_compat::fetch_metadata path could not reach indexers.
-            if let Ok(profile) =
-                crate::stores::profiles::fetch_profile(pubkey_str.clone()).await
-            {
-                author_metadata.set(Some(profiles::profile_to_metadata(&profile)));
-            }
-        }
-    });
+    let author_metadata = use_author_metadata(author_pubkey);
+    let Ok(template) = parsed_template else {
+        return rsx! {};
+    };
     let title = template
         .title
         .clone()
@@ -60,7 +52,7 @@ pub fn ExerciseTemplateCard(event: NostrEvent) -> Element {
     let author_name = author_metadata
         .read()
         .as_ref()
-        .and_then(crate::stores::profiles::display_name_or_name)
+        .and_then(profiles::display_name_or_name)
         .unwrap_or_else(|| truncate_pubkey(&author_pubkey_for_display));
     let time_ago = format_relative_time_or(event.created_at.as_secs(), "now");
     let is_cardio = template

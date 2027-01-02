@@ -49,7 +49,10 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
         all_lists
             .read()
             .iter()
-            .filter(|list| list.kind == NAMED_PEOPLE)
+            .filter(|list| {
+                list.kind == NAMED_PEOPLE
+                    && list.identifier != nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG
+            })
             .cloned()
             .collect::<Vec<_>>()
     });
@@ -58,8 +61,7 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
     let mut person_metadata = use_signal(move || profiles::get_profile(&person_pubkey));
     let profile_fetch_version = use_stale_guard();
     use_effect(use_reactive((&person_pubkey_for_effect,), move |(pk,)| {
-        let _ = profiles::PROFILE_CACHE.read();
-        person_metadata.set(profiles::get_profile(&pk));
+        person_metadata.set(profiles::get_profile_tracked(&pk));
     }));
     use_effect(use_reactive((&person_pubkey_for_effect,), move |(pk,)| {
         let version = profile_fetch_version.bump();
@@ -72,23 +74,19 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
             }
         });
     }));
-    let person_pubkey_for_display = props.person_pubkey.clone();
-    let person_name = use_memo(move || {
+    let person_name = use_memo(use_reactive((&props.person_pubkey,), move |(pk,)| {
         person_metadata
             .read()
             .as_ref()
             .and_then(crate::stores::profiles::display_name_or_name)
             .unwrap_or_else(|| {
-                if person_pubkey_for_display.chars().count() >= 12 {
-                    person_pubkey_for_display
-                        .chars()
-                        .take(12)
-                        .collect::<String>()
+                if pk.chars().count() >= 12 {
+                    pk.chars().take(12).collect::<String>()
                 } else {
-                    person_pubkey_for_display.clone()
+                    pk.clone()
                 }
             })
-    });
+    }));
     let on_close = props.on_close;
     let on_added = props.on_added;
     let person_pk = props.person_pubkey.clone();
@@ -103,6 +101,14 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
                 return;
             }
         };
+        if list.kind == NAMED_PEOPLE
+            && list.identifier == nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG
+        {
+            error_msg.set(Some(
+                "Close Friends is encrypted; manage it from the Close Friends dialog.".to_string(),
+            ));
+            return;
+        }
         let is_private = *add_as_private.read();
         let pubkey = person_pk.clone();
         loading.set(true);
@@ -188,12 +194,12 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
         Modal {
             open: modal_shown,
             size: ModalSize::Md,
-            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
+            on_close: move |_| {
                 if !*loading.read() {
-                props.on_close.call(());
+                    props.on_close.call(());
                 }
-            })),
+            },
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-xl font-bold", "Add to List" }
                 button {
@@ -259,6 +265,9 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
                                         } else {
                                             people_lists.read().iter().find(|l| l.id == value).cloned()
                                         };
+                                        if list.as_ref().is_some_and(|l| l.has_private_content) {
+                                            add_as_private.set(true);
+                                        }
                                         selected_list.set(list);
                                     },
                                     option { value: "", "Choose a list..." }

@@ -1,47 +1,40 @@
-use dioxus::prelude::*;
+//! Root compatibility shim over `nostrblue_core::lifecycle` Quick AI state.
+//!
+//! Root callers construct `AiContextPayload` with `source_route: Option<Route>`;
+//! this shim converts `Route` into a zero-`Route` `RoutePath` and writes to
+//! `nostrblue_core::lifecycle::ACTIVE_QUICK_AI_CONTEXT` so `main.wasm` never
+//! statically links `nostrblue-ai-chat`.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AiChatSeedPayload {
-    pub source: String,
-    pub title_hint: Option<String>,
-    pub message: String,
+use crate::routes::Route;
+use nostrblue_core::RoutePath;
+
+#[allow(unused_imports)]
+pub use nostrblue_core::lifecycle::{
+    close_quick_ai_payload as close_quick_ai, AiContextKind, AiQuickPrompt,
+    ACTIVE_QUICK_AI_CONTEXT,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiContextPayload {
+    pub kind: AiContextKind,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub excerpt: String,
+    pub system_context: String,
+    pub source_route: Option<Route>,
+    pub suggested_prompts: Vec<AiQuickPrompt>,
+    pub auto_prompt: Option<String>,
 }
 
-pub static PENDING_AI_CHAT_SEED: GlobalSignal<Option<AiChatSeedPayload>> = Signal::global(|| None);
-
-fn store_pending_seed(pending: &mut Option<AiChatSeedPayload>, payload: AiChatSeedPayload) {
-    *pending = Some(payload);
-}
-
-fn take_pending_seed(pending: &mut Option<AiChatSeedPayload>) -> Option<AiChatSeedPayload> {
-    pending.take()
-}
-
-pub fn queue_ai_chat_seed(payload: AiChatSeedPayload) {
-    PENDING_AI_CHAT_SEED.with_mut(|pending| store_pending_seed(pending, payload));
-}
-
-pub fn take_ai_chat_seed() -> Option<AiChatSeedPayload> {
-    PENDING_AI_CHAT_SEED.with_mut(take_pending_seed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{store_pending_seed, take_pending_seed, AiChatSeedPayload};
-
-    #[test]
-    fn queued_seed_is_consumed_once() {
-        let mut pending = None;
-
-        let payload = AiChatSeedPayload {
-            source: "bible".to_string(),
-            title_hint: Some("John 3:16".to_string()),
-            message: "Bible passage: John 3:16".to_string(),
-        };
-
-        store_pending_seed(&mut pending, payload.clone());
-
-        assert_eq!(take_pending_seed(&mut pending), Some(payload));
-        assert_eq!(take_pending_seed(&mut pending), None);
-    }
+pub fn open_quick_ai(payload: AiContextPayload) {
+    nostrblue_core::lifecycle::open_quick_ai_payload(nostrblue_core::lifecycle::QuickAiPayload {
+        kind: payload.kind,
+        title: payload.title,
+        subtitle: payload.subtitle,
+        excerpt: payload.excerpt,
+        system_context: payload.system_context,
+        source_path: payload.source_route.map(|r| RoutePath(r.to_string())),
+        suggested_prompts: payload.suggested_prompts,
+        auto_prompt: payload.auto_prompt,
+    });
 }

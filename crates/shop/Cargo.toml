@@ -1,0 +1,98 @@
+[package]
+name = "nostrblue-shop"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.96.1"
+authors = ["Patrick Ulrich"]
+description = "Decentralized Marketplace vertical (NIP-99, Event Markets, read-only NIP-15, multi-asset checkout & seller studio) for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web"]
+ai_chat = ["nostrblue-core/ai_chat", "nostrblue-shared-ui/ai_chat"]
+direct_digital_payments = [
+    "nostrblue-core/direct_digital_payments",
+    "nostrblue-shared-ui/direct_digital_payments",
+]
+external_payment_uris = [
+    "nostrblue-core/external_payment_uris",
+    "nostrblue-shared-ui/external_payment_uris",
+    "nostrblue-platform/external_payment_uris",
+]
+cashu = ["nostrblue-core/cashu", "nostrblue-shared-ui/cashu"]
+bch = ["nostrblue-core/bch", "nostrblue-shared-ui/bch"]
+scruple = ["nostrblue-core/scruple", "nostrblue-shared-ui/scruple"]
+spark = ["nostrblue-core/spark", "nostrblue-shared-ui/spark"]
+mobile_platform = [
+    "nostrblue-core/mobile_platform",
+    "nostrblue-shared-ui/mobile_platform",
+    "nostrblue-platform/mobile_platform",
+]
+web = [
+    "nostrblue-core/web",
+    "nostrblue-shared-ui/web",
+    "nostrblue-platform/web",
+    "nostrblue-services-api/web",
+    "dioxus/web",
+]
+native = [
+    "nostrblue-core/native",
+    "nostrblue-shared-ui/native",
+    "nostrblue-platform/native",
+    "nostrblue-services-api/native",
+]
+desktop = [
+    "nostrblue-core/desktop",
+    "nostrblue-shared-ui/desktop",
+    "nostrblue-platform/desktop",
+    "nostrblue-services-api/desktop",
+    "dioxus/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-core/mobile",
+    "nostrblue-shared-ui/mobile",
+    "nostrblue-platform/mobile",
+    "nostrblue-services-api/mobile",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-core/playstore",
+    "nostrblue-shared-ui/playstore",
+    "nostrblue-platform/playstore",
+    "nostrblue-services-api/playstore",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+
+[dependencies]
+nostrblue-core = { path = "../core", default-features = false, features = ["marketplace"] }
+nostrblue-shared-ui = { path = "../shared-ui", default-features = false, features = ["marketplace"] }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-services-api = { path = "../services-api", default-features = false }
+nostrblue-icons = { path = "../icons" }
+nostrblue-ui = { path = "../ui" }
+
+bitcoin_hashes = { workspace = true }
+chrono = { workspace = true, default-features = true }
+dioxus = { workspace = true, features = ["router", "lib"] }
+dioxus-stores = { workspace = true }
+futures = { workspace = true }
+geohash = { workspace = true }
+hex = { workspace = true }
+lightning-invoice = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+universal-time = { workspace = true }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }

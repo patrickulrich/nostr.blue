@@ -1,0 +1,46 @@
+[workspace]
+
+[package]
+name = "nostrblue-scruple-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.1"
+license = "MIT"
+description = "Unified lazy-loaded Web Worker WASM sidecar running Scruple SIP-0002 eCash, Winterfell FRI STARK proving, L1 On-Chain HD/Electrum/Multisig, and Mode-2 observer verification for nostr.blue"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+console_error_panic_hook = "0.1"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+getrandom = { version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-scruple = { path = "../scruple", features = ["native-prover"] }
+secp256k1 = { version = "0.30", default-features = false, features = ["lowmemory"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+universal-time = { version = "0.3", features = ["std"] }
+wasm-bindgen = "=0.2.128"
+wasm-bindgen-futures = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "none"
+
+[profile.dev.package.winterfell]
+opt-level = 3
+
+[profile.dev.package.scruple-cash-zk]
+opt-level = 3
+
+[patch.crates-io]
+nostr-blossom = { path = "../../vendor/nostr-blossom" }
