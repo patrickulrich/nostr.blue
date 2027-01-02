@@ -46,14 +46,25 @@ pub fn MarmotNew() -> Element {
     let our_pk = auth.pubkey.clone().unwrap_or_default().to_ascii_lowercase();
     drop(auth);
 
-    // Ensure Marmot engine is initialized on direct entry to `/marmot/new`.
+    let marmot_opted_in = *nostrblue_core::lifecycle::MARMOT_OPTED_IN.read();
+    let vault_ready = {
+        use nostrblue_core::lifecycle::MarmotReadinessStateStoreExt;
+        *nostrblue_core::lifecycle::MARMOT_READINESS_STATE
+            .resolve()
+            .vault_initialized()
+            .read()
+    };
+    let mut enabling_marmot = use_signal(|| false);
+
+    // Ensure Marmot engine is initialized on direct entry to `/marmot/new`
+    // ONLY when the user has opted into Marmot (`P0-9`).
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let relays_applied = *relay::USER_RELAYS_APPLIED.read();
     let init_guard = use_stale_guard();
     use_effect(use_reactive(
-        (&is_auth, &has_signer, &relays_applied),
-        move |(authed, signer_ready, relays_ready)| {
-            if !authed || !signer_ready || !relays_ready {
+        (&is_auth, &has_signer, &relays_applied, &marmot_opted_in, &vault_ready),
+        move |(authed, signer_ready, relays_ready, opted_in, ready)| {
+            if !authed || !signer_ready || !relays_ready || !opted_in || !ready {
                 return;
             }
             let stamp = init_guard.bump();
@@ -256,6 +267,59 @@ pub fn MarmotNew() -> Element {
             }
         });
     });
+
+    if is_auth && !marmot_opted_in {
+        return rsx! {
+            div { class: "min-h-screen bg-background text-foreground flex items-center justify-center p-6",
+                div { class: "max-w-md w-full rounded-2xl border border-border bg-card p-6 space-y-4 text-center",
+                    div { class: "w-12 h-12 mx-auto rounded-2xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center",
+                        LockIcon { class: "w-6 h-6".to_string() }
+                    }
+                    h2 { class: "text-base font-bold text-foreground",
+                        "Enable Marmot to Start an MLS Chat"
+                    }
+                    p { class: "text-xs text-muted-foreground leading-relaxed",
+                        "Marmot encrypted chats are opt-in so your signer is never prompted without asking. Enable Marmot once to sign your device proofs (kind 450/490) and publish KeyPackages (kind 30443)."
+                    }
+                    div { class: "flex items-center justify-center gap-2",
+                        button {
+                            r#type: "button",
+                            disabled: *enabling_marmot.read(),
+                            class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                            onclick: move |_| {
+                                if *enabling_marmot.peek() {
+                                    return;
+                                }
+                                enabling_marmot.set(true);
+                                let toast = toast;
+                                spawn(async move {
+                                    if let Some(port) = marmot_ui_port() {
+                                        match port.enable_marmot_and_setup().await {
+                                            Ok(()) => toast.success(
+                                                "Marmot encrypted chats enabled".to_string(),
+                                                ToastOptions::new(),
+                                            ),
+                                            Err(e) => toast.error(
+                                                format!("Marmot setup failed: {e}"),
+                                                ToastOptions::new(),
+                                            ),
+                                        }
+                                    }
+                                    enabling_marmot.set(false);
+                                });
+                            },
+                            if *enabling_marmot.read() { "Enabling…" } else { "Enable Marmot" }
+                        }
+                        Link {
+                            to: route_paths::dms(),
+                            class: "px-3.5 py-2 rounded-xl border border-border hover:bg-accent text-xs font-medium text-foreground",
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+        };
+    }
 
     rsx! {
         ComposerShell {

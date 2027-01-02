@@ -30,6 +30,13 @@ pub(super) fn render_account_info() -> Element {
     #[cfg_attr(not(feature = "web"), allow(unused_mut))]
     let mut copy_status = use_signal(|| None::<String>);
     let mut logout_error = use_signal(|| None::<String>);
+    let mut show_logout_wipe_confirm = use_signal(|| false);
+    let mut logout_busy = use_signal(|| false);
+    let has_local_private_key = matches!(
+        auth.login_method,
+        Some(auth_store::LoginMethod::PrivateKey)
+    );
+    let has_marmot_groups = !nostrblue_core::lifecycle::MARMOT_GROUPS.read().is_empty();
     let mut roster = use_signal(crate::stores::account_roster::load_roster);
     let mut switching = use_signal(|| false);
     let mut pow_bits = use_signal(crate::stores::publish_queue::signing::default_pow_difficulty);
@@ -470,10 +477,17 @@ pub(super) fn render_account_info() -> Element {
             }
             button {
                 r#type: "button",
-                class: "w-full px-4 py-3 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-xl font-medium transition",
+                disabled: *logout_busy.read(),
+                class: "w-full px-4 py-3 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-xl font-medium transition disabled:opacity-50",
                 onclick: move |_| {
+                    if has_local_private_key || has_marmot_groups {
+                        show_logout_wipe_confirm.set(true);
+                        return;
+                    }
                     let nav = navigator();
+                    logout_busy.set(true);
                     spawn(async move {
+                        crate::stores::social::marmot_store::prepare_sign_out_push_removals().await;
                         match auth_store::logout().await {
                             Ok(()) => {
                                 logout_error.set(None);
@@ -484,9 +498,43 @@ pub(super) fn render_account_info() -> Element {
                                 logout_error.set(Some(e));
                             }
                         }
+                        logout_busy.set(false);
                     });
                 },
-                "Logout"
+                if *logout_busy.read() { "Signing out…" } else { "Logout" }
+            }
+            if *show_logout_wipe_confirm.read() {
+                nostrblue_ui::ConfirmModal {
+                    title: "Back Up Your Key Before Signing Out".to_string(),
+                    message: if has_local_private_key {
+                        "Signing out clears your local private key and this device's encrypted MLS session keys. Make sure you have saved your nsec / ncryptsec backup (and linked another device if you want to keep Marmot chats) before continuing.".to_string()
+                    } else {
+                        "Signing out clears this device's local encrypted Marmot MLS session keys. Link another device first if you want to keep your encrypted chat history.".to_string()
+                    },
+                    confirm_text: Some("Sign Out & Clear Local Keys".to_string()),
+                    cancel_text: Some("Cancel — Back Up First".to_string()),
+                    destructive: true,
+                    on_cancel: move |_| show_logout_wipe_confirm.set(false),
+                    on_confirm: move |_| {
+                        show_logout_wipe_confirm.set(false);
+                        let nav = navigator();
+                        logout_busy.set(true);
+                        spawn(async move {
+                            crate::stores::social::marmot_store::prepare_sign_out_push_removals().await;
+                            match auth_store::logout().await {
+                                Ok(()) => {
+                                    logout_error.set(None);
+                                    nav.push(Route::Home { list: String::new() });
+                                }
+                                Err(e) => {
+                                    log::error!("{}", e);
+                                    logout_error.set(Some(e));
+                                }
+                            }
+                            logout_busy.set(false);
+                        });
+                    },
+                }
             }
             if let Some(error) = logout_error.read().as_ref() {
                 div { class: "rounded-xl bg-destructive/10 border border-destructive/30 p-3 text-sm text-destructive",

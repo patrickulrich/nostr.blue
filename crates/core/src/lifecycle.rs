@@ -2551,9 +2551,35 @@ pub static MARMOT_KEY_PACKAGE_REF: GlobalSignal<Option<String>> = Signal::global
 /// arrivals mark the room read immediately instead of firing OS notifications.
 pub static ACTIVE_MLS_GROUP: GlobalSignal<Option<String>> = Signal::global(|| None);
 
-/// True while the user is actively viewing any `/marmot/*` route so live
-/// `kind 445` subscriptions stay mounted even if Marmot is toggled off in `/dms`.
+/// True while the user is actively viewing any `/marmot/*` route.
 pub static ACTIVE_MARMOT_WORKSPACE: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Reactive mirror of whether `ChatFeedType::Marmot` is opted in for the active
+/// account (`DM_PREFS.enabled_chat_feeds`). Lives in `nostrblue-core` so
+/// `crates/marmot-ui` (chunk #18) and `sidebar_store` read opt-in state cleanly
+/// with zero static edge back into `main.wasm`.
+pub static MARMOT_OPTED_IN: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Startup prerequisite and readiness snapshot for opted-in Marmot accounts.
+/// Every field is strictly `pub` for Dioxus 0.8 `#[derive(Store)]` compliance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
+pub struct MarmotReadinessState {
+    pub checked: bool,
+    pub enabled: bool,
+    pub has_signer: bool,
+    pub has_nip65_relays: bool,
+    pub has_dm_inbox_relays: bool,
+    pub has_blossom_servers: bool,
+    pub vault_initialized: bool,
+    pub key_packages_ready: bool,
+    pub needs_setup_action: bool,
+    pub missing_items: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+/// Global Marmot startup prerequisite & readiness store (cleared on logout).
+pub static MARMOT_READINESS_STATE: GlobalStore<MarmotReadinessState> =
+    Global::new(MarmotReadinessState::default);
 
 /// Delivery state for an optimistic or queued outbound Marmot MLS message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2590,10 +2616,111 @@ pub static MARMOT_PAIRING_STATUS: GlobalSignal<Option<MarmotPairingStatus>> = Si
 pub static MARMOT_PEER_PQ_ALERTS: GlobalSignal<Vec<MarmotPeerPqKeyAlert>> =
     Signal::global(Vec::new);
 
+/// Non-blocking history sync completeness notice for a Marmot group (e.g.,
+/// relay pagination hit page bounds or an intermediate MLS epoch gap was seen).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotHistoryNotice {
+    pub mls_group_id_hex: String,
+    pub kind: String,
+    pub detail: String,
+    pub created_at: u64,
+}
+
+/// Automatic `kind 1159` rejoin state for an unrecoverable Marmot group copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarmotGroupRejoinStatus {
+    #[default]
+    Inactive,
+    Pending {
+        attempts: u32,
+    },
+    Parked {
+        attempts: u32,
+    },
+}
+
 /// O(1) per-group reactive store of actionable MLS alerts (`quarantined`,
 /// `unrecoverable`, `pending_commit_recovered`, `queued_intent_refused`, etc.).
 pub static MARMOT_GROUP_ALERTS: GlobalEntityStore<String, Vec<MarmotGroupAlert>> =
     Global::new(|| EntityMap::new(256));
+
+/// O(1) per-group reactive store of non-blocking history truncation / epoch gap
+/// notices surfaced by Marmot sync.
+pub static MARMOT_HISTORY_NOTICES: GlobalEntityStore<String, Vec<MarmotHistoryNotice>> =
+    Global::new(|| EntityMap::new(256));
+
+/// O(1) per-group reactive store of automatic `kind 1159` rejoin progress.
+pub static MARMOT_REJOIN_STATUS: GlobalEntityStore<String, MarmotGroupRejoinStatus> =
+    Global::new(|| EntityMap::new(256));
+
+/// O(1) per-group reactive store of MIP-05 `marmot-push-v2` token gossip status.
+pub static MARMOT_PUSH_GOSSIP_STATUS: GlobalEntityStore<
+    String,
+    nostrblue_protocol::marmot_types::MarmotPushGossipGroupStatus,
+> = Global::new(|| EntityMap::new(256));
+
+/// Per-group imported-history provenance & live transfer status (`kind 473`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotHistoryImportState {
+    /// Active transfer device label while a Blossom overflow bundle is downloading.
+    pub in_progress_label: Option<String>,
+    /// Chronological provenance batches recorded for this group's timeline.
+    pub batches: Vec<nostrblue_protocol::marmot_types::MarmotHistoryImportBatch>,
+}
+
+/// O(1) per-group reactive store of imported-history provenance and transfer notices.
+pub static MARMOT_IMPORT_STATE: GlobalEntityStore<String, MarmotHistoryImportState> =
+    Global::new(|| EntityMap::new(256));
+
+/// Account-wide unrecognized sign-ins & high-severity compromise warnings (`P1-5`).
+/// All fields are strictly `pub` for Dioxus 0.8 `#[derive(Store)]` compliance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
+pub struct MarmotSignInAlertsStore {
+    pub unrecognized_sign_ins: Vec<nostrblue_protocol::marmot_types::MarmotUnrecognizedSignIn>,
+    pub compromise_warnings: Vec<nostrblue_protocol::marmot_types::MarmotCompromiseWarningItem>,
+}
+
+/// Reactive store of unrecognized sign-ins & compromise warnings (cleared on logout).
+pub static MARMOT_SIGN_IN_ALERTS: GlobalStore<MarmotSignInAlertsStore> =
+    Global::new(MarmotSignInAlertsStore::default);
+
+/// Live per-device post-link chat enrollment & `kind 473` history transfer progress.
+/// All fields are strictly `pub` for Dioxus 0.8 `#[derive(Store)]` compliance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
+pub struct MarmotDeviceSyncProgress {
+    pub active: bool,
+    pub target_slot_hex: Option<String>,
+    pub target_label: Option<String>,
+    pub total_chats: usize,
+    pub synced_chats: usize,
+    pub history_sent_chats: usize,
+    pub chats_closed_to_linked_devices: Vec<String>,
+    pub leftover_chats: Vec<String>,
+    pub status_message: Option<String>,
+}
+
+/// Reactive post-link device sync progress store (cleared on logout).
+pub static MARMOT_DEVICE_SYNC_PROGRESS: GlobalStore<MarmotDeviceSyncProgress> =
+    Global::new(MarmotDeviceSyncProgress::default);
+
+/// Approval-sheet options captured when confirming SAS device pairing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarmotPairingApprovalOptions {
+    pub peer_label: Option<String>,
+    pub add_to_all_chats: bool,
+    pub bring_history: bool,
+}
+
+impl Default for MarmotPairingApprovalOptions {
+    fn default() -> Self {
+        Self {
+            peer_label: None,
+            add_to_all_chats: true,
+            bring_history: true,
+        }
+    }
+}
 
 /// O(1) per-group reactive store of queued (`AcceptedPending`) or ambiguous
 /// (`CompletionUnknown`) outbound MLS sends.
@@ -2635,7 +2762,9 @@ pub struct DecryptedGroupAvatar {
 /// `crates/marmot-ui` (split chunk #18) invokes `marmot_store` and `dms` prefs
 /// without statically linking root stores into `nostrblue-marmot-ui`.
 pub trait MarmotUiPort: Send + Sync {
-    // Engine & KeyPackages
+    // Engine, opt-in & KeyPackages
+    fn enable_marmot_and_setup(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn finish_marmot_setup(&self) -> LocalBoxFuture<'static, Result<(), String>>;
     fn ensure_initialized(&self) -> LocalBoxFuture<'static, Result<(), String>>;
     fn publish_own_key_package(&self) -> LocalBoxFuture<'static, Result<String, String>>;
     fn rotate_key_package(&self) -> LocalBoxFuture<'static, Result<String, String>>;
@@ -2690,6 +2819,11 @@ pub trait MarmotUiPort: Send + Sync {
         description: Option<String>,
         relays: Option<Vec<String>>,
     ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn update_group_blossom_endpoints(
+        &self,
+        group_id: String,
+        endpoints: Vec<String>,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
     fn set_admin_pubkeys(
         &self,
         group_id: String,
@@ -2725,7 +2859,12 @@ pub trait MarmotUiPort: Send + Sync {
         group_id: String,
     ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
     fn retry_group_hydration(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn retry_group_rejoin(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<MarmotGroupRejoinStatus, String>>;
     fn dismiss_group_alert(&self, group_id: &str, index: usize);
+    fn dismiss_history_notice(&self, group_id: &str);
     fn retry_pending_send(
         &self,
         group_id: String,
@@ -2792,6 +2931,13 @@ pub trait MarmotUiPort: Send + Sync {
         bytes: Vec<u8>,
         mime_type: String,
         filename: String,
+        caption: String,
+        reply_to: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn send_group_media_batch(
+        &self,
+        group_id: String,
+        items: Vec<(Vec<u8>, String, String)>,
         caption: String,
         reply_to: Option<String>,
     ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
@@ -2865,12 +3011,43 @@ pub trait MarmotUiPort: Send + Sync {
         &self,
         device_group_id_hex: Option<String>,
     ) -> LocalBoxFuture<'static, Result<Option<MarmotPairingStatus>, String>>;
+    fn pairing_confirm_sas_with_options(
+        &self,
+        device_group_id_hex: Option<String>,
+        options: MarmotPairingApprovalOptions,
+    ) -> LocalBoxFuture<'static, Result<Option<MarmotPairingStatus>, String>>;
+    fn pairing_report_sas_mismatch(
+        &self,
+    ) -> LocalBoxFuture<'static, Result<Option<MarmotPairingStatus>, String>>;
     fn pairing_cancel(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn check_sign_in_alerts(
+        &self,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotSignInAlertsSnapshot, String>,
+    >;
+    fn respond_to_unrecognized_sign_in(
+        &self,
+        slot_id_hex: String,
+        action: String,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotSignInAlertsSnapshot, String>,
+    >;
+    fn dismiss_compromise_warning(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn get_device_security_summary(
+        &self,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotDeviceSecuritySummary, String>,
+    >;
+    fn reset_device_group_for_repair(&self) -> LocalBoxFuture<'static, Result<(), String>>;
 
     // Per-room read state, drafts & preferences
     fn mark_group_read(&self, group_id: &str);
     fn mark_all_groups_read(&self);
     fn group_unread_count(&self, group_id: &str) -> u32;
+    fn group_last_read_ts(&self, group_id: &str) -> u64;
     fn room_notification_mode(&self, room_key: &str) -> ChatNotificationMode;
     fn set_room_notification_mode(&self, room_key: &str, mode: ChatNotificationMode);
     fn is_room_pinned(&self, room_key: &str) -> bool;

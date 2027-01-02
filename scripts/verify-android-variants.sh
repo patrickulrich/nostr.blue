@@ -154,6 +154,9 @@ for flavor in ("mobile", "playstore"):
 
     ET.fromstring(text)
     for required_attr in (
+        'android:allowBackup="false"',
+        'android:fullBackupContent="@xml/backup_rules"',
+        'android:dataExtractionRules="@xml/data_extraction_rules"',
         'android:launchMode="singleTask"',
         'android:autoVerify="true"',
         'android:host="nostr.blue"',
@@ -162,7 +165,7 @@ for flavor in ("mobile", "playstore"):
         'android:name="android.intent.action.SEND_MULTIPLE"',
     ):
         if required_attr not in text:
-            raise SystemExit(f"{flavor} merged manifest missing required deep-link/share declaration: {required_attr}")
+            raise SystemExit(f"{flavor} merged manifest missing required deep-link/backup/share declaration: {required_attr}")
     if flavor == "mobile":
         if "com.google.android.gms" in text:
             raise SystemExit("mobile merged manifest must not reference com.google.android.gms")
@@ -187,6 +190,35 @@ for flavor in ("mobile", "playstore"):
         for scheme in ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash", "scruple-ecash", "bitcoincash", "spark"):
             if f'android:scheme="{scheme}"' in text:
                 raise SystemExit(f"playstore merged manifest must not declare crypto scheme {scheme}")
+
+# Verify 9-domain Android OS backup & device-transfer exclusion hardening
+expected_domains = {
+    "root", "file", "database", "sharedpref", "external",
+    "device_root", "device_file", "device_database", "device_sharedpref",
+}
+der_root = ET.fromstring(Path("android/res/xml/data_extraction_rules.xml").read_text(encoding="utf-8"))
+for section in ("cloud-backup", "device-transfer"):
+    sec_el = der_root.find(section)
+    if sec_el is None:
+        raise SystemExit(f"data_extraction_rules.xml missing <{section}>")
+    found_domains = {
+        el.attrib.get("domain")
+        for el in sec_el.findall("exclude")
+        if el.attrib.get("path") == "."
+    }
+    missing = expected_domains - found_domains
+    if missing:
+        raise SystemExit(f"data_extraction_rules.xml <{section}> missing excluded domains: {sorted(missing)}")
+
+br_root = ET.fromstring(Path("android/res/xml/backup_rules.xml").read_text(encoding="utf-8"))
+br_domains = {
+    el.attrib.get("domain")
+    for el in br_root.findall("exclude")
+    if el.attrib.get("path") == "."
+}
+br_missing = expected_domains - br_domains
+if br_missing:
+    raise SystemExit(f"backup_rules.xml missing excluded domains: {sorted(br_missing)}")
 PY
     pass "Merged XML manifests validated for both mobile and playstore flavors"
 

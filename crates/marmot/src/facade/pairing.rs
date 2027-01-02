@@ -1,5 +1,26 @@
 use super::*;
 
+/// Pending pairing sessions expire automatically after 1 hour (`P1-5`).
+const PENDING_PAIRING_TIMEOUT_SECS: u64 = 3_600;
+
+fn end_reason_to_failure_code(reason: &EndReason) -> String {
+    match reason {
+        EndReason::MismatchedCode | EndReason::Cancelled(CancelReason::MismatchedCode) => {
+            "codes_differ".to_string()
+        }
+        EndReason::Timeout | EndReason::Cancelled(CancelReason::Timeout) => {
+            "timed_out".to_string()
+        }
+        EndReason::UserCancelled => "user_cancelled".to_string(),
+        EndReason::Cancelled(_) | EndReason::AnsweredElsewhere => {
+            "cancelled_elsewhere".to_string()
+        }
+        EndReason::MismatchedCommitment
+        | EndReason::MismatchedConfirm
+        | EndReason::InvalidKey => "security_mismatch".to_string(),
+    }
+}
+
 impl MdkAccountSession {
     // -----------------------------------------------------------------------
     // Device pairing (`marmot-pairing` SAS verification)
@@ -35,6 +56,7 @@ impl MdkAccountSession {
         let kind = msg.kind();
         let content = msg.to_content();
         self.pairing_new = Some(pairing);
+        self.pairing_started_at = Some(now_secs);
 
         let status = MarmotPairingStatus {
             session_id_hex,
@@ -47,6 +69,8 @@ impl MdkAccountSession {
             device_group_id_hex: None,
             competing_requests: false,
             ready_to_link_group: false,
+            failure_reason: None,
+            started_at: Some(now_secs),
         };
         Ok((Some(status), Some(kind), Some(content), Vec::new()))
     }
@@ -109,35 +133,43 @@ impl MdkAccountSession {
                 .linked()
                 .map(|l| hex::encode(l.device_group_id.as_slice()));
 
-            let (phase, outbound, linked_for_expect, is_ended) = match ev {
+            let (phase, outbound, linked_for_expect, is_ended, failure_reason) = match ev {
                 NewDeviceEvent::Reveal(reveal) => (
                     "comparing".to_string(),
                     Some(PairingMessage::Reveal(reveal)),
                     None,
                     false,
+                    None,
                 ),
-                NewDeviceEvent::PeerConfirmed => ("peer_confirmed".to_string(), None, None, false),
+                NewDeviceEvent::PeerConfirmed => {
+                    ("peer_confirmed".to_string(), None, None, false, None)
+                }
                 NewDeviceEvent::Linked { confirm, link } => (
                     "linked".to_string(),
                     Some(PairingMessage::Confirm(confirm)),
                     Some(link),
                     false,
+                    None,
                 ),
-                NewDeviceEvent::Ended { cancel, .. } => (
+                NewDeviceEvent::Ended { reason, cancel } => (
                     "ended".to_string(),
                     cancel.map(PairingMessage::Cancel),
                     None,
                     true,
+                    Some(end_reason_to_failure_code(&reason)),
                 ),
                 NewDeviceEvent::Ignored(_) => return Ok((None, None, None, Vec::new())),
             };
+            let started_at = self.pairing_started_at;
             let partition_ops = if let Some(ref link) = linked_for_expect {
                 // Persist `DeviceGroupWelcomeExpectation` BEFORE returning `Confirm (455)`.
                 let ops = self.persist_device_group_welcome_expectation(link, now_secs)?;
                 self.pairing_new = None;
+                self.pairing_started_at = None;
                 ops
             } else if is_ended {
                 self.pairing_new = None;
+                self.pairing_started_at = None;
                 self.withdraw_pending_device_group_expectation()
             } else {
                 Vec::new()
@@ -161,6 +193,8 @@ impl MdkAccountSession {
                         .or(device_group_id_hex),
                     competing_requests: false,
                     ready_to_link_group: false,
+                    failure_reason,
+                    started_at,
                 }),
                 out_kind,
                 out_content,
@@ -181,6 +215,7 @@ impl MdkAccountSession {
                 competing,
             } => {
                 self.active_existing_session_id = Some(session_id);
+                self.pairing_started_at = Some(now_secs);
                 let live = existing
                     .live_requests(now_secs)
                     .into_iter()
@@ -199,6 +234,8 @@ impl MdkAccountSession {
                     device_group_id_hex: None,
                     competing_requests: competing,
                     ready_to_link_group: false,
+                    failure_reason: None,
+                    started_at: Some(now_secs),
                 };
                 Ok((Some(status), None, None, Vec::new()))
             }
@@ -220,6 +257,8 @@ impl MdkAccountSession {
                     device_group_id_hex: None,
                     competing_requests: competing,
                     ready_to_link_group: false,
+                    failure_reason: None,
+                    started_at: self.pairing_started_at,
                 };
                 Ok((Some(status), None, None, Vec::new()))
             }
@@ -231,6 +270,7 @@ impl MdkAccountSession {
                     .filter(|(sid, _)| *sid == link.session_id)
                     .map(|(_, slot)| slot)
                     .filter(|slot| !slot.eq_ignore_ascii_case(&own_slot_hex));
+                let started_at = self.pairing_started_at.take();
                 let status = MarmotPairingStatus {
                     session_id_hex: hex::encode(link.session_id.as_bytes()),
                     role: "existing_device".to_string(),
@@ -244,11 +284,15 @@ impl MdkAccountSession {
                     device_group_id_hex: Some(hex::encode(link.device_group_id.as_slice())),
                     competing_requests: false,
                     ready_to_link_group: true,
+                    failure_reason: None,
+                    started_at,
                 };
                 Ok((Some(status), None, None, Vec::new()))
             }
             ExistingDeviceEvent::Ended {
-                session_id, cancel, ..
+                session_id,
+                reason,
+                cancel,
             } => {
                 if self
                     .pairing_peer_slot
@@ -257,6 +301,7 @@ impl MdkAccountSession {
                 {
                     self.pairing_peer_slot = None;
                 }
+                let started_at = self.pairing_started_at.take();
                 let (out_kind, out_content) = match cancel.map(PairingMessage::Cancel) {
                     Some(m) => (Some(m.kind()), Some(m.to_content())),
                     None => (None, None),
@@ -272,6 +317,8 @@ impl MdkAccountSession {
                     device_group_id_hex: None,
                     competing_requests: false,
                     ready_to_link_group: false,
+                    failure_reason: Some(end_reason_to_failure_code(&reason)),
+                    started_at,
                 };
                 Ok((Some(status), out_kind, out_content, Vec::new()))
             }
@@ -361,6 +408,8 @@ impl MdkAccountSession {
                 device_group_id_hex: None,
                 competing_requests: false,
                 ready_to_link_group: false,
+                failure_reason: None,
+                started_at: self.pairing_started_at,
             }),
             Some(msg.kind()),
             Some(msg.to_content()),
@@ -396,6 +445,8 @@ impl MdkAccountSession {
                             device_group_id_hex: None,
                             competing_requests: false,
                             ready_to_link_group: false,
+                            failure_reason: None,
+                            started_at: self.pairing_started_at,
                         }),
                         None,
                         None,
@@ -407,6 +458,7 @@ impl MdkAccountSession {
                     let partition_ops =
                         self.persist_device_group_welcome_expectation(&link, now_secs)?;
                     self.pairing_new = None;
+                    let started_at = self.pairing_started_at.take();
                     let msg = PairingMessage::Confirm(confirm);
                     return Ok((
                         Some(MarmotPairingStatus {
@@ -420,6 +472,8 @@ impl MdkAccountSession {
                             device_group_id_hex: Some(hex::encode(link.device_group_id.as_slice())),
                             competing_requests: false,
                             ready_to_link_group: false,
+                            failure_reason: None,
+                            started_at,
                         }),
                         Some(msg.kind()),
                         Some(msg.to_content()),
@@ -479,6 +533,8 @@ impl MdkAccountSession {
                 device_group_id_hex: Some(hex::encode(gid.as_slice())),
                 competing_requests: false,
                 ready_to_link_group: false,
+                failure_reason: None,
+                started_at: self.pairing_started_at,
             }),
             Some(msg.kind()),
             Some(msg.to_content()),
@@ -486,10 +542,116 @@ impl MdkAccountSession {
         ))
     }
 
+    /// Report that the 7-emoji SAS verification codes differ (`CodesDiffer`),
+    /// sending a `Cancel(MismatchedCode)` wire event so the peer distinguishes
+    /// an active MITM/mismatch warning from an ordinary cancel.
+    pub fn pairing_report_sas_mismatch(&mut self, now_secs: u64) -> Result<PairingStepOutcome, String> {
+        self.last_known_now_secs = now_secs;
+        let partition_ops = self.withdraw_pending_device_group_expectation();
+        self.pairing_peer_ciphersuite = None;
+        self.pairing_peer_slot = None;
+        let started_at = self.pairing_started_at.take();
+
+        if let Some(mut new_dev) = self.pairing_new.take() {
+            let sid_hex = hex::encode(new_dev.session_id().as_bytes());
+            let cancel = new_dev
+                .reject_match(now_secs)
+                .ok()
+                .or_else(|| new_dev.cancel())
+                .map(PairingMessage::Cancel);
+            let (k, c) = match cancel {
+                Some(m) => (Some(m.kind()), Some(m.to_content())),
+                None => (None, None),
+            };
+            return Ok((
+                Some(MarmotPairingStatus {
+                    session_id_hex: sid_hex,
+                    role: "new_device".to_string(),
+                    phase: "ended".to_string(),
+                    sas_emojis: Vec::new(),
+                    peer_key_package_event_id_hex: None,
+                    peer_key_package_ref_hex: None,
+                    peer_slot_hex: None,
+                    device_group_id_hex: None,
+                    competing_requests: false,
+                    ready_to_link_group: false,
+                    failure_reason: Some("codes_differ".to_string()),
+                    started_at,
+                }),
+                k,
+                c,
+                partition_ops,
+            ));
+        }
+
+        if let Some(session_id) = self.active_existing_session_id.take()
+            && let Some(existing) = self.pairing_existing.as_mut()
+        {
+            let sid_hex = hex::encode(session_id.as_bytes());
+            let cancel = existing
+                .reject_link(&session_id, now_secs)
+                .ok()
+                .or_else(|| existing.cancel(&session_id))
+                .map(PairingMessage::Cancel);
+            let (k, c) = match cancel {
+                Some(m) => (Some(m.kind()), Some(m.to_content())),
+                None => (None, None),
+            };
+            return Ok((
+                Some(MarmotPairingStatus {
+                    session_id_hex: sid_hex,
+                    role: "existing_device".to_string(),
+                    phase: "ended".to_string(),
+                    sas_emojis: Vec::new(),
+                    peer_key_package_event_id_hex: None,
+                    peer_key_package_ref_hex: None,
+                    peer_slot_hex: None,
+                    device_group_id_hex: None,
+                    competing_requests: false,
+                    ready_to_link_group: false,
+                    failure_reason: Some("codes_differ".to_string()),
+                    started_at,
+                }),
+                k,
+                c,
+                partition_ops,
+            ));
+        }
+
+        Ok((None, None, None, partition_ops))
+    }
+
+    /// Expire any in-flight SAS pairing session older than 1 hour (`LinkFailed`).
+    pub(super) fn expire_stale_pairing_sessions(&mut self, now_secs: u64) {
+        if let Some(ref mut new_dev) = self.pairing_new
+            && (new_dev.expire(now_secs).is_some()
+                || self
+                    .pairing_started_at
+                    .is_some_and(|s| now_secs >= s.saturating_add(PENDING_PAIRING_TIMEOUT_SECS)))
+        {
+            self.pairing_new = None;
+            self.pairing_started_at = None;
+            let _ = self.withdraw_pending_device_group_expectation();
+        }
+        if let Some(ref mut existing) = self.pairing_existing {
+            let _ = existing.expire(now_secs);
+            if self
+                .pairing_started_at
+                .is_some_and(|s| now_secs >= s.saturating_add(PENDING_PAIRING_TIMEOUT_SECS))
+            {
+                self.active_existing_session_id = None;
+                self.pairing_peer_slot = None;
+                self.pairing_peer_ciphersuite = None;
+                self.pairing_started_at = None;
+            }
+        }
+    }
+
     pub fn pairing_cancel(&mut self) -> Result<PairingStepOutcome, String> {
         let partition_ops = self.withdraw_pending_device_group_expectation();
         self.pairing_peer_ciphersuite = None;
         self.pairing_peer_slot = None;
+        self.pairing_started_at = None;
         if let Some(mut new_dev) = self.pairing_new.take() {
             let cancel = new_dev.cancel().map(PairingMessage::Cancel);
             let (k, c) = match cancel {
@@ -522,6 +684,39 @@ impl MdkAccountSession {
         relays: Vec<String>,
         now_secs: u64,
     ) -> Result<MarmotDeviceLinkResult, String> {
+        self.pairing_link_device_commit_with_options(
+            device_group_id_hex,
+            peer_kp_event,
+            peer_slot_hex,
+            relays,
+            now_secs,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+        )
+    }
+
+    /// Full options variant of [`Self::pairing_link_device_commit`] carrying
+    /// real platform names, user-editable labels, and `add_to_all_chats` /
+    /// `bring_history` settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pairing_link_device_commit_with_options(
+        &mut self,
+        device_group_id_hex: &str,
+        peer_kp_event: Event,
+        peer_slot_hex: &str,
+        relays: Vec<String>,
+        now_secs: u64,
+        own_label: Option<String>,
+        own_platform: Option<String>,
+        peer_label: Option<String>,
+        peer_platform: Option<String>,
+        add_to_all_chats: bool,
+        bring_history: bool,
+    ) -> Result<MarmotDeviceLinkResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(device_group_id_hex)?;
         if peer_kp_event.verify().is_err() {
@@ -534,6 +729,14 @@ impl MdkAccountSession {
         {
             return Err("peer KeyPackage event does not belong to this account".to_string());
         }
+        let peer_client_tag = peer_kp_event.tags.iter().find_map(|t| {
+            let s = t.as_slice();
+            if s.first().map(String::as_str) == Some("client") {
+                s.get(1).cloned().filter(|v| !v.trim().is_empty())
+            } else {
+                None
+            }
+        });
         let (parsed, _, _) = Self::parse_valid_peer_candidates(&[peer_kp_event], &[], now_secs);
         let Some((peer_kp, peer_meta, parsed_slot_id, _)) = parsed.into_iter().next() else {
             return Err("peer KeyPackage is invalid or expired".to_string());
@@ -555,16 +758,24 @@ impl MdkAccountSession {
         let mut peer_rename_id = [0u8; 16];
         getrandom::getrandom(&mut peer_rename_id)
             .map_err(|e| format!("entropy error: {e}"))?;
+        let resolved_peer_label = peer_label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Linked Device".to_string());
+        let resolved_peer_platform = peer_platform
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "linked".to_string());
         let peer_entry = DeviceEntryV1 {
-            label: "Linked Device".to_string(),
+            label: resolved_peer_label,
             rename_id: Some(peer_rename_id),
-            client: KEY_PACKAGE_CLIENT_NAME.to_string(),
-            platform: "linked".to_string(),
+            client: peer_client_tag.unwrap_or_else(|| KEY_PACKAGE_CLIENT_NAME.to_string()),
+            platform: resolved_peer_platform,
             linked_at: now_secs,
             linked_by: Some(self.primary_kp_slot),
             settings: DeviceSettingsV1 {
-                add_to_all_chats: true,
-                bring_history: false,
+                add_to_all_chats,
+                bring_history,
                 keep_while_inactive: true,
             },
             status: DeviceStatusV1::Active,
@@ -649,24 +860,41 @@ impl MdkAccountSession {
         getrandom::getrandom(&mut leaf_tag_key).map_err(|e| format!("entropy error: {e}"))?;
         let mut founder_rename_id = [0u8; 16];
         getrandom::getrandom(&mut founder_rename_id).map_err(|e| format!("entropy error: {e}"))?;
+        // Use the device group's actual ciphersuite for the founder's
+        // `announced_key_package` (falling back to primary `0x0001` only if absent).
         let own_announced_kp = self
             .storage
-            .key_package_lifecycle(CIPHERSUITE_CLASSICAL_0X0001)
+            .key_package_lifecycle(u16::from(suite))
             .ok()
             .flatten()
-            .and_then(|l| l.current_key_package_ref);
+            .and_then(|l| l.current_key_package_ref)
+            .or_else(|| {
+                self.storage
+                    .key_package_lifecycle(CIPHERSUITE_CLASSICAL_0X0001)
+                    .ok()
+                    .flatten()
+                    .and_then(|l| l.current_key_package_ref)
+            });
         let own_history_key = self
             .engine()
             .ok()
             .and_then(|e| e.history_public_key_for_ciphersuite(suite).ok());
+        let resolved_own_label = own_label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Primary Device".to_string());
+        let resolved_own_platform = own_platform
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "primary".to_string());
         let mut devices = BTreeMap::new();
         devices.insert(
             self.primary_kp_slot,
             DeviceEntryV1 {
-                label: "Primary Device".to_string(),
+                label: resolved_own_label,
                 rename_id: Some(founder_rename_id),
                 client: KEY_PACKAGE_CLIENT_NAME.to_string(),
-                platform: "primary".to_string(),
+                platform: resolved_own_platform,
                 linked_at: now_secs,
                 linked_by: None,
                 settings: DeviceSettingsV1 {
@@ -755,6 +983,15 @@ impl MdkAccountSession {
         let _ = self
             .engine_mut()?
             .set_device_tag_group(Some(created_gid.clone()));
+        if is_post_quantum_ciphersuite_id(u16::from(suite)) {
+            let _ = self.storage.update_pq_seed_state(|st| {
+                st.holds_account_key = true;
+                st.seed_hold_until = None;
+            });
+        }
+        let _ = self.storage.with_small_state_mut(|_, _, schedule| {
+            schedule.started = true;
+        });
         let effects = self.drain_effects(now_secs)?;
         let groups = self.list_groups();
         let partition_ops = self

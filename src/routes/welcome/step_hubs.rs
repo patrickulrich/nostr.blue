@@ -26,6 +26,7 @@ pub(super) fn WelcomeFeatureHubsStep(state: WelcomeFlowState) -> Element {
     let mut step = state.step;
     let discovery = state.discovery;
     let mut enabled_hubs = state.enabled_hubs;
+    let mut welcome_marmot_enabled = state.welcome_marmot_enabled;
     let mut selected_faith_traditions = state.selected_faith_traditions;
     let mut publish_missing_defaults = state.publish_missing_defaults;
     let draft_blossom_servers = state.draft_blossom_servers;
@@ -88,7 +89,9 @@ pub(super) fn WelcomeFeatureHubsStep(state: WelcomeFlowState) -> Element {
                     {
                         let id = preset.id.to_string();
                         let is_faith = preset.id == "faith";
+                        let is_messaging = preset.id == "messaging";
                         let active = enabled_hubs.read().contains(&id);
+                        let marmot_on = *welcome_marmot_enabled.read();
                         rsx! {
                             div {
                                 key: "{preset.id}",
@@ -115,6 +118,36 @@ pub(super) fn WelcomeFeatureHubsStep(state: WelcomeFlowState) -> Element {
                                     div {
                                         p { class: "text-xs font-semibold text-foreground", "{preset.title}" }
                                         p { class: "text-[11px] text-muted-foreground", "{preset.description}" }
+                                    }
+                                }
+                                if is_messaging {
+                                    div {
+                                        class: "pl-6 pt-2 border-t border-border/60 space-y-1",
+                                        "data-testid": "welcome-marmot-opt-in",
+                                        label { class: "cursor-pointer flex items-start gap-2",
+                                            input {
+                                                r#type: "checkbox",
+                                                "data-testid": "welcome-marmot-checkbox",
+                                                class: "mt-0.5 rounded border-border",
+                                                checked: marmot_on,
+                                                onchange: move |evt| {
+                                                    welcome_marmot_enabled.set(evt.checked());
+                                                },
+                                            }
+                                            div { class: "space-y-0.5",
+                                                div { class: "flex flex-wrap items-center gap-1.5",
+                                                    span { class: "text-xs font-semibold text-foreground",
+                                                        "Enable Marmot (MLS) Encrypted Chats"
+                                                    }
+                                                    span { class: "px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold",
+                                                        "Opt-in · PQ"
+                                                    }
+                                                }
+                                                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                                    "Forward-secret & post-quantum MLS groups/1:1s. Enabling signs device proofs (kind 450/490) and publishes KeyPackages (kind 30443) using your NIP-65, DM inbox (10050), and Blossom (10063) lists. /dms stays in your sidebar either way, and you can toggle Marmot off anytime in Settings → Messages."
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 if is_faith && active {
@@ -429,6 +462,7 @@ pub(super) fn WelcomeFeatureHubsStep(state: WelcomeFlowState) -> Element {
                         finish_busy.set(true);
                         finish_error.set(None);
                         let chosen = enabled_hubs.peek().clone();
+                        let want_marmot = *welcome_marmot_enabled.peek();
                         let faith_traditions = selected_faith_traditions.peek().clone();
                         let publish_defaults = *publish_missing_defaults.peek();
                         let disc = discovery.peek().clone();
@@ -477,8 +511,16 @@ pub(super) fn WelcomeFeatureHubsStep(state: WelcomeFlowState) -> Element {
                             #[cfg(not(feature = "scripture"))]
                             let _ = faith_traditions;
 
-                            // Build prioritized sidebar order and initial Fast Pass from selected hubs.
-                            let (ordered, fast_pass_seed) = build_sidebar_and_fast_pass(&chosen);
+                            // Persist explicit Marmot MLS opt-in / opt-out preference from Step 5.
+                            crate::stores::dms::set_feed_enabled(
+                                nostrblue_protocol::messaging_types::ChatFeedType::Marmot,
+                                want_marmot,
+                            );
+
+                            // Build prioritized sidebar order and initial Fast Pass from selected hubs
+                            // (`/dms` stays pinned in the core rail; `Marmot` is included only if opted in).
+                            let (ordered, fast_pass_seed) =
+                                build_sidebar_and_fast_pass(&chosen, want_marmot);
                             let slot_count = *sidebar_store::SIDEBAR_SLOT_COUNT.peek();
                             let _ = sidebar_store::save_sidebar_preferences(ordered, slot_count).await;
 
@@ -562,6 +604,15 @@ pub(super) fn WelcomeFeatureHubsStep(state: WelcomeFlowState) -> Element {
                                             Some(true),
                                         )
                                         .await;
+                                    }
+                                    if want_marmot
+                                        && let Err(e) =
+                                            crate::stores::social::marmot_store::finish_marmot_setup()
+                                                .await
+                                    {
+                                        log::warn!(
+                                            "welcome: Marmot opt-in setup deferred ({e})"
+                                        );
                                     }
                                     let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
                                 },

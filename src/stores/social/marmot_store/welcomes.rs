@@ -216,21 +216,65 @@ pub(super) async fn publish_pending_welcome_with_pow(
         let Some(wrap_ev) = item.gift_wrap_event.clone() else {
             break;
         };
-        let classified = match nostr_client::send_presigned_event_confirmed_classified(
+        let wave = match nostr_client::send_presigned_event_until_acks(
             wrap_ev,
             pending_targets.clone(),
+            1,
             Duration::from_secs(10),
             Duration::from_secs(10),
             false,
         )
         .await
         {
-            Ok(c) => c,
+            Ok(w) => w,
             Err(e) => {
                 last_err = Some(e);
                 break;
             }
         };
+        let classified = wave.initial;
+        if let Some(tail_rx) = wave.tail_rx {
+            let pk_tail = pubkey_hex.to_string();
+            let item_id_tail = item.id.clone();
+            platform_spawn::spawn_forever_catch_unwind("marmot_welcome_wave_tail", async move {
+                if let Ok(tail_res) = tail_rx.await {
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    let newly_accepted = tail_res.accepted_relays();
+                    if newly_accepted.is_empty() {
+                        return;
+                    }
+                    let _guard = outbound_welcomes_mutex().lock().await;
+                    let mut list = load_pending_outbound_welcomes(&pk_tail).await;
+                    let mut changed = false;
+                    list.retain_mut(|w| {
+                        if w.id != item_id_tail {
+                            return true;
+                        }
+                        for url in &newly_accepted {
+                            if !w.accepted_relays.contains(url) {
+                                w.accepted_relays.push(url.clone());
+                                changed = true;
+                            }
+                        }
+                        let all_done = w
+                            .inbox_urls
+                            .iter()
+                            .all(|u| w.accepted_relays.contains(u));
+                        if all_done {
+                            changed = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if changed {
+                        save_pending_outbound_welcomes(&pk_tail, &list).await;
+                    }
+                }
+            });
+        }
 
         let mut pow_rejected_relays: Vec<String> = Vec::new();
         let mut max_requested_pow: Option<u8> = None;
@@ -725,6 +769,7 @@ pub fn dismiss_welcome(wrap_event_id: &str) {
         if let Ok(MarmotWorkerResponse::Mutation(m)) =
             call_marmot_engine(MarmotWorkerRequest::MarkWelcomeHandled {
                 welcome_id_hex: wrap_id.clone(),
+                now_secs: timestamp::now_secs(),
             })
             .await
         {
@@ -1771,6 +1816,61 @@ pub(super) async fn sync_pending_welcomes() -> Result<usize, String> {
     }
 
     Ok(added)
+}
+
+/// Seal and deliver outbound NIP-59 `kind 1159` group-recovery rumors
+/// (`Request` / `Challenge` / `Grant`) to each target peer's `kind 10050`
+/// inbox relays using wave delivery (`send_presigned_event_until_acks`).
+pub(super) async fn dispatch_outbound_recovery_rumors(
+    rumors: Vec<MarmotOutboundRecoveryRumor>,
+    session_gen: u64,
+) {
+    if rumors.is_empty() || !auth_store::session_current(session_gen) {
+        return;
+    }
+    let Some(client) = nostr_client::get_client() else {
+        return;
+    };
+    let Some(active_signer) = signer::get_signer().map(|s| s.as_nostr_signer()) else {
+        return;
+    };
+    for outbound in rumors {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let Ok(peer_pk) = PublicKey::parse(&outbound.recipient_pubkey_hex) else {
+            continue;
+        };
+        let inbox_urls: Vec<String> = dms::inbox_relay_urls_for(&client, peer_pk)
+            .await
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect();
+        if inbox_urls.is_empty() || !auth_store::session_current(session_gen) {
+            continue;
+        }
+        let Ok((wrap, _seal)) =
+            signer::gift_wrap_with_seal(&*active_signer, peer_pk, outbound.rumor).await
+        else {
+            log::debug!(
+                "Failed NIP-59 gift-wrapping kind-1159 recovery rumor for {}",
+                outbound.mls_group_id_hex
+            );
+            continue;
+        };
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let _ = nostr_client::send_presigned_event_until_acks(
+            wrap,
+            inbox_urls,
+            1,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            false,
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]

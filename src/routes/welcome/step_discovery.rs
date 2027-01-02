@@ -138,6 +138,34 @@ pub(super) fn WelcomeBackStep(state: WelcomeFlowState) -> Element {
                         },
                     }
                 }
+                {
+                    let marmot_missing = d.marmot_prerequisites_missing();
+                    let (marmot_ready, marmot_status) = if d.marmot_enabled {
+                        if marmot_missing.is_empty() {
+                            (
+                                true,
+                                if d.marmot_has_pq_kp {
+                                    "Ready (PQ + Classical)".to_string()
+                                } else {
+                                    "Ready".to_string()
+                                },
+                            )
+                        } else {
+                            (false, format!("Needs {}", marmot_missing[0]))
+                        }
+                    } else if d.has_marmot_key_packages {
+                        (true, "Active on another device (Off here)".to_string())
+                    } else {
+                        (true, "Off (opt-in)".to_string())
+                    };
+                    rsx! {
+                        HealthTile {
+                            title: "Marmot (MLS)",
+                            ready: marmot_ready,
+                            status: marmot_status,
+                        }
+                    }
+                }
             }
 
             if cfg!(feature = "bch") && d.has_legacy_bch_wallet_event {

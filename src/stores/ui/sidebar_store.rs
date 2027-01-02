@@ -820,14 +820,16 @@ impl FastPassPreferencesData {
     /// Resolve visible built-in apps AND pinned NIP-5A/5D sites/napplets up to `max_slots`.
     pub fn resolved_entries(&self, is_authenticated: bool) -> Vec<FastPassEntry> {
         let limit = self.normalized_limit();
-        let (faith_active, pinned_sites) = if dioxus::core::Runtime::try_current().is_some() {
-            use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
-            let faith = SETTINGS.resolve().faith().read().is_active();
-            let pinned = crate::stores::nsite::NSITE_PREFS.read().pinned_sites.clone();
-            (faith, pinned)
-        } else {
-            (false, Vec::new())
-        };
+        let (faith_active, marmot_active, pinned_sites) =
+            if dioxus::core::Runtime::try_current().is_some() {
+                use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+                let faith = SETTINGS.resolve().faith().read().is_active();
+                let marmot = *nostrblue_core::lifecycle::MARMOT_OPTED_IN.read();
+                let pinned = crate::stores::nsite::NSITE_PREFS.read().pinned_sites.clone();
+                (faith, marmot, pinned)
+            } else {
+                (false, false, Vec::new())
+            };
         let mut out = Vec::with_capacity(limit);
         let mut seen_ids = std::collections::HashSet::new();
         for raw in &self.items {
@@ -848,6 +850,7 @@ impl FastPassPreferencesData {
                 && !item.is_hidden()
                 && (!item.requires_auth() || is_authenticated)
                 && (item != SidebarItem::Faith || faith_active)
+                && (item != SidebarItem::Marmot || marmot_active)
                 && seen_ids.insert(item.id().to_string())
             {
                 out.push(FastPassEntry::BuiltIn(item));
@@ -998,11 +1001,14 @@ pub fn compute_visible_items(
     items: &[SidebarItem],
     is_authenticated: bool,
 ) -> Vec<SidebarItem> {
-    let faith_active = if dioxus::core::Runtime::try_current().is_some() {
+    let (faith_active, marmot_active) = if dioxus::core::Runtime::try_current().is_some() {
         use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
-        SETTINGS.resolve().faith().read().is_active()
+        (
+            SETTINGS.resolve().faith().read().is_active(),
+            *nostrblue_core::lifecycle::MARMOT_OPTED_IN.read(),
+        )
     } else {
-        false
+        (false, false)
     };
     items
         .iter()
@@ -1010,6 +1016,7 @@ pub fn compute_visible_items(
             !item.is_hidden()
                 && (!item.requires_auth() || is_authenticated)
                 && (**item != SidebarItem::Faith || faith_active)
+                && (**item != SidebarItem::Marmot || marmot_active)
         })
         .cloned()
         .collect()

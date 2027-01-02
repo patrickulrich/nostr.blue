@@ -8,9 +8,11 @@ use nostrblue_core::hooks::{
     use_profile_typeahead, use_stale_guard, use_unsaved_changes,
 };
 use nostrblue_core::lifecycle::{
-    MARMOT_GROUPS, MARMOT_PEER_PQ_ALERTS, MarmotPeerKpStatus, PeerKpAvailability, marmot_ui_port,
+    MARMOT_GROUPS, MARMOT_MESSAGES, MARMOT_PEER_PQ_ALERTS, MarmotPeerKpStatus, PeerKpAvailability,
+    marmot_ui_port,
 };
 use nostrblue_core::route_paths;
+use nostrblue_core::stores::entity_store::EntityStoreExt;
 use nostrblue_core::stores::{auth_store, nostr_client, profiles, relay};
 use nostrblue_icons::{
     AlertTriangleIcon, ArrowLeftIcon, BellIcon, CheckIcon, ClockIcon, CodeBracketIcon, CrownIcon,
@@ -29,8 +31,10 @@ use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
 use crate::MARMOT_CHUNK_SENTINEL;
 use crate::components::group_avatar::MarmotGroupAvatar;
+use crate::components::media_attachment::MarmotMediaAttachmentView;
 use crate::components::message_index::{
-    format_retention_label, resolve_group_display_title, withholds_remote_fetches,
+    extract_imeta_attachments, format_retention_label, resolve_group_display_title,
+    withholds_remote_fetches,
 };
 
 const AVATAR_SPEC: FileSpec = FileSpec {
@@ -56,15 +60,17 @@ pub fn MarmotInfo(group_id: String) -> Element {
     let our_pk = auth.pubkey.clone().unwrap_or_default().to_ascii_lowercase();
     drop(auth);
 
-    // Ensure engine initialization finishes on direct entry to `/marmot/:group_id/info`.
+    // Ensure engine initialization finishes on direct entry to `/marmot/:group_id/info`
+    // ONLY when Marmot is opted in (`P0-9`).
+    let marmot_opted_in = *nostrblue_core::lifecycle::MARMOT_OPTED_IN.read();
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let relays_applied = *relay::USER_RELAYS_APPLIED.read();
     let mut init_settled = use_signal(|| false);
     let init_guard = use_stale_guard();
     use_effect(use_reactive(
-        (&is_auth, &has_signer, &relays_applied),
-        move |(authed, signer_ready, relays_ready)| {
-            if !authed || !signer_ready || !relays_ready {
+        (&is_auth, &has_signer, &relays_applied, &marmot_opted_in),
+        move |(authed, signer_ready, relays_ready, opted_in)| {
+            if !authed || !signer_ready || !relays_ready || !opted_in {
                 return;
             }
             let stamp = init_guard.bump();
@@ -107,6 +113,13 @@ pub fn MarmotInfo(group_id: String) -> Element {
             .map(|g| g.relays.join(", "))
             .unwrap_or_default()
     });
+    let mut edit_blossom = use_signal(|| {
+        group_opt
+            .as_ref()
+            .map(|g| g.blossom_endpoints.join(", "))
+            .unwrap_or_default()
+    });
+    let mut gallery_tab = use_signal(|| "media");
     let mut loaded_gid = use_signal(|| {
         group_opt
             .as_ref()
@@ -183,9 +196,13 @@ pub fn MarmotInfo(group_id: String) -> Element {
         .as_ref()
         .map(|g| g.relays.join(", "))
         .unwrap_or_default();
+    let sync_blossom = group_opt
+        .as_ref()
+        .map(|g| g.blossom_endpoints.join(", "))
+        .unwrap_or_default();
     use_effect(use_reactive(
-        (&sync_gid, &sync_epoch, &sync_name, &sync_desc, &sync_relays),
-        move |(gid_now, _, name, desc, relays)| {
+        (&sync_gid, &sync_epoch, &sync_name, &sync_desc, &sync_relays, &sync_blossom),
+        move |(gid_now, _, name, desc, relays, blossom)| {
             let group_changed = *loaded_gid.peek() != gid_now;
             if group_changed || !*unsaved.is_dirty.peek() {
                 loaded_gid.set(gid_now);
@@ -194,6 +211,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
                 edit_name.set(name);
                 edit_desc.set(desc);
                 edit_relays.set(relays);
+                edit_blossom.set(blossom);
                 unsaved.mark_saved(next_hash);
             }
         },
@@ -488,6 +506,77 @@ pub fn MarmotInfo(group_id: String) -> Element {
                         }
                     }
 
+                    // Per-group 0x800b Encrypted Media Blossom Servers
+                    div { class: "pt-3 border-t border-border/60 space-y-2",
+                        span { class: "text-[11px] font-semibold text-muted-foreground block",
+                            "0x800b Group Blossom Servers (Encrypted Media)"
+                        }
+                        if is_admin && !is_disbanded {
+                            div { class: "flex items-center gap-2",
+                                input {
+                                    r#type: "text",
+                                    value: "{edit_blossom}",
+                                    placeholder: "https://blossom.example.com, https://cdn.example.org",
+                                    class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                                    oninput: move |e| edit_blossom.set(e.value()),
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *busy.read(),
+                                    class: "px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground disabled:opacity-50 cursor-pointer shrink-0",
+                                    onclick: {
+                                        let gid_blossom = gid.clone();
+                                        move |_| {
+                                            let gid = gid_blossom.clone();
+                                            let endpoints: Vec<String> = edit_blossom
+                                                .peek()
+                                                .split([',', '\n', ' '])
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .collect();
+                                            let toast = toast;
+                                            busy.set(true);
+                                            spawn(async move {
+                                                if let Some(port) = marmot_ui_port() {
+                                                    match port
+                                                        .update_group_blossom_endpoints(gid, endpoints)
+                                                        .await
+                                                    {
+                                                        Ok(_) => toast.success(
+                                                            "Group Blossom servers updated (0x800b)".to_string(),
+                                                            ToastOptions::new(),
+                                                        ),
+                                                        Err(e) => toast.error(
+                                                            format!("Blossom update failed: {e}"),
+                                                            ToastOptions::new(),
+                                                        ),
+                                                    }
+                                                }
+                                                busy.set(false);
+                                            });
+                                        }
+                                    },
+                                    "Save Blossom"
+                                }
+                            }
+                        } else if group.blossom_endpoints.is_empty() {
+                            p { class: "text-[11px] text-muted-foreground",
+                                "Using each member's configured Blossom servers."
+                            }
+                        } else {
+                            div { class: "space-y-1",
+                                for ep in group.blossom_endpoints.clone() {
+                                    code {
+                                        key: "blos-{ep}",
+                                        class: "block font-mono text-[11px] px-2.5 py-1.5 rounded-lg bg-muted/40 border border-border/50 truncate text-foreground",
+                                        "{ep}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Live Group Relay Health (`RELAY_HEALTH`-backed, zero client.relays() polling)
                     if !group.relays.is_empty() {
                         {
@@ -618,6 +707,106 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                 }
                             },
                             if is_archived { "Unarchive" } else { "Archive" }
+                        }
+                    }
+                }
+
+                // 2b. Shared Encrypted Media & Files Gallery
+                {
+                    let all_group_msgs = MARMOT_MESSAGES
+                        .resolve()
+                        .get_tracked(&gid)
+                        .unwrap_or_default();
+                    let info_withhold = withholds_remote_fetches(
+                        &group,
+                        &our_pk,
+                        None,
+                        blocked_users.as_deref(),
+                        is_auth,
+                    );
+                    let mut shared_media: Vec<nostrblue_protocol::marmot_media::MarmotMediaAttachment> = Vec::new();
+                    let mut shared_files: Vec<nostrblue_protocol::marmot_media::MarmotMediaAttachment> = Vec::new();
+                    for msg in all_group_msgs.iter().rev() {
+                        if msg.invalidated || msg.is_content_scrubbed() {
+                            continue;
+                        }
+                        for att in extract_imeta_attachments(&msg.tags) {
+                            let is_media = att.media_type.starts_with("image/")
+                                || att.media_type.starts_with("video/")
+                                || att.media_type.starts_with("audio/");
+                            if is_media {
+                                if shared_media.len() < 36 {
+                                    shared_media.push(att);
+                                }
+                            } else if shared_files.len() < 36 {
+                                shared_files.push(att);
+                            }
+                        }
+                    }
+                    let active_tab = *gallery_tab.read();
+                    let has_any = !shared_media.is_empty() || !shared_files.is_empty();
+                    rsx! {
+                        if has_any {
+                            section { class: "rounded-2xl border border-border bg-card p-4 space-y-3",
+                                div { class: "flex items-center justify-between gap-2",
+                                    span { class: "text-sm font-semibold text-foreground",
+                                        "Shared Media & Files"
+                                    }
+                                    div { class: "inline-flex items-center gap-1 p-0.5 rounded-xl bg-muted/60",
+                                        button {
+                                            r#type: "button",
+                                            class: if active_tab == "media" {
+                                                "px-2.5 py-1 rounded-lg bg-background text-foreground text-[11px] font-semibold shadow-xs cursor-pointer"
+                                            } else {
+                                                "px-2.5 py-1 rounded-lg text-muted-foreground hover:text-foreground text-[11px] font-medium cursor-pointer"
+                                            },
+                                            onclick: move |_| gallery_tab.set("media"),
+                                            "Media ({shared_media.len()})"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: if active_tab == "files" {
+                                                "px-2.5 py-1 rounded-lg bg-background text-foreground text-[11px] font-semibold shadow-xs cursor-pointer"
+                                            } else {
+                                                "px-2.5 py-1 rounded-lg text-muted-foreground hover:text-foreground text-[11px] font-medium cursor-pointer"
+                                            },
+                                            onclick: move |_| gallery_tab.set("files"),
+                                            "Files ({shared_files.len()})"
+                                        }
+                                    }
+                                }
+                                if active_tab == "media" {
+                                    if shared_media.is_empty() {
+                                        p { class: "text-xs text-muted-foreground", "No encrypted media shared in this chat yet." }
+                                    } else {
+                                        div { class: "grid grid-cols-2 sm:grid-cols-3 gap-2",
+                                            for att in shared_media {
+                                                MarmotMediaAttachmentView {
+                                                    key: "gal-m-{att.ciphertext_sha256}",
+                                                    group_id: gid.clone(),
+                                                    attachment: att,
+                                                    auto_decrypt: false,
+                                                    withhold_remote: info_withhold,
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if shared_files.is_empty() {
+                                    p { class: "text-xs text-muted-foreground", "No encrypted files shared in this chat yet." }
+                                } else {
+                                    div { class: "space-y-2",
+                                        for att in shared_files {
+                                            MarmotMediaAttachmentView {
+                                                key: "gal-f-{att.ciphertext_sha256}",
+                                                group_id: gid.clone(),
+                                                attachment: att,
+                                                auto_decrypt: false,
+                                                withhold_remote: info_withhold,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -2,7 +2,7 @@
 //!
 //! Controls:
 //! - Enabled messaging protocols in the unified `/dms` inbox & background watchers
-//!   (`NIP-17`, `NIP-04`, `Marmot MLS` ON by default; `NIP-29`, `NIP-28` opt-in)
+//!   (`NIP-17`, `NIP-04` ON by default; `Marmot MLS`, `NIP-29`, `NIP-28` opt-in)
 //! - NIP-29 relay-group inbox layout (`Inline` vs. `GroupedByRelay`)
 //! - Marmot default disappearing message timer (`Off` / `1h` / `24h` / `7d` / `30d` / `90d`)
 //! - Privacy-safe link previews toggle for Marmot chats (default Off)
@@ -54,6 +54,11 @@ pub fn SettingsMessages() -> Element {
     let kp_ready = nostrblue_core::lifecycle::MARMOT_KEY_PACKAGE_REF
         .read()
         .is_some();
+    let marmot_enabled = prefs.enabled_chat_feeds.contains(&ChatFeedType::Marmot);
+    let marmot_readiness = nostrblue_core::lifecycle::MARMOT_READINESS_STATE
+        .read()
+        .clone();
+    let mut marmot_setup_busy = use_signal(|| false);
     let call_prefs = settings_store::SETTINGS.read().calls.clone();
 
     rsx! {
@@ -65,7 +70,7 @@ pub fn SettingsMessages() -> Element {
             // 1. Unified Inbox Protocols
             SettingsSectionCard {
                 title: "Unified Inbox Protocols".to_string(),
-                description: Some("Select which messaging protocols appear in /dms and run background watchers. Standalone workspaces (/marmot, /groups, /chats) remain available even when toggled off here.".to_string()),
+                description: Some("Select which messaging protocols appear in /dms and run background watchers. NIP-17 and NIP-04 are on by default; Marmot MLS, NIP-29, and NIP-28 are opt-in so external signers are never prompted unexpectedly.".to_string()),
                 protocol_tag: Some("Synced · NIP-78".to_string()),
                 icon: Some(rsx! { MessageCircleIcon { class: "w-5 h-5".to_string() } }),
                 tone: SettingsTone::Primary,
@@ -122,10 +127,53 @@ pub fn SettingsMessages() -> Element {
                 tone: SettingsTone::Emerald,
                 header_action: Some(rsx! {
                     SettingsStatusPill {
-                        label: if kp_ready { "KeyPackage active".to_string() } else { "Not published".to_string() },
-                        tone: if kp_ready { SettingsTone::Emerald } else { SettingsTone::Neutral },
+                        label: if !marmot_enabled {
+                            "Off (opt-in)".to_string()
+                        } else if marmot_readiness.needs_setup_action {
+                            "Needs setup".to_string()
+                        } else if kp_ready {
+                            "Ready".to_string()
+                        } else {
+                            "Enabled".to_string()
+                        },
+                        tone: if !marmot_enabled {
+                            SettingsTone::Neutral
+                        } else if marmot_readiness.needs_setup_action {
+                            SettingsTone::Amber
+                        } else if kp_ready {
+                            SettingsTone::Emerald
+                        } else {
+                            SettingsTone::Primary
+                        },
                     }
                 }),
+
+                if marmot_enabled && marmot_readiness.needs_setup_action {
+                    div { class: "p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs mb-3",
+                        div { class: "space-y-0.5 min-w-0 flex-1",
+                            p { class: "font-semibold text-foreground", "Marmot prerequisites incomplete" }
+                            p { class: "text-[11px] text-muted-foreground",
+                                "{marmot_readiness.missing_items.join(\", \")}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *marmot_setup_busy.read(),
+                            class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold disabled:opacity-50 cursor-pointer shrink-0",
+                            onclick: move |_| {
+                                if *marmot_setup_busy.peek() {
+                                    return;
+                                }
+                                marmot_setup_busy.set(true);
+                                spawn(async move {
+                                    let _ = crate::stores::social::marmot_store::finish_marmot_setup().await;
+                                    marmot_setup_busy.set(false);
+                                });
+                            },
+                            if *marmot_setup_busy.read() { "Setting up…" } else { "Complete Setup" }
+                        }
+                    }
+                }
 
                 div { class: "space-y-3",
                     div { class: "space-y-2",

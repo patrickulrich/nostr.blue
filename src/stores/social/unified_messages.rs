@@ -952,6 +952,15 @@ mod tests {
             );
 
             sync_unified_inbox();
+            // Marmot is opt-in by default, so `/dms` excludes it until enabled.
+            assert_eq!(total_marmot_badge_count(), 2);
+            assert_eq!(total_dms_badge_count(), 0);
+
+            dms::DM_PREFS
+                .write()
+                .enabled_chat_feeds
+                .push(ChatFeedType::Marmot);
+            sync_unified_inbox();
             assert_eq!(total_marmot_badge_count(), 2);
             assert_eq!(total_dms_badge_count(), 2);
 

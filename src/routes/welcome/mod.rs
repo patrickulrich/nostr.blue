@@ -95,9 +95,14 @@ pub fn Welcome() -> Element {
     let expanded_pack = use_signal(|| Option::<String>::None);
     let selected_follows = use_signal(HashMap::<String, Option<String>>::new);
 
-    // Step 5 feature hubs, Blossom draft servers, quick profile, and network defaults
+    // Step 5 feature hubs, Marmot opt-in, Blossom draft servers, quick profile, and network defaults
     #[cfg_attr(not(feature = "bch"), allow(unused_mut))]
     let mut enabled_hubs = use_signal(default_enabled_hubs);
+    let mut welcome_marmot_enabled = use_signal(|| {
+        crate::stores::dms::is_feed_enabled_peek(
+            nostrblue_protocol::messaging_types::ChatFeedType::Marmot,
+        )
+    });
     let selected_faith_traditions = use_signal(|| {
         let cur = &settings_store::SETTINGS.peek().faith;
         if cur.traditions.is_empty() {
@@ -231,6 +236,7 @@ pub fn Welcome() -> Element {
                 );
             }
             discovery.set(info.clone());
+            welcome_marmot_enabled.set(info.marmot_enabled);
             #[cfg(feature = "bch")]
             if info.has_bch_address {
                 // D7 non-clobbering: preserve discovered remote BCH address by default.
@@ -324,6 +330,7 @@ pub fn Welcome() -> Element {
         expanded_pack,
         selected_follows,
         enabled_hubs,
+        welcome_marmot_enabled,
         selected_faith_traditions,
         publish_missing_defaults,
         draft_blossom_servers,

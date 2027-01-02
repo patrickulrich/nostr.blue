@@ -660,8 +660,11 @@ pub async fn register_http_push_relay(
 // Protocol 3: MIP-05 marmot-push-v2 anonymous kind-446 trigger publishing
 // ---------------------------------------------------------------------------
 
+/// Confirmation timeout for a MIP-05 `relay_hint` before following up across
+/// the push server's `kind 10050` inbox relays.
+const SERVER_INBOX_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Outcome report from publishing anonymous MIP-05 `kind 446` trigger wraps.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mip05TriggerPublishReport {
     pub target_relays: Vec<String>,
@@ -671,7 +674,6 @@ pub struct Mip05TriggerPublishReport {
 
 /// Merge and deduplicate `relay_hint` with a push server's `kind 10050` inbox
 /// relays, discarding invalid or non-public/non-`wss://` URLs.
-#[allow(dead_code)]
 pub fn merge_trigger_relay_targets(
     relay_hint: Option<&str>,
     server_inbox_relays: &[String],
@@ -700,7 +702,6 @@ pub fn merge_trigger_relay_targets(
 /// Resolve target relays for MIP-05 `kind 446` triggers: user/token
 /// `relay_hint` unioned with the push server's `kind 10050` inbox relays
 /// queried from DISCOVERY indexers.
-#[allow(dead_code)]
 pub async fn resolve_mip05_trigger_relays(
     server_pubkey: PublicKey,
     relay_hint: Option<&str>,
@@ -724,14 +725,67 @@ pub async fn resolve_mip05_trigger_relays(
     merge_trigger_relay_targets(relay_hint, &inbox_relays)
 }
 
+async fn send_mip05_wraps_to_relays(
+    relays: &[String],
+    wraps: &[&Event],
+    confirm_timeout: Duration,
+) -> Result<Vec<bool>, String> {
+    // Explicitly pass `None` for keys so `ephemeral_client` attaches ZERO NIP-42
+    // authenticator and relays never learn the sender's Nostr identity.
+    let ephemeral =
+        nostr_client::ephemeral::ephemeral_client(None, relays, RelayCapabilities::WRITE)
+            .await
+            .map_err(|e| format!("Failed connecting anonymous MIP-05 trigger client: {e}"))?;
+
+    let mut accepted = vec![false; wraps.len()];
+    for (idx, wrap) in wraps.iter().enumerate() {
+        let send_fut = Box::pin(async {
+            #[allow(clippy::disallowed_methods)]
+            // Documented clippy.toml exception: anonymous non-NIP-42 ephemeral_client broadcasting
+            // pre-signed throwaway-key NIP-59 kind-1059 trigger wraps without touching main pool or DB.
+            ephemeral
+                .send_event(wrap)
+                .save_into_database(false)
+                .broadcast()
+                .await
+        });
+        let timeout_fut = Box::pin(crate::platform::timer::sleep(confirm_timeout));
+        match futures::future::select(send_fut, timeout_fut).await {
+            futures::future::Either::Left((Ok(out), _)) if !out.success.is_empty() => {
+                accepted[idx] = true;
+            }
+            futures::future::Either::Left((Ok(out), _)) => {
+                log::warn!(
+                    "MIP-05 trigger wrap {} not accepted by relay wave ({:?})",
+                    wrap.id,
+                    out.failed
+                );
+            }
+            futures::future::Either::Left((Err(e), _)) => {
+                log::warn!("MIP-05 trigger wrap {} broadcast failed: {e}", wrap.id);
+            }
+            futures::future::Either::Right(_) => {
+                log::warn!(
+                    "MIP-05 trigger wrap {} timed out after {}s awaiting relay confirmation",
+                    wrap.id,
+                    confirm_timeout.as_secs()
+                );
+            }
+        }
+    }
+    ephemeral.shutdown().await;
+    Ok(accepted)
+}
+
 /// Publish pre-built anonymous MIP-05 `kind 446` trigger gift wraps (`kind 1059`)
 /// over a throwaway **non-NIP-42** ephemeral client (`keys = None`) to
-/// `relay_hint ∪ server_kind_10050` so neither the user's pubkey nor any main
-/// pool session is exposed to the push server's relays.
+/// `relay_hint` first (bounded by [`SERVER_INBOX_CONFIRM_TIMEOUT`] = 5s) with
+/// automatic follow-up across the push server's `kind 10050` inbox relays so
+/// neither the user's pubkey nor any main pool session is exposed to the push
+/// server's relays.
 ///
 /// Works identically across FOSS Android, Play Store Android, Desktop, and Web
 /// with zero GMS dependencies.
-#[allow(dead_code)]
 pub async fn publish_mip05_trigger_gift_wraps(
     server_pubkey_hex: &str,
     relay_hint: Option<&str>,
@@ -761,41 +815,57 @@ pub async fn publish_mip05_trigger_gift_wraps(
         );
     }
 
-    // Explicitly pass `None` for keys so `ephemeral_client` attaches ZERO NIP-42
-    // authenticator and relays never learn the sender's Nostr identity.
-    let ephemeral =
-        nostr_client::ephemeral::ephemeral_client(None, &target_relays, RelayCapabilities::WRITE)
-            .await
-            .map_err(|e| format!("Failed connecting anonymous MIP-05 trigger client: {e}"))?;
+    let normalized_hint = relay_hint
+        .and_then(|h| nip_push::validate_push_relay_url(h).ok())
+        .map(|h| h.trim_end_matches('/').to_string());
 
-    let mut wraps_accepted = 0usize;
-    for wrap in trigger_wraps {
-        #[allow(clippy::disallowed_methods)]
-        // Documented clippy.toml exception: anonymous non-NIP-42 ephemeral_client broadcasting
-        // pre-signed throwaway-key NIP-59 kind-1059 trigger wraps without touching main pool or DB.
-        match ephemeral
-            .send_event(wrap)
-            .save_into_database(false)
-            .broadcast()
-            .await
+    let mut accepted = vec![false; trigger_wraps.len()];
+
+    // Phase 1: Try `relay_hint` first with the 5s server inbox confirmation timeout.
+    let (primary_relays, followup_relays): (Vec<String>, Vec<String>) =
+        if let Some(ref hint) = normalized_hint {
+            let rest: Vec<String> = target_relays
+                .iter()
+                .filter(|u| !u.eq_ignore_ascii_case(hint))
+                .cloned()
+                .collect();
+            (vec![hint.clone()], rest)
+        } else {
+            (target_relays.clone(), Vec::new())
+        };
+
+    let all_refs: Vec<&Event> = trigger_wraps.iter().collect();
+    if let Ok(wave1) =
+        send_mip05_wraps_to_relays(&primary_relays, &all_refs, SERVER_INBOX_CONFIRM_TIMEOUT).await
+    {
+        for (i, ok) in wave1.into_iter().enumerate() {
+            accepted[i] |= ok;
+        }
+    }
+
+    // Phase 2: Follow up across remaining server `kind 10050` inbox relays for
+    // any wraps unconfirmed by the primary relay within `SERVER_INBOX_CONFIRM_TIMEOUT`.
+    if !followup_relays.is_empty() && accepted.iter().any(|ok| !*ok) {
+        let missing_indices: Vec<usize> = accepted
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ok)| (!*ok).then_some(i))
+            .collect();
+        let missing_refs: Vec<&Event> = missing_indices
+            .iter()
+            .map(|&i| &trigger_wraps[i])
+            .collect();
+        if let Ok(wave2) =
+            send_mip05_wraps_to_relays(&followup_relays, &missing_refs, SERVER_INBOX_CONFIRM_TIMEOUT)
+                .await
         {
-            Ok(out) if !out.success.is_empty() => {
-                wraps_accepted += 1;
-            }
-            Ok(out) => {
-                log::warn!(
-                    "MIP-05 trigger wrap {} not accepted by any relay ({:?})",
-                    wrap.id,
-                    out.failed
-                );
-            }
-            Err(e) => {
-                log::warn!("MIP-05 trigger wrap {} broadcast failed: {e}", wrap.id);
+            for (slot_idx, ok) in missing_indices.into_iter().zip(wave2) {
+                accepted[slot_idx] |= ok;
             }
         }
     }
-    ephemeral.shutdown().await;
 
+    let wraps_accepted = accepted.into_iter().filter(|ok| *ok).count();
     Ok(Mip05TriggerPublishReport {
         target_relays,
         wraps_attempted: trigger_wraps.len(),
@@ -1163,14 +1233,33 @@ pub async fn sync_push_registrations(
                 server_pk,
                 kem_pk,
                 key_id,
-                relay_hint,
+                relay_hint.clone(),
             )
             .await?;
             if !auth_store::session_current(session_gen) {
                 return Err("Session changed during push registration sync".to_string());
             }
+            // Announce our device push token via MLS-internal `kind 447` gossip
+            // when running on an FCM/APNs transport with an active token; on
+            // Desktop/Web/FOSS UnifiedPush, `kind 447` repair-asks and anonymous
+            // `kind 446` peer triggers remain active without a local FCM token.
+            let marmot_platform = PushTransportKind::current().wire_platform_name();
+            if matches!(marmot_platform, "fcm" | "apns")
+                && let Some(dev_tok) = token.as_deref().filter(|s| !s.trim().is_empty())
+                && let Err(err) = crate::stores::social::marmot_store::configure_mip05_push_device(
+                    true,
+                    marmot_platform.to_string(),
+                    dev_tok.to_string(),
+                    server_pk.to_string(),
+                    kem_pk.to_string(),
+                    relay_hint,
+                )
+                .await
+            {
+                log::debug!("MIP-05 MLS token announce deferred: {err}");
+            }
             actions.push(format!(
-                "MIP-05 config saved & X-Wing KEM validated (key {derived_id}; MLS token gossip & trigger dispatch pending)"
+                "MIP-05 marmot-push-v2 active (X-Wing key {derived_id}; MLS gossip & anonymous 446 triggers enabled)"
             ));
         }
 
@@ -1226,6 +1315,7 @@ async fn deregister_push_notifications_inner(
         "Push registration disabled locally".to_string()
     };
 
+    crate::stores::social::marmot_store::prepare_sign_out_push_removals().await;
     crate::platform::android_push::set_android_push_catchup_enabled(false);
     if let Err(err) = crate::platform::android_push::unregister_android_push_transport() {
         log::debug!("Android push transport unregister notice: {err}");

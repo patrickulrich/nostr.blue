@@ -4566,3 +4566,65 @@ fn no_unreferenced_i18n_keys_and_full_locale_parity() {
         }
     }
 }
+
+#[test]
+fn android_nine_domain_backup_exclusion_hardening() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let android_manifest = std::fs::read_to_string(manifest.join("android/AndroidManifest.xml"))
+        .expect("read android/AndroidManifest.xml");
+    assert!(
+        android_manifest.contains("android:allowBackup=\"false\""),
+        "AndroidManifest.xml must declare android:allowBackup=\"false\""
+    );
+    assert!(
+        android_manifest.contains("android:fullBackupContent=\"@xml/backup_rules\""),
+        "AndroidManifest.xml must declare android:fullBackupContent=\"@xml/backup_rules\""
+    );
+    assert!(
+        android_manifest.contains("android:dataExtractionRules=\"@xml/data_extraction_rules\""),
+        "AndroidManifest.xml must declare android:dataExtractionRules=\"@xml/data_extraction_rules\""
+    );
+
+    let data_extraction =
+        std::fs::read_to_string(manifest.join("android/res/xml/data_extraction_rules.xml"))
+            .expect("read android/res/xml/data_extraction_rules.xml");
+    let backup_rules = std::fs::read_to_string(manifest.join("android/res/xml/backup_rules.xml"))
+        .expect("read android/res/xml/backup_rules.xml");
+
+    let cloud_section = data_extraction
+        .split("<cloud-backup>")
+        .nth(1)
+        .and_then(|s| s.split("</cloud-backup>").next())
+        .expect("data_extraction_rules.xml missing <cloud-backup>");
+    let transfer_section = data_extraction
+        .split("<device-transfer>")
+        .nth(1)
+        .and_then(|s| s.split("</device-transfer>").next())
+        .expect("data_extraction_rules.xml missing <device-transfer>");
+
+    for domain in [
+        "root",
+        "file",
+        "database",
+        "sharedpref",
+        "external",
+        "device_root",
+        "device_file",
+        "device_database",
+        "device_sharedpref",
+    ] {
+        let needle = format!("<exclude domain=\"{domain}\" path=\".\" />");
+        assert!(
+            cloud_section.contains(&needle),
+            "data_extraction_rules.xml <cloud-backup> missing {needle}"
+        );
+        assert!(
+            transfer_section.contains(&needle),
+            "data_extraction_rules.xml <device-transfer> missing {needle}"
+        );
+        assert!(
+            backup_rules.contains(&needle),
+            "backup_rules.xml missing {needle}"
+        );
+    }
+}

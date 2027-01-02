@@ -32,13 +32,16 @@ impl ChatFeedType {
         Self::Nip28,
     ];
 
-    /// Default enabled feeds for new or upgraded accounts.
+    /// Default enabled feeds for new or unconfigured accounts.
     ///
-    /// Private messaging protocols (`Nip17`, `Nip04`, `Marmot`) are enabled by
-    /// default; public/relay spaces (`Nip29`, `Nip28`) stay opt-in so first-load
-    /// network usage and `/dms` signal-to-noise remain clean.
+    /// Standard direct messaging protocols (`Nip17`, `Nip04`) are enabled by
+    /// default so `/dms` works out of the box with zero unsolicited signing
+    /// prompts. Marmot MLS (`Marmot`) and public/relay spaces (`Nip29`, `Nip28`)
+    /// stay opt-in (enabled via `/welcome` or `/settings/messages`) so accounts
+    /// using NIP-07/NIP-46/NIP-55 signers never receive unexpected MLS identity
+    /// proof or KeyPackage signature prompts on login.
     pub fn default_enabled() -> Vec<Self> {
-        vec![Self::Nip17, Self::Nip04, Self::Marmot]
+        vec![Self::Nip17, Self::Nip04]
     }
 
     pub const fn label(self) -> &'static str {
@@ -76,7 +79,7 @@ impl ChatFeedType {
     }
 }
 
-/// Serde default helper returning `[Nip17, Nip04, Marmot]`.
+/// Serde default helper returning `[Nip17, Nip04]`.
 pub fn default_enabled_chat_feeds() -> Vec<ChatFeedType> {
     ChatFeedType::default_enabled()
 }
@@ -262,12 +265,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_enabled_feeds_exclude_nip29_and_nip28() {
+    fn default_enabled_feeds_exclude_marmot_nip29_and_nip28() {
         let defaults = default_enabled_chat_feeds();
-        assert_eq!(
-            defaults,
-            vec![ChatFeedType::Nip17, ChatFeedType::Nip04, ChatFeedType::Marmot]
-        );
+        assert_eq!(defaults, vec![ChatFeedType::Nip17, ChatFeedType::Nip04]);
+        assert!(!defaults.contains(&ChatFeedType::Marmot));
         assert!(!defaults.contains(&ChatFeedType::Nip29));
         assert!(!defaults.contains(&ChatFeedType::Nip28));
     }

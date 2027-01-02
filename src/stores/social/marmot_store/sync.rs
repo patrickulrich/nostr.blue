@@ -11,6 +11,7 @@ pub async fn sync_welcomes_and_messages() -> Result<usize, String> {
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
     let _ = sweep_expired_messages().await;
+    flush_pending_outbound_fanouts(session_gen).await;
     flush_pending_outbound_welcomes(session_gen).await;
     let mut processed_count = 0usize;
     processed_count += sync_pending_welcomes().await.unwrap_or(0);
@@ -392,17 +393,51 @@ pub(super) async fn sync_group_messages() -> Result<usize, String> {
     sync_group_messages_subset(None, false).await
 }
 
+/// Trigger a targeted catch-up sync for Marmot groups routed over `relay_url`
+/// (or all active groups when `relay_url` is `None`, e.g. on broadcast lag).
+pub async fn sync_group_messages_for_relay(relay_url: Option<String>) -> Result<usize, String> {
+    if !auth_store::AUTH_STATE.peek().is_authenticated || !*MARMOT_OPTED_IN.peek() {
+        return Ok(0);
+    }
+    let Some(target_relay) = relay_url else {
+        return sync_group_messages_subset(None, false).await;
+    };
+    let norm_target = target_relay.trim().trim_end_matches('/').to_ascii_lowercase();
+    let default_relays = fallback_group_relays();
+    let matching_gids: Vec<String> = MARMOT_GROUPS
+        .peek()
+        .iter()
+        .filter(|g| {
+            let relays = if g.relays.is_empty() {
+                &default_relays
+            } else {
+                &g.relays
+            };
+            relays.iter().any(|r| {
+                let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(r);
+                upgraded.trim().trim_end_matches('/').to_ascii_lowercase() == norm_target
+            })
+        })
+        .map(|g| g.mls_group_id_hex.clone())
+        .collect();
+    if matching_gids.is_empty() {
+        return Ok(0);
+    }
+    sync_group_messages_subset(Some(&matching_gids), false).await
+}
+
 pub(super) async fn sync_group_messages_subset(
     only_groups: Option<&[String]>,
     recovery_resync: bool,
 ) -> Result<usize, String> {
     let session_gen = auth_store::session_generation();
-    let groups: Vec<MarmotGroupSummary> = MARMOT_GROUPS
-        .peek()
+    let all_groups = MARMOT_GROUPS.peek().clone();
+    let groups: Vec<MarmotGroupSummary> = all_groups
         .iter()
         .filter(|g| {
             only_groups
                 .is_none_or(|list| list.iter().any(|id| id == &g.mls_group_id_hex))
+                && should_sync_group_in_slice(g, &all_groups)
         })
         .cloned()
         .collect();
@@ -427,22 +462,12 @@ pub(super) async fn sync_group_messages_subset(
         }
     }
 
-    let mut all_events: Vec<Event> = Vec::new();
-    let mut seen_fetch_ids: HashSet<nostr::event::EventId> = HashSet::new();
-    let mut cursor_candidates: Vec<PendingRelayCursorCandidate> = Vec::new();
+    // 1. Collect and connect all unique safe group relays ONCE in parallel.
     let default_relays = fallback_group_relays();
-
-    for group in &groups {
-        if !auth_store::session_current(session_gen) {
-            return Ok(0);
-        }
-        // Keep removed (non-disbanded) groups synced so canonical branch
-        // selection (`LocalGroupCopyRestored`) can restore active membership,
-        // while never NIP-11-probing or dialing untrusted relays of
-        // `pending_confirmation` groups (`P2-40`).
-        if !should_sync_group_in_slice(group, &groups) {
-            continue;
-        }
+    let mut all_safe_relays: BTreeSet<String> = BTreeSet::new();
+    let mut group_routes: Vec<(MarmotGroupSummary, Vec<String>, Vec<String>)> =
+        Vec::with_capacity(groups.len());
+    for group in groups {
         let target_relays = if group.relays.is_empty() {
             default_relays.clone()
         } else {
@@ -455,21 +480,6 @@ pub(super) async fn sync_group_messages_subset(
                 relay::coverage::is_connectable_public_relay_url(&upgraded).then_some(upgraded)
             })
             .collect();
-        for r in &safe_target_relays {
-            crate::services::admission_policy::record_relay_purpose(
-                r,
-                crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
-            );
-        }
-        relay::nip11_info::ensure_nip11_for(safe_target_relays.clone());
-        let connected_urls =
-            relay::coverage::ensure_gossip_relays_connected(&client, &safe_target_relays).await;
-        if !auth_store::session_current(session_gen) {
-            return Ok(0);
-        }
-        if connected_urls.is_empty() {
-            continue;
-        }
         let mut route_h_tags: Vec<String> = Vec::with_capacity(1 + group.past_nostr_group_ids.len());
         if !group.nostr_group_id_hex.is_empty() {
             route_h_tags.push(group.nostr_group_id_hex.clone());
@@ -479,281 +489,534 @@ pub(super) async fn sync_group_messages_subset(
                 route_h_tags.push(past_h.clone());
             }
         }
-        if route_h_tags.is_empty() {
+        if safe_target_relays.is_empty() || route_h_tags.is_empty() {
             continue;
         }
+        for r in &safe_target_relays {
+            crate::services::admission_policy::record_relay_purpose(
+                r,
+                crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
+            );
+            all_safe_relays.insert(r.clone());
+        }
+        group_routes.push((group, safe_target_relays, route_h_tags));
+    }
+    if all_safe_relays.is_empty() || group_routes.is_empty() {
+        return Ok(0);
+    }
+    let unique_relay_list: Vec<String> = all_safe_relays.into_iter().collect();
+    relay::nip11_info::ensure_nip11_for(unique_relay_list.clone());
+    let connected_urls =
+        relay::coverage::ensure_gossip_relays_connected(&client, &unique_relay_list).await;
+    if !auth_store::session_current(session_gen) || connected_urls.is_empty() {
+        return Ok(0);
+    }
+    let connected_set: HashSet<nostr::types::url::RelayUrl> =
+        connected_urls.into_iter().collect();
 
-        for parsed_relay in connected_urls {
-            if !auth_store::session_current(session_gen) {
-                return Ok(0);
+    // 2. Invert `group × relay` into `relay -> cursor-bucketed #h batches (<= 50)`.
+    // Steady-state groups on the same relay whose cursors lie within 1h share
+    // one batched `#h` filter; cold (zero-cursor) or `recovery_resync` groups
+    // stay isolated so one cold group never widens `since` for steady-state groups.
+    const CURSOR_BUCKET_WINDOW_SECS: u64 = 3_600;
+    struct RelayBatchSpec {
+        parsed_relay: nostr::types::url::RelayUrl,
+        norm_relay: String,
+        since_ts: Option<Timestamp>,
+        h_tags: Vec<String>,
+        h_to_group: HashMap<String, String>,
+        group_prev_cursors: HashMap<String, u64>,
+    }
+
+    type RelaySyncEntry = (String, Vec<String>, Option<u64>);
+    let mut per_relay_entries: std::collections::BTreeMap<
+        nostr::types::url::RelayUrl,
+        Vec<RelaySyncEntry>,
+    > = std::collections::BTreeMap::new();
+    for (group, safe_relays, route_h_tags) in &group_routes {
+        for canonical in nostr_client::resolve_effective_relay_urls(safe_relays) {
+            if !connected_set.contains(&canonical) {
+                continue;
             }
-            let relay_str = parsed_relay.to_string();
-            let norm_relay = relay_str.trim_end_matches('/').to_ascii_lowercase();
-            let cursor_key = (group.mls_group_id_hex.clone(), norm_relay.clone());
-            let prev_cursor = cursor_map
-                .get(&cursor_key)
-                .copied()
-                .map(|c| clamp_sync_cursor_ts(c, sync_now_secs));
-            // On recovery resync, bypass stale high-water cursors AND bypass
-            // NIP-77 reconciliation so missed commits/events prior to the
-            // cursor are fetched fresh from the relay (`P1-31`).
-            let since_ts = if recovery_resync {
+            let norm_relay = canonical
+                .to_string()
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            let prev_cursor = if recovery_resync {
                 None
             } else {
-                prev_cursor.map(|c| Timestamp::from(c.saturating_sub(SYNC_CURSOR_OVERLAP_SECS)))
+                cursor_map
+                    .get(&(group.mls_group_id_hex.clone(), norm_relay))
+                    .copied()
+                    .map(|c| clamp_sync_cursor_ts(c, sync_now_secs))
             };
+            per_relay_entries.entry(canonical).or_default().push((
+                group.mls_group_id_hex.clone(),
+                route_h_tags.clone(),
+                prev_cursor,
+            ));
+        }
+    }
 
-            let mut relay_fetched_events: Vec<(nostr::event::EventId, u64)> = Vec::new();
-            let mut synced_via_nip77 = false;
-            let mut relay_fetch_complete = false;
+    let mut batches: Vec<RelayBatchSpec> = Vec::new();
+    for (parsed_relay, mut entries) in per_relay_entries {
+        let norm_relay = parsed_relay
+            .to_string()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let max_h_per_filter = relay::nip11_info::effective_max_limit(&parsed_relay)
+            .map(|l| (l / 10).clamp(10, GROUP_BATCH_ROUTES))
+            .unwrap_or(GROUP_BATCH_ROUTES);
+        // Isolate zero-cursor / recovery entries first; sort steady-state entries by cursor.
+        entries.sort_compact_by_key(|(_, _, cur)| cur.unwrap_or(0));
 
-            // 1. Prefer NIP-77 Negentropy down-sync (skipped on `recovery_resync`)
-            //    with full bounded DB range query + `nostr-ndb` ingester lag
-            //    retry/streaming fallback + relay disconnect check (`P1-31`).
-            if should_use_nip77(recovery_resync, relay::nip11_info::supports_nip77(&parsed_relay)) {
-                let mut neg_filter = Filter::new()
-                    .kind(Kind::MlsGroupMessage)
-                    .custom_tags(SingleLetterTag::LOWERCASE_H, route_h_tags.clone());
-                if let Some(since) = since_ts {
-                    neg_filter = neg_filter.since(since);
+        let mut cur_since: Option<u64> = None;
+        let mut cur_bucket_anchor: Option<u64> = None;
+        let mut cur_h_tags: Vec<String> = Vec::new();
+        let mut cur_h_to_group: HashMap<String, String> = HashMap::new();
+        let mut cur_prev_cursors: HashMap<String, u64> = HashMap::new();
+
+        let flush_batch = |batches: &mut Vec<RelayBatchSpec>,
+                           parsed_relay: &nostr::types::url::RelayUrl,
+                           norm_relay: &str,
+                           cur_since: &mut Option<u64>,
+                           cur_bucket_anchor: &mut Option<u64>,
+                           cur_h_tags: &mut Vec<String>,
+                           cur_h_to_group: &mut HashMap<String, String>,
+                           cur_prev_cursors: &mut HashMap<String, u64>| {
+            if cur_h_tags.is_empty() {
+                return;
+            }
+            batches.push(RelayBatchSpec {
+                parsed_relay: parsed_relay.clone(),
+                norm_relay: norm_relay.to_string(),
+                since_ts: cur_since
+                    .map(|c| Timestamp::from(c.saturating_sub(SYNC_CURSOR_OVERLAP_SECS))),
+                h_tags: std::mem::take(cur_h_tags),
+                h_to_group: std::mem::take(cur_h_to_group),
+                group_prev_cursors: std::mem::take(cur_prev_cursors),
+            });
+            *cur_since = None;
+            *cur_bucket_anchor = None;
+        };
+
+        for (gid, h_tags, prev_cur) in entries {
+            let is_cold = prev_cur.is_none();
+            let would_overflow = !cur_h_tags.is_empty()
+                && cur_h_tags.len().saturating_add(h_tags.len()) > max_h_per_filter;
+            let cursor_diverges = match (cur_bucket_anchor, prev_cur) {
+                (Some(anchor), Some(c)) => c.saturating_sub(anchor) > CURSOR_BUCKET_WINDOW_SECS,
+                (None, Some(_)) => !cur_h_tags.is_empty(),
+                (Some(_), None) => true,
+                (None, None) => !cur_h_tags.is_empty(),
+            };
+            if is_cold || would_overflow || cursor_diverges {
+                flush_batch(
+                    &mut batches,
+                    &parsed_relay,
+                    &norm_relay,
+                    &mut cur_since,
+                    &mut cur_bucket_anchor,
+                    &mut cur_h_tags,
+                    &mut cur_h_to_group,
+                    &mut cur_prev_cursors,
+                );
+            }
+            if let Some(c) = prev_cur {
+                cur_bucket_anchor.get_or_insert(c);
+                cur_since = Some(cur_since.map_or(c, |prev| prev.min(c)));
+            }
+            cur_prev_cursors.insert(gid.clone(), prev_cur.unwrap_or(0));
+            for h in h_tags {
+                cur_h_to_group.insert(h.clone(), gid.clone());
+                if !cur_h_tags.contains(&h) {
+                    cur_h_tags.push(h);
                 }
-                let opts = nostr_sdk::relay::SyncOptions::new()
-                    .direction(nostr_sdk::relay::SyncDirection::Down)
-                    .initial_timeout(Duration::from_secs(8));
-                match nostr_client::sync_filter_with_relays_provenance(
-                    &client,
-                    neg_filter.clone(),
-                    vec![parsed_relay.clone()],
-                    opts,
-                    1,
-                )
-                .await
-                {
-                    Ok(outcomes) => {
-                        if let Some((_, mut prov)) = outcomes.into_iter().next() {
-                            if prov.unsupported {
-                                relay::nip11_info::mark_nip77_unsupported(&relay_str);
-                            }
-                            let relay_still_connected = client
-                                .relay(&parsed_relay)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|r| r.status() == nostr_sdk::relay::RelayStatus::Connected);
-                            if !relay_still_connected {
-                                prov.completed = false;
-                            }
+            }
+            if is_cold {
+                flush_batch(
+                    &mut batches,
+                    &parsed_relay,
+                    &norm_relay,
+                    &mut cur_since,
+                    &mut cur_bucket_anchor,
+                    &mut cur_h_tags,
+                    &mut cur_h_to_group,
+                    &mut cur_prev_cursors,
+                );
+            }
+        }
+        flush_batch(
+            &mut batches,
+            &parsed_relay,
+            &norm_relay,
+            &mut cur_since,
+            &mut cur_bucket_anchor,
+            &mut cur_h_tags,
+            &mut cur_h_to_group,
+            &mut cur_prev_cursors,
+        );
+    }
 
-                            // Query the FULL bounded `neg_filter` range (NOT just
-                            // `prov.received_ids`) so events already cached in the
-                            // local DB before this NIP-77 pass are still ingested
-                            // by MLS, retrying briefly for native `nostr-ndb`
-                            // asynchronous ingester lag (`P1-31`).
-                            let mut db_query_ok = false;
-                            let mut db_events: Vec<Event> = Vec::new();
-                            let mut missing_received: HashSet<nostr::event::EventId> =
-                                prov.received_ids.clone();
-                            const NDB_INGEST_RETRY_DELAYS_MS: [u32; 3] = [40, 80, 160];
-                            for attempt in 0..=NDB_INGEST_RETRY_DELAYS_MS.len() {
-                                match client.database().query(neg_filter.clone()).await {
-                                    Ok(events) => {
-                                        db_query_ok = true;
-                                        if !missing_received.is_empty() {
-                                            for ev in &events {
-                                                missing_received.remove(&ev.id);
-                                            }
-                                        }
-                                        db_events = events.into_iter().collect();
-                                        if missing_received.is_empty() {
-                                            break;
+    let mut all_events: Vec<Event> = Vec::new();
+    let mut seen_fetch_ids: HashSet<nostr::event::EventId> = HashSet::new();
+    let mut cursor_candidates: Vec<PendingRelayCursorCandidate> = Vec::new();
+    let mut truncated_groups: HashSet<String> = HashSet::new();
+    let mut clean_synced_groups: HashSet<String> = HashSet::new();
+
+    // 3. Process each relay batch: NIP-77 down-sync (`max_concurrency = 4` across
+    //    unique filters) or paginated streaming REQ fallback.
+    let mut stream_fallback_batches: Vec<RelayBatchSpec> = Vec::new();
+    for batch in batches {
+        if !auth_store::session_current(session_gen) {
+            return Ok(0);
+        }
+        let relay_str = batch.parsed_relay.to_string();
+        let mut synced_via_nip77 = false;
+        let mut batch_events_by_group: HashMap<String, Vec<(nostr::event::EventId, u64)>> =
+            HashMap::new();
+
+        if should_use_nip77(
+            recovery_resync,
+            relay::nip11_info::supports_nip77(&batch.parsed_relay),
+        ) {
+            let mut neg_filter = Filter::new()
+                .kind(Kind::MlsGroupMessage)
+                .custom_tags(SingleLetterTag::LOWERCASE_H, batch.h_tags.clone());
+            if let Some(since) = batch.since_ts {
+                neg_filter = neg_filter.since(since);
+            }
+            let opts = nostr_sdk::relay::SyncOptions::new()
+                .direction(nostr_sdk::relay::SyncDirection::Down)
+                .initial_timeout(Duration::from_secs(8));
+            match nostr_client::sync_filter_with_relays_provenance(
+                &client,
+                neg_filter.clone(),
+                vec![batch.parsed_relay.clone()],
+                opts,
+                4,
+            )
+            .await
+            {
+                Ok(outcomes) => {
+                    if let Some((_, mut prov)) = outcomes.into_iter().next() {
+                        if prov.unsupported {
+                            relay::nip11_info::mark_nip77_unsupported(&relay_str);
+                        }
+                        let relay_still_connected = client
+                            .relay(&batch.parsed_relay)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.status() == nostr_sdk::relay::RelayStatus::Connected);
+                        if !relay_still_connected {
+                            prov.completed = false;
+                        }
+                        let mut db_query_ok = false;
+                        let mut db_events: Vec<Event> = Vec::new();
+                        let mut missing_received: HashSet<nostr::event::EventId> =
+                            prov.received_ids.clone();
+                        const NDB_INGEST_RETRY_DELAYS_MS: [u32; 3] = [40, 80, 160];
+                        for attempt in 0..=NDB_INGEST_RETRY_DELAYS_MS.len() {
+                            match client.database().query(neg_filter.clone()).await {
+                                Ok(events) => {
+                                    db_query_ok = true;
+                                    if !missing_received.is_empty() {
+                                        for ev in &events {
+                                            missing_received.remove(&ev.id);
                                         }
                                     }
-                                    Err(e) => {
-                                        db_query_ok = false;
-                                        log::warn!(
-                                            "Local DB range-query after NIP-77 sync failed for group {} on {relay_str}: {e}",
-                                            group.name
-                                        );
+                                    db_events = events.into_iter().collect();
+                                    if missing_received.is_empty() {
                                         break;
                                     }
                                 }
-                                if let Some(&delay_ms) = NDB_INGEST_RETRY_DELAYS_MS.get(attempt) {
-                                    crate::platform::timer::sleep_ms(delay_ms).await;
-                                    if !auth_store::session_current(session_gen) {
-                                        return Ok(0);
-                                    }
+                                Err(e) => {
+                                    db_query_ok = false;
+                                    log::warn!(
+                                        "Local DB range-query after batched NIP-77 sync failed on {relay_str}: {e}"
+                                    );
+                                    break;
                                 }
                             }
-
-                            // If native `nostr-ndb` ingester lag still hides any
-                            // `prov.received_ids`, stream those exact IDs directly
-                            // from the relay before falling back (`P1-31`).
-                            if db_query_ok && !missing_received.is_empty() {
-                                let missing_ids: Vec<nostr::event::EventId> =
-                                    missing_received.iter().copied().collect();
-                                let target =
-                                    crate::stores::subscription_manager::SubTarget::Targeted(vec![
-                                        (parsed_relay.clone(), vec![Filter::new().ids(missing_ids)]),
-                                    ]);
-                                let mut streamed: Vec<Event> = Vec::new();
-                                if nostr_client::streaming::stream_events_from(
-                                    &client,
-                                    target,
-                                    Duration::from_secs(6),
-                                    |_url, ev| {
-                                        missing_received.remove(&ev.id);
-                                        streamed.push(ev);
-                                    },
-                                )
-                                .await
-                                .is_ok()
-                                {
-                                    db_events.extend(streamed);
+                            if let Some(&delay_ms) = NDB_INGEST_RETRY_DELAYS_MS.get(attempt) {
+                                crate::platform::timer::sleep_ms(delay_ms).await;
+                                if !auth_store::session_current(session_gen) {
+                                    return Ok(0);
                                 }
                             }
+                        }
 
-                            let completed = nip77_provenance_complete(
-                                prov.completed,
-                                relay_still_connected,
-                                db_query_ok,
-                                missing_received.is_empty(),
+                        if db_query_ok && !missing_received.is_empty() {
+                            let missing_ids: Vec<nostr::event::EventId> =
+                                missing_received.iter().copied().collect();
+                            let target = crate::stores::subscription_manager::SubTarget::Targeted(
+                                vec![(
+                                    batch.parsed_relay.clone(),
+                                    vec![Filter::new().ids(missing_ids)],
+                                )],
                             );
-                            for ev in db_events {
-                                if completed && prov.received_ids.contains(&ev.id) {
-                                    relay_fetched_events.push((ev.id, ev.created_at.as_secs()));
-                                }
-                                if seen_fetch_ids.insert(ev.id) {
-                                    all_events.push(ev);
-                                }
+                            let mut streamed: Vec<Event> = Vec::new();
+                            if nostr_client::streaming::stream_events_from(
+                                &client,
+                                target,
+                                Duration::from_secs(6),
+                                |_url, ev| {
+                                    missing_received.remove(&ev.id);
+                                    streamed.push(ev);
+                                },
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                db_events.extend(streamed);
                             }
-                            if completed {
-                                synced_via_nip77 = true;
-                                relay_fetch_complete = true;
+                        }
+
+                        let completed = nip77_provenance_complete(
+                            prov.completed,
+                            relay_still_connected,
+                            db_query_ok,
+                            missing_received.is_empty(),
+                        );
+                        for ev in db_events {
+                            if completed
+                                && prov.received_ids.contains(&ev.id)
+                                && let Ok(h) = validate_kind_445_tags(&ev)
+                                && let Some(gid) = batch.h_to_group.get(&h)
+                            {
+                                batch_events_by_group
+                                    .entry(gid.clone())
+                                    .or_default()
+                                    .push((ev.id, ev.created_at.as_secs()));
+                            }
+                            if seen_fetch_ids.insert(ev.id) {
+                                all_events.push(ev);
+                            }
+                        }
+                        if completed {
+                            synced_via_nip77 = true;
+                            for (gid, prev_cur) in &batch.group_prev_cursors {
+                                clean_synced_groups.insert(gid.clone());
+                                if let Some(ev_list) = batch_events_by_group.remove(gid) {
+                                    cursor_candidates.push(PendingRelayCursorCandidate {
+                                        group_id: gid.clone(),
+                                        norm_relay: batch.norm_relay.clone(),
+                                        prev_cursor: *prev_cur,
+                                        fetched_events: ev_list,
+                                    });
+                                }
                             }
                         }
                     }
-                    Err(e) => {
-                        log::debug!("NIP-77 sync preflight failed for {relay_str}: {e}");
-                    }
+                }
+                Err(e) => {
+                    log::debug!("Batched NIP-77 sync preflight failed for {relay_str}: {e}");
                 }
             }
+        }
 
-            // 2. Fallback (and `recovery_resync` / failed NIP-77) per-(group, relay)
-            //    cursor-paginated streaming REQ via `nostr_client::streaming` with
-            //    500-event clamp detection (`RELAY_REPLAY_PAGE_LIMIT`) and
-            //    disconnect check (`P1-31`).
-            if !synced_via_nip77 {
-                let page_limit = relay::nip11_info::effective_max_limit(&parsed_relay)
-                    .map(|l| l.clamp(50, RELAY_REPLAY_PAGE_LIMIT))
-                    .unwrap_or(RELAY_REPLAY_PAGE_LIMIT);
-                let mut until_ts: Option<Timestamp> = None;
-                let mut seen_page_ids: HashSet<nostr::event::EventId> = HashSet::new();
-                let mut fetch_errored = false;
-                let mut reached_end = false;
-                for _page in 0..MAX_SYNC_PAGES_PER_GROUP {
+        if !synced_via_nip77 {
+            stream_fallback_batches.push(batch);
+        }
+    }
+
+    // 4. First streaming page across ALL fallback relays concurrently via
+    //    `stream_events_from`'s built-in `FuturesUnordered` fan-out; only
+    //    batches that hit `page_limit` paginate further.
+    if !stream_fallback_batches.is_empty() && auth_store::session_current(session_gen) {
+        let mut initial_targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> =
+            Vec::with_capacity(stream_fallback_batches.len());
+        let mut page_limits: Vec<usize> = Vec::with_capacity(stream_fallback_batches.len());
+        let mut relay_to_batch_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, batch) in stream_fallback_batches.iter().enumerate() {
+            let page_limit = relay::nip11_info::effective_max_limit(&batch.parsed_relay)
+                .map(|l| l.clamp(50, RELAY_REPLAY_PAGE_LIMIT))
+                .unwrap_or(RELAY_REPLAY_PAGE_LIMIT);
+            page_limits.push(page_limit);
+            let mut filter = Filter::new()
+                .kind(Kind::MlsGroupMessage)
+                .custom_tags(SingleLetterTag::LOWERCASE_H, batch.h_tags.clone())
+                .limit(page_limit);
+            if let Some(since) = batch.since_ts {
+                filter = filter.since(since);
+            }
+            initial_targets.push((batch.parsed_relay.clone(), vec![filter]));
+            relay_to_batch_indices
+                .entry(batch.norm_relay.clone())
+                .or_default()
+                .push(idx);
+        }
+
+        let mut first_page_events: Vec<Vec<Event>> =
+            vec![Vec::new(); stream_fallback_batches.len()];
+        let fanout_target =
+            crate::stores::subscription_manager::SubTarget::Targeted(initial_targets);
+        let fanout_ok = nostr_client::streaming::stream_events_from(
+            &client,
+            fanout_target,
+            Duration::from_secs(10),
+            |url, ev| {
+                let norm = url.to_string().trim_end_matches('/').to_ascii_lowercase();
+                if let Some(indices) = relay_to_batch_indices.get(&norm) {
+                    if indices.len() == 1 {
+                        first_page_events[indices[0]].push(ev);
+                    } else if let Ok(h) = validate_kind_445_tags(&ev) {
+                        for &idx in indices {
+                            if stream_fallback_batches[idx].h_to_group.contains_key(&h) {
+                                first_page_events[idx].push(ev.clone());
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .is_ok();
+
+        for (idx, batch) in stream_fallback_batches.into_iter().enumerate() {
+            if !auth_store::session_current(session_gen) {
+                return Ok(0);
+            }
+            let page_limit = page_limits[idx];
+            let mut seen_page_ids: HashSet<nostr::event::EventId> = HashSet::new();
+            let mut batch_events_by_group: HashMap<String, Vec<(nostr::event::EventId, u64)>> =
+                HashMap::new();
+            let mut fetch_errored = !fanout_ok;
+            let mut reached_end = false;
+            let mut until_ts: Option<Timestamp> = None;
+
+            // Process page 0 from concurrent fan-out first.
+            let mut current_page = std::mem::take(&mut first_page_events[idx]);
+            for page in 0..MAX_SYNC_PAGES_PER_GROUP {
+                if page > 0 {
                     if !auth_store::session_current(session_gen) {
                         return Ok(0);
                     }
                     let mut filter = Filter::new()
                         .kind(Kind::MlsGroupMessage)
-                        .custom_tags(SingleLetterTag::LOWERCASE_H, route_h_tags.clone())
+                        .custom_tags(SingleLetterTag::LOWERCASE_H, batch.h_tags.clone())
                         .limit(page_limit);
-                    if let Some(since) = since_ts {
+                    if let Some(since) = batch.since_ts {
                         filter = filter.since(since);
                     }
                     if let Some(u) = until_ts {
                         filter = filter.until(u);
                     }
-
-                    let mut page_events: Vec<Event> = Vec::new();
+                    current_page.clear();
                     let target = crate::stores::subscription_manager::SubTarget::Targeted(vec![(
-                        parsed_relay.clone(),
+                        batch.parsed_relay.clone(),
                         vec![filter],
                     )]);
-                    match nostr_client::streaming::stream_events_from(
+                    if let Err(e) = nostr_client::streaming::stream_events_from(
                         &client,
                         target,
                         Duration::from_secs(10),
-                        |_url, ev| page_events.push(ev),
+                        |_url, ev| current_page.push(ev),
                     )
                     .await
                     {
-                        Ok(_) => {
-                            if !auth_store::session_current(session_gen) {
-                                return Ok(0);
-                            }
-                            let relay_still_connected = client
-                                .relay(&parsed_relay)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|r| r.status() == nostr_sdk::relay::RelayStatus::Connected);
-                            let page_len = page_events.len();
-                            let mut min_ts: Option<Timestamp> = None;
-                            let mut new_in_page = 0usize;
-                            for ev in page_events {
-                                relay_fetched_events.push((ev.id, ev.created_at.as_secs()));
-                                min_ts = Some(match min_ts {
-                                    Some(cur) if cur < ev.created_at => cur,
-                                    _ => ev.created_at,
-                                });
-                                if seen_page_ids.insert(ev.id) {
-                                    new_in_page += 1;
-                                    if seen_fetch_ids.insert(ev.id) {
-                                        all_events.push(ev);
-                                    }
-                                }
-                            }
-                            if !relay_still_connected {
-                                fetch_errored = true;
-                                break;
-                            }
-                            // Detect relay page clamping (either `page_limit` or 500-event hard cap).
-                            if page_len < page_limit && page_len < RELAY_REPLAY_PAGE_LIMIT {
-                                reached_end = true;
-                                break;
-                            }
-                            let Some(oldest) = min_ts else {
-                                reached_end = true;
-                                break;
-                            };
-                            if let Some(since) = since_ts
-                                && oldest <= since
-                            {
-                                reached_end = true;
-                                break;
-                            }
-                            if new_in_page == 0 || until_ts == Some(oldest) {
-                                if oldest.as_secs() == 0 {
-                                    reached_end = true;
-                                    break;
-                                }
-                                until_ts = Some(Timestamp::from(oldest.as_secs().saturating_sub(1)));
-                            } else {
-                                until_ts = Some(oldest);
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to stream kind-445 events for group {} on {relay_str}: {e}",
-                                group.name
-                            );
-                            fetch_errored = true;
-                            break;
+                        log::warn!(
+                            "Failed paginating kind-445 batch on {}: {e}",
+                            batch.norm_relay
+                        );
+                        fetch_errored = true;
+                        break;
+                    }
+                }
+                if !auth_store::session_current(session_gen) {
+                    return Ok(0);
+                }
+                let relay_still_connected = client
+                    .relay(&batch.parsed_relay)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.status() == nostr_sdk::relay::RelayStatus::Connected);
+                let page_len = current_page.len();
+                let mut min_ts: Option<Timestamp> = None;
+                let mut new_in_page = 0usize;
+                for ev in current_page.drain(..) {
+                    if let Ok(h) = validate_kind_445_tags(&ev)
+                        && let Some(gid) = batch.h_to_group.get(&h)
+                    {
+                        batch_events_by_group
+                            .entry(gid.clone())
+                            .or_default()
+                            .push((ev.id, ev.created_at.as_secs()));
+                    }
+                    min_ts = Some(match min_ts {
+                        Some(cur) if cur < ev.created_at => cur,
+                        _ => ev.created_at,
+                    });
+                    if seen_page_ids.insert(ev.id) {
+                        new_in_page += 1;
+                        if seen_fetch_ids.insert(ev.id) {
+                            all_events.push(ev);
                         }
                     }
                 }
-                relay_fetch_complete = !fetch_errored && reached_end;
+                if !relay_still_connected {
+                    fetch_errored = true;
+                    break;
+                }
+                if page_len < page_limit && page_len < RELAY_REPLAY_PAGE_LIMIT {
+                    reached_end = true;
+                    break;
+                }
+                let Some(oldest) = min_ts else {
+                    reached_end = true;
+                    break;
+                };
+                if let Some(since) = batch.since_ts
+                    && oldest <= since
+                {
+                    reached_end = true;
+                    break;
+                }
+                if new_in_page == 0 || until_ts == Some(oldest) {
+                    if oldest.as_secs() == 0 {
+                        reached_end = true;
+                        break;
+                    }
+                    until_ts = Some(Timestamp::from(oldest.as_secs().saturating_sub(1)));
+                } else {
+                    until_ts = Some(oldest);
+                }
             }
 
-            if relay_fetch_complete && !relay_fetched_events.is_empty() {
-                cursor_candidates.push(PendingRelayCursorCandidate {
-                    group_id: group.mls_group_id_hex.clone(),
-                    norm_relay,
-                    prev_cursor: prev_cursor.unwrap_or(0),
-                    fetched_events: relay_fetched_events,
-                });
+            if !fetch_errored && !reached_end {
+                for gid in batch.group_prev_cursors.keys() {
+                    truncated_groups.insert(gid.clone());
+                }
+            } else if !fetch_errored && reached_end {
+                for (gid, prev_cur) in &batch.group_prev_cursors {
+                    clean_synced_groups.insert(gid.clone());
+                    if let Some(ev_list) = batch_events_by_group.remove(gid) {
+                        cursor_candidates.push(PendingRelayCursorCandidate {
+                            group_id: gid.clone(),
+                            norm_relay: batch.norm_relay.clone(),
+                            prev_cursor: *prev_cur,
+                            fetched_events: ev_list,
+                        });
+                    }
+                }
             }
+        }
+    }
+
+    let now_notice = timestamp::now_secs();
+    for gid in &truncated_groups {
+        push_history_notice(MarmotHistoryNotice {
+            mls_group_id_hex: gid.clone(),
+            kind: "pagination_truncated".to_string(),
+            detail: "Some older encrypted messages may not have loaded yet because relay replay hit the page limit.".to_string(),
+            created_at: now_notice,
+        });
+    }
+    for gid in &clean_synced_groups {
+        if !truncated_groups.contains(gid) {
+            clear_history_notices(gid);
         }
     }
 

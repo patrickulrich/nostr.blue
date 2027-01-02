@@ -253,6 +253,9 @@ fn classify_launch_result(result: &str) -> Result<bool, String> {
         "not_in_foreground" => Err(
             "App is in background; cannot prompt external NIP-55 signer in foreground".to_string(),
         ),
+        "device_locked" => Err(
+            "Device is locked; unlock screen before prompting external NIP-55 signer".to_string(),
+        ),
         other if other.starts_with("error:") => {
             Err(other.strip_prefix("error:").unwrap_or(other).to_string())
         }

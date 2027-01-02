@@ -15,15 +15,16 @@ use std::collections::{HashMap, HashSet};
 use dioxus::prelude::*;
 use nostrblue_core::hooks::use_stale_guard;
 use nostrblue_core::lifecycle::{
-    MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_PENDING_WELCOMES, UNIFIED_CHAT_INDEX,
-    UNIFIED_CHAT_ROWS, marmot_ui_port, row_counts_for_badge,
+    MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_OPTED_IN, MARMOT_PENDING_WELCOMES,
+    MARMOT_READINESS_STATE, MARMOT_SIGN_IN_ALERTS, UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS,
+    marmot_ui_port, row_counts_for_badge,
 };
 use nostrblue_core::route_paths;
 use nostrblue_core::stores::entity_store::EntityStoreExt;
 use nostrblue_core::stores::{auth_store, nostr_client, profiles, relay};
 use nostrblue_icons::{
-    CheckIcon, LockIcon, PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon, SettingsIcon, ShieldIcon,
-    SpinnerIcon, VolumeXIcon, XIcon,
+    AlertTriangleIcon, CheckIcon, LockIcon, PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon,
+    SettingsIcon, ShieldIcon, SpinnerIcon, VolumeXIcon, XIcon,
 };
 use nostrblue_protocol::marmot_types::{GroupLifecycle, MarmotGroupSummary};
 use nostrblue_protocol::messaging_types::{
@@ -70,6 +71,8 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
     let mut search_query = use_signal(String::new);
     let mut selected_group_id: Signal<Option<String>> = use_signal(|| initial_group_id.clone());
     let mut syncing = use_signal(|| false);
+    let mut enabling_marmot = use_signal(|| false);
+    let mut finishing_setup = use_signal(|| false);
 
     // Hydrate selection when arriving via `/marmot/:group_id` on desktop.
     use_effect(use_reactive(&initial_group_id, move |gid| {
@@ -78,16 +81,19 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
         }
     }));
 
-    // Auto-initialize Marmot engine and publish/sync on mount once BOTH signer
-    // and user NIP-65 relays are ready (never firing before `HAS_SIGNER` +
-    // `USER_RELAYS_APPLIED`).
+    // Auto-initialize Marmot engine and sync on mount ONLY when explicitly opted
+    // in (`P0-9`) and already initialized/ready — never firing unsolicited MLS
+    // identity proof or KeyPackage signing prompts when opted out.
+    let marmot_opted_in = *MARMOT_OPTED_IN.read();
+    let readiness_snap = MARMOT_READINESS_STATE.read().clone();
+    let sign_in_alerts = MARMOT_SIGN_IN_ALERTS.read().clone();
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let relays_applied = *relay::USER_RELAYS_APPLIED.read();
     let mount_sync_guard = use_stale_guard();
     use_effect(use_reactive(
-        (&is_auth, &has_signer, &relays_applied),
-        move |(authed, signer_ready, relays_ready)| {
-            if !authed || !signer_ready || !relays_ready {
+        (&is_auth, &has_signer, &relays_applied, &marmot_opted_in, &readiness_snap.vault_initialized),
+        move |(authed, signer_ready, relays_ready, opted_in, vault_ready)| {
+            if !authed || !signer_ready || !relays_ready || !opted_in || !vault_ready {
                 return;
             }
             let stamp = mount_sync_guard.bump();
@@ -96,12 +102,6 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
                     return;
                 };
                 if port.ensure_initialized().await.is_ok() {
-                    if mount_sync_guard.is_stale(stamp) {
-                        return;
-                    }
-                    if MARMOT_KEY_PACKAGE_REF.peek().is_none() {
-                        let _ = port.publish_own_key_package().await;
-                    }
                     if mount_sync_guard.is_stale(stamp) {
                         return;
                     }
@@ -358,15 +358,171 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
                     }
                     h2 { class: "text-lg font-bold text-foreground", "Sign in for Marmot MLS" }
                     p { class: "text-sm text-muted-foreground max-w-sm",
-                        "Sign in to create forward-secret, post-quantum encrypted 1:1 and group chats interoperable across MDK clients."
+                        "Sign in to start post-quantum, forward-secret MLS encrypted group and 1:1 chats."
                     }
                 }
             }
         };
     }
 
+    if !marmot_opted_in {
+        return rsx! {
+            div { class: "h-dynamic-screen flex flex-col bg-background",
+                {header}
+                div { class: "flex-1 flex items-center justify-center p-6",
+                    div {
+                        class: "max-w-md w-full rounded-2xl border border-border bg-card p-6 space-y-4 text-center",
+                        "data-testid": "marmot-opt-in-gate",
+                        div { class: "w-14 h-14 mx-auto rounded-2xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center",
+                            LockIcon { class: "w-7 h-7".to_string() }
+                        }
+                        div { class: "space-y-1.5",
+                            h2 { class: "text-lg font-bold text-foreground",
+                                "Enable Marmot Encrypted Chats"
+                            }
+                            p { class: "text-xs text-muted-foreground leading-relaxed",
+                                "Marmot MLS is opt-in so your signer is never prompted unexpectedly. Enabling sets up forward-secret & post-quantum encrypted 1:1 and group chats by signing device identity proofs (kind 450/490), publishing KeyPackages (kind 30443), and ensuring your NIP-65, DM inbox (10050), and Blossom (10063) lists are ready."
+                            }
+                        }
+                        div { class: "flex flex-col sm:flex-row items-center justify-center gap-2 pt-1",
+                            button {
+                                r#type: "button",
+                                "data-testid": "marmot-enable-btn",
+                                disabled: *enabling_marmot.read(),
+                                class: "w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
+                                onclick: move |_| {
+                                    if *enabling_marmot.peek() {
+                                        return;
+                                    }
+                                    enabling_marmot.set(true);
+                                    let toast = toast;
+                                    spawn(async move {
+                                        if let Some(port) = marmot_ui_port() {
+                                            match port.enable_marmot_and_setup().await {
+                                                Ok(()) => toast.success(
+                                                    "Marmot encrypted chats enabled".to_string(),
+                                                    ToastOptions::new(),
+                                                ),
+                                                Err(e) => toast.error(
+                                                    format!("Marmot setup incomplete: {e}"),
+                                                    ToastOptions::new(),
+                                                ),
+                                            }
+                                        }
+                                        enabling_marmot.set(false);
+                                    });
+                                },
+                                if *enabling_marmot.read() {
+                                    SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                                    "Enabling Marmot…"
+                                } else {
+                                    LockIcon { class: "w-4 h-4".to_string() }
+                                    "Enable Marmot Encrypted Chats"
+                                }
+                            }
+                            Link {
+                                to: route_paths::dms(),
+                                class: "w-full sm:w-auto px-4 py-2.5 rounded-xl border border-border hover:bg-accent text-xs font-medium text-foreground transition",
+                                "Back to /dms"
+                            }
+                        }
+                        p { class: "text-[11px] text-muted-foreground",
+                            "You can turn Marmot off anytime in Settings → Messages."
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    let setup_banner = if readiness_snap.checked && readiness_snap.needs_setup_action {
+        let missing_summary = readiness_snap.missing_items.join(", ");
+        Some(rsx! {
+            div { class: "mx-3 mt-2 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs",
+                div { class: "space-y-0.5 min-w-0 flex-1",
+                    p { class: "font-semibold text-foreground", "Finish Marmot Setup" }
+                    p { class: "text-[11px] text-muted-foreground",
+                        "Missing prerequisites: {missing_summary}"
+                    }
+                }
+                button {
+                    r#type: "button",
+                    disabled: *finishing_setup.read(),
+                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold disabled:opacity-50 cursor-pointer shrink-0",
+                    onclick: move |_| {
+                        if *finishing_setup.peek() {
+                            return;
+                        }
+                        finishing_setup.set(true);
+                        let toast = toast;
+                        spawn(async move {
+                            if let Some(port) = marmot_ui_port() {
+                                match port.finish_marmot_setup().await {
+                                    Ok(()) => toast.success(
+                                        "Marmot setup complete".to_string(),
+                                        ToastOptions::new(),
+                                    ),
+                                    Err(e) => toast.error(
+                                        format!("Setup failed: {e}"),
+                                        ToastOptions::new(),
+                                    ),
+                                }
+                            }
+                            finishing_setup.set(false);
+                        });
+                    },
+                    if *finishing_setup.read() {
+                        SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                        "Setting up…"
+                    } else {
+                        "Complete Setup"
+                    }
+                }
+            }
+        })
+    } else {
+        None
+    };
+
     let list_pane = rsx! {
         div { class: "flex flex-col flex-1 min-h-0",
+            if let Some(banner) = setup_banner {
+                {banner}
+            }
+            if !sign_in_alerts.compromise_warnings.is_empty() {
+                div { class: "mx-3 mt-2 p-3 rounded-xl border border-destructive/45 bg-destructive/10 flex items-center justify-between gap-2 text-xs",
+                    div { class: "flex items-start gap-2 min-w-0",
+                        AlertTriangleIcon { class: "w-4 h-4 text-destructive shrink-0 mt-0.5".to_string() }
+                        div { class: "min-w-0",
+                            p { class: "font-semibold text-destructive",
+                                "Account Key Security Warning"
+                            }
+                            p { class: "text-[11px] text-foreground/85 truncate",
+                                "{sign_in_alerts.compromise_warnings[0].detail}"
+                            }
+                        }
+                    }
+                    Link {
+                        to: route_paths::marmot_devices(),
+                        class: "px-2.5 py-1.5 rounded-lg bg-destructive text-destructive-foreground text-[11px] font-semibold shrink-0",
+                        "Review"
+                    }
+                }
+            } else if !sign_in_alerts.unrecognized_sign_ins.is_empty() {
+                div { class: "mx-3 mt-2 p-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 flex items-center justify-between gap-2 text-xs",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        AlertTriangleIcon { class: "w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0".to_string() }
+                        span { class: "text-foreground truncate",
+                            "{sign_in_alerts.unrecognized_sign_ins.len()} unrecognized sign-in(s) detected"
+                        }
+                    }
+                    Link {
+                        to: route_paths::marmot_devices(),
+                        class: "px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-accent text-[11px] font-semibold text-foreground shrink-0",
+                        "Review"
+                    }
+                }
+            }
             // Search input
             div { class: "p-3 border-b border-border/60 space-y-2.5 shrink-0",
                 div { class: "relative",

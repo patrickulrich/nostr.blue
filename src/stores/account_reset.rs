@@ -953,16 +953,24 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/social-spaces/src/stores/group_store/mod.rs", "MUTED_GROUPS", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/social-spaces/src/stores/group_store/mod.rs", "USER_GROUP_RELAYS", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_DEVICE_SYNC_PROGRESS", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_GROUP_ALERTS", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_GROUP_HAS_OLDER", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_GROUPS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_HISTORY_NOTICES", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_IMPORT_STATE", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES_REVISION", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_OPTED_IN", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_PAIRING_STATUS", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_PEER_PQ_ALERTS", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_SENDS", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PUSH_GOSSIP_STATUS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_READINESS_STATE", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_REJOIN_STATUS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_SIGN_IN_ALERTS", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_INDEX", "stores/social/unified_messages.rs"),
     ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_ROWS", "stores/social/unified_messages.rs"),
     ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_CHANNELS", "stores/social/spaces_inbox_bridge.rs"),
@@ -2845,9 +2853,14 @@ mod tests {
     fn seed_marmot_messages() {
         use crate::stores::entity_store::EntityStoreExt;
         use nostrblue_core::lifecycle::{
-            MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER, MARMOT_MESSAGES_REVISION,
-            MARMOT_PAIRING_STATUS, MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS, MarmotPendingSend,
-            MarmotPendingSendState, UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, UnifiedChatIndexEntry,
+            MARMOT_DEVICE_SYNC_PROGRESS, MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER,
+            MARMOT_HISTORY_NOTICES, MARMOT_IMPORT_STATE, MARMOT_MESSAGES_REVISION, MARMOT_OPTED_IN,
+            MARMOT_PAIRING_STATUS, MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS,
+            MARMOT_PUSH_GOSSIP_STATUS, MARMOT_READINESS_STATE, MARMOT_REJOIN_STATUS,
+            MARMOT_SIGN_IN_ALERTS,
+            MarmotDeviceSyncProgress, MarmotGroupRejoinStatus, MarmotHistoryImportState,
+            MarmotHistoryNotice, MarmotPendingSend, MarmotPendingSendState, MarmotReadinessState,
+            MarmotSignInAlertsStore, UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, UnifiedChatIndexEntry,
             UnifiedChatRow,
         };
         use nostrblue_protocol::marmot_types::{
@@ -2861,6 +2874,66 @@ mod tests {
 
         let gid = "seed-mls-group".to_string();
         *crate::stores::social::marmot_store::ACTIVE_MLS_GROUP.write() = Some(gid.clone());
+        *MARMOT_OPTED_IN.write() = true;
+        MARMOT_READINESS_STATE.resolve().set(MarmotReadinessState {
+            checked: true,
+            enabled: true,
+            has_signer: true,
+            vault_initialized: true,
+            ..Default::default()
+        });
+        MARMOT_HISTORY_NOTICES.resolve().insert_entry(
+            gid.clone(),
+            vec![MarmotHistoryNotice {
+                mls_group_id_hex: gid.clone(),
+                kind: "pagination_truncated".to_string(),
+                detail: "truncated".to_string(),
+                created_at: 1,
+            }],
+        );
+        MARMOT_REJOIN_STATUS
+            .resolve()
+            .insert_entry(gid.clone(), MarmotGroupRejoinStatus::Pending { attempts: 1 });
+        MARMOT_PUSH_GOSSIP_STATUS.resolve().insert_entry(
+            gid.clone(),
+            nostrblue_protocol::marmot_types::MarmotPushGossipGroupStatus {
+                mls_group_id_hex: gid.clone(),
+                active_peer_tokens: 1,
+                own_announced: true,
+                v2_supported: true,
+            },
+        );
+        MARMOT_IMPORT_STATE.resolve().insert_entry(
+            gid.clone(),
+            MarmotHistoryImportState {
+                in_progress_label: Some("Phone".to_string()),
+                batches: Vec::new(),
+            },
+        );
+        MARMOT_SIGN_IN_ALERTS
+            .resolve()
+            .set(MarmotSignInAlertsStore {
+                unrecognized_sign_ins: vec![
+                    nostrblue_protocol::marmot_types::MarmotUnrecognizedSignIn {
+                        slot_id_hex: "aa".repeat(32),
+                        client: "other".to_string(),
+                        appeared_at: 1,
+                        last_seen_at: 1,
+                        before_this_device: false,
+                        signed_in: true,
+                        state: "prompt".to_string(),
+                        other_pq_key: false,
+                    },
+                ],
+                compromise_warnings: Vec::new(),
+            });
+        MARMOT_DEVICE_SYNC_PROGRESS
+            .resolve()
+            .set(MarmotDeviceSyncProgress {
+                active: true,
+                total_chats: 2,
+                ..Default::default()
+            });
         *crate::stores::social::marmot_store::MARMOT_KEY_PACKAGE_REF.write() =
             Some("seed-kp-ref".to_string());
         *MARMOT_MESSAGES_REVISION.write() = 9;
@@ -2931,6 +3004,8 @@ mod tests {
             device_group_id_hex: None,
             competing_requests: false,
             ready_to_link_group: false,
+            failure_reason: None,
+            started_at: None,
         });
         MARMOT_PEER_PQ_ALERTS.write().push(MarmotPeerPqKeyAlert {
             account_id_hex: "aa".repeat(32),
@@ -3024,8 +3099,11 @@ mod tests {
     fn marmot_messages_cleared() -> bool {
         use crate::stores::entity_store::EntityStoreExt;
         use nostrblue_core::lifecycle::{
-            MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER, MARMOT_MESSAGES_REVISION,
+            MARMOT_DEVICE_SYNC_PROGRESS, MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER,
+            MARMOT_HISTORY_NOTICES, MARMOT_IMPORT_STATE, MARMOT_MESSAGES_REVISION, MARMOT_OPTED_IN,
             MARMOT_PAIRING_STATUS, MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS,
+            MARMOT_PUSH_GOSSIP_STATUS, MARMOT_READINESS_STATE, MARMOT_REJOIN_STATUS,
+            MARMOT_SIGN_IN_ALERTS,
             UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS,
         };
         crate::stores::social::marmot_store::peek_group_messages("seed-mls-group").is_empty()
@@ -3039,6 +3117,9 @@ mod tests {
             && crate::stores::social::marmot_store::ACTIVE_MLS_GROUP
                 .peek()
                 .is_none()
+            && !*MARMOT_OPTED_IN.peek()
+            && !MARMOT_READINESS_STATE.peek().checked
+            && !MARMOT_READINESS_STATE.peek().enabled
             && *MARMOT_MESSAGES_REVISION.peek() == 0
             && MARMOT_PAIRING_STATUS.peek().is_none()
             && MARMOT_PEER_PQ_ALERTS.peek().is_empty()
@@ -3047,6 +3128,16 @@ mod tests {
                 .snapshot_entries()
                 .is_empty()
             && MARMOT_GROUP_ALERTS.resolve().snapshot_entries().is_empty()
+            && MARMOT_HISTORY_NOTICES.resolve().snapshot_entries().is_empty()
+            && MARMOT_IMPORT_STATE.resolve().snapshot_entries().is_empty()
+            && MARMOT_REJOIN_STATUS.resolve().snapshot_entries().is_empty()
+            && MARMOT_PUSH_GOSSIP_STATUS
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && MARMOT_SIGN_IN_ALERTS.peek().unrecognized_sign_ins.is_empty()
+            && MARMOT_SIGN_IN_ALERTS.peek().compromise_warnings.is_empty()
+            && !MARMOT_DEVICE_SYNC_PROGRESS.peek().active
             && MARMOT_PENDING_SENDS.resolve().snapshot_entries().is_empty()
             && UNIFIED_CHAT_INDEX.peek().is_empty()
             && UNIFIED_CHAT_ROWS.resolve().snapshot_entries().is_empty()

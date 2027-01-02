@@ -447,7 +447,9 @@ impl MdkAccountSession {
         // P0-27: Initialize `GroupMaintenanceState.enrolled_at` & Post-Join
         // quiet/grace strictly upon explicit acceptance (never while unanswered).
         self.enroll_group_maintenance_on_accept(&gid, now);
-        let effects = self.drain_effects(now)?;
+        let mut effects = self.drain_effects(now)?;
+        self.note_local_invitation_decision_for_small_state(&gid, true, now, &mut effects);
+        self.emit_push_v2_announce_for_group(&gid, now, &mut effects);
         let summary = self.extract_group_summary(&gid)?;
         let groups = self.list_groups();
         let partition_ops = self
@@ -579,7 +581,8 @@ impl MdkAccountSession {
                 Ok::<(), StorageError>(())
             })
             .map_err(|e| format!("failed finalizing Declined state: {e}"))?;
-        let effects = self.drain_effects(now)?;
+        let mut effects = self.drain_effects(now)?;
+        self.note_local_invitation_decision_for_small_state(&gid, false, now, &mut effects);
         let groups = Some(self.list_groups());
         let partition_ops = self
             .storage
@@ -630,7 +633,8 @@ impl MdkAccountSession {
             .forget_group_local(&gid)
             .map_err(|e| format!("forget_group_local failed: {e}"))?;
         self.mark_key_packages_due_for_immediate_rotation(now);
-        let effects = self.drain_effects(now)?;
+        let mut effects = self.drain_effects(now)?;
+        self.note_local_invitation_decision_for_small_state(&gid, false, now, &mut effects);
         let groups = Some(self.list_groups());
         let partition_ops = self
             .storage
@@ -668,7 +672,9 @@ impl MdkAccountSession {
     pub fn mark_welcome_handled(
         &mut self,
         welcome_id_hex: &str,
+        now_secs: u64,
     ) -> Result<MarmotMutationResult, String> {
+        self.refresh_now(now_secs);
         let normalized = welcome_id_hex.trim().to_ascii_lowercase();
         let pending_rt = self
             .pending_ratchet_tree_welcomes
@@ -788,18 +794,21 @@ impl MdkAccountSession {
                 })
             }
             AccountGiftWrap::GroupRecovery(peeled) => {
-                let outcome = self
-                    .engine_mut()?
-                    .ingest_unsealed(transport_msg, Ok(*peeled))
-                    .map_err(|e| format!("MDK group recovery ingest failed: {e}"))?;
-                let effects = self.drain_effects(now_secs)?;
+                let mut effects = self.drain_effects(now_secs)?;
+                let outcome_str = match &peeled.content {
+                    PeeledContent::GroupRecovery { recovery } => {
+                        self.handle_incoming_group_recovery(recovery, now_secs, &mut effects)?
+                    }
+                    _ => "recovery_ignored_unexpected_content".to_string(),
+                };
+                let _ = self.storage.mark_welcome_handled(welcome_id_hex);
                 let groups = Some(self.list_groups());
                 let partition_ops = self
                     .storage
                     .take_dirty_partition_ops()
                     .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
                 Ok(MarmotInboxIngestResult {
-                    outcome: format!("recovery_{outcome:?}"),
+                    outcome: outcome_str,
                     welcome: None,
                     auto_joined_group: None,
                     groups,
@@ -1038,12 +1047,14 @@ impl MdkAccountSession {
                 }
 
                 // Inline ratchet tree: let MDK ingest & join (or park rejoin for confirmation).
+                let transport_for_settle = transport_msg.clone();
+                let peeled_for_settle = (*peeled).clone();
                 let ingest_outcome = match self
                     .engine_mut()?
                     .ingest_unsealed(transport_msg, Ok(*peeled))
                 {
                     Ok(outcome) => outcome,
-                    Err(EngineError::ReInitDeferred) => {
+                    Err(EngineError::ReInitDeferred | EngineError::ReInitDeferredCapacity { .. }) => {
                         return Ok(MarmotInboxIngestResult {
                             outcome: "reinit_deferred".to_string(),
                             welcome: None,
@@ -1054,7 +1065,44 @@ impl MdkAccountSession {
                             effects: MarmotDrainedEffects::default(),
                         });
                     }
-                    Err(e) => return Err(format!("MDK Welcome ingest failed: {e}")),
+                    Err(e)
+                        if e.is_transient()
+                            || matches!(
+                                e,
+                                EngineError::WelcomeRatchetTreeUnavailable
+                                    | EngineError::SiblingWelcomeHeld { .. }
+                            ) =>
+                    {
+                        return Err(format!("MDK Welcome ingest transient failure: {e}"));
+                    }
+                    Err(permanent_err) => {
+                        // Permanent Welcome rejection (expired/missing KP, invalid
+                        // welcome, unsupported ciphersuite, blocked/bad proof, etc.):
+                        // settle wrapper delivery and mark handled so one poison
+                        // Welcome never permanently stalls `MARMOT_INBOX_SYNC_CURSOR`.
+                        if let Ok(engine) = self.engine_mut() {
+                            let _ = engine.settle_rejected_welcome_delivery(
+                                &transport_for_settle,
+                                Some(&peeled_for_settle),
+                                permanent_err,
+                            );
+                        }
+                        let _ = self.storage.mark_welcome_handled(welcome_id_hex.clone());
+                        let effects = self.drain_effects(now_secs)?;
+                        let partition_ops = self
+                            .storage
+                            .take_dirty_partition_ops()
+                            .unwrap_or_default();
+                        return Ok(MarmotInboxIngestResult {
+                            outcome: "rejected_welcome".to_string(),
+                            welcome: None,
+                            auto_joined_group: None,
+                            groups: None,
+                            pending_welcomes: self.list_pending_welcomes(),
+                            partition_ops,
+                            effects,
+                        });
+                    }
                 };
 
                 let effects = self.drain_effects(now_secs)?;
@@ -1471,6 +1519,9 @@ impl MdkAccountSession {
                     Ok::<(), StorageError>(())
                 });
                 self.enroll_group_maintenance_on_accept(&gid, now);
+                if !is_device_group {
+                    self.emit_push_v2_announce_for_group(&gid, now, &mut effects);
+                }
             }
             let summary = self.extract_group_summary(&gid)?;
             let groups = self.list_groups();

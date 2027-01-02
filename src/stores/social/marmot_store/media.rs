@@ -1,13 +1,12 @@
 use super::*;
 
-/// Encrypt an attachment under Marmot `encrypted-media-v2` bound to the group's
-/// exact [`EpochPin`] and member roster (`only_to_members`), upload ciphertext
-/// via throw-away ephemeral Blossom auth, and send an inner `kind 9` with `imeta`.
-pub async fn send_group_media(
+/// Encrypt one or more attachments under Marmot `encrypted-media-v2` (or V1
+/// fallback) bound to the group's exact [`EpochPin`] and member roster
+/// (`only_to_members`), upload each ciphertext via a fresh throw-away ephemeral
+/// Blossom keypair, and send ONE inner `kind 9` carrying all `imeta` tags.
+pub async fn send_group_media_batch(
     mls_group_id_hex: &str,
-    bytes: Vec<u8>,
-    filename: String,
-    mime_type: String,
+    items: Vec<(Vec<u8>, String, String)>,
     caption: String,
     reply_to: Option<String>,
 ) -> Result<DecryptedMarmotMessage, String> {
@@ -16,26 +15,52 @@ pub async fn send_group_media(
         encrypt_marmot_media_v2, v1_blossom_locator_matches_hash,
     };
 
+    if items.is_empty() {
+        return Err("No attachments provided".to_string());
+    }
+
     let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }
-    let clean_name = if filename.trim().is_empty() {
-        "attachment.bin".to_string()
-    } else {
-        filename.trim().to_string()
-    };
-    let clean_mime = if mime_type.trim().is_empty() {
-        "application/octet-stream".to_string()
-    } else {
-        mime_type.trim().to_string()
-    };
 
-    let cleaned =
-        nostrblue_protocol::media_strip::strip_media_metadata_strict(&bytes, &clean_mime, false)?;
-    let (dim, _blurhash_omitted, thumbhash) =
-        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime).await;
+    // Prepare stripped bytes + image placeholder metadata once across retries.
+    struct PreparedGroupMediaItem {
+        cleaned: Vec<u8>,
+        clean_name: String,
+        clean_mime: String,
+        dim: Option<String>,
+        thumbhash: Option<String>,
+    }
+    let mut prepared: Vec<PreparedGroupMediaItem> = Vec::with_capacity(items.len());
+    for (bytes, filename, mime_type) in items {
+        let clean_name = if filename.trim().is_empty() {
+            "attachment.bin".to_string()
+        } else {
+            filename.trim().to_string()
+        };
+        let clean_mime = if mime_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            mime_type.trim().to_string()
+        };
+        let cleaned = nostrblue_protocol::media_strip::strip_media_metadata_strict(
+            &bytes,
+            &clean_mime,
+            false,
+        )?;
+        let (dim, _blurhash_omitted, thumbhash) =
+            crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime)
+                .await;
+        prepared.push(PreparedGroupMediaItem {
+            cleaned,
+            clean_name,
+            clean_mime,
+            dim,
+            thumbhash,
+        });
+    }
 
     let group_blossom_endpoints: Vec<String> = MARMOT_GROUPS
         .peek()
@@ -44,7 +69,7 @@ pub async fn send_group_media(
         .map(|g| g.blossom_endpoints.clone())
         .unwrap_or_default();
 
-    // Bounded retry (up to 2 attempts) if a concurrent commit advances or
+    // Bounded retry (up to 3 attempts) if a concurrent commit advances or
     // unsettles the epoch between `GetEpochPin` + Blossom upload and MLS send.
     const MAX_EPOCH_PIN_ATTEMPTS: usize = 3;
     let mut last_err = String::new();
@@ -69,73 +94,106 @@ pub async fn send_group_media(
         }
         media_secret.copy_from_slice(&decoded);
 
-        let encrypted = if pin.encrypted_media_v2 {
-            encrypt_marmot_media_v2(&media_secret, &cleaned, &clean_mime, &clean_name)?
-        } else {
-            encrypt_marmot_media_v1(&media_secret, &cleaned, &clean_mime, &clean_name)?
-        };
-
-        // Try each configured group Blossom endpoint in order before falling
-        // back to the user's configured Blossom servers.
-        let mut uploaded_url: Option<String> = None;
-        let mut upload_err = String::new();
-        let ephemeral_keys = Keys::generate();
-        for ep in &group_blossom_endpoints {
-            match crate::stores::blossom_store::upload_raw_blob_with_signer(
-                encrypted.ciphertext.clone(),
-                "application/octet-stream".to_string(),
-                Some(ep.clone()),
-                &ephemeral_keys,
-            )
-            .await
-            {
-                Ok(url) if nostrblue_protocol::validation::is_public_media_url(&url) => {
-                    uploaded_url = Some(url);
-                    break;
-                }
-                Ok(bad) => upload_err = format!("Non-public Blossom URL returned: {bad}"),
-                Err(e) => upload_err = e,
-            }
-        }
-        let uploaded_url = match uploaded_url {
-            Some(url) => url,
-            None => crate::stores::blossom_store::upload_encrypted_blob_ephemeral(
-                encrypted.ciphertext,
-                group_blossom_endpoints.first().cloned(),
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Encrypted attachment upload failed (not sent unencrypted): {upload_err}; {e}"
-                )
-            })?,
-        };
-
-        if !pin.encrypted_media_v2
-            && !v1_blossom_locator_matches_hash(&uploaded_url, &encrypted.ciphertext_sha256_hex)
+        let mut tags: Vec<Vec<String>> = Vec::with_capacity(prepared.len() + 3);
+        for PreparedGroupMediaItem {
+            cleaned,
+            clean_name,
+            clean_mime,
+            dim,
+            thumbhash,
+        } in &prepared
         {
-            return Err(format!(
-                "Blossom upload URL does not carry matching encrypted-media-v1 SHA-256 hash: {uploaded_url}"
-            ));
+            let encrypted = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let sec = *media_secret;
+                    let pt = cleaned.clone();
+                    let mime = clean_mime.clone();
+                    let name = clean_name.clone();
+                    let use_v2 = pin.encrypted_media_v2;
+                    tokio::task::spawn_blocking(move || {
+                        if use_v2 {
+                            encrypt_marmot_media_v2(&sec, &pt, &mime, &name)
+                        } else {
+                            encrypt_marmot_media_v1(&sec, &pt, &mime, &name)
+                        }
+                    })
+                    .await
+                    .map_err(|e| format!("Encrypted media worker failed: {e}"))??
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    crate::platform::timer::sleep_ms(0).await;
+                    if pin.encrypted_media_v2 {
+                        encrypt_marmot_media_v2(&media_secret, cleaned, clean_mime, clean_name)?
+                    } else {
+                        encrypt_marmot_media_v1(&media_secret, cleaned, clean_mime, clean_name)?
+                    }
+                }
+            };
+
+            let mut uploaded_url: Option<String> = None;
+            let mut upload_err = String::new();
+            let ephemeral_keys = Keys::generate();
+            for ep in &group_blossom_endpoints {
+                match crate::stores::blossom_store::upload_raw_blob_with_signer(
+                    encrypted.ciphertext.clone(),
+                    "application/octet-stream".to_string(),
+                    Some(ep.clone()),
+                    &ephemeral_keys,
+                )
+                .await
+                {
+                    Ok(url) if nostrblue_protocol::validation::is_public_media_url(&url) => {
+                        uploaded_url = Some(url);
+                        break;
+                    }
+                    Ok(bad) => upload_err = format!("Non-public Blossom URL returned: {bad}"),
+                    Err(e) => upload_err = e,
+                }
+            }
+            let uploaded_url = match uploaded_url {
+                Some(url) => url,
+                None => crate::stores::blossom_store::upload_encrypted_blob_ephemeral(
+                    encrypted.ciphertext,
+                    group_blossom_endpoints.first().cloned(),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Encrypted attachment upload failed (not sent unencrypted): {upload_err}; {e}"
+                    )
+                })?,
+            };
+
+            if !pin.encrypted_media_v2
+                && !v1_blossom_locator_matches_hash(&uploaded_url, &encrypted.ciphertext_sha256_hex)
+            {
+                return Err(format!(
+                    "Blossom upload URL does not carry matching encrypted-media-v1 SHA-256 hash: {uploaded_url}"
+                ));
+            }
+
+            let attachment = MarmotMediaAttachment {
+                version: encrypted.version,
+                locators: vec![(BLOSSOM_LOCATOR_KIND_V1.to_string(), uploaded_url)],
+                ciphertext_sha256: encrypted.ciphertext_sha256_hex,
+                plaintext_sha256: encrypted.plaintext_sha256_hex,
+                nonce_hex: encrypted.nonce_hex,
+                media_type: encrypted.canonical_mime,
+                filename: encrypted.filename,
+                dim: dim.clone(),
+                thumbhash: thumbhash.clone(),
+            };
+            tags.push(attachment.build_imeta_tag());
         }
 
-        let attachment = MarmotMediaAttachment {
-            version: encrypted.version,
-            locators: vec![(BLOSSOM_LOCATOR_KIND_V1.to_string(), uploaded_url)],
-            ciphertext_sha256: encrypted.ciphertext_sha256_hex,
-            plaintext_sha256: encrypted.plaintext_sha256_hex,
-            nonce_hex: encrypted.nonce_hex,
-            media_type: encrypted.canonical_mime,
-            filename: encrypted.filename,
-            dim: dim.clone(),
-            thumbhash: thumbhash.clone(),
-        };
-
-        let mut tags = vec![attachment.build_imeta_tag()];
         if let Some(ref reply_id) = reply_to
             && !reply_id.trim().is_empty()
         {
-            tags.push(vec!["e".to_string(), reply_id.trim().to_string()]);
+            tags.extend(nostrblue_protocol::marmot_types::build_marmot_reply_tags(
+                reply_id,
+            ));
         }
 
         match send_app_event_pinned(
@@ -167,6 +225,26 @@ pub async fn send_group_media(
         }
     }
     Err(last_err)
+}
+
+/// Encrypt an attachment under Marmot `encrypted-media-v2` bound to the group's
+/// exact [`EpochPin`] and member roster (`only_to_members`), upload ciphertext
+/// via throw-away ephemeral Blossom auth, and send an inner `kind 9` with `imeta`.
+pub async fn send_group_media(
+    mls_group_id_hex: &str,
+    bytes: Vec<u8>,
+    filename: String,
+    mime_type: String,
+    caption: String,
+    reply_to: Option<String>,
+) -> Result<DecryptedMarmotMessage, String> {
+    send_group_media_batch(
+        mls_group_id_hex,
+        vec![(bytes, filename, mime_type)],
+        caption,
+        reply_to,
+    )
+    .await
 }
 
 const MAX_CUSTOM_EMOJI_BYTES: usize = 2 * 1024 * 1024;
@@ -533,6 +611,35 @@ pub async fn fetch_and_decrypt_group_media_bytes(
         return Err("Account session changed".to_string());
     }
 
+    let mut imported_file_keys: Vec<zeroize::Zeroizing<[u8; 32]>> = Vec::new();
+    let mut seen_file_keys: HashSet<[u8; 32]> = HashSet::new();
+    for msg in &cached_msgs {
+        for tag in &msg.tags {
+            if tag.first().map(String::as_str) == Some("marmot_file_key")
+                && let (Some(sha), Some(raw_key)) = (tag.get(1), tag.get(2))
+                && sha.eq_ignore_ascii_case(&attachment.ciphertext_sha256)
+            {
+                let trimmed = raw_key.trim();
+                let decoded_opt = if trimmed.len() == 64
+                    && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    hex::decode(trimmed).ok()
+                } else {
+                    BASE64_STD.decode(trimmed.as_bytes()).ok()
+                };
+                if let Some(bytes) = decoded_opt
+                    && bytes.len() == 32
+                {
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&bytes);
+                    if seen_file_keys.insert(raw) {
+                        imported_file_keys.push(zeroize::Zeroizing::new(raw));
+                    }
+                }
+            }
+        }
+    }
+
     let mut candidates: Vec<(u64, zeroize::Zeroizing<[u8; 32]>)> = Vec::new();
     let mut seen_pairs: HashSet<(u64, [u8; 32])> = HashSet::new();
     let mut push_secret = |ep: u64, secret_hex: &str| {
@@ -635,11 +742,68 @@ pub async fn fetch_and_decrypt_group_media_bytes(
         return Err("Account session changed".to_string());
     }
     let ciphertext = ciphertext.ok_or(last_err)?;
-    let decrypted = nostrblue_protocol::marmot_media::decrypt_marmot_media(
-        &candidates,
-        &ciphertext,
-        attachment,
-    )?;
+
+    // Try direct per-file imported keys (from `kind 473` history sync) first,
+    // falling back to epoch exporter secrets when absent or unmatched.
+    // Offload ChaCha20-Poly1305 + SHA-256 decryption onto `spawn_blocking` on
+    // native so multi-MB videos/images never stall UI frames, and yield once on WASM.
+    let decrypted = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let att_owned = attachment.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut direct_err: Option<String> = None;
+                for fk in &imported_file_keys {
+                    match nostrblue_protocol::marmot_media::decrypt_marmot_media_with_file_key(
+                        fk,
+                        &ciphertext,
+                        &att_owned,
+                    ) {
+                        Ok(pt) => return Ok(pt),
+                        Err(e) => direct_err = Some(e),
+                    }
+                }
+                nostrblue_protocol::marmot_media::decrypt_marmot_media(
+                    &candidates,
+                    &ciphertext,
+                    &att_owned,
+                )
+                .map_err(|e| direct_err.unwrap_or(e))
+            })
+            .await
+            .map_err(|e| format!("Encrypted media decrypt worker failed: {e}"))??
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::platform::timer::sleep_ms(0).await;
+            let mut decrypted_opt: Option<Vec<u8>> = None;
+            let mut direct_err: Option<String> = None;
+            for fk in &imported_file_keys {
+                match nostrblue_protocol::marmot_media::decrypt_marmot_media_with_file_key(
+                    fk,
+                    &ciphertext,
+                    attachment,
+                ) {
+                    Ok(pt) => {
+                        decrypted_opt = Some(pt);
+                        break;
+                    }
+                    Err(e) => direct_err = Some(e),
+                }
+            }
+            match decrypted_opt {
+                Some(pt) => pt,
+                None => match nostrblue_protocol::marmot_media::decrypt_marmot_media(
+                    &candidates,
+                    &ciphertext,
+                    attachment,
+                ) {
+                    Ok(pt) => pt,
+                    Err(e) => return Err(direct_err.unwrap_or(e)),
+                },
+            }
+        }
+    };
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }

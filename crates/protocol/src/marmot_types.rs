@@ -40,6 +40,19 @@ pub const KIND_REINIT_KP_OFFER: u16 = 463;
 /// MDK private group recovery control rumor kind carried inside NIP-59 `1059`.
 pub const KIND_GROUP_RECOVERY_RUMOR: u16 = 1159;
 
+/// Inner device-group small-state sync kinds (`475` updates, `476` broadcast request).
+pub const KIND_SMALL_STATE_UPDATE: u16 = 475;
+pub const KIND_SMALL_STATE_BROADCAST_REQUEST: u16 = 476;
+
+/// Inner device-group account `0x8011` post-quantum ML-DSA-44 seed transfer kind.
+pub const KIND_ACCOUNT_PQ_SEED: u16 = 478;
+
+/// MIP-05 `marmot-push-v2` anonymous trigger (`446`) and MLS-internal gossip kinds (`447–449`).
+pub const KIND_MIP05_TRIGGER: u16 = 446;
+pub const KIND_MIP05_TOKEN_UPDATE: u16 = 447;
+pub const KIND_MIP05_TOKEN_LIST: u16 = 448;
+pub const KIND_MIP05_TOKEN_REMOVAL: u16 = 449;
+
 /// Inner application event kinds encrypted inside MLS ApplicationMessages.
 pub const KIND_INNER_DELETE: u16 = 5;
 pub const KIND_INNER_REACTION: u16 = 7;
@@ -170,6 +183,22 @@ impl StoragePartitionOp {
             }
         }
     }
+}
+
+/// Build canonical inline reply tags for a Marmot `kind 9` message per MDK
+/// `overview/thread-messages.md`: emits BOTH `["e", target_id]` and
+/// `["q", target_id]` so inline quote/reply previews render across all MDK
+/// clients. Returns an empty `Vec` when `target_id` is blank.
+pub fn build_marmot_reply_tags(target_id: &str) -> Vec<Vec<String>> {
+    let trimmed = target_id.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    vec![
+        vec!["e".to_string(), normalized.clone()],
+        vec!["q".to_string(), normalized],
+    ]
 }
 
 /// Hydrated encrypted partitions supplied to `MarmotWorkerRequest::Init`.
@@ -401,6 +430,57 @@ pub struct MarmotOwnedKeyPackageHealth {
     pub soonest_expiry_secs: Option<u64>,
     #[serde(default)]
     pub last_published_at: Option<u64>,
+    /// Normalized relay URLs last confirmed per ciphersuite.
+    #[serde(default)]
+    pub published_relays_by_suite: Vec<(u16, Vec<String>)>,
+    /// True when the current NIP-65 write/KP relay list differs from the
+    /// last-published relay set so existing valid bundles should be republished.
+    #[serde(default)]
+    pub needs_republish_for_relay_change: bool,
+    /// True when either no trusted device group exists or the primary KP ref
+    /// is already committed in `entry.announced_key_package`.
+    #[serde(default)]
+    pub primary_announced_in_device_group: bool,
+    /// Remaining seconds in the 15-minute secondary `0x0020` advertisement dwell
+    /// inside a trusted device group before the first derived PQ KP may publish.
+    #[serde(default)]
+    pub secondary_dwell_remaining_secs: Option<u64>,
+    /// Trusted `0x800e` device group ID hex, if any.
+    #[serde(default)]
+    pub trusted_device_group_id_hex: Option<String>,
+}
+
+/// Durable pending outbound fanout work item awaiting tail replication or
+/// `CompletionUnknown` relay reconciliation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarmotPendingOutboundFanout {
+    pub message_id_hex: String,
+    pub mls_group_id_hex: String,
+    #[serde(default)]
+    pub pending_ref: Option<u64>,
+    #[serde(default)]
+    pub is_confirmed: bool,
+    pub event: Event,
+    #[serde(default)]
+    pub remaining_relays: Vec<String>,
+    #[serde(default)]
+    pub post_confirmation_welcomes: Vec<MarmotOutboundWelcome>,
+}
+
+/// Outcome of recording a tail-replication or recovery attempt on a durable
+/// [`OutboundFanout`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarmotFanoutAttemptResult {
+    pub confirmed_now: bool,
+    pub fully_settled: bool,
+    #[serde(default)]
+    pub released_welcomes: Vec<MarmotOutboundWelcome>,
+    #[serde(default)]
+    pub groups: Option<Vec<MarmotGroupSummary>>,
+    #[serde(default)]
+    pub partition_ops: Vec<StoragePartitionOp>,
+    #[serde(default)]
+    pub effects: MarmotDrainedEffects,
 }
 
 /// Verified TLS-level inspection summary for one peer's published KeyPackages
@@ -672,6 +752,25 @@ impl std::fmt::Debug for MarmotCondemnedRatchetTreeBlob {
     }
 }
 
+/// Outbound `kind 1159` authenticated group-recovery rumor awaiting main-thread
+/// NIP-59 gift-wrapping and delivery to `recipient_pubkey_hex`'s `kind 10050` inbox.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarmotOutboundRecoveryRumor {
+    pub recipient_pubkey_hex: String,
+    pub mls_group_id_hex: String,
+    pub request_id_hex: String,
+    pub rumor: UnsignedEvent,
+}
+
+/// Snapshot of automatic `kind 1159` group rejoin state for UI projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotRejoinStatusSnapshot {
+    pub mls_group_id_hex: String,
+    /// `"inactive"` | `"pending"` | `"parked"`
+    pub state: String,
+    pub attempts: u32,
+}
+
 /// Work plan produced by MDK-aligned periodic maintenance (`RunMaintenancePass`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MarmotMaintenancePlan {
@@ -682,6 +781,18 @@ pub struct MarmotMaintenancePlan {
     /// Condemned outbound ratchet-tree blobs awaiting remote BUD-02 DELETE.
     #[serde(default)]
     pub condemned_ratchet_tree_blobs: Vec<MarmotCondemnedRatchetTreeBlob>,
+    /// Classical (`0x0001`) groups ready to send an automatic `kind 462`
+    /// Post-Quantum `ReInit` KeyPackage request.
+    #[serde(default)]
+    pub due_reinit_request_groups: Vec<String>,
+    /// Classical (`0x0001`) groups whose automatic PQ `ReInit` Commit is due now.
+    #[serde(default)]
+    pub due_reinit_commit_groups: Vec<String>,
+    /// Coordinator `SendIntent::RecoverMembers` commits staged for validated
+    /// `kind 1159` recovery grants awaiting relay publication and Welcome delivery
+    /// as `(mls_group_id_hex, staged_commit)`.
+    #[serde(default)]
+    pub due_recovery_commits: Vec<(String, MarmotStagedCommitResult)>,
     #[serde(default)]
     pub partition_ops: Vec<StoragePartitionOp>,
     #[serde(default)]
@@ -795,6 +906,194 @@ pub struct MarmotDrainedEffects {
     /// in unconfirmed peer PQ key alerts so the host refreshes UI alerts.
     #[serde(default)]
     pub peer_pq_key_alerts_changed: bool,
+    /// Outbound NIP-59 `kind 1159` group-recovery rumors (`Request` / `Challenge`
+    /// / `Grant`) awaiting main-thread gift-wrapping and peer inbox delivery.
+    #[serde(default)]
+    pub outbound_recovery_rumors: Vec<MarmotOutboundRecoveryRumor>,
+    /// Updated automatic `kind 1159` rejoin statuses to project into `MARMOT_REJOIN_STATUS`.
+    #[serde(default)]
+    pub rejoin_statuses: Vec<MarmotRejoinStatusSnapshot>,
+    /// Unsigned `kind 490` account identity proof v3 events that must be signed
+    /// on the main thread after adopting a sibling-transferred `kind 478`
+    /// account PQ seed (followed by `ApplyPqSeedProofs`).
+    #[serde(default)]
+    pub needs_pq_proof_resign: Vec<UnsignedEvent>,
+    /// Timestamp bound to `needs_pq_proof_resign`.
+    #[serde(default)]
+    pub pq_proof_resign_created_at: u64,
+    /// Winning sibling `kind 475` small-state updates (read cursors, pins,
+    /// mutes, archives, and shared invitation decisions) to bridge into host state.
+    #[serde(default)]
+    pub applied_small_state_updates: Vec<MarmotSmallStateEvent>,
+    /// True when unrecognized sign-in or compromise warning alerts changed.
+    #[serde(default)]
+    pub sign_in_alerts_changed: bool,
+    /// Imported `kind 473` history provenance summaries for timeline notices/dividers.
+    #[serde(default)]
+    pub imported_history_batches: Vec<MarmotHistoryImportBatch>,
+    /// Updated MIP-05 `marmot-push-v2` per-group gossip registry statuses.
+    #[serde(default)]
+    pub push_gossip_statuses: Vec<MarmotPushGossipGroupStatus>,
+}
+
+/// Summary of verified MIP-05 `marmot-push-v2` token gossip state for a group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotPushGossipGroupStatus {
+    pub mls_group_id_hex: String,
+    pub active_peer_tokens: usize,
+    pub own_announced: bool,
+    pub v2_supported: bool,
+}
+
+/// Anonymous `8 + 1` CSPRNG-padded MIP-05 `kind 446` trigger gift-wrap batch
+/// grouped by target push server for non-NIP-42 ephemeral delivery.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarmotPushTriggerBatch {
+    pub server_pubkey_hex: String,
+    #[serde(default)]
+    pub relay_hint: Option<String>,
+    pub gift_wrap_events: Vec<Event>,
+}
+
+/// Provenance source for imported `kind 473` chat history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum MarmotHistoryImportProvenance {
+    Device {
+        slot_id_hex: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    AnotherDevice,
+    Backup,
+}
+
+/// Summary of one decrypted `kind 473` imported history batch for timeline provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotHistoryImportBatch {
+    pub mls_group_id_hex: String,
+    pub provenance: MarmotHistoryImportProvenance,
+    pub message_ids: Vec<String>,
+    pub imported_at: u64,
+    /// True while a Blossom overflow transfer for this chat is still downloading.
+    #[serde(default)]
+    pub in_progress: bool,
+}
+
+/// Winning `kind 475` small-state item received from a linked sibling device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "item", rename_all = "snake_case")]
+pub enum MarmotSmallStateEvent {
+    Read {
+        mls_group_id_hex: String,
+        read_at: u64,
+        read_message_id_hex: String,
+    },
+    Pin {
+        mls_group_id_hex: String,
+        pinned: bool,
+        version: u64,
+    },
+    Archive {
+        mls_group_id_hex: String,
+        archived: bool,
+        version: u64,
+    },
+    Mute {
+        mls_group_id_hex: String,
+        muted: bool,
+        version: u64,
+    },
+    InviteDecision {
+        mls_group_id_hex: String,
+        generation_hex: String,
+        accepted: bool,
+        version: u64,
+    },
+}
+
+/// Local small-state change recorded on this device and replicated over `kind 475`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "item", rename_all = "snake_case")]
+pub enum MarmotSmallStateLocalChange {
+    Read {
+        mls_group_id_hex: String,
+        read_at: u64,
+        read_message_id_hex: String,
+    },
+    Pin {
+        mls_group_id_hex: String,
+        pinned: bool,
+    },
+    Archive {
+        mls_group_id_hex: String,
+        archived: bool,
+    },
+    Mute {
+        mls_group_id_hex: String,
+        muted: bool,
+    },
+    InviteDecision {
+        mls_group_id_hex: String,
+        generation_hex: String,
+        accepted: bool,
+    },
+}
+
+/// Unrecognized `kind 30443` sign-in slot observed on relays outside the
+/// trusted `0x800e` device roster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotUnrecognizedSignIn {
+    pub slot_id_hex: String,
+    pub client: String,
+    pub appeared_at: u64,
+    pub last_seen_at: u64,
+    pub before_this_device: bool,
+    pub signed_in: bool,
+    /// `"prompt"` | `"not_now"` | `"linked_elsewhere"` | `"rejected_elsewhere"`
+    pub state: String,
+    #[serde(default)]
+    pub other_pq_key: bool,
+}
+
+/// High-severity compromise warning item indicating account key activity outside
+/// the trusted device roster or inside this device's own KeyPackage slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotCompromiseWarningItem {
+    /// `"rejected_sign_in"` | `"foreign_own_slot_kp"` | `"peer_pq_key_alert"`
+    pub reason: String,
+    pub slot_id_hex: String,
+    #[serde(default)]
+    pub key_package_ref_hex: Option<String>,
+    pub occurred_at: u64,
+    pub detail: String,
+}
+
+/// Combined sign-in and compromise warning alert snapshot for UI banners/modals.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotSignInAlertsSnapshot {
+    #[serde(default)]
+    pub unrecognized_sign_ins: Vec<MarmotUnrecognizedSignIn>,
+    #[serde(default)]
+    pub compromise_warnings: Vec<MarmotCompromiseWarningItem>,
+}
+
+/// Read-only device-group security & account `0x8011` PQ key convergence snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotDeviceSecuritySummary {
+    #[serde(default)]
+    pub account_pq_key_hash_hex: Option<String>,
+    #[serde(default)]
+    pub device_group_ciphersuite: Option<u16>,
+    #[serde(default)]
+    pub device_group_post_quantum: bool,
+    #[serde(default)]
+    pub pq_seed_hold_active: bool,
+    #[serde(default)]
+    pub pq_seed_hold_remaining_secs: u64,
+    /// `(slot_id_hex, verified_pq_key_hash_hex)` for every device in the trusted roster.
+    #[serde(default)]
+    pub device_pq_key_hashes: Vec<(String, Option<String>)>,
 }
 
 /// Where a peer `0x8011` post-quantum identity key conflict alert was observed.
@@ -998,6 +1297,12 @@ pub struct MarmotPairingStatus {
     pub competing_requests: bool,
     #[serde(default)]
     pub ready_to_link_group: bool,
+    /// Explicit failure/termination reason (`"codes_differ"`, `"cancelled_elsewhere"`, `"timed_out"`).
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    /// Unix seconds when this pending pairing session started (for 1h expiry).
+    #[serde(default)]
+    pub started_at: Option<u64>,
 }
 
 /// Output of founding or linking a new device into the account's `0x800e`
@@ -1376,6 +1681,8 @@ pub enum MarmotWorkerRequest {
     /// or needs a fresh rotation.
     CheckOwnKeyPackageHealth {
         now_secs: u64,
+        #[serde(default)]
+        current_relays: Vec<String>,
     },
     /// Record relay-confirmed publication of one ciphersuite's `kind 30443`
     /// KeyPackage in `MaintenanceStorage` (`KeyPackageLifecycleState`).
@@ -1384,6 +1691,8 @@ pub enum MarmotWorkerRequest {
         event_id_hex: String,
         kp_ref_hex: String,
         published_at: u64,
+        #[serde(default)]
+        published_relays: Vec<String>,
     },
     /// Delete an unexposed private KeyPackage bundle after definite relay rejection.
     DeleteKeyPackage {
@@ -1482,6 +1791,12 @@ pub enum MarmotWorkerRequest {
         mls_group_id_hex: String,
         pending_ref: u64,
         #[serde(default)]
+        acked_relays: Vec<String>,
+        #[serde(default)]
+        target_relays: Vec<String>,
+        #[serde(default)]
+        commit_event: Option<Event>,
+        #[serde(default)]
         now_secs: u64,
     },
     /// Roll back a staged commit (`pending_ref`) that failed relay publication
@@ -1494,13 +1809,38 @@ pub enum MarmotWorkerRequest {
     },
     /// Record durable `OutboundFanout` exposure when a staged commit hits
     /// `CompletionUnknown` (transport/timeout/disconnect after bytes may have
-    /// been written). Prevents unsafe rollback until relay reconciliation.
+    /// been written). Prevents unsafe rollback until relay reconciliation and
+    /// persists `post_confirmation_welcomes` across cold restarts.
     RecordCommitUnknown {
         mls_group_id_hex: String,
         pending_ref: u64,
         commit_event: Event,
         target_relays: Vec<String>,
+        /// Per-relay failure details `(relay_url, reason, possibly_exposed)`.
         #[serde(default)]
+        failed_relays: Vec<(String, String, bool)>,
+        /// Outbound Welcomes withheld until this commit confirms on relays.
+        #[serde(default)]
+        post_confirmation_welcomes: Vec<MarmotOutboundWelcome>,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// List pending or confirmed-with-tail-targets [`OutboundFanout`] entries due
+    /// for replication or reconciliation.
+    ListPendingOutboundFanouts {
+        now_secs: u64,
+    },
+    /// Record per-relay publish outcomes for an active [`OutboundFanout`],
+    /// promoting any newly acknowledged pending commit and returning released
+    /// post-confirmation Welcomes.
+    RecordOutboundFanoutAttempt {
+        message_id_hex: String,
+        #[serde(default)]
+        acked_relays: Vec<String>,
+        #[serde(default)]
+        rejected_relays: Vec<(String, String)>,
+        #[serde(default)]
+        ambiguous_relays: Vec<(String, String)>,
         now_secs: u64,
     },
     /// Confirm a regenerated standalone queued outbound intent was accepted by relays.
@@ -1562,6 +1902,8 @@ pub enum MarmotWorkerRequest {
         avatar_thumbhash: Option<String>,
         #[serde(default)]
         encrypted_avatar: Option<Option<MarmotPreparedGroupAvatar>>,
+        #[serde(default)]
+        blossom_endpoints: Option<Vec<String>>,
         disband: bool,
         now_secs: u64,
     },
@@ -1579,6 +1921,8 @@ pub enum MarmotWorkerRequest {
     /// Mark a Welcome ID as handled/dismissed (and decline any pending Welcome row).
     MarkWelcomeHandled {
         welcome_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Ingest a NIP-59 `kind 1059` gift wrap already unwrapped once by `dms/sync.rs`
     /// (rumor kind `442`, `444`, `461`, or `1159`).
@@ -1630,6 +1974,8 @@ pub enum MarmotWorkerRequest {
     /// Attempt to recover a hydration-quarantined group via MDK `retry_hydrate_quarantined_group`.
     RetryGroupHydration {
         mls_group_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Evaluate MDK-aligned periodic maintenance (`GroupMaintenanceState` +
     /// quiet window + group-size-scaled jitter + 24–36d PCS rotation + condemned
@@ -1645,6 +1991,8 @@ pub enum MarmotWorkerRequest {
     /// Mark a condemned outbound ratchet-tree blob deleted locally after BUD-02 DELETE.
     MarkRatchetTreeBlobDeleted {
         blob_sha256_hex: String,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Read persisted per-`(mls_group_id_hex, relay_url)` high-water sync cursors.
     GetGroupSyncCursors,
@@ -1708,6 +2056,22 @@ pub enum MarmotWorkerRequest {
         peer_kp_event: Event,
         peer_slot_hex: String,
         relays: Vec<String>,
+        now_secs: u64,
+        #[serde(default)]
+        own_label: Option<String>,
+        #[serde(default)]
+        own_platform: Option<String>,
+        #[serde(default)]
+        peer_label: Option<String>,
+        #[serde(default)]
+        peer_platform: Option<String>,
+        #[serde(default)]
+        add_to_all_chats: Option<bool>,
+        #[serde(default)]
+        bring_history: Option<bool>,
+    },
+    /// Report a SAS emoji mismatch (`CodesDiffer`) on the active pairing session.
+    PairingReportSasMismatch {
         now_secs: u64,
     },
     /// Send an inner `kind 459` private KeyPackage request inside the trusted
@@ -1841,6 +2205,8 @@ pub enum MarmotWorkerRequest {
     CompleteSiblingRatchetTreeJoin {
         message_id_hex: String,
         ratchet_tree_blob_b64: String,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Bind a main-thread-sealed classical (`kind 444`) NIP-59 gift-wrap Welcome
     /// onto its MDK `UnsealedWelcome` row (releasing any `0xF2E1` ratchet-tree
@@ -1950,6 +2316,111 @@ pub enum MarmotWorkerRequest {
     RemoveOwnAccountDevices {
         chat_group_id_hex: String,
         leaf_signature_keys_hex: Vec<String>,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Stage a `0x800e` Device Roster commit setting `announced_key_package`
+    /// to `kp_ref_hex` before publishing a replacement primary `kind 30443` KP.
+    /// Returns `OptionalStagedCommit(None)` when no trusted device group exists
+    /// or `kp_ref_hex` is already announced.
+    StageAnnounceKeyPackage {
+        kp_ref_hex: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Explicitly start or resume an automatic `kind 1159` rejoin episode for
+    /// an unrecoverable group copy.
+    RetryGroupRejoin {
+        mls_group_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Apply freshly signed `kind 490` `AccountIdentityProofV3` events after
+    /// adopting an account PQ seed received via inner `kind 478`.
+    ApplyPqSeedProofs {
+        signed_events: Vec<Event>,
+        proof_created_at: u64,
+    },
+    /// Record a local small-state mutation (read, pin, archive, mute, invite
+    /// decision) and encrypt an outbound `kind 475` update if a trusted device
+    /// group is active.
+    RecordSmallStateChange {
+        change: MarmotSmallStateLocalChange,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Inspect observed own `kind 30443` events from relays against the trusted
+    /// `0x800e` roster, `announced_key_package`, and own slot to detect
+    /// unrecognized sign-ins and foreign own-slot publications.
+    InspectOwnKeyPackageSlots {
+        observed_events: Vec<Event>,
+        complete: bool,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Respond to an unrecognized sign-in (`"not_now"`, `"reject"`, `"dismiss"`).
+    /// `"reject"` also stages a `SetRejectedSlot(NotMe)` commit when a trusted
+    /// device group is active.
+    RespondToUnrecognizedSignIn {
+        slot_id_hex: String,
+        action: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Dismiss the current compromise warning on this device only.
+    DismissCompromiseWarning {
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Read current unrecognized sign-in and compromise warning alerts.
+    GetSignInAlerts {
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Read device-group security & account `0x8011` PQ key convergence snapshot.
+    GetDeviceSecuritySummary {
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Reset/untrust a broken or unrecoverable `0x800e` device group locally so
+    /// the user can cleanly re-link or found a fresh device group.
+    ResetDeviceGroupForRepair {
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Configure or clear this device's MIP-05 `marmot-push-v2` local push
+    /// endpoint/server KEM config and emit `kind 447` announces (or `449` removals)
+    /// across accepted active groups.
+    PushV2SetLocalDeviceConfig {
+        enabled: bool,
+        platform: String,
+        token_utf8: String,
+        server_pubkey_hex: String,
+        server_kem_pk_hex: String,
+        #[serde(default)]
+        relay_hint: Option<String>,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Emit a `kind 447` MIP-05 push-v2 announce for an accepted group (suppressed
+    /// while `pending_confirmation` or declined).
+    PushV2AnnounceForGroup {
+        mls_group_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Emit pre-departure `kind 449` MIP-05 push-v2 removals for one group (before
+    /// `SelfRemove`) or all active groups (before sign-out).
+    PushV2PrepareDepartureRemovals {
+        #[serde(default)]
+        mls_group_id_hex: Option<String>,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Build `8 + 1` CSPRNG-padded anonymous NIP-59 `kind 446` trigger gift-wrap
+    /// batches grouped by `server_pubkey_hex` for all verified peer tokens in a group.
+    PushV2BuildGroupTriggers {
+        mls_group_id_hex: String,
         #[serde(default)]
         now_secs: u64,
     },
@@ -2102,6 +2573,40 @@ pub enum MarmotWorkerResponse {
     },
     LinkedDevices {
         devices: Vec<MarmotLinkedDeviceInfo>,
+    },
+    OptionalStagedCommit(Option<Box<MarmotStagedCommitResult>>),
+    PendingOutboundFanouts {
+        items: Vec<MarmotPendingOutboundFanout>,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
+    },
+    FanoutAttemptResult(Box<MarmotFanoutAttemptResult>),
+    RejoinStatus {
+        status: MarmotRejoinStatusSnapshot,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
+        #[serde(default)]
+        effects: Box<MarmotDrainedEffects>,
+    },
+    SignInAlerts {
+        snapshot: MarmotSignInAlertsSnapshot,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
+        #[serde(default)]
+        effects: Box<MarmotDrainedEffects>,
+    },
+    SignInActionResult {
+        snapshot: MarmotSignInAlertsSnapshot,
+        #[serde(default)]
+        staged_commit: Option<Box<MarmotStagedCommitResult>>,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
+        #[serde(default)]
+        effects: Box<MarmotDrainedEffects>,
+    },
+    DeviceSecuritySummary(Box<MarmotDeviceSecuritySummary>),
+    PushV2GroupTriggerBatches {
+        batches: Vec<MarmotPushTriggerBatch>,
     },
 }
 
@@ -2404,6 +2909,20 @@ mod tests {
         assert_eq!(
             untrusted,
             vec!["\u{2066}\u{0430}pple.example:9443 (xn--pple-43d.example:9443)\u{2069}".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_marmot_reply_tags_emits_both_e_and_q_tags() {
+        assert!(build_marmot_reply_tags("   ").is_empty());
+        let target = "ABCD".repeat(16);
+        let tags = build_marmot_reply_tags(&target);
+        assert_eq!(
+            tags,
+            vec![
+                vec!["e".to_string(), target.to_ascii_lowercase()],
+                vec!["q".to_string(), target.to_ascii_lowercase()],
+            ]
         );
     }
 }

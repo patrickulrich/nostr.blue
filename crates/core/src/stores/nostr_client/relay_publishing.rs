@@ -9,6 +9,7 @@ use super::types::PublishResult;
 use crate::stores::relay;
 use dioxus::prelude::ReadableExt;
 use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
 use nostr_sdk::prelude::*;
 /// Parse relay URLs with validation logging and deduplication
 ///
@@ -715,6 +716,190 @@ pub async fn send_presigned_event_confirmed_classified(
     Ok(ClassifiedPublishResult {
         event_id,
         per_relay,
+    })
+}
+
+/// Outcome of [`send_presigned_event_until_acks`]: caller-visible confirmation
+/// returns as soon as `required_acks` relays accept, while any remaining
+/// in-flight inbox relays complete asynchronously on `tail_rx`.
+pub struct WavePublishResult {
+    pub initial: ClassifiedPublishResult,
+    pub tail_rx: Option<tokio::sync::oneshot::Receiver<ClassifiedPublishResult>>,
+}
+
+/// Send a pre-signed event independently to each target relay via
+/// `FuturesUnordered` (`Relay::send_event().wait_for_ok(true)`), returning
+/// immediately once `required_acks` relays confirm acceptance and allowing
+/// remaining slower/unreachable relays to settle in a bounded background tail
+/// pass (`welcome_relays.rs` wave semantics).
+pub async fn send_presigned_event_until_acks(
+    event: nostr::event::Event,
+    relay_urls: Vec<String>,
+    required_acks: usize,
+    ok_timeout: std::time::Duration,
+    auth_timeout: std::time::Duration,
+    keep_connected: bool,
+) -> std::result::Result<WavePublishResult, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    refuse_protected_rebroadcast(&event)?;
+    event
+        .verify()
+        .map_err(|e| format!("Refusing to publish invalid event signature/ID: {e}"))?;
+    let urls = resolve_effective_relay_urls(&relay_urls);
+    if urls.is_empty() {
+        return Err("No unblocked target relay URLs provided".to_string());
+    }
+    let event_id = event.id.to_hex();
+    let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+    let target_acks = required_acks.max(1).min(urls.len());
+
+    let (persistent_grants, ephemeral_guard) = if keep_connected {
+        let connected =
+            crate::stores::relay::coverage::ensure_gossip_relays_connected(&client, &url_strings)
+                .await;
+        let conn_strs: Vec<String> = connected.iter().map(ToString::to_string).collect();
+        let grants =
+            crate::stores::relay::coverage::acquire_temporary_write_grants(&client, &conn_strs)
+                .await;
+        (Some(grants), None)
+    } else {
+        let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            &client,
+            &url_strings,
+        )
+        .await;
+        (None, Some(eph))
+    };
+
+    let pool_relays = client.relays().all().await;
+    let mut futs = FuturesUnordered::new();
+    for url in urls {
+        let url_str = url.to_string();
+        let relay_handle = pool_relays.get(&url).cloned();
+        let ev_clone = event.clone();
+        futs.push(async move {
+            let Some(relay_handle) = relay_handle else {
+                return (
+                    url_str,
+                    RelayDeliveryOutcome::UnexposedFailed {
+                        reason: "Could not connect to target relay".to_string(),
+                    },
+                );
+            };
+            if !relay_handle.capabilities().can_write() {
+                return (
+                    url_str,
+                    RelayDeliveryOutcome::UnexposedFailed {
+                        reason: "Relay write actions are disabled".to_string(),
+                    },
+                );
+            }
+            if !relay_handle.status().is_connected() {
+                return (
+                    url_str,
+                    RelayDeliveryOutcome::UnexposedFailed {
+                        reason: format!("Relay not connected ({:?})", relay_handle.status()),
+                    },
+                );
+            }
+            #[allow(clippy::disallowed_methods)]
+            // Per-relay independent Welcome wave publish requires typed `Relay::send_event` ErrorKind preservation.
+            let res = relay_handle
+                .send_event(&ev_clone)
+                .wait_for_ok(true)
+                .ok_timeout(ok_timeout)
+                .authentication_timeout(auth_timeout)
+                .await;
+            let outcome = match res {
+                Ok(out) => {
+                    if out.status().is_ack() {
+                        RelayDeliveryOutcome::Accepted
+                    } else {
+                        RelayDeliveryOutcome::PossiblyExposed {
+                            reason: "Relay did not return OK ack".to_string(),
+                        }
+                    }
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    crate::stores::relay::refusal::record_learned_hint_from_message(&url, &reason);
+                    match err.kind() {
+                        nostr_sdk::error::ErrorKind::Rejected => {
+                            if matches!(
+                                nostr::message::relay::MachineReadablePrefix::parse(&reason),
+                                Some(nostr::message::relay::MachineReadablePrefix::Duplicate)
+                            ) {
+                                RelayDeliveryOutcome::Accepted
+                            } else {
+                                let required_pow =
+                                    crate::stores::relay::refusal::parse_pow_difficulty_from_message(
+                                        &reason,
+                                    );
+                                RelayDeliveryOutcome::Rejected {
+                                    reason,
+                                    required_pow,
+                                }
+                            }
+                        }
+                        nostr_sdk::error::ErrorKind::Unsupported => {
+                            RelayDeliveryOutcome::UnexposedFailed { reason }
+                        }
+                        _ => RelayDeliveryOutcome::PossiblyExposed { reason },
+                    }
+                }
+            };
+            (url_str, outcome)
+        });
+    }
+
+    let mut per_relay: Vec<(String, RelayDeliveryOutcome)> = Vec::new();
+    let mut accepted_count = 0usize;
+    while let Some(item) = futs.next().await {
+        if matches!(item.1, RelayDeliveryOutcome::Accepted) {
+            accepted_count += 1;
+        }
+        per_relay.push(item);
+        if accepted_count >= target_acks && !futs.is_empty() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tail_event_id = event_id.clone();
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "relay_publish_wave_tail",
+                async move {
+                    let _keep_grants = persistent_grants;
+                    let mut tail_per_relay = Vec::new();
+                    while let Some(tail_item) = futs.next().await {
+                        tail_per_relay.push(tail_item);
+                    }
+                    if let Some(eph) = ephemeral_guard {
+                        eph.cleanup().await;
+                    }
+                    let _ = tx.send(ClassifiedPublishResult {
+                        event_id: tail_event_id,
+                        per_relay: tail_per_relay,
+                    });
+                },
+            );
+            return Ok(WavePublishResult {
+                initial: ClassifiedPublishResult {
+                    event_id,
+                    per_relay,
+                },
+                tail_rx: Some(rx),
+            });
+        }
+    }
+
+    drop(persistent_grants);
+    if let Some(eph) = ephemeral_guard {
+        eph.cleanup().await;
+    }
+
+    Ok(WavePublishResult {
+        initial: ClassifiedPublishResult {
+            event_id,
+            per_relay,
+        },
+        tail_rx: None,
     })
 }
 

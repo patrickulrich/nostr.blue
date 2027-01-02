@@ -672,9 +672,9 @@ pub fn resolve_thread_root_id(
     Some(cur)
 }
 
-/// Extract reply-to event ID (`e` tag) from a chat or thread message.
+/// Extract reply-to event ID (`e` or `q` tag) from a chat or thread message.
 pub fn reply_to_event_id(msg: &DecryptedMarmotMessage) -> Option<String> {
-    first_tag_value(&msg.tags, "e")
+    first_tag_value(&msg.tags, "e").or_else(|| first_tag_value(&msg.tags, "q"))
 }
 
 /// Extract quoted event ID (`q` tag) from a chat message.

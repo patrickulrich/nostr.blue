@@ -404,22 +404,66 @@ pub fn v1_blossom_locator_matches_hash(url: &str, expected_ciphertext_sha256: &s
         .is_some_and(|h| h.eq_ignore_ascii_case(expected_ciphertext_sha256.trim()))
 }
 
-/// Decrypt a downloaded Marmot encrypted attachment using candidate epoch
-/// `encrypted-media` exporter secrets (current epoch + retained past epochs).
-///
-/// Enforces:
-/// 1. Pre-decrypt `SHA-256(ciphertext) == attachment.ciphertext_sha256`
-/// 2. Supported version (`encrypted-media-v2` or `encrypted-media-v1`)
-/// 3. Authenticated ChaCha20-Poly1305 decryption with canonical AAD
-/// 4. Post-decrypt `SHA-256(plaintext) == attachment.plaintext_sha256`
-pub fn decrypt_marmot_media(
-    candidate_secrets: &[(u64, Zeroizing<[u8; 32]>)],
+/// Derive the per-file 32-byte ChaCha20-Poly1305 key for an attachment from its
+/// epoch's `MLS-Exporter("marmot", b"encrypted-media", 32)` secret (used when
+/// exporting `kind 473` history bundles so only per-file keys — NEVER raw epoch
+/// exporter secrets — are shared with newly linked devices).
+pub fn derive_marmot_media_key_for_attachment(
+    media_secret: &[u8; 32],
+    attachment: &MarmotMediaAttachment,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let canonical_mime = match attachment.version.as_str() {
+        ENCRYPTED_MEDIA_VERSION_V2 => canonicalize_marmot_mime_v2(&attachment.media_type)?,
+        ENCRYPTED_MEDIA_VERSION_V1 => canonicalize_marmot_mime_v1(&attachment.media_type)?,
+        other => return Err(format!("Unsupported encrypted-media version `{other}`")),
+    };
+    validate_marmot_filename(&attachment.filename)?;
+    let pt_hash_vec = hex::decode(attachment.plaintext_sha256.trim())
+        .map_err(|_| "Invalid plaintext_sha256 hex".to_string())?;
+    let pt_hash: [u8; 32] = pt_hash_vec
+        .try_into()
+        .map_err(|_| "plaintext_sha256 must be 32 bytes".to_string())?;
+    Ok(derive_marmot_media_key(
+        media_secret,
+        &attachment.version,
+        &pt_hash,
+        &canonical_mime,
+        &attachment.filename,
+    ))
+}
+
+/// Decrypt a downloaded Marmot encrypted attachment directly with an imported
+/// per-file 32-byte symmetric key (e.g., from a `kind 473` history bundle's
+/// `keys` array), enforcing the exact same SHA-256, locator, MIME, filename,
+/// and AAD invariants as [`decrypt_marmot_media`].
+pub fn decrypt_marmot_media_with_file_key(
+    file_key: &[u8; 32],
     ciphertext: &[u8],
     attachment: &MarmotMediaAttachment,
 ) -> Result<Vec<u8>, String> {
-    if candidate_secrets.is_empty() {
-        return Err("No MLS media exporter secrets available for this group".to_string());
+    let (nonce_bytes, aad) = validate_and_prepare_media_decrypt(ciphertext, attachment)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(file_key)
+        .map_err(|e| format!("init encrypted-media cipher: {e}"))?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "Unable to decrypt MLS attachment with imported per-file key".to_string())?;
+    let actual_pt_hash = hex::encode(Sha256::digest(&plaintext));
+    if !actual_pt_hash.eq_ignore_ascii_case(&attachment.plaintext_sha256) {
+        return Err("Decrypted attachment plaintext SHA-256 mismatch".to_string());
     }
+    Ok(plaintext)
+}
+
+fn validate_and_prepare_media_decrypt(
+    ciphertext: &[u8],
+    attachment: &MarmotMediaAttachment,
+) -> Result<([u8; 12], Vec<u8>), String> {
     let actual_ct_hash = hex::encode(Sha256::digest(ciphertext));
     if !actual_ct_hash.eq_ignore_ascii_case(&attachment.ciphertext_sha256) {
         return Err("Encrypted attachment ciphertext SHA-256 mismatch".to_string());
@@ -473,6 +517,35 @@ pub fn decrypt_marmot_media(
         &canonical_mime,
         &attachment.filename,
     );
+    Ok((nonce_bytes, aad))
+}
+
+/// Decrypt a downloaded Marmot encrypted attachment using candidate epoch
+/// `encrypted-media` exporter secrets (current epoch + retained past epochs).
+///
+/// Enforces:
+/// 1. Pre-decrypt `SHA-256(ciphertext) == attachment.ciphertext_sha256`
+/// 2. Supported version (`encrypted-media-v2` or `encrypted-media-v1`)
+/// 3. Authenticated ChaCha20-Poly1305 decryption with canonical AAD
+/// 4. Post-decrypt `SHA-256(plaintext) == attachment.plaintext_sha256`
+pub fn decrypt_marmot_media(
+    candidate_secrets: &[(u64, Zeroizing<[u8; 32]>)],
+    ciphertext: &[u8],
+    attachment: &MarmotMediaAttachment,
+) -> Result<Vec<u8>, String> {
+    if candidate_secrets.is_empty() {
+        return Err("No MLS media exporter secrets available for this group".to_string());
+    }
+    let (nonce_bytes, aad) = validate_and_prepare_media_decrypt(ciphertext, attachment)?;
+    let canonical_mime = match attachment.version.as_str() {
+        ENCRYPTED_MEDIA_VERSION_V2 => canonicalize_marmot_mime_v2(&attachment.media_type)?,
+        _ => canonicalize_marmot_mime_v1(&attachment.media_type)?,
+    };
+    let pt_hash_vec = hex::decode(attachment.plaintext_sha256.trim())
+        .map_err(|_| "Invalid plaintext_sha256 hex".to_string())?;
+    let pt_hash: [u8; 32] = pt_hash_vec
+        .try_into()
+        .map_err(|_| "plaintext_sha256 must be 32 bytes".to_string())?;
 
     for (_epoch, secret) in candidate_secrets {
         let file_key = derive_marmot_media_key(
@@ -775,6 +848,197 @@ pub fn verify_marmot_media_for_inline(
     }
 
     VerifiedMarmotMediaKind::DownloadOnly
+}
+
+/// Risk flag detected when verifying a decrypted attachment against its sender-
+/// declared MIME type, filename, and magic bytes (R6 hostile-content defense).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarmotAttachmentRiskKind {
+    /// Decrypted magic bytes disagree with the sender-declared MIME type.
+    MimeMagicMismatch,
+    /// Attachment is an active document (HTML/SVG/XML/JS) or executable binary/script.
+    ActiveOrExecutableContent,
+    /// Filename masks an executable/active final extension behind a benign extension (e.g. `invoice.pdf.exe`).
+    DoubleExtension,
+    /// Raw filename contained hidden bidi overrides, control chars, or path traversal sequences.
+    TamperedFilename,
+}
+
+impl MarmotAttachmentRiskKind {
+    pub const fn warning_text(self) -> &'static str {
+        match self {
+            Self::MimeMagicMismatch => {
+                "File contents do not match the sender's declared file type."
+            }
+            Self::ActiveOrExecutableContent => {
+                "This file is an executable, script, or active web document that could run code if opened."
+            }
+            Self::DoubleExtension => {
+                "The filename uses a disguised double extension that may hide an executable or script."
+            }
+            Self::TamperedFilename => {
+                "The original filename contained hidden direction overrides or path traversal characters and was sanitized."
+            }
+        }
+    }
+}
+
+/// Complete R6 verification verdict for a decrypted Marmot attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarmotAttachmentRiskReport {
+    pub verified_kind: VerifiedMarmotMediaKind,
+    pub sanitized_filename: String,
+    pub detected_magic_label: Option<&'static str>,
+    pub risks: Vec<MarmotAttachmentRiskKind>,
+    /// True whenever the user must explicitly confirm before saving/exporting.
+    pub requires_save_confirmation: bool,
+}
+
+const ACTIVE_OR_EXEC_EXTS: &[&str] = &[
+    "html", "htm", "xhtml", "svg", "svgz", "xml", "js", "mjs", "cjs", "exe", "dll", "msi", "msp",
+    "bat", "cmd", "com", "scr", "pif", "ps1", "psm1", "sh", "bash", "zsh", "apk", "aab", "dex",
+    "jar", "jnlp", "dmg", "pkg", "app", "appimage", "deb", "rpm", "vbs", "vbe", "wsf", "wsh",
+    "hta", "lnk", "reg", "desktop",
+];
+
+const BENIGN_DECOY_EXTS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "png", "jpg", "jpeg", "gif",
+    "webp", "mp4", "mp3", "wav", "zip",
+];
+
+fn sniff_active_or_known_magic(bytes: &[u8]) -> (Option<&'static str>, bool) {
+    if bytes.starts_with(b"\x7fELF") {
+        return (Some("ELF executable"), true);
+    }
+    if bytes.starts_with(b"MZ") && bytes.len() >= 64 {
+        return (Some("Windows PE executable"), true);
+    }
+    if bytes.len() >= 4
+        && matches!(
+            &bytes[0..4],
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+        )
+    {
+        return (Some("Mach-O / Java binary"), true);
+    }
+    if bytes.starts_with(b"#!") {
+        return (Some("shell script"), true);
+    }
+    // Check trimmed ASCII prefix for HTML/SVG/XML/script markers.
+    let prefix_len = bytes.len().min(512);
+    if let Ok(head) = std::str::from_utf8(&bytes[..prefix_len]) {
+        let lower = head.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']).to_ascii_lowercase();
+        if lower.starts_with("<!doctype html")
+            || lower.starts_with("<html")
+            || lower.starts_with("<script")
+        {
+            return (Some("HTML/script document"), true);
+        }
+        if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+            return (Some("SVG active graphic"), true);
+        }
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return (Some("PDF document"), false);
+    }
+    if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return (Some("ZIP archive"), false);
+    }
+    (None, false)
+}
+
+/// Analyze decrypted attachment bytes, declared MIME type, and raw filename
+/// for hostile-content spoofing, executable payloads, double extensions, and
+/// filename tampering (R6).
+pub fn analyze_marmot_attachment(
+    declared_mime: &str,
+    raw_filename: &str,
+    bytes: &[u8],
+) -> MarmotAttachmentRiskReport {
+    let verified_kind = verify_marmot_media_for_inline(declared_mime, bytes);
+    let sanitized_filename = sanitize_marmot_filename(raw_filename);
+    let base_declared = declared_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut risks = Vec::new();
+    let (detected_magic_label, magic_is_active) = sniff_active_or_known_magic(bytes);
+
+    // 1. Filename tampering (bidi overrides, control chars, or path traversal).
+    if raw_filename.contains('/')
+        || raw_filename.contains('\\')
+        || raw_filename.contains("..")
+        || raw_filename
+            .chars()
+            .any(|c| c.is_control() || is_invisible_or_bidi_format(c))
+    {
+        risks.push(MarmotAttachmentRiskKind::TamperedFilename);
+    }
+
+    // 2. Active/executable MIME, magic bytes, or extension.
+    let declared_is_active = base_declared.contains("svg")
+        || base_declared.contains("html")
+        || base_declared.contains("javascript")
+        || base_declared.contains("ecmascript")
+        || base_declared.contains("x-sh")
+        || base_declared.contains("x-shellscript")
+        || base_declared.contains("x-msdownload")
+        || base_declared.contains("x-executable")
+        || base_declared.contains("x-dosexec")
+        || base_declared.contains("vnd.android.package-archive")
+        || base_declared.contains("java-archive")
+        || base_declared == "application/xml"
+        || base_declared == "text/xml";
+
+    let ext_parts: Vec<String> = sanitized_filename
+        .split('.')
+        .skip(1)
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let final_ext = ext_parts.last().map(String::as_str);
+    let ext_is_active = final_ext.is_some_and(|e| ACTIVE_OR_EXEC_EXTS.contains(&e));
+    if magic_is_active || declared_is_active || ext_is_active {
+        risks.push(MarmotAttachmentRiskKind::ActiveOrExecutableContent);
+    }
+
+    // 3. Disguised double extension (e.g. `report.pdf.exe` or `photo.png.html`).
+    if ext_parts.len() >= 2
+        && ext_is_active
+        && ext_parts[..ext_parts.len() - 1]
+            .iter()
+            .any(|e| BENIGN_DECOY_EXTS.contains(&e.as_str()))
+    {
+        risks.push(MarmotAttachmentRiskKind::DoubleExtension);
+    }
+
+    // 4. Declared MIME vs sniffed magic bytes mismatch.
+    let declared_inline_media = base_declared.starts_with("image/")
+        || base_declared.starts_with("video/")
+        || base_declared.starts_with("audio/");
+    if (declared_inline_media && !declared_is_active && verified_kind == VerifiedMarmotMediaKind::DownloadOnly)
+        || (base_declared == "application/pdf" && !bytes.starts_with(b"%PDF-"))
+        || (magic_is_active && !declared_is_active)
+    {
+        risks.push(MarmotAttachmentRiskKind::MimeMagicMismatch);
+    }
+
+    risks.sort();
+    risks.dedup();
+    let requires_save_confirmation = !risks.is_empty();
+    MarmotAttachmentRiskReport {
+        verified_kind,
+        sanitized_filename,
+        detected_magic_label,
+        risks,
+        requires_save_confirmation,
+    }
 }
 
 /// Parse one `imeta` tag array into a validated [`MarmotMediaAttachment`].
@@ -1243,5 +1507,73 @@ mod tests {
             decrypt_marmot_media(&[(1, Zeroizing::new(secret))], &enc.ciphertext, &missing_hash_att)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn direct_per_file_key_derive_and_decrypt_roundtrip_without_epoch_secret() {
+        let epoch_secret = [0x42u8; 32];
+        let plaintext = b"imported history attachment payload";
+        let enc = encrypt_marmot_media_v2(&epoch_secret, plaintext, "image/png", "photo.png")
+            .expect("encrypt v2");
+        let att = MarmotMediaAttachment {
+            version: enc.version.clone(),
+            locators: vec![(
+                BLOSSOM_LOCATOR_KIND_V1.to_string(),
+                format!("https://blossom.example/{}", enc.ciphertext_sha256_hex),
+            )],
+            ciphertext_sha256: enc.ciphertext_sha256_hex.clone(),
+            plaintext_sha256: enc.plaintext_sha256_hex.clone(),
+            nonce_hex: enc.nonce_hex.clone(),
+            media_type: enc.canonical_mime.clone(),
+            filename: enc.filename.clone(),
+            dim: None,
+            thumbhash: None,
+        };
+
+        let file_key = derive_marmot_media_key_for_attachment(&epoch_secret, &att)
+            .expect("derive per-file key");
+        assert_ne!(file_key.as_slice(), &epoch_secret);
+
+        let decrypted = decrypt_marmot_media_with_file_key(&file_key, &enc.ciphertext, &att)
+            .expect("decrypt with direct per-file key");
+        assert_eq!(decrypted, plaintext);
+
+        // Wrong per-file key must fail authentication.
+        let mut wrong_key = *file_key;
+        wrong_key[0] ^= 0xff;
+        assert!(decrypt_marmot_media_with_file_key(&wrong_key, &enc.ciphertext, &att).is_err());
+    }
+
+    #[test]
+    fn analyze_marmot_attachment_flags_spoofing_executables_double_ext_and_bidi() {
+        // Genuine PNG passes cleanly with zero save confirmation required.
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        let clean = analyze_marmot_attachment("image/png", "photo.png", &png);
+        assert_eq!(clean.verified_kind, VerifiedMarmotMediaKind::Image("image/png"));
+        assert!(!clean.requires_save_confirmation);
+        assert!(clean.risks.is_empty());
+
+        // HTML masquerading as image/png flags MIME mismatch + active content.
+        let html = b"<!DOCTYPE html><html><script>alert(1)</script></html>";
+        let spoofed = analyze_marmot_attachment("image/png", "photo.png", html);
+        assert_eq!(spoofed.verified_kind, VerifiedMarmotMediaKind::DownloadOnly);
+        assert!(spoofed.requires_save_confirmation);
+        assert!(spoofed.risks.contains(&MarmotAttachmentRiskKind::MimeMagicMismatch));
+        assert!(spoofed.risks.contains(&MarmotAttachmentRiskKind::ActiveOrExecutableContent));
+
+        // Double extension + Windows PE + bidi RLO flags all 4 risks.
+        let mut pe = vec![0u8; 80];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        let hostile = analyze_marmot_attachment(
+            "application/pdf",
+            "../invoice\u{202E}.pdf.exe",
+            &pe,
+        );
+        assert!(hostile.requires_save_confirmation);
+        assert!(hostile.risks.contains(&MarmotAttachmentRiskKind::MimeMagicMismatch));
+        assert!(hostile.risks.contains(&MarmotAttachmentRiskKind::ActiveOrExecutableContent));
+        assert!(hostile.risks.contains(&MarmotAttachmentRiskKind::DoubleExtension));
+        assert!(hostile.risks.contains(&MarmotAttachmentRiskKind::TamperedFilename));
     }
 }

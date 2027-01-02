@@ -1,6 +1,7 @@
 package dev.dioxus.main
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
@@ -19,7 +20,9 @@ import android.util.Log
 import android.util.Base64
 import android.util.Base64InputStream
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
+import androidx.lifecycle.Lifecycle
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
@@ -694,7 +697,9 @@ class MainActivity : WryActivity() {
         ContextCompat.registerReceiver(this, pipReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         synchronized(lock) {
             instance = this
+            firstFrameDrawn = false
         }
+        armFirstFrameWakeFlush()
         if (secureScreenEnabled) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
@@ -724,6 +729,25 @@ class MainActivity : WryActivity() {
         }
         registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
+    }
+
+    private fun armFirstFrameWakeFlush() {
+        val decor = window?.decorView
+        if (decor == null) {
+            flushFirstFrameDeferredWake()
+            return
+        }
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val observer = decor.viewTreeObserver
+                if (observer.isAlive) {
+                    observer.removeOnPreDrawListener(this)
+                }
+                decor.post { flushFirstFrameDeferredWake() }
+                return true
+            }
+        }
+        decor.viewTreeObserver.addOnPreDrawListener(listener)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -917,6 +941,7 @@ class MainActivity : WryActivity() {
             if (instance === this) {
                 instance = null
                 isActivityForeground = false
+                firstFrameDrawn = false
             }
         }
         CloudAuthBridge.onDestroy()
@@ -2224,6 +2249,7 @@ class MainActivity : WryActivity() {
                     Log.e(TAG, "launchGetPublicKey: no Activity instance")
                     return "no_instance"
                 }
+                checkForegroundUnlocked(activity, "get_public_key")?.let { return it }
 
                 synchronized(lock) {
                     if (intentInFlight) {
@@ -2288,6 +2314,7 @@ class MainActivity : WryActivity() {
                     Log.e(TAG, "launchGetPublicKeyForPackage: no Activity instance")
                     return "no_instance"
                 }
+                checkForegroundUnlocked(activity, "get_public_key")?.let { return it }
 
                 synchronized(lock) {
                     if (intentInFlight) {
@@ -2354,10 +2381,7 @@ class MainActivity : WryActivity() {
                     Log.e(TAG, "launchSignerOperationIntent: no Activity instance")
                     return "no_instance"
                 }
-                if (!isActivityForeground) {
-                    Log.w(TAG, "launchSignerOperationIntent: Activity not in foreground; failing fast for $requestType")
-                    return "not_in_foreground"
-                }
+                checkForegroundUnlocked(activity, requestType)?.let { return it }
 
                 synchronized(lock) {
                     if (intentInFlight) {
@@ -4281,11 +4305,54 @@ class MainActivity : WryActivity() {
         @Volatile
         private var secureScreenEnabled: Boolean = false
 
+        @Volatile
+        private var firstFrameDrawn: Boolean = false
+
+        @Volatile
+        private var deferredWakePending: Boolean = false
+
         private val pendingNotificationSignalVersion =
             java.util.concurrent.atomic.AtomicLong(0L)
 
+        private fun checkForegroundUnlocked(activity: MainActivity, requestType: String): String? {
+            if (!isActivityForeground || !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                Log.w(TAG, "NIP-55 ($requestType): Activity not started/foreground; failing fast")
+                return "not_in_foreground"
+            }
+            val keyguard = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (keyguard?.isKeyguardLocked == true) {
+                Log.w(TAG, "NIP-55 ($requestType): Device keyguard is locked; failing fast")
+                return "device_locked"
+            }
+            return null
+        }
+
         internal fun notifyPendingNotificationAction() {
-            pendingNotificationSignalVersion.incrementAndGet()
+            // Defer cold-start UI wake draining until after MainActivity's first
+            // frame renders; headless wakes (`instance == null`) continue immediately.
+            val deferUntilFirstFrame = synchronized(lock) {
+                if (instance != null && !firstFrameDrawn) {
+                    deferredWakePending = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!deferUntilFirstFrame) {
+                pendingNotificationSignalVersion.incrementAndGet()
+            }
+        }
+
+        private fun flushFirstFrameDeferredWake() {
+            val shouldBump = synchronized(lock) {
+                firstFrameDrawn = true
+                val pending = deferredWakePending
+                deferredWakePending = false
+                pending
+            }
+            if (shouldBump) {
+                pendingNotificationSignalVersion.incrementAndGet()
+            }
         }
 
         @JvmStatic

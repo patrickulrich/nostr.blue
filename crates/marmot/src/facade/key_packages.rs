@@ -10,6 +10,21 @@ pub const KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MIN_SECS: u64 = 5;
 pub const KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MAX_SECS: u64 = 25;
 /// Canonical maximum future clock-skew tolerance applied to KeyPackage timestamps (`+5 min`).
 pub const KEY_PACKAGE_MAX_FUTURE_SKEW_SECS: u64 = 5 * 60;
+/// How long (seconds) a device waits after its own device-group leaf first
+/// advertises a secondary ciphersuite (`0x0020`) before publishing its first
+/// derived secondary `kind 30443` KeyPackage (`slot_announcement.rs`).
+pub const SECONDARY_ADVERTISEMENT_DWELL_SECS: u64 = 15 * 60;
+
+fn normalize_relay_set(relays: &[String]) -> Vec<String> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for raw in relays {
+        let norm = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    }
+    set.into_iter().collect()
+}
 
 /// Sample a uniform KeyPackage refresh delay in `[6 days, 7 days]`.
 pub fn sample_key_package_refresh_delay_secs(random_u64: u64) -> u64 {
@@ -186,6 +201,14 @@ impl MdkAccountSession {
     /// cadence, consumed, withdrawn, capability-changed, or predating a local
     /// `forget_group_local`.
     pub fn check_own_key_package_health(&self, now_secs: u64) -> MarmotOwnedKeyPackageHealth {
+        self.check_own_key_package_health_for_relays(now_secs, &[])
+    }
+
+    pub fn check_own_key_package_health_for_relays(
+        &self,
+        now_secs: u64,
+        current_relays: &[String],
+    ) -> MarmotOwnedKeyPackageHealth {
         let owned_validity =
             durably_owned_key_packages_with_validity(&self.storage, ProtocolProfile::Current).ok();
         let owned_packages = self.list_owned_key_packages(now_secs);
@@ -214,8 +237,26 @@ impl MdkAccountSession {
             .flatten()
             .map(|t| t.0);
 
+        let norm_current_relays = normalize_relay_set(current_relays);
+        let mut published_relays_by_suite: Vec<(u16, Vec<String>)> = Vec::new();
+        let mut needs_republish_for_relay_change = false;
+        let mut secondary_published_before = false;
+
         for suite in OPERATED_CIPHERSUITE_IDS {
+            let stored_relays = self.storage.get_kp_published_relays(suite);
+            if !stored_relays.is_empty() {
+                if !norm_current_relays.is_empty() && stored_relays != norm_current_relays {
+                    needs_republish_for_relay_change = true;
+                }
+                published_relays_by_suite.push((suite, stored_relays));
+            }
             if let Ok(Some(lifecycle)) = self.storage.key_package_lifecycle(suite) {
+                if suite == CIPHERSUITE_PQ_0X0020
+                    && (lifecycle.authored_event_id.is_some()
+                        || lifecycle.current_key_package_ref.is_some())
+                {
+                    secondary_published_before = true;
+                }
                 if suite == CIPHERSUITE_CLASSICAL_0X0001
                     && let Some(ref eid) = lifecycle.authored_event_id
                 {
@@ -282,6 +323,51 @@ impl MdkAccountSession {
             needs_rotation = true;
         }
 
+        // Device-group KP slot announcement & 15-minute secondary advertisement dwell.
+        let trusted_dg = self.storage.trusted_device_group_id().ok().flatten();
+        let trusted_device_group_id_hex = trusted_dg.as_ref().map(|g| hex::encode(g.as_slice()));
+        let mut primary_announced_in_device_group = true;
+        let mut secondary_dwell_remaining_secs: Option<u64> = None;
+
+        if let Some(ref dg_gid) = trusted_dg
+            && let Ok(engine) = self.engine()
+        {
+            let dg_hex = hex::encode(dg_gid.as_slice());
+            if let Some(ref primary_hex) = primary_kp_ref_hex
+                && let Ok(primary_bytes) = hex::decode(primary_hex)
+            {
+                primary_announced_in_device_group = engine
+                    .app_component(dg_gid, DEVICE_ROSTER_COMPONENT_ID)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| decode_device_roster_v1(&bytes).ok())
+                    .and_then(|roster| roster.devices.get(&self.primary_kp_slot).cloned())
+                    .is_some_and(|entry| {
+                        entry.announced_key_package.as_deref() == Some(primary_bytes.as_slice())
+                    });
+            }
+            if !secondary_published_before {
+                let advertised = engine
+                    .own_leaf_advertises_ciphersuite_id(dg_gid, CIPHERSUITE_PQ_0X0020)
+                    .unwrap_or(false);
+                if !advertised {
+                    let _ = self
+                        .storage
+                        .clear_secondary_advertised_since(&dg_hex, CIPHERSUITE_PQ_0X0020);
+                    secondary_dwell_remaining_secs = Some(SECONDARY_ADVERTISEMENT_DWELL_SECS);
+                } else if let Ok(since) = self.storage.get_or_set_secondary_advertised_since(
+                    &dg_hex,
+                    CIPHERSUITE_PQ_0X0020,
+                    check_now,
+                ) {
+                    let ends = since.saturating_add(SECONDARY_ADVERTISEMENT_DWELL_SECS);
+                    if check_now < ends {
+                        secondary_dwell_remaining_secs = Some(ends - check_now);
+                    }
+                }
+            }
+        }
+
         MarmotOwnedKeyPackageHealth {
             owned_packages,
             primary_kp_ref_hex,
@@ -290,6 +376,11 @@ impl MdkAccountSession {
             needs_rotation,
             soonest_expiry_secs,
             last_published_at,
+            published_relays_by_suite,
+            needs_republish_for_relay_change,
+            primary_announced_in_device_group,
+            secondary_dwell_remaining_secs,
+            trusted_device_group_id_hex,
         }
     }
 
@@ -361,6 +452,23 @@ impl MdkAccountSession {
         event_id_hex: &str,
         kp_ref_hex: &str,
         published_at: u64,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        self.record_key_package_published_to_relays(
+            ciphersuite,
+            event_id_hex,
+            kp_ref_hex,
+            published_at,
+            &[],
+        )
+    }
+
+    pub fn record_key_package_published_to_relays(
+        &mut self,
+        ciphersuite: u16,
+        event_id_hex: &str,
+        kp_ref_hex: &str,
+        published_at: u64,
+        published_relays: &[String],
     ) -> Result<Vec<StoragePartitionOp>, String> {
         let normalized_ref = kp_ref_hex.trim().to_ascii_lowercase();
         let ref_bytes = hex::decode(&normalized_ref)
@@ -456,6 +564,18 @@ impl MdkAccountSession {
 
         // Hard-delete any retained private KeyPackages whose 24h grace window elapsed.
         self.prune_expired_retained_for_suite(ciphersuite, &mut state, clamped_published_at);
+
+        let norm_relays = normalize_relay_set(published_relays);
+        if !norm_relays.is_empty() {
+            let _ = self.storage.set_kp_published_relays(ciphersuite, norm_relays);
+        }
+        if ciphersuite != CIPHERSUITE_CLASSICAL_0X0001
+            && let Ok(Some(dg_gid)) = self.storage.trusted_device_group_id()
+        {
+            let _ = self
+                .storage
+                .clear_secondary_advertised_since(&hex::encode(dg_gid.as_slice()), ciphersuite);
+        }
 
         self.storage
             .put_key_package_lifecycle(ciphersuite, &state)
@@ -716,10 +836,14 @@ impl MdkAccountSession {
         (valid, legacy_or_obsolete_count, incompatible_count)
     }
 
-    /// Map each valid KeyPackage to a logical device key that links a device's
-    /// classical (`0x0001`) primary slot and PQ (`0x0020`) derived slot (or
-    /// shared `0x8011` ML-DSA-44 pubkey) so multi-device suite selection never
-    /// drops a peer's classical-only device.
+    /// Map each valid KeyPackage to a logical device key that pairs a device's
+    /// classical (`0x0001`) primary slot with its derived PQ (`0x0020`) slot so
+    /// multi-device suite selection never drops a peer's classical-only device.
+    ///
+    /// Never group by `0x8011` `pq_pubkey`: ML-DSA-44 identity keys are
+    /// account-wide (shared across every linked device via `kind 478`), so
+    /// grouping by `pq_pubkey` collapses distinct sibling devices into one
+    /// entry and can falsely select PQ `0x0020` when a sibling is classical-only.
     pub(super) fn assign_logical_device_keys(valid: &[ParsedPeerKpCandidate]) -> Vec<String> {
         let mut derived_to_primary: BTreeMap<(String, String), String> = BTreeMap::new();
         for (_, meta, d_slot, _) in valid {
@@ -737,9 +861,7 @@ impl MdkAccountSession {
             .iter()
             .map(|(_, meta, d_slot, _)| {
                 let author = meta.credential_identity_hex.to_ascii_lowercase();
-                if let Some(ref pq_pk) = meta.pq_pubkey {
-                    format!("{author}:pq:{}", hex::encode(pq_pk))
-                } else if let Some(primary) =
+                if let Some(primary) =
                     derived_to_primary.get(&(author.clone(), d_slot.clone()))
                 {
                     format!("{author}:slot:{primary}")
@@ -947,5 +1069,65 @@ mod tests {
             awaiting_confirmed_replacement: false,
         };
         assert_eq!(retained.delete_at().0, delete_long);
+    }
+
+    #[test]
+    fn shared_account_pq_pubkey_never_collapses_distinct_peer_devices() {
+        let author = "11".repeat(32);
+        let shared_pq_pk = vec![0x77u8; 32];
+        let dev_a_slot_bytes = [0xaau8; 32];
+        let dev_a_primary = hex::encode(dev_a_slot_bytes);
+        let dev_a_pq = derive_suite_slot_hex(&dev_a_slot_bytes, CIPHERSUITE_PQ_0X0020);
+        let dev_b_primary = hex::encode([0xbbu8; 32]);
+
+        let make_meta = |ciphersuite: u16, leaf_byte: u8| cgka_engine::KeyPackageMetadata {
+            key_package_ref_hex: hex::encode([leaf_byte; 32]),
+            credential_identity_hex: author.clone(),
+            protocol_profile: ProtocolProfile::Current,
+            not_before: 0,
+            not_after: 9_999_999_999,
+            ciphersuite,
+            advertised_ciphersuites: vec![ciphersuite],
+            mls_extensions: Vec::new(),
+            mls_proposals: Vec::new(),
+            app_components: Vec::new(),
+            leaf_signature_key: vec![leaf_byte; 32],
+            last_resort: false,
+            welcome_wrap_key: None,
+            pq_pubkey: Some(shared_pq_pk.clone()),
+            push_v2_advertised: false,
+        };
+
+        // Device A has both classical + derived PQ slots; Device B is classical-only;
+        // both carry the same account-wide `0x8011` `pq_pubkey`.
+        let valid: Vec<ParsedPeerKpCandidate> = vec![
+            (
+                KeyPackage::new(vec![1]),
+                make_meta(CIPHERSUITE_CLASSICAL_0X0001, 1),
+                dev_a_primary.clone(),
+                100,
+            ),
+            (
+                KeyPackage::new(vec![2]),
+                make_meta(CIPHERSUITE_PQ_0X0020, 2),
+                dev_a_pq,
+                100,
+            ),
+            (
+                KeyPackage::new(vec![3]),
+                make_meta(CIPHERSUITE_CLASSICAL_0X0001, 3),
+                dev_b_primary.clone(),
+                100,
+            ),
+        ];
+
+        let keys = MdkAccountSession::assign_logical_device_keys(&valid);
+        assert_eq!(keys.len(), 3);
+        // Device A's classical and derived PQ slot pair onto the SAME logical device.
+        assert_eq!(keys[0], keys[1]);
+        // Device B MUST remain a distinct logical device despite sharing `pq_pubkey`.
+        assert_ne!(keys[0], keys[2]);
+        assert!(keys[0].ends_with(&dev_a_primary));
+        assert!(keys[2].ends_with(&dev_b_primary));
     }
 }

@@ -18,13 +18,17 @@ use nostr::prelude::{
     SecretKey, SingleLetterTag, Tag, Timestamp, UnsignedEvent,
 };
 use nostrblue_core::lifecycle::{
-    MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER, MARMOT_MESSAGES_REVISION, MARMOT_PAIRING_STATUS,
-    MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS, MarmotPeerKpStatus, MarmotPendingSend,
-    MarmotPendingSendState, PeerKpAvailability,
+    MARMOT_DEVICE_SYNC_PROGRESS, MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER,
+    MARMOT_HISTORY_NOTICES, MARMOT_IMPORT_STATE, MARMOT_MESSAGES_REVISION, MARMOT_PAIRING_STATUS,
+    MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS, MARMOT_PUSH_GOSSIP_STATUS, MARMOT_REJOIN_STATUS,
+    MARMOT_SIGN_IN_ALERTS,
+    MarmotDeviceSyncProgress, MarmotGroupRejoinStatus, MarmotHistoryNotice,
+    MarmotPairingApprovalOptions, MarmotPeerKpStatus, MarmotPendingSend, MarmotPendingSendState,
+    MarmotSignInAlertsStore, PeerKpAvailability,
 };
 pub use nostrblue_core::lifecycle::{
-    ACTIVE_MLS_GROUP, MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_MESSAGES,
-    MARMOT_PENDING_WELCOMES, PendingMarmotWelcome,
+    ACTIVE_MLS_GROUP, MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_MESSAGES, MARMOT_OPTED_IN,
+    MARMOT_PENDING_WELCOMES, MARMOT_READINESS_STATE, MarmotReadinessState, PendingMarmotWelcome,
 };
 use nostrblue_protocol::CompactSortExt;
 use nostrblue_protocol::marmot_types::{
@@ -32,18 +36,21 @@ use nostrblue_protocol::marmot_types::{
     KIND_GROUP_RECOVERY_RUMOR, KIND_INNER_CHAT_RUMOR, KIND_INNER_EDIT, KIND_INNER_POLL,
     KIND_INNER_REACTION, KIND_INNER_THREAD_REPLY, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE,
     KIND_PQ_WELCOME_RUMOR, KIND_WELCOME_RUMOR, MAX_RATCHET_TREE_BLOB_SIZE_BYTES,
-    MarmotConvergenceRelease, MarmotDeclinePendingResult, MarmotDiagnosticsSnapshot,
-    MarmotDrainedEffects, MarmotGroupAlert, MarmotGroupSummary, MarmotLinkedDeviceInfo,
-    MarmotOutboundWelcome, MarmotOwnedKeyPackageHealth, MarmotPairingStatus,
-    MarmotPeerPqKeyAlert, MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar,
-    MarmotPreparedRatchetTreeBlob, MarmotReinitReadiness, MarmotRejoinUnwrapped,
-    MarmotWorkerRequest, MarmotWorkerResponse, StagedKeyPackageData, StoragePartitionOp,
-    validate_kind_445_tags,
+    MarmotConvergenceRelease, MarmotDeclinePendingResult, MarmotDeviceSecuritySummary,
+    MarmotDiagnosticsSnapshot, MarmotDrainedEffects, MarmotGroupAlert, MarmotGroupSummary,
+    MarmotHistoryImportBatch, MarmotHistoryImportProvenance, MarmotLinkedDeviceInfo,
+    MarmotOutboundRecoveryRumor, MarmotOutboundWelcome, MarmotOwnedKeyPackageHealth,
+    MarmotPairingStatus, MarmotPeerPqKeyAlert, MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar,
+    MarmotPreparedRatchetTreeBlob, MarmotPushGossipGroupStatus, MarmotReinitReadiness,
+    MarmotRejoinStatusSnapshot,
+    MarmotRejoinUnwrapped, MarmotSignInAlertsSnapshot, MarmotSmallStateEvent,
+    MarmotSmallStateLocalChange, MarmotWorkerRequest, MarmotWorkerResponse, StagedKeyPackageData,
+    StoragePartitionOp, validate_kind_445_tags,
 };
 use nostrblue_protocol::messaging_types::ChatNotificationMode;
 
 use super::marmot_engine_client::{
-    call_marmot_engine, commit_partition_ops, is_engine_loaded_for,
+    call_marmot_engine, commit_partition_ops, has_local_vault_sync, is_engine_loaded_for,
     load_account_partitions_and_messages, load_older_group_messages as load_older_group_messages_page,
     persist_chat_messages_delta, purge_account_storage as purge_marmot_engine_storage,
     reset_engine_sync, snapshot_owned_kp_slots_sync,
@@ -93,6 +100,24 @@ const MAX_WELCOME_POW_DIFFICULTY: u8 = 22;
 /// Reactive PoW escalation ladder when a relay returns `pow:` without naming a
 /// specific difficulty threshold.
 const WELCOME_POW_LADDER: &[u8] = &[16, 20, MAX_WELCOME_POW_DIFFICULTY];
+
+/// Process-local wake handle for `MarmotLiveWatcher`'s maintenance loop so
+/// newly queued outbound fanout tail replication, rejoin work, or KP refresh
+/// runs immediately instead of waiting up to 60s.
+static MAINTENANCE_WAKE_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+
+pub(crate) fn maintenance_wake_notify() -> Arc<tokio::sync::Notify> {
+    MAINTENANCE_WAKE_NOTIFY
+        .get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+        .clone()
+}
+
+/// Immediately wake `MarmotLiveWatcher`'s maintenance & fanout-replication loop.
+pub fn wake_marmot_maintenance() {
+    if let Some(n) = MAINTENANCE_WAKE_NOTIFY.get() {
+        n.notify_one();
+    }
+}
 /// Maximum Blossom upload endpoints for one external ratchet-tree blob (`R5`).
 const MAX_RATCHET_TREE_UPLOAD_ENDPOINTS: usize = 2;
 /// Maximum `#h` tags placed in a single kind-445 REQ filter per relay
@@ -341,6 +366,443 @@ pub fn dismiss_group_alert(mls_group_id_hex: &str, index: usize) {
             store.insert_entry(mls_group_id_hex.to_string(), list);
         }
     }
+}
+
+pub(super) fn push_history_notice(notice: MarmotHistoryNotice) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = MARMOT_HISTORY_NOTICES.resolve();
+    let gid = notice.mls_group_id_hex.clone();
+    let mut list = store.peek_entry(&gid).unwrap_or_default();
+    if !list.iter().any(|n| n.kind == notice.kind) {
+        list.push(notice);
+        store.insert_entry(gid, list);
+    }
+}
+
+pub(super) fn clear_history_notices(mls_group_id_hex: &str) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = MARMOT_HISTORY_NOTICES.resolve();
+    if store.peek_entry(mls_group_id_hex).is_some() {
+        store.remove_entry(mls_group_id_hex);
+    }
+}
+
+pub fn dismiss_history_notice(mls_group_id_hex: &str) {
+    clear_history_notices(mls_group_id_hex);
+}
+
+pub(super) fn snapshot_to_rejoin_status(snap: &MarmotRejoinStatusSnapshot) -> MarmotGroupRejoinStatus {
+    match snap.state.as_str() {
+        "pending" => MarmotGroupRejoinStatus::Pending {
+            attempts: snap.attempts,
+        },
+        "parked" => MarmotGroupRejoinStatus::Parked {
+            attempts: snap.attempts,
+        },
+        _ => MarmotGroupRejoinStatus::Inactive,
+    }
+}
+
+pub(super) fn project_rejoin_statuses(statuses: &[MarmotRejoinStatusSnapshot]) {
+    if dioxus::core::Runtime::try_current().is_none() || statuses.is_empty() {
+        return;
+    }
+    let store = MARMOT_REJOIN_STATUS.resolve();
+    for snap in statuses {
+        let status = snapshot_to_rejoin_status(snap);
+        if status == MarmotGroupRejoinStatus::Inactive {
+            store.remove_entry(&snap.mls_group_id_hex);
+        } else {
+            store.insert_entry(snap.mls_group_id_hex.clone(), status);
+        }
+    }
+}
+
+/// Explicitly trigger or renew an automatic `kind 1159` rejoin handshake for
+/// an unrecoverable Marmot group copy.
+pub async fn retry_group_rejoin(
+    mls_group_id_hex: &str,
+) -> Result<MarmotGroupRejoinStatus, String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let pubkey_hex = active_pubkey_hex()?;
+    let (status_snap, partition_ops, effects) =
+        match call_marmot_engine(MarmotWorkerRequest::RetryGroupRejoin {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+            now_secs: timestamp::now_secs(),
+        })
+        .await?
+        {
+            MarmotWorkerResponse::RejoinStatus {
+                status,
+                partition_ops,
+                effects,
+            } => (status, partition_ops, *effects),
+            _ => return Err("Unexpected response from Marmot RetryGroupRejoin".to_string()),
+        };
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    commit_partition_ops(&pubkey_hex, &partition_ops).await?;
+    let status = snapshot_to_rejoin_status(&status_snap);
+    project_rejoin_statuses(&[status_snap]);
+    apply_drained_effects(&pubkey_hex, effects, false, session_gen).await;
+    wake_marmot_maintenance();
+    Ok(status)
+}
+
+pub(super) fn project_imported_history_batches(batches: &[MarmotHistoryImportBatch]) {
+    if dioxus::core::Runtime::try_current().is_none() || batches.is_empty() {
+        return;
+    }
+    let store = MARMOT_IMPORT_STATE.resolve();
+    for batch in batches {
+        let gid = batch.mls_group_id_hex.to_ascii_lowercase();
+        let mut st = store.peek_entry(&gid).unwrap_or_default();
+        if batch.in_progress {
+            let label = match &batch.provenance {
+                MarmotHistoryImportProvenance::Device { label, .. } => label
+                    .clone()
+                    .unwrap_or_else(|| "linked device".to_string()),
+                MarmotHistoryImportProvenance::AnotherDevice => "another device".to_string(),
+                MarmotHistoryImportProvenance::Backup => "backup".to_string(),
+            };
+            st.in_progress_label = Some(label);
+        } else {
+            st.in_progress_label = None;
+            st.batches.push(batch.clone());
+            if st.batches.len() > 32 {
+                let excess = st.batches.len() - 32;
+                st.batches.drain(0..excess);
+            }
+        }
+        store.insert_entry(gid, st);
+    }
+}
+
+pub(super) fn update_sign_in_alerts_store(snapshot: &MarmotSignInAlertsSnapshot) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    MARMOT_SIGN_IN_ALERTS
+        .resolve()
+        .set(MarmotSignInAlertsStore {
+            unrecognized_sign_ins: snapshot.unrecognized_sign_ins.clone(),
+            compromise_warnings: snapshot.compromise_warnings.clone(),
+        });
+}
+
+pub(super) fn project_push_gossip_statuses(statuses: &[MarmotPushGossipGroupStatus]) {
+    if dioxus::core::Runtime::try_current().is_none() || statuses.is_empty() {
+        return;
+    }
+    let store = MARMOT_PUSH_GOSSIP_STATUS.resolve();
+    for status in statuses {
+        store.insert_entry(status.mls_group_id_hex.clone(), status.clone());
+    }
+}
+
+/// Fire-and-forget bridge from local DM prefs / read-state actions into
+/// `kind 475` device-group small-state sync when a trusted device group exists.
+pub fn record_small_state_local_change_bg(change: MarmotSmallStateLocalChange) {
+    if !auth_store::is_authenticated() || !dms::is_feed_enabled_peek(nostrblue_protocol::messaging_types::ChatFeedType::Marmot) {
+        return;
+    }
+    let has_dg = MARMOT_GROUPS.peek().iter().any(|g| g.is_device_group);
+    if !has_dg {
+        return;
+    }
+    let session_gen = auth_store::session_generation();
+    platform_spawn::spawn_forever_catch_unwind("marmot_small_state_local_change", async move {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let Ok(pubkey_hex) = active_pubkey_hex() else {
+            return;
+        };
+        if let Ok(MarmotWorkerResponse::Mutation(m)) =
+            call_marmot_engine(MarmotWorkerRequest::RecordSmallStateChange {
+                change,
+                now_secs: timestamp::now_secs(),
+            })
+            .await
+            && auth_store::session_current(session_gen)
+        {
+            let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
+            Box::pin(apply_drained_effects(&pubkey_hex, m.effects, false, session_gen)).await;
+        }
+    });
+}
+
+/// Apply winning sibling `kind 475` small-state updates into `DM_LAST_READ`,
+/// `DM_PREFS` (pins/mutes/archives), and pending Marmot invitations.
+pub(super) async fn apply_small_state_updates_to_host(
+    updates: Vec<MarmotSmallStateEvent>,
+    session_gen: u64,
+) {
+    if updates.is_empty() || !auth_store::session_current(session_gen) {
+        return;
+    }
+    for ev in updates {
+        match ev {
+            MarmotSmallStateEvent::Read {
+                mls_group_id_hex,
+                read_at,
+                ..
+            } => {
+                dms::apply_mls_read_from_small_state(&mls_group_id_hex, read_at);
+            }
+            MarmotSmallStateEvent::Pin {
+                mls_group_id_hex,
+                pinned,
+                ..
+            } => {
+                let room_key = dms::mls_read_key(&mls_group_id_hex);
+                dms::set_room_pinned_from_small_state(&room_key, pinned);
+            }
+            MarmotSmallStateEvent::Archive {
+                mls_group_id_hex,
+                archived,
+                ..
+            } => {
+                let room_key = dms::mls_read_key(&mls_group_id_hex);
+                dms::set_room_archived_from_small_state(&room_key, archived);
+            }
+            MarmotSmallStateEvent::Mute {
+                mls_group_id_hex,
+                muted,
+                ..
+            } => {
+                let room_key = dms::mls_read_key(&mls_group_id_hex);
+                let mode = if muted {
+                    ChatNotificationMode::Muted
+                } else {
+                    ChatNotificationMode::All
+                };
+                dms::set_room_notification_mode_from_small_state(&room_key, mode);
+            }
+            MarmotSmallStateEvent::InviteDecision {
+                mls_group_id_hex,
+                accepted,
+                ..
+            } => {
+                let is_pending = MARMOT_GROUPS.peek().iter().any(|g| {
+                    g.mls_group_id_hex.eq_ignore_ascii_case(&mls_group_id_hex)
+                        && g.pending_confirmation
+                });
+                if is_pending {
+                    if accepted {
+                        let _ = accept_pending_group_invitation(&mls_group_id_hex).await;
+                    } else {
+                        let _ = decline_pending_group_invitation_local(&mls_group_id_hex).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Complete two-phase `kind 478` account PQ seed adoption on the main thread:
+/// sign the returned `kind 490` events via `BlueSigner`, invoke
+/// `ApplyPqSeedProofs`, and trigger KeyPackage + leaf rotation.
+pub(super) async fn sign_and_apply_pq_seed_proofs(
+    pubkey_hex: String,
+    unsigned_proofs: Vec<UnsignedEvent>,
+    proof_created_at: u64,
+    session_gen: u64,
+) {
+    if unsigned_proofs.is_empty() || !auth_store::session_current(session_gen) {
+        return;
+    }
+    let Some(active_signer) = signer::get_signer() else {
+        log::warn!("Deferring kind-478 PQ seed proof signing: no active signer");
+        return;
+    };
+    let nostr_signer = active_signer.as_nostr_signer();
+    let mut signed = Vec::with_capacity(unsigned_proofs.len());
+    for unsigned in unsigned_proofs {
+        match nostr_signer.sign_event(unsigned).await {
+            Ok(ev) => signed.push(ev),
+            Err(e) => {
+                log::warn!("Failed signing kind-490 proof for adopted PQ seed: {e}");
+                return;
+            }
+        }
+    }
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
+    match call_marmot_engine(MarmotWorkerRequest::ApplyPqSeedProofs {
+        signed_events: signed,
+        proof_created_at,
+    })
+    .await
+    {
+        Ok(MarmotWorkerResponse::Mutation(m)) => {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            if let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await {
+                log::error!("Failed persisting ApplyPqSeedProofs: {e}");
+                return;
+            }
+            if let Some(groups) = m.groups {
+                refresh_group_signal(groups);
+            }
+            Box::pin(apply_drained_effects(&pubkey_hex, m.effects, false, session_gen)).await;
+            // Refresh KeyPackages & trigger maintenance leaf rotation so every
+            // group leaf adopts our new account-wide `0x8011` PQ key promptly.
+            let _ = ensure_key_package_published().await;
+            wake_marmot_maintenance();
+        }
+        Ok(_) => log::warn!("Unexpected response from ApplyPqSeedProofs"),
+        Err(e) => log::warn!("ApplyPqSeedProofs failed: {e}"),
+    }
+}
+
+/// Fetch our own `kind 30443` slots from relays and inspect them against our
+/// trusted `0x800e` Device Roster to detect unrecognized sign-ins and foreign
+/// own-slot KeyPackages.
+pub async fn check_sign_in_alerts() -> Result<MarmotSignInAlertsSnapshot, String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let pubkey_hex = active_pubkey_hex()?;
+    let our_pk = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
+    let (observed_events, _, complete) = fetch_peer_key_packages_raw(&client, our_pk).await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let (snapshot, partition_ops, effects) =
+        match call_marmot_engine(MarmotWorkerRequest::InspectOwnKeyPackageSlots {
+            observed_events,
+            complete,
+            now_secs: timestamp::now_secs(),
+        })
+        .await?
+        {
+            MarmotWorkerResponse::SignInAlerts {
+                snapshot,
+                partition_ops,
+                effects,
+            } => (snapshot, partition_ops, *effects),
+            _ => return Err("Unexpected response from InspectOwnKeyPackageSlots".to_string()),
+        };
+    commit_partition_ops(&pubkey_hex, &partition_ops).await?;
+    update_sign_in_alerts_store(&snapshot);
+    Box::pin(apply_drained_effects(&pubkey_hex, effects, false, session_gen)).await;
+    Ok(snapshot)
+}
+
+pub(super) async fn refresh_sign_in_alerts_store(session_gen: u64) {
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
+    if let Ok(MarmotWorkerResponse::SignInAlerts { snapshot, .. }) =
+        call_marmot_engine(MarmotWorkerRequest::GetSignInAlerts {
+            now_secs: timestamp::now_secs(),
+        })
+        .await
+        && auth_store::session_current(session_gen)
+    {
+        update_sign_in_alerts_store(&snapshot);
+    }
+}
+
+/// Answer an unrecognized sign-in prompt (`"not_now"`, `"reject"`, `"dismiss"`).
+pub async fn respond_to_unrecognized_sign_in(
+    slot_id_hex: &str,
+    action: &str,
+) -> Result<MarmotSignInAlertsSnapshot, String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let pubkey_hex = active_pubkey_hex()?;
+    let (snapshot, staged_commit, partition_ops, effects) =
+        match call_marmot_engine(MarmotWorkerRequest::RespondToUnrecognizedSignIn {
+            slot_id_hex: slot_id_hex.to_string(),
+            action: action.to_string(),
+            now_secs: timestamp::now_secs(),
+        })
+        .await?
+        {
+            MarmotWorkerResponse::SignInActionResult {
+                snapshot,
+                staged_commit,
+                partition_ops,
+                effects,
+            } => (snapshot, staged_commit, partition_ops, *effects),
+            _ => return Err("Unexpected response from RespondToUnrecognizedSignIn".to_string()),
+        };
+    commit_partition_ops(&pubkey_hex, &partition_ops).await?;
+    update_sign_in_alerts_store(&snapshot);
+    Box::pin(apply_drained_effects(&pubkey_hex, effects, false, session_gen)).await;
+    let device_group_id = MARMOT_GROUPS
+        .peek()
+        .iter()
+        .find(|g| g.is_device_group)
+        .map(|g| g.mls_group_id_hex.clone());
+    if let (Some(staged), Some(dg_id)) = (staged_commit, device_group_id) {
+        let _ = finish_staged_commit_flow(&pubkey_hex, &dg_id, *staged, session_gen).await;
+    }
+    Ok(snapshot)
+}
+
+/// Dismiss the current compromise warning on this device only.
+pub async fn dismiss_compromise_warning() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let pubkey_hex = active_pubkey_hex()?;
+    let m = match call_marmot_engine(MarmotWorkerRequest::DismissCompromiseWarning {
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => *m,
+        _ => return Err("Unexpected response from DismissCompromiseWarning".to_string()),
+    };
+    commit_partition_ops(&pubkey_hex, &m.partition_ops).await?;
+    refresh_sign_in_alerts_store(session_gen).await;
+    Box::pin(apply_drained_effects(&pubkey_hex, m.effects, false, session_gen)).await;
+    Ok(())
+}
+
+/// Read the read-only device-group security & `0x8011` PQ key convergence snapshot.
+pub async fn get_device_security_summary() -> Result<MarmotDeviceSecuritySummary, String> {
+    ensure_initialized_async().await?;
+    match call_marmot_engine(MarmotWorkerRequest::GetDeviceSecuritySummary {
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::DeviceSecuritySummary(s) => Ok(*s),
+        _ => Err("Unexpected response from GetDeviceSecuritySummary".to_string()),
+    }
+}
+
+/// Locally untrust and forget a broken/unrecoverable `0x800e` Device Group so
+/// the user can cleanly re-link or found a fresh device group.
+pub async fn reset_device_group_for_repair() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let pubkey_hex = active_pubkey_hex()?;
+    let m = match call_marmot_engine(MarmotWorkerRequest::ResetDeviceGroupForRepair {
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => *m,
+        _ => return Err("Unexpected response from ResetDeviceGroupForRepair".to_string()),
+    };
+    commit_partition_ops(&pubkey_hex, &m.partition_ops).await?;
+    if let Some(groups) = m.groups {
+        refresh_group_signal(groups);
+    }
+    Box::pin(apply_drained_effects(&pubkey_hex, m.effects, false, session_gen)).await;
+    Ok(())
 }
 
 fn upsert_pending_send(item: MarmotPendingSend) {
@@ -690,8 +1152,16 @@ pub fn reset() {
         MARMOT_MESSAGES.resolve().clear_entries();
         MARMOT_GROUP_HAS_OLDER.resolve().clear_entries();
         MARMOT_GROUP_ALERTS.resolve().clear_entries();
+        MARMOT_HISTORY_NOTICES.resolve().clear_entries();
+        MARMOT_IMPORT_STATE.resolve().clear_entries();
+        MARMOT_REJOIN_STATUS.resolve().clear_entries();
+        MARMOT_PUSH_GOSSIP_STATUS.resolve().clear_entries();
+        MARMOT_SIGN_IN_ALERTS.resolve().set(Default::default());
+        MARMOT_DEVICE_SYNC_PROGRESS.resolve().set(Default::default());
         MARMOT_PENDING_SENDS.resolve().clear_entries();
         *MARMOT_MESSAGES_REVISION.write() = 0;
+        *MARMOT_OPTED_IN.write() = false;
+        MARMOT_READINESS_STATE.resolve().set(Default::default());
     }
     *MARMOT_PENDING_WELCOMES.write() = Vec::new();
     *MARMOT_KEY_PACKAGE_REF.write() = None;
@@ -1148,6 +1618,196 @@ pub async fn sweep_expired_messages() -> usize {
 // ---------------------------------------------------------------------------
 // Two-phase initialization + legacy v2 archival
 // ---------------------------------------------------------------------------
+
+/// Synchronous, zero-signer check for whether this device already holds a local
+/// Marmot vault for `pubkey_hex`.
+pub fn has_local_marmot_vault_sync(pubkey_hex: &str) -> bool {
+    has_local_vault_sync(pubkey_hex)
+}
+
+/// Update `MARMOT_READINESS_STATE` cleanly on the Dioxus runtime.
+pub fn set_marmot_readiness_state(next: MarmotReadinessState) {
+    if dioxus::core::Runtime::try_current().is_some() {
+        MARMOT_READINESS_STATE.resolve().set(next);
+    }
+}
+
+/// Initial login & startup prerequisite check for Marmot (`P0-9`):
+/// verifies `HAS_SIGNER`, NIP-65 relays (`kind 10002`), Welcome/DM inbox relays
+/// (`kind 10050`), Blossom media servers (`kind 10063`), and local vault /
+/// `kind 30443` KeyPackage readiness.
+///
+/// Anti-spam signer discipline:
+/// - When `ChatFeedType::Marmot` is opted out, returns immediately with zero
+///   engine initialization, zero worker spawn, and zero signing prompts.
+/// - When opted in and this device ALREADY holds an initialized local vault
+///   (proofs persisted), initializes silently with zero signer prompts.
+/// - When opted in on a brand-new device with an external interactive signer
+///   (NIP-07 / NIP-46 / NIP-55) OR when `10050`/`10063` prerequisites are
+///   missing, sets `needs_setup_action = true` instead of ambushing the user
+///   with background signing popups.
+pub async fn check_marmot_startup_readiness(
+    auto_setup_if_local_signer: bool,
+) -> MarmotReadinessState {
+    use nostrblue_protocol::messaging_types::ChatFeedType;
+
+    let enabled = dms::is_feed_enabled_peek(ChatFeedType::Marmot);
+    if !enabled {
+        let state = MarmotReadinessState {
+            checked: true,
+            enabled: false,
+            ..Default::default()
+        };
+        set_marmot_readiness_state(state.clone());
+        return state;
+    }
+
+    let session_gen = auth_store::session_generation();
+    let has_signer = *nostr_client::HAS_SIGNER.peek() && auth_store::is_authenticated();
+    let has_nip65_relays = relay::nip65::USER_RELAY_METADATA
+        .peek()
+        .as_ref()
+        .is_some_and(|m| !m.relays.is_empty());
+    let has_dm_inbox_relays = !relay::nip65::get_dm_relays_10050_only().is_empty();
+    let has_blossom_servers = !crate::stores::blossom_store::get_servers().is_empty();
+    let pk_opt = auth_store::get_pubkey().map(|p| p.trim().to_ascii_lowercase());
+    let has_local_vault = pk_opt
+        .as_deref()
+        .is_some_and(has_local_marmot_vault_sync);
+    let local_signer = signer::is_active_signer_local();
+
+    let mut vault_initialized = pk_opt
+        .as_deref()
+        .is_some_and(is_engine_loaded_for);
+    let mut key_packages_ready = MARMOT_KEY_PACKAGE_REF.peek().is_some();
+    let mut last_error: Option<String> = None;
+
+    // Only auto-initialize in the background when zero surprise external-signer
+    // popups can occur: either this device already has a local vault, OR the
+    // caller allowed auto-setup on a local-key signer.
+    let can_silent_init = has_signer && (has_local_vault || (auto_setup_if_local_signer && local_signer));
+    if can_silent_init {
+        match ensure_initialized_async().await {
+            Ok(()) => {
+                if !auth_store::session_current(session_gen) {
+                    return MarmotReadinessState::default();
+                }
+                vault_initialized = true;
+                if let Ok(health) = check_own_key_package_health().await {
+                    if !auth_store::session_current(session_gen) {
+                        return MarmotReadinessState::default();
+                    }
+                    let healthy = !health.needs_rotation
+                        && !health.owned_packages.is_empty()
+                        && health.last_published_at.is_some();
+                    if healthy {
+                        key_packages_ready = true;
+                    } else if local_signer && has_nip65_relays {
+                        match ensure_key_package_published().await {
+                            Ok(_) => key_packages_ready = true,
+                            Err(e) => last_error = Some(e),
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                last_error = Some(e);
+            }
+        }
+    }
+
+    let mut missing_items = Vec::new();
+    if !has_signer {
+        missing_items.push("Signing capability (not read-only)".to_string());
+    }
+    if !has_nip65_relays {
+        missing_items.push("NIP-65 relay list (kind 10002)".to_string());
+    }
+    if !has_dm_inbox_relays {
+        missing_items.push("DM / Welcome inbox relays (kind 10050)".to_string());
+    }
+    if !has_blossom_servers {
+        missing_items.push("Blossom media servers (kind 10063)".to_string());
+    }
+    if !vault_initialized {
+        missing_items.push("Device MLS identity authorization (kind 450/490)".to_string());
+    }
+    if !key_packages_ready {
+        missing_items.push("Published KeyPackages (kind 30443)".to_string());
+    }
+
+    let needs_setup_action = !missing_items.is_empty();
+    let state = MarmotReadinessState {
+        checked: true,
+        enabled: true,
+        has_signer,
+        has_nip65_relays,
+        has_dm_inbox_relays,
+        has_blossom_servers,
+        vault_initialized,
+        key_packages_ready,
+        needs_setup_action,
+        missing_items,
+        last_error,
+    };
+    set_marmot_readiness_state(state.clone());
+    state
+}
+
+/// User-initiated setup completion for an opted-in Marmot account: publishes
+/// missing required defaults (`kind 10002`, `kind 10050`, `kind 10063`) when
+/// absent, initializes the local MDK vault (signing `kind 450`/`490` if needed),
+/// publishes valid PQ+classical `kind 30443` KeyPackages, and refreshes
+/// `MARMOT_READINESS_STATE`.
+pub async fn finish_marmot_setup() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    if !auth_store::is_authenticated() || !*nostr_client::HAS_SIGNER.peek() {
+        return Err("Sign in with a signing key or signer before enabling Marmot".to_string());
+    }
+    if let Some(client) = nostr_client::get_client() {
+        let has_nip65 = relay::nip65::USER_RELAY_METADATA
+            .peek()
+            .as_ref()
+            .is_some_and(|m| !m.relays.is_empty());
+        if !has_nip65 {
+            let _ = relay::publish_relay_list(relay::default_relays(), client.clone()).await;
+        }
+        if relay::nip65::get_dm_relays_10050_only().is_empty() {
+            let _ = relay::publish_dm_relay_list(relay::default_dm_relays(), client).await;
+        }
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    if crate::stores::blossom_store::get_servers().is_empty()
+        || !*crate::stores::blossom_store::BLOSSOM_SERVERS_REMOTE_FOUND.peek()
+    {
+        if crate::stores::blossom_store::get_servers().is_empty() {
+            crate::stores::blossom_store::set_servers(
+                crate::stores::blossom_store::RECOMMENDED_DEFAULT_SERVERS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            );
+        }
+        let _ = crate::stores::blossom_store::publish_user_servers().await;
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    ensure_initialized_async().await?;
+    ensure_key_package_published().await?;
+    let _ = check_marmot_startup_readiness(true).await;
+    let _ = sync_welcomes_and_messages().await;
+    Ok(())
+}
+
+/// Explicitly opt the active account into Marmot encrypted chats, persist the
+/// preference, and run full prerequisite + KeyPackage initialization.
+pub async fn enable_marmot_and_setup() -> Result<(), String> {
+    dms::set_feed_enabled(nostrblue_protocol::messaging_types::ChatFeedType::Marmot, true);
+    finish_marmot_setup().await
+}
 
 /// Async initialization: hydrates the signed-in account's MDK engine from
 /// dirty-partition encrypted storage, performs the one-time `kind 450` / `490`

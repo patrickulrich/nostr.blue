@@ -101,11 +101,10 @@ pub(super) const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
     FeatureHubPreset {
         id: "messaging",
         title: "Encrypted DMs & Groups",
-        description: "NIP-17 private messages, MLS Marmot groups, NIP-29 groups",
+        description: "NIP-17 private messages, NIP-29 relay groups, NIP-28 channels (optional Marmot MLS opt-in below)",
         default_on: true,
         items: &[
             SidebarItem::Messages,
-            SidebarItem::Marmot,
             SidebarItem::Groups,
             SidebarItem::Chats,
         ],
@@ -218,6 +217,7 @@ pub(super) struct WelcomeFlowState {
     pub expanded_pack: Signal<Option<String>>,
     pub selected_follows: Signal<HashMap<String, Option<String>>>,
     pub enabled_hubs: Signal<HashSet<String>>,
+    pub welcome_marmot_enabled: Signal<bool>,
     pub selected_faith_traditions: Signal<Vec<FaithTradition>>,
     pub publish_missing_defaults: Signal<bool>,
     pub draft_blossom_servers: Signal<Vec<String>>,
@@ -320,9 +320,13 @@ pub(super) fn filter_starter_packs(
 }
 
 /// Build prioritized sidebar ordering and initial Fast Pass slot items from the
-/// user's chosen Step 5 Feature Hub presets.
+/// user's chosen Step 5 Feature Hub presets and explicit Marmot opt-in choice.
+///
+/// `SidebarItem::Messages` (`/dms`) is ALWAYS pinned in the top 4 core slots;
+/// `SidebarItem::Marmot` is included ONLY when `marmot_enabled` is true.
 pub(super) fn build_sidebar_and_fast_pass(
     chosen_hubs: &HashSet<String>,
+    marmot_enabled: bool,
 ) -> (Vec<SidebarItem>, Vec<SidebarItem>) {
     let mut ordered: Vec<SidebarItem> = vec![
         SidebarItem::Home,
@@ -331,9 +335,20 @@ pub(super) fn build_sidebar_and_fast_pass(
         SidebarItem::Messages,
     ];
     let mut fast_pass_seed: Vec<SidebarItem> = Vec::new();
+    if marmot_enabled {
+        ordered.push(SidebarItem::Marmot);
+        if SidebarItem::Marmot.is_feature_enabled()
+            && fast_pass_seed.len() < sidebar_store::DEFAULT_FAST_PASS_SLOTS
+        {
+            fast_pass_seed.push(SidebarItem::Marmot);
+        }
+    }
     for preset in FEATURE_HUB_PRESETS {
         if chosen_hubs.contains(preset.id) {
             for &item in preset.items {
+                if item == SidebarItem::Marmot && !marmot_enabled {
+                    continue;
+                }
                 if !ordered.contains(&item) {
                     ordered.push(item);
                 }
@@ -359,6 +374,7 @@ pub(super) fn build_sidebar_and_fast_pass(
             break;
         }
         if let Some(item) = SidebarItem::from_id(&raw_id)
+            && (item != SidebarItem::Marmot || marmot_enabled)
             && item.is_feature_enabled()
             && !fast_pass_seed.contains(&item)
         {
@@ -439,9 +455,9 @@ mod tests {
             .into_iter()
             .map(str::to_string)
             .collect();
-        let (ordered, fast_pass) = build_sidebar_and_fast_pass(&chosen);
+        let (ordered_off, fast_pass_off) = build_sidebar_and_fast_pass(&chosen, false);
         assert_eq!(
-            &ordered[..4],
+            &ordered_off[..4],
             &[
                 SidebarItem::Home,
                 SidebarItem::Explore,
@@ -449,8 +465,14 @@ mod tests {
                 SidebarItem::Messages
             ]
         );
-        assert!(fast_pass.len() <= sidebar_store::DEFAULT_FAST_PASS_SLOTS);
-        assert!(!fast_pass.contains(&SidebarItem::Home));
-        assert!(!fast_pass.contains(&SidebarItem::Settings));
+        assert!(!ordered_off.contains(&SidebarItem::Marmot));
+        assert!(!fast_pass_off.contains(&SidebarItem::Marmot));
+        assert!(fast_pass_off.len() <= sidebar_store::DEFAULT_FAST_PASS_SLOTS);
+        assert!(!fast_pass_off.contains(&SidebarItem::Home));
+        assert!(!fast_pass_off.contains(&SidebarItem::Settings));
+
+        let (ordered_on, _) = build_sidebar_and_fast_pass(&chosen, true);
+        assert!(ordered_on.contains(&SidebarItem::Messages));
+        assert!(ordered_on.contains(&SidebarItem::Marmot));
     }
 }

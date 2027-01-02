@@ -1999,8 +1999,10 @@ fn p1_62_legacy_anchor_migration_preserves_existing_and_marks_dirty() {
     let gid = GroupId::new(vec![0xC3; 32]);
     let gid_hex = hex::encode(gid.as_slice());
 
-    let mut legacy_group = GroupPartition::default();
-    legacy_group.group = Some(sample_group(gid.as_slice(), "Legacy Migrated"));
+    let mut legacy_group = GroupPartition {
+        group: Some(sample_group(gid.as_slice(), "Legacy Migrated")),
+        ..Default::default()
+    };
     legacy_group.snapshots.insert(
         "shared".to_string(),
         StoredGroupSnapshot {

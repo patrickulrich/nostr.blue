@@ -1,7 +1,7 @@
 use super::*;
 
 impl MdkAccountSession {
-    pub(super) fn activate_joined_device_group_if_needed(&mut self, gid: &GroupId) {
+    pub(super) fn activate_joined_device_group_if_needed(&mut self, gid: &GroupId, now_secs: u64) {
         // Never overwrite an already-established trusted device group.
         if self
             .storage
@@ -33,6 +33,16 @@ impl MdkAccountSession {
                 let _ = engine.set_device_tag_group(Some(gid.clone()));
             }
             self.pending_pairing_device_group_id = None;
+            // Arm the 1h private-KP hold (`SEED_HOLD_SECS`) on newly linked PQ
+            // devices until the linker delivers our account `0x8011` PQ seed.
+            self.note_joined_device_group_for_pq_seed(gid, now_secs);
+            // Queue initial `kind 476` small-state broadcast request.
+            let _ = self.storage.with_small_state_mut(|_, _, schedule| {
+                if !schedule.started {
+                    schedule.started = true;
+                    schedule.request_owed = true;
+                }
+            });
         }
     }
 
@@ -96,6 +106,12 @@ impl MdkAccountSession {
             .unwrap_or_default();
         match inner_kind {
             KIND_PRIVATE_KP_REQUEST => {
+                // Hold private KeyPackage issuance for up to 1h on newly linked
+                // devices in a PQ device group until `kind 478` transfers the
+                // account's canonical `0x8011` PQ seed (preventing key-change alerts).
+                if self.is_private_kp_held_for_pq_seed(now_secs) {
+                    return true;
+                }
                 let Ok(req) = PrivateKeyPackageRequest::decode(&app_ev.content) else {
                     return true;
                 };
@@ -231,7 +247,8 @@ impl MdkAccountSession {
                         &hand_off.from,
                         now_secs,
                         dg_suite,
-                    ) {
+                    ) && OPERATED_CIPHERSUITE_IDS.contains(&meta.ciphersuite)
+                    {
                         valid_items.push(StoredSiblingKeyPackage {
                             ciphersuite: meta.ciphersuite,
                             kp_ref_hex: meta.key_package_ref_hex,
@@ -414,6 +431,33 @@ impl MdkAccountSession {
                 }
             }
             KIND_HISTORY_DELIVERY => self.handle_incoming_history_delivery(
+                device_group_id,
+                &roster,
+                dg_suite,
+                epoch,
+                sender_leaf_index,
+                app_ev,
+                now_secs,
+                effects,
+            ),
+            KIND_SMALL_STATE_UPDATE => self.handle_incoming_small_state_update(
+                device_group_id,
+                &roster,
+                epoch,
+                sender_leaf_index,
+                app_ev,
+                effects,
+            ),
+            KIND_SMALL_STATE_BROADCAST_REQUEST => {
+                self.handle_incoming_small_state_broadcast_request(
+                    device_group_id,
+                    &roster,
+                    epoch,
+                    sender_leaf_index,
+                    app_ev,
+                )
+            }
+            KIND_ACCOUNT_PQ_SEED => self.handle_incoming_account_pq_seed(
                 device_group_id,
                 &roster,
                 dg_suite,
@@ -651,7 +695,9 @@ impl MdkAccountSession {
         &mut self,
         message_id_hex: &str,
         ratchet_tree_blob_b64: &str,
+        now_secs: u64,
     ) -> Result<MarmotMutationResult, String> {
+        self.refresh_now(now_secs);
         let normalized = message_id_hex.trim().to_ascii_lowercase();
         let Some(mut stashed) = self
             .storage
@@ -1380,6 +1426,60 @@ impl MdkAccountSession {
             })
             .map_err(|e| format!("ReplaceDeviceEntry failed: {e}"))?;
         self.send_result_to_staged_commit(&gid, send_res, now)
+    }
+
+    /// Stage a `0x800e` Device Roster commit announcing `kp_ref_hex` in this
+    /// device's own roster entry (`announced_key_package`) BEFORE publishing a
+    /// replacement primary `kind 30443` KeyPackage (`slot_announcement.rs`).
+    /// Returns `Ok(None)` when no trusted device group exists or `kp_ref_hex`
+    /// is already committed in the roster.
+    pub fn stage_announce_key_package(
+        &mut self,
+        kp_ref_hex: &str,
+        now_secs: u64,
+    ) -> Result<Option<MarmotStagedCommitResult>, String> {
+        let now = self.refresh_now(now_secs);
+        let Some(dg_gid) = self
+            .storage
+            .trusted_device_group_id()
+            .map_err(|e| format!("failed reading trusted device group: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let kp_ref_bytes = hex::decode(kp_ref_hex.trim())
+            .map_err(|e| format!("invalid kp_ref_hex `{kp_ref_hex}`: {e}"))?;
+        if kp_ref_bytes.is_empty() {
+            return Err("kp_ref_hex must not be empty".to_string());
+        }
+        let Some(bytes) = self
+            .engine()?
+            .app_component(&dg_gid, DEVICE_ROSTER_COMPONENT_ID)
+            .map_err(|e| format!("failed reading 0x800e device roster: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let roster = decode_device_roster_v1(&bytes)
+            .map_err(|e| format!("failed decoding 0x800e device roster: {e}"))?;
+        let Some(current) = roster.devices.get(&self.primary_kp_slot).cloned() else {
+            return Ok(None);
+        };
+        if current.announced_key_package.as_deref() == Some(kp_ref_bytes.as_slice()) {
+            return Ok(None);
+        }
+        let mut next = current.clone();
+        next.announced_key_package = Some(kp_ref_bytes);
+        let slot = self.primary_kp_slot;
+        let send_res = self
+            .engine_mut()?
+            .send(SendIntent::ReplaceDeviceEntry {
+                group_id: dg_gid.clone(),
+                slot,
+                expected: Box::new(current),
+                entry: Box::new(next),
+            })
+            .map_err(|e| format!("ReplaceDeviceEntry(announced_key_package) failed: {e}"))?;
+        self.send_result_to_staged_commit(&dg_gid, send_res, now)
+            .map(Some)
     }
 
     /// Stage `SendIntent::UnlinkDevice` to remove a linked sibling device from

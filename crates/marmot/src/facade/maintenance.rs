@@ -32,6 +32,9 @@ impl MdkAccountSession {
             .unwrap_or_default();
 
         let mut due_self_update_groups = Vec::new();
+        let mut due_reinit_request_groups = Vec::new();
+        let mut due_reinit_commit_groups = Vec::new();
+        let mut due_recovery_commits = Vec::new();
         let records = self.storage.list_group_records().unwrap_or_default();
         for record in records {
             let gid = &record.id;
@@ -132,6 +135,38 @@ impl MdkAccountSession {
                 state.next_periodic_rotation_at = Some(MdkTimestamp(anchor.saturating_add(period)));
                 state_dirty = true;
             }
+            // Stale own-leaf capability / component check (app components,
+            // device tag, leaf instance, 0x8011 v3 proof, or ciphersuite
+            // capabilities). Sample a deterministic jittered `leaf_refresh_due_at`
+            // (up to 15 min) once per stale period so multi-member groups do
+            // not commit simultaneously after a client upgrade.
+            let leaf_needs_refresh = self.engine().ok().is_some_and(|e| {
+                let missing_components = e
+                    .own_leaf_missing_app_components(gid)
+                    .ok()
+                    .is_some_and(|m| !m.is_empty());
+                let ciphersuites_stale = e
+                    .own_leaf_ciphersuites_stale(gid)
+                    .ok()
+                    .unwrap_or(false);
+                missing_components || ciphersuites_stale
+            });
+            if leaf_needs_refresh {
+                if state.leaf_refresh_due_at.is_none() {
+                    let delay = if self.is_device_group_id(gid) {
+                        // Device group leaf capability advertisement should land
+                        // promptly so the 15-minute secondary dwell can start.
+                        0
+                    } else {
+                        seed % (MAX_SIZE_JITTER_SECS + 1)
+                    };
+                    state.leaf_refresh_due_at = Some(MdkTimestamp(now_secs.saturating_add(delay)));
+                    state_dirty = true;
+                }
+            } else if state.leaf_refresh_due_at.is_some() {
+                state.leaf_refresh_due_at = None;
+                state_dirty = true;
+            }
             if state_dirty {
                 let _ = self.storage.put_group_maintenance(&state);
             }
@@ -140,7 +175,8 @@ impl MdkAccountSession {
                 .last_group_activity_secs
                 .get(gid.as_slice())
                 .copied()
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(self.storage.get_group_last_activity_secs(gid));
             let quiet_elapsed = now_secs.saturating_sub(last_act) >= QUIET_WINDOW_SECS;
             if !quiet_elapsed {
                 continue;
@@ -175,9 +211,30 @@ impl MdkAccountSession {
                 && state
                     .next_periodic_rotation_at
                     .is_some_and(|due| now_secs >= due.0.saturating_add(group_jitter_secs));
+            let leaf_refresh_due = state
+                .leaf_refresh_due_at
+                .is_some_and(|due| now_secs >= due.0);
 
-            if obligation_due || post_join_due || periodic_due {
-                due_self_update_groups.push(gid_hex);
+            if obligation_due || post_join_due || periodic_due || leaf_refresh_due {
+                due_self_update_groups.push(gid_hex.clone());
+            }
+
+            // Pace automatic PQ `ReInit` upgrades to at most 1 send per pass.
+            if due_reinit_request_groups.is_empty() && due_reinit_commit_groups.is_empty() {
+                let (reinit_dirty, reinit_action) =
+                    self.evaluate_reinit_auto_upgrade(gid, &mut state, seed, now_secs);
+                if reinit_dirty {
+                    let _ = self.storage.put_group_maintenance(&state);
+                }
+                match reinit_action {
+                    Some(cgka_traits::maintenance::ReInitAutoUpgradeStep::RequestOffers) => {
+                        due_reinit_request_groups.push(gid_hex);
+                    }
+                    Some(cgka_traits::maintenance::ReInitAutoUpgradeStep::Commit) => {
+                        due_reinit_commit_groups.push(gid_hex);
+                    }
+                    None => {}
+                }
             }
         }
 
@@ -207,7 +264,11 @@ impl MdkAccountSession {
             .collect();
 
         let mut effects = self.drain_effects(now_secs)?;
+        self.expire_stale_pairing_sessions(now_secs);
         self.retry_stashed_sibling_welcomes(now_secs, &mut effects);
+        self.run_pq_seed_maintenance(now_secs, &mut effects);
+        self.run_small_state_maintenance(now_secs, &mut effects);
+        self.run_group_recovery_maintenance(now_secs, &mut effects, &mut due_recovery_commits);
         let partition_ops = self
             .storage
             .take_dirty_partition_ops()
@@ -216,6 +277,9 @@ impl MdkAccountSession {
         Ok(MarmotMaintenancePlan {
             due_self_update_groups,
             condemned_ratchet_tree_blobs,
+            due_reinit_request_groups,
+            due_reinit_commit_groups,
+            due_recovery_commits,
             partition_ops,
             effects,
         })
@@ -230,6 +294,7 @@ impl MdkAccountSession {
 
         self.last_group_activity_secs
             .insert(gid.as_slice().to_vec(), now_secs);
+        let _ = self.storage.record_group_activity_secs(gid, now_secs);
         let periodic_enabled = self
             .storage
             .periodic_maintenance_policy()
@@ -306,17 +371,72 @@ impl MdkAccountSession {
                 reinit_candidates: Vec::new(),
                 reinit_auto_upgrade: None,
             });
+        self.last_known_now_secs = self.last_known_now_secs.max(now_secs);
+        self.last_group_activity_secs
+            .insert(gid.as_slice().to_vec(), now_secs);
+        let _ = self.storage.record_group_activity_secs(&gid, now_secs);
         state.last_own_leaf_rotation_at = Some(MdkTimestamp(now_secs));
         if periodic_enabled {
             state.periodic_enrolled = true;
             state.next_periodic_rotation_at = Some(MdkTimestamp(now_secs.saturating_add(period)));
         }
+        let leaf_still_stale = self.engine().ok().is_some_and(|e| {
+            e.own_leaf_missing_app_components(&gid)
+                .ok()
+                .is_some_and(|m| !m.is_empty())
+                || e.own_leaf_ciphersuites_stale(&gid).ok().unwrap_or(false)
+        });
+        if !leaf_still_stale {
+            state.leaf_refresh_due_at = None;
+        }
         self.storage
             .put_group_maintenance(&state)
             .map_err(|e| format!("failed saving GroupMaintenanceState: {e}"))?;
+
+        // Complete ONLY obligations actually satisfied by the rotated leaf and
+        // epoch (leaving replay-rotation markers for unrotated epochs or future
+        // `not_before` obligations open).
+        const REPLAY_ROTATION_PREFIX: &[u8] = b"marmot-replay-rotation-v1/";
+        let current_leaf_hash = self.engine().ok().and_then(|e| e.own_leaf_hash(&gid).ok());
+        let current_epoch = self
+            .storage
+            .get_group(&gid)
+            .ok()
+            .map(|g| g.epoch.0)
+            .unwrap_or(0);
         if let Ok(obligations) = self.storage.list_maintenance_obligations_for_group(&gid) {
             for mut ob in obligations {
-                if !matches!(ob.phase, MaintenancePhase::Complete | MaintenancePhase::Failed) {
+                if matches!(ob.phase, MaintenancePhase::Complete | MaintenancePhase::Failed) {
+                    continue;
+                }
+                let leaf_changed = match (&ob.own_leaf_baseline_hash, &current_leaf_hash) {
+                    (Some(base), Some(cur)) => base != cur,
+                    _ => true,
+                };
+                if !leaf_changed {
+                    continue;
+                }
+                let satisfied = if let Some(suffix) =
+                    ob.id.as_slice().strip_prefix(REPLAY_ROTATION_PREFIX)
+                    && suffix.len() == 8 + 32
+                {
+                    let mut epoch_bytes = [0u8; 8];
+                    epoch_bytes.copy_from_slice(&suffix[..8]);
+                    current_epoch > u64::from_be_bytes(epoch_bytes)
+                } else {
+                    match ob.trigger {
+                        MaintenanceTrigger::Manual => {
+                            ob.not_before.is_none_or(|nb| now_secs >= nb.0)
+                        }
+                        MaintenanceTrigger::PostJoin => {
+                            ob.not_before.is_none_or(|nb| now_secs >= nb.0)
+                        }
+                        MaintenanceTrigger::Periodic => {
+                            periodic_enabled && ob.not_before.is_none_or(|nb| now_secs >= nb.0)
+                        }
+                    }
+                };
+                if satisfied {
                     ob.phase = MaintenancePhase::Complete;
                     let _ = self.storage.put_maintenance_obligation(&ob);
                 }
@@ -330,7 +450,9 @@ impl MdkAccountSession {
     pub fn mark_ratchet_tree_blob_deleted(
         &mut self,
         blob_sha256_hex: &str,
+        now_secs: u64,
     ) -> Result<Vec<StoragePartitionOp>, String> {
+        self.refresh_now(now_secs);
         let sha = parse_hex_32("blob_sha256_hex", blob_sha256_hex)?;
         self.storage
             .delete_outbound_ratchet_tree_blob(&sha)

@@ -8,6 +8,7 @@ use cgka_traits::app_event::PendingAppMessageAuthority;
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, RequirementLevel};
 use cgka_traits::convergence_pass::DurableConvergencePass;
 use cgka_traits::engine::{GroupEvent, OutboundWelcome};
+use cgka_traits::group_recovery::{GroupMemberRecovery, GroupRecoverySource};
 use cgka_traits::group::{DisbandTombstone, Group, GroupReInitLineageEdge, InvitationAdmission};
 use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
@@ -19,7 +20,9 @@ use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
     RatchetTreeInviteCustodyRecord, RatchetTreeLocator, RatchetTreeReference,
 };
-use nostrblue_protocol::marmot_types::{MarmotPendingWelcomeInfo, PeerPqKeyAlertSource};
+use nostrblue_protocol::marmot_types::{
+    MarmotOutboundWelcome, MarmotPendingWelcomeInfo, PeerPqKeyAlertSource,
+};
 use cgka_traits::storage::{
     AccountDeviceHistoryKey, AccountDeviceSignerBinding, ChangeNotDelivered, CommittedMembers,
     CommittedRoster, DeferredPeelGeneration, DeviceGroupWelcomeExpectation, DisbandCandidate,
@@ -616,6 +619,212 @@ pub struct StoredGroupLeafPqKey {
     pub signature_key_hash: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredGroupRecoveryRole {
+    Recipient,
+    Coordinator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredGroupRecoveryPhase {
+    Request,
+    Challenge,
+    Grant,
+    AwaitWelcome,
+    Publishing,
+    Complete,
+    Parked,
+}
+
+/// Durable `kind 1159` authenticated group-recovery handshake record persisted
+/// inside `AccountPartition` (Recipient & Coordinator roles).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGroupRecoveryRecord {
+    pub group_id_hex: String,
+    pub role: StoredGroupRecoveryRole,
+    pub request_id: [u8; 32],
+    pub peer_pubkey_hex: String,
+    pub phase: StoredGroupRecoveryPhase,
+    pub expires_at: u64,
+    pub retry_at: u64,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub total_attempts: u32,
+    #[serde(default)]
+    pub native_epoch: Option<u64>,
+    #[serde(default)]
+    pub candidate_set_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub device_key_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub source: Option<GroupRecoverySource>,
+    #[serde(default)]
+    pub grant: Option<GroupMemberRecovery>,
+    #[serde(default)]
+    pub commit_cooldown_until: Option<u64>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// Durable `kind 475` small-state item persisted inside `AccountPartition`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSmallStateItem {
+    pub chat: String,
+    /// `"read"` | `"pin"` | `"archive"` | `"mute"`
+    pub item: String,
+    pub version: u64,
+    pub change_id: String,
+    pub encoded_value: String,
+    #[serde(default)]
+    pub owed: bool,
+}
+
+/// Durable `kind 475` shared invitation accept/decline decision persisted
+/// inside `AccountPartition` (`item == "invite"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSmallStateInviteDecision {
+    pub chat: String,
+    pub generation_hex: String,
+    pub version: u64,
+    pub change_id: String,
+    pub accepted: bool,
+    #[serde(default)]
+    pub owed: bool,
+}
+
+/// Broadcast schedule for `kind 475` / `kind 476` small-state recovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSmallStateSchedule {
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub request_owed: bool,
+    #[serde(default)]
+    pub answer_owed: bool,
+    #[serde(default)]
+    pub last_broadcast_at: Option<u64>,
+    #[serde(default)]
+    pub last_broadcast_tip: Option<u64>,
+    #[serde(default)]
+    pub last_broadcast_devices: Vec<String>,
+}
+
+/// Durable record for an observed `kind 30443` sign-in slot outside our roster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredUnrecognizedSignIn {
+    pub slot_id_hex: String,
+    #[serde(default)]
+    pub client: String,
+    pub appeared_at: u64,
+    pub last_seen_at: u64,
+    #[serde(default)]
+    pub before_this_device: bool,
+    #[serde(default = "default_true_bool")]
+    pub signed_in: bool,
+    /// `"prompt"` | `"not_now"` | `"rejected"` | `"dismissed_elsewhere"`
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub answered_at: Option<u64>,
+    #[serde(default)]
+    pub other_pq_key: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Durable compromise warning record (rejected sign-in or foreign own-slot KP).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCompromiseWarning {
+    /// `"rejected_sign_in"` | `"foreign_own_slot_kp"`
+    pub reason: String,
+    pub slot_id_hex: String,
+    #[serde(default)]
+    pub key_package_ref_hex: Option<String>,
+    pub occurred_at: u64,
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Persisted local device MIP-05 `marmot-push-v2` registration config so the
+/// engine/worker can automatically announce (`kind 447`) on group join/accept
+/// and rotate/remove (`kind 449`) on leaf rotation or departure.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct StoredLocalPushConfigV2 {
+    pub platform: String,
+    pub token_utf8: String,
+    pub server_pubkey_hex: String,
+    pub server_kem_pk_hex: String,
+    #[serde(default)]
+    pub relay_hint: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Verified per-group `marmot-push-v2` token record keyed canonically by
+/// `(member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPushTokenRecordV2 {
+    pub member_id_hex: String,
+    pub leaf_index: u32,
+    pub leaf_instance_id_hex: String,
+    pub leaf_sig_key_hash_hex: String,
+    pub platform: String,
+    pub token_fingerprint: String,
+    pub server_pubkey_hex: String,
+    #[serde(default)]
+    pub relay_hint: Option<String>,
+    /// Exact `2,170`-byte `XWingDraft06` `EncryptedTokenV2` chunk (Base64).
+    pub encrypted_token_b64: String,
+    pub owner_ts: u64,
+    pub owner_sig_b64: String,
+    pub record_digest_v2_hex: String,
+}
+
+/// Verified per-group `marmot-push-v2` removal tombstone (`kind 449`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPushTokenTombstoneV2 {
+    pub member_id_hex: String,
+    pub leaf_index: u32,
+    pub leaf_instance_id_hex: String,
+    pub leaf_sig_key_hash_hex: String,
+    pub platform: String,
+    pub token_fingerprint: String,
+    pub server_pubkey_hex: String,
+    pub owner_ts: u64,
+    pub owner_sig_b64: String,
+    pub record_digest_v2_hex: String,
+}
+
+/// Persisted `kind 478` account PQ seed transfer hold / adoption state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPqSeedState {
+    /// `true` once this device holds the account's canonical `0x8011` seed
+    /// (founded the PQ device group, adopted a `kind 478` transfer, or already
+    /// matched the linker's leaf `0x8011` key).
+    #[serde(default)]
+    pub holds_account_key: bool,
+    /// Unix timestamp until which private KP issuance (`kind 459` replies) is
+    /// held while waiting for `kind 478` seed transfer after joining a PQ
+    /// device group (`SEED_HOLD_SECS = 3600`).
+    #[serde(default)]
+    pub seed_hold_until: Option<u64>,
+    /// Newly adopted 32-byte ML-DSA-44 seed awaiting main-thread `kind 490`
+    /// proof signing (`ApplyPqSeedProofs`). Cleared once proofs are applied.
+    #[serde(default)]
+    pub pending_adopted_seed: Option<[u8; 32]>,
+    /// Device slots that have already been sent the account PQ seed (in-memory
+    /// repeat schedule drives retries; persisted set records settled handoffs).
+    #[serde(default)]
+    pub seed_sent_slots: BTreeMap<String, u64>,
+}
+
 /// Persisted peer `0x8011` PQ key conflict or downgrade alert.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPeerPqKeyAlert {
@@ -745,6 +954,48 @@ pub struct AccountPartition {
     /// Persisted peer `0x8011` PQ key conflict / downgrade alerts.
     #[serde(default)]
     pub peer_pq_key_alerts: Vec<StoredPeerPqKeyAlert>,
+    /// Full post-confirmation outbound Welcomes (`PreWrapped` + `ClassicalRumor`)
+    /// held across cold restarts for `CompletionUnknown` commit fanouts, keyed
+    /// by lowercase outer commit `message_id_hex`.
+    #[serde(default)]
+    pub pending_fanout_welcomes: BTreeMap<String, Vec<MarmotOutboundWelcome>>,
+    /// Timestamp when this device's own leaf in `(device_group_id_hex, ciphersuite)`
+    /// was first observed advertising a secondary ciphersuite (`0x0020`), used
+    /// to enforce the 15-minute secondary advertisement dwell before first publish.
+    #[serde(default)]
+    pub secondary_advertised_since: BTreeMap<(String, u16), u64>,
+    /// Normalized relay URLs that last confirmed each ciphersuite's `kind 30443`
+    /// KeyPackage so NIP-65 write-relay changes trigger automatic republication.
+    #[serde(default)]
+    pub kp_published_relays: BTreeMap<u16, Vec<String>>,
+    /// Durable `kind 1159` authenticated group-recovery handshake records
+    /// (Recipient & Coordinator roles).
+    #[serde(default)]
+    pub group_recoveries: Vec<StoredGroupRecoveryRecord>,
+    /// Account-wide `0x8011` PQ seed transfer (`kind 478`) hold & adoption state.
+    #[serde(default)]
+    pub pq_seed_state: StoredPqSeedState,
+    /// Replicated small-state items (`kind 475`: read/pin/archive/mute) keyed by `(chat, item)`.
+    #[serde(default)]
+    pub small_state_items: BTreeMap<(String, String), StoredSmallStateItem>,
+    /// Replicated shared invitation decisions (`kind 475` `item == "invite"`) keyed by `(chat, generation_hex)`.
+    #[serde(default)]
+    pub small_state_invites: BTreeMap<(String, String), StoredSmallStateInviteDecision>,
+    /// Small-state broadcast & request recovery schedule (`kind 475`/`476`).
+    #[serde(default)]
+    pub small_state_schedule: StoredSmallStateSchedule,
+    /// Whether this device has completed its initial `kind 30443` sign-in baseline scan.
+    #[serde(default)]
+    pub sign_in_baseline_taken: bool,
+    /// Observed unrecognized `kind 30443` slots keyed by lowercase slot hex.
+    #[serde(default)]
+    pub unrecognized_sign_ins: BTreeMap<String, StoredUnrecognizedSignIn>,
+    /// Observed compromise warning records (rejected sign-ins & foreign own-slot KPs).
+    #[serde(default)]
+    pub compromise_warnings: Vec<StoredCompromiseWarning>,
+    /// Local device's MIP-05 `marmot-push-v2` configuration (if enabled).
+    #[serde(default)]
+    pub local_push_v2_config: Option<StoredLocalPushConfigV2>,
 }
 
 impl Default for AccountPartition {
@@ -790,6 +1041,18 @@ impl Default for AccountPartition {
             group_leaf_pq_keys: BTreeMap::new(),
             group_pq_key_scanned: BTreeSet::new(),
             peer_pq_key_alerts: Vec::new(),
+            pending_fanout_welcomes: BTreeMap::new(),
+            secondary_advertised_since: BTreeMap::new(),
+            kp_published_relays: BTreeMap::new(),
+            group_recoveries: Vec::new(),
+            pq_seed_state: StoredPqSeedState::default(),
+            small_state_items: BTreeMap::new(),
+            small_state_invites: BTreeMap::new(),
+            small_state_schedule: StoredSmallStateSchedule::default(),
+            sign_in_baseline_taken: false,
+            unrecognized_sign_ins: BTreeMap::new(),
+            compromise_warnings: Vec::new(),
+            local_push_v2_config: None,
         }
     }
 }
@@ -878,6 +1141,21 @@ pub struct GroupPartition {
     pub roster_tag_keys: Vec<StoredRosterTagKey>,
     #[serde(default)]
     pub roster_tag_key_seq: u64,
+    /// Last observed protocol or chat activity Unix timestamp for this group,
+    /// persisted so app restarts honor the 60s maintenance quiet window.
+    #[serde(default)]
+    pub last_group_activity_secs: u64,
+    /// Verified MIP-05 `marmot-push-v2` token records keyed by canonical 4-tuple
+    /// `(member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex)`.
+    #[serde(default)]
+    pub push_v2_tokens: BTreeMap<(String, u32, String, String), StoredPushTokenRecordV2>,
+    /// Verified MIP-05 `marmot-push-v2` removal tombstones keyed by canonical 4-tuple.
+    #[serde(default)]
+    pub push_v2_tombstones: BTreeMap<(String, u32, String, String), StoredPushTokenTombstoneV2>,
+    /// Last own `(leaf_instance_id_hex, token_fingerprint)` announced via `kind 447`
+    /// so leaf or token rotations trigger fresh re-announcement.
+    #[serde(default)]
+    pub push_v2_own_announced_binding: Option<(String, String)>,
 }
 
 impl Default for GroupPartition {
@@ -910,6 +1188,10 @@ impl Default for GroupPartition {
             group_maintenance: None,
             roster_tag_keys: Vec::new(),
             roster_tag_key_seq: 0,
+            last_group_activity_secs: 0,
+            push_v2_tokens: BTreeMap::new(),
+            push_v2_tombstones: BTreeMap::new(),
+            push_v2_own_announced_binding: None,
         }
     }
 }

@@ -62,7 +62,13 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
     };
 
     init_for_active_account();
+    crate::stores::dms::load_read_state(&pk.to_hex());
     result.has_funds_key = *FUNDS_KEY_READY.peek() || load_funds_mnemonic().is_some();
+    result.marmot_enabled = crate::stores::dms::is_feed_enabled_peek(
+        nostrblue_protocol::messaging_types::ChatFeedType::Marmot,
+    );
+    result.has_local_marmot_vault =
+        crate::stores::social::marmot_store::has_local_marmot_vault_sync(&pk.to_hex());
     #[cfg(feature = "mostro")]
     {
         result.has_legacy_mostro_mnemonic =
@@ -118,6 +124,7 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             result.blossom_servers_status = DiscoveryStatus::FetchFailed;
         }
         result.contacts_status = DiscoveryStatus::FetchFailed;
+        result.marmot_kp_status = DiscoveryStatus::FetchFailed;
         result.funds_key_status = classify_funds_key_status(
             result.has_existing_funds_or_wallet(),
             result.prefs_status,
@@ -193,13 +200,14 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
         return result;
     }
 
-    // Batched query on connected user/default relays for kind 0 / 3 / 10063 / 17375 / 10022 / 10133,
+    // Batched query on connected user/default relays for kind 0 / 3 / 10063 / 17375 / 10022 / 10133 / 30443,
     // PLUS a separate filter for kind 30078 BCH legacy d-tags so `#d` never ANDs with the other kinds.
     let blossom_kind = nostr::event::Kind::Custom(
         crate::stores::blossom_store::KIND_USER_BLOSSOM_SERVERS,
     );
     let scruple_tip_config_kind = nostr::event::Kind::Custom(10022);
     let payto_kind = nostr::event::Kind::Custom(crate::utils::nips::nipa3::KIND_PAYMENT_TARGETS);
+    let marmot_kp_kind = nostr::event::Kind::Custom(nostrblue_protocol::marmot_types::KIND_KEY_PACKAGE);
     let combined_filter = nostr_sdk::prelude::Filter::new()
         .author(pk)
         .kinds([
@@ -209,8 +217,9 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             nostr::event::Kind::CashuWallet,
             scruple_tip_config_kind,
             payto_kind,
+            marmot_kp_kind,
         ])
-        .limit(24);
+        .limit(32);
     let filter_30078_bch = nostr_sdk::prelude::Filter::new()
         .author(pk)
         .kind(nostr::event::Kind::ApplicationSpecificData)
@@ -319,6 +328,25 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             result.has_scruple_tip_config = events
                 .iter()
                 .any(|e| e.kind == scruple_tip_config_kind);
+            // Read-only check for existing published Marmot `kind 30443` KeyPackages
+            // (zero signing prompts; inspects `ciphersuite` tag for PQ `0x0020`).
+            let kp_events: Vec<&nostr::event::Event> = events
+                .iter()
+                .filter(|e| e.kind == marmot_kp_kind && !e.content.trim().is_empty())
+                .collect();
+            if !kp_events.is_empty() {
+                result.has_marmot_key_packages = true;
+                result.marmot_kp_status = DiscoveryStatus::Present;
+                result.marmot_has_pq_kp = kp_events.iter().any(|ev| {
+                    ev.tags.iter().any(|t| {
+                        let slice = t.as_slice();
+                        slice.first().map(String::as_str) == Some("ciphersuite")
+                            && slice.get(1).is_some_and(|v| {
+                                v.eq_ignore_ascii_case("0x0020") || v.trim() == "32"
+                            })
+                    })
+                });
+            }
             true
         }
         Err(e) => {
@@ -392,6 +420,17 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             DiscoveryStatus::FetchFailed
         };
     }
+    if !result.has_marmot_key_packages {
+        result.marmot_kp_status = if relay_fetch_ok && user_relays_applied {
+            DiscoveryStatus::ConfirmedAbsent
+        } else {
+            DiscoveryStatus::FetchFailed
+        };
+    }
+    // Refresh `marmot_enabled` after NIP-78 settlement in case prefs landed mid-discovery.
+    result.marmot_enabled = crate::stores::dms::is_feed_enabled_peek(
+        nostrblue_protocol::messaging_types::ChatFeedType::Marmot,
+    );
 
     result
 }

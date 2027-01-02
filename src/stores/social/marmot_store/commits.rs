@@ -334,10 +334,15 @@ pub(super) async fn apply_drained_effects(
                 if !auth_store::session_current(session_gen) {
                     return;
                 }
-                let accepted =
-                    nostr_client::send_presigned_event_confirmed(outer_ev, relays)
-                        .await
-                        .is_ok_and(|r| r.is_success());
+                let accepted = nostr_client::send_presigned_event_confirmed_classified(
+                    outer_ev,
+                    relays,
+                    Duration::from_secs(10),
+                    Duration::from_secs(10),
+                    true,
+                )
+                .await
+                .is_ok_and(|r| r.any_accepted());
                 if !auth_store::session_current(session_gen) {
                     return;
                 }
@@ -559,6 +564,7 @@ pub(super) async fn apply_drained_effects(
             match call_marmot_engine(MarmotWorkerRequest::CompleteSiblingRatchetTreeJoin {
                 message_id_hex: sib.message_id_hex.clone(),
                 ratchet_tree_blob_b64: blob_b64,
+                now_secs: timestamp::now_secs(),
             })
             .await
             {
@@ -589,6 +595,166 @@ pub(super) async fn apply_drained_effects(
                 }
             }
         });
+    }
+
+    // 10. Project `kind 1159` automatic group rejoin statuses and deliver
+    //     outbound NIP-59 `kind 1159` recovery rumors (`Request` / `Challenge` / `Grant`).
+    if !effects.rejoin_statuses.is_empty() {
+        project_rejoin_statuses(&effects.rejoin_statuses);
+    }
+    if !effects.outbound_recovery_rumors.is_empty() {
+        let rumors = effects.outbound_recovery_rumors;
+        platform_spawn::spawn_forever_catch_unwind("marmot_recovery_rumors", async move {
+            if auth_store::session_current(session_gen) {
+                dispatch_outbound_recovery_rumors(rumors, session_gen).await;
+            }
+        });
+    }
+
+    // 11. Project imported `kind 473` history provenance batches.
+    if !effects.imported_history_batches.is_empty() {
+        project_imported_history_batches(&effects.imported_history_batches);
+    }
+
+    // 12. Bridge winning sibling `kind 475` small-state updates into local
+    //     read cursors, pins/mutes/archives, and pending invitations.
+    if !effects.applied_small_state_updates.is_empty() {
+        let updates = effects.applied_small_state_updates;
+        platform_spawn::spawn_forever_catch_unwind("marmot_small_state_bridge", async move {
+            apply_small_state_updates_to_host(updates, session_gen).await;
+        });
+    }
+
+    // 13. Complete two-phase `kind 478` account PQ seed adoption via main-thread
+    //     `kind 490` proof signing (`BlueSigner`) -> `ApplyPqSeedProofs`.
+    if !effects.needs_pq_proof_resign.is_empty() {
+        let pk = pubkey_hex.to_string();
+        let unsigned = effects.needs_pq_proof_resign;
+        let created_at = effects.pq_proof_resign_created_at;
+        platform_spawn::spawn_forever_catch_unwind("marmot_pq_seed_resign", async move {
+            sign_and_apply_pq_seed_proofs(pk, unsigned, created_at, session_gen).await;
+        });
+    }
+
+    // 14. Refresh sign-in / compromise alerts when state changed.
+    if effects.sign_in_alerts_changed {
+        platform_spawn::spawn_forever_catch_unwind("marmot_sign_in_alerts_refresh", async move {
+            refresh_sign_in_alerts_store(session_gen).await;
+        });
+    }
+
+    // 15. Project MIP-05 `marmot-push-v2` per-group gossip statuses.
+    if !effects.push_gossip_statuses.is_empty() {
+        project_push_gossip_statuses(&effects.push_gossip_statuses);
+    }
+}
+
+/// Spawn anonymous non-NIP-42 MIP-05 `kind 446` trigger gift-wrap delivery for
+/// all verified peer push tokens in `mls_group_id_hex`.
+pub(super) fn spawn_dispatch_mip05_group_triggers(mls_group_id_hex: String, session_gen: u64) {
+    platform_spawn::spawn_forever_catch_unwind("marmot_mip05_triggers", async move {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let Ok(MarmotWorkerResponse::PushV2GroupTriggerBatches { batches }) = call_marmot_engine(
+            MarmotWorkerRequest::PushV2BuildGroupTriggers {
+                mls_group_id_hex: mls_group_id_hex.clone(),
+                now_secs: timestamp::now_secs(),
+            },
+        )
+        .await
+        else {
+            return;
+        };
+        for batch in batches {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            if batch.gift_wrap_events.is_empty() {
+                continue;
+            }
+            if let Err(err) = crate::services::push_notifications::publish_mip05_trigger_gift_wraps(
+                &batch.server_pubkey_hex,
+                batch.relay_hint.as_deref(),
+                &batch.gift_wrap_events,
+            )
+            .await
+            {
+                log::debug!(
+                    "MIP-05 anonymous trigger batch for group {} server {} failed: {err}",
+                    mls_group_id_hex,
+                    &batch.server_pubkey_hex[..batch.server_pubkey_hex.len().min(8)]
+                );
+            }
+        }
+    });
+}
+
+/// Configure or disable this device's MIP-05 `marmot-push-v2` registration and
+/// broadcast `kind 447` announces or `kind 449` removals across accepted groups.
+#[allow(clippy::too_many_arguments)]
+pub async fn configure_mip05_push_device(
+    enabled: bool,
+    platform: String,
+    token_utf8: String,
+    server_pubkey_hex: String,
+    server_kem_pk_hex: String,
+    relay_hint: Option<String>,
+) -> Result<(), String> {
+    if !auth_store::is_authenticated()
+        || !dms::is_feed_enabled_peek(nostrblue_protocol::messaging_types::ChatFeedType::Marmot)
+    {
+        return Ok(());
+    }
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let pubkey_hex = active_pubkey_hex()?;
+    let mutation = match call_marmot_engine(MarmotWorkerRequest::PushV2SetLocalDeviceConfig {
+        enabled,
+        platform,
+        token_utf8,
+        server_pubkey_hex,
+        server_kem_pk_hex,
+        relay_hint,
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => *m,
+        _ => return Err("Unexpected response from Marmot PushV2SetLocalDeviceConfig".to_string()),
+    };
+    commit_partition_ops(&pubkey_hex, &mutation.partition_ops).await?;
+    apply_drained_effects(&pubkey_hex, mutation.effects, false, session_gen).await;
+    Ok(())
+}
+
+/// Best-effort pre-sign-out / push-disable `kind 449` token removal broadcast
+/// across all accepted Marmot groups (never blocks sign-out on errors).
+pub async fn prepare_sign_out_push_removals() {
+    let Ok(pubkey_hex) = active_pubkey_hex() else {
+        return;
+    };
+    if !is_engine_loaded_for(&pubkey_hex) {
+        return;
+    }
+    let session_gen = auth_store::session_generation();
+    if let Ok(MarmotWorkerResponse::Mutation(m)) =
+        call_marmot_engine(MarmotWorkerRequest::PushV2SetLocalDeviceConfig {
+            enabled: false,
+            platform: String::new(),
+            token_utf8: String::new(),
+            server_pubkey_hex: String::new(),
+            server_kem_pk_hex: String::new(),
+            relay_hint: None,
+            now_secs: timestamp::now_secs(),
+        })
+        .await
+    {
+        let _ = commit_partition_ops(&pubkey_hex, &m.partition_ops).await;
+        apply_drained_effects(&pubkey_hex, m.effects, false, session_gen).await;
     }
 }
 
@@ -640,13 +806,20 @@ pub(super) async fn publish_staged_commit_classified(
     }
 
     enum CommitDisposition {
-        Confirmed,
+        Confirmed {
+            acked_relays: Vec<String>,
+        },
         Rollback(String),
-        Unknown(String),
+        Unknown {
+            detail: String,
+            failed_relays: Vec<(String, String, bool)>,
+        },
     }
 
     let disposition = match classified {
-        Ok(res) if res.any_accepted() => CommitDisposition::Confirmed,
+        Ok(res) if res.any_accepted() => CommitDisposition::Confirmed {
+            acked_relays: res.accepted_relays(),
+        },
         Ok(res) if res.all_unexposed_failed_or_rejected() => {
             CommitDisposition::Rollback(res.summary_error())
         }
@@ -661,9 +834,28 @@ pub(super) async fn publish_staged_commit_classified(
                 log::info!(
                     "MLS commit {commit_id_hex} recovered via relay read-back after uncertain publish"
                 );
-                CommitDisposition::Confirmed
+                CommitDisposition::Confirmed {
+                    acked_relays: Vec::new(),
+                }
             } else {
-                CommitDisposition::Unknown(res.summary_error())
+                let failed_relays: Vec<(String, String, bool)> = res
+                    .per_relay
+                    .iter()
+                    .filter_map(|(url, outcome)| match outcome {
+                        nostr_client::RelayDeliveryOutcome::Accepted => None,
+                        nostr_client::RelayDeliveryOutcome::PossiblyExposed { reason } => {
+                            Some((url.clone(), reason.clone(), true))
+                        }
+                        nostr_client::RelayDeliveryOutcome::Rejected { reason, .. }
+                        | nostr_client::RelayDeliveryOutcome::UnexposedFailed { reason } => {
+                            Some((url.clone(), reason.clone(), false))
+                        }
+                    })
+                    .collect();
+                CommitDisposition::Unknown {
+                    detail: res.summary_error(),
+                    failed_relays,
+                }
             }
         }
         Err(e) => {
@@ -674,13 +866,18 @@ pub(super) async fn publish_staged_commit_classified(
     };
 
     match disposition {
-        CommitDisposition::Confirmed => {
+        CommitDisposition::Confirmed { acked_relays } => {
+            let needs_tail_replication =
+                !group_relays.is_empty() && acked_relays.len() < group_relays.len();
             if let Ok(mut seen) = seen_events_lock().lock() {
                 seen.insert(commit_id_hex);
             }
             let commit_res = match call_marmot_engine(MarmotWorkerRequest::ConfirmPublished {
                 mls_group_id_hex: mls_group_id_hex.to_string(),
                 pending_ref,
+                acked_relays,
+                target_relays: group_relays.clone(),
+                commit_event: Some(commit_event_for_unknown),
                 now_secs: timestamp::now_secs(),
             })
             .await?
@@ -697,6 +894,9 @@ pub(super) async fn publish_staged_commit_classified(
                 session_gen,
             ))
             .await;
+            if needs_tail_replication {
+                wake_marmot_maintenance();
+            }
             if !welcomes.is_empty() {
                 // Deliver outbound Welcomes asynchronously outside `group_commit_lock`
                 // so peer NIP-65/10050 lookups or NIP-13 PoW mining never block
@@ -744,17 +944,23 @@ pub(super) async fn publish_staged_commit_classified(
             }
             Err(format!("Group relays rejected the MLS Commit: {detail}"))
         }
-        CommitDisposition::Unknown(detail) => {
+        CommitDisposition::Unknown {
+            detail,
+            failed_relays,
+        } => {
             // NEVER call `PublishFailed` on a possibly-exposed commit! Persist
-            // `OutboundFanout` exposure in MDK storage, surface `CompletionUnknown`,
-            // and run bounded background reconciliation (`5s, 15s, 45s`) so any
-            // late relay persistence confirms cleanly and delivers held Welcomes.
+            // `OutboundFanout` exposure + `post_confirmation_welcomes` in MDK
+            // storage, surface `CompletionUnknown`, and run bounded background
+            // reconciliation (`5s, 15s, 45s`) + durable maintenance recovery so
+            // any late relay persistence confirms cleanly and delivers held Welcomes.
             if let Ok(MarmotWorkerResponse::Mutation(m)) =
                 call_marmot_engine(MarmotWorkerRequest::RecordCommitUnknown {
                     mls_group_id_hex: mls_group_id_hex.to_string(),
                     pending_ref,
-                    commit_event: commit_event_for_unknown,
+                    commit_event: commit_event_for_unknown.clone(),
                     target_relays: group_relays.clone(),
+                    failed_relays,
+                    post_confirmation_welcomes: welcomes.clone(),
                     now_secs: timestamp::now_secs(),
                 })
                 .await
@@ -764,6 +970,7 @@ pub(super) async fn publish_staged_commit_classified(
                     "Failed persisting RecordCommitUnknown for {mls_group_id_hex}: {persist_err}"
                 );
             }
+            wake_marmot_maintenance();
             let gid_owned = mls_group_id_hex.to_string();
             let pending_send_id = format!("commit:{commit_id_hex}");
             upsert_pending_send(MarmotPendingSend {
@@ -808,6 +1015,9 @@ pub(super) async fn publish_staged_commit_classified(
                             match call_marmot_engine(MarmotWorkerRequest::ConfirmPublished {
                                 mls_group_id_hex: gid_owned.clone(),
                                 pending_ref,
+                                acked_relays: Vec::new(),
+                                target_relays: relays_owned.clone(),
+                                commit_event: Some(commit_event_for_unknown.clone()),
                                 now_secs: timestamp::now_secs(),
                             })
                             .await
@@ -825,10 +1035,15 @@ pub(super) async fn publish_staged_commit_classified(
                                     ))
                                     .await;
                                     drop(_guard);
-                                    if !welcomes.is_empty() {
+                                    let to_deliver = if !commit_res.welcomes.is_empty() {
+                                        commit_res.welcomes
+                                    } else {
+                                        welcomes
+                                    };
+                                    if !to_deliver.is_empty() {
                                         let _ = deliver_outbound_welcomes(
                                             &gid_owned,
-                                            welcomes,
+                                            to_deliver,
                                             &overrides_owned,
                                             session_gen,
                                         )
@@ -857,6 +1072,129 @@ pub(super) async fn publish_staged_commit_classified(
             Err(format!(
                 "MLS Commit delivery uncertain ({detail}); verifying with relays without rolling back"
             ))
+        }
+    }
+}
+
+/// Drive durable background tail replication & cold-restart recovery for any
+/// persisted [`OutboundFanout`] rows (re-sending frozen commits to unacknowledged
+/// secondary group relays and releasing held `post_confirmation_welcomes` once
+/// a `CompletionUnknown` commit confirms).
+pub async fn flush_pending_outbound_fanouts(session_gen: u64) {
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
+    let Ok(pubkey_hex) = active_pubkey_hex() else {
+        return;
+    };
+    let items = match call_marmot_engine(MarmotWorkerRequest::ListPendingOutboundFanouts {
+        now_secs: timestamp::now_secs(),
+    })
+    .await
+    {
+        Ok(MarmotWorkerResponse::PendingOutboundFanouts {
+            items,
+            partition_ops,
+        }) => {
+            let _ = commit_partition_ops(&pubkey_hex, &partition_ops).await;
+            items
+        }
+        _ => return,
+    };
+    for item in items {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        if item.remaining_relays.is_empty() {
+            continue;
+        }
+        let lock = group_commit_lock(&item.mls_group_id_hex);
+        let _guard = lock.lock().await;
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let classified = nostr_client::send_presigned_event_confirmed_classified(
+            item.event.clone(),
+            item.remaining_relays.clone(),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            true,
+        )
+        .await;
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let (acked_relays, rejected_relays, ambiguous_relays) = match classified {
+            Ok(res) => {
+                let acked = res.accepted_relays();
+                let rejected: Vec<(String, String)> = res
+                    .rejected_relays()
+                    .into_iter()
+                    .map(|(u, r, _)| (u, r))
+                    .collect();
+                let ambiguous = res.ambiguous_relays();
+                (acked, rejected, ambiguous)
+            }
+            Err(e) => (
+                Vec::new(),
+                Vec::new(),
+                item.remaining_relays
+                    .iter()
+                    .map(|u| (u.clone(), e.clone()))
+                    .collect(),
+            ),
+        };
+        if acked_relays.is_empty() && rejected_relays.is_empty() && ambiguous_relays.is_empty() {
+            continue;
+        }
+        match call_marmot_engine(MarmotWorkerRequest::RecordOutboundFanoutAttempt {
+            message_id_hex: item.message_id_hex.clone(),
+            acked_relays,
+            rejected_relays,
+            ambiguous_relays,
+            now_secs: timestamp::now_secs(),
+        })
+        .await
+        {
+            Ok(MarmotWorkerResponse::FanoutAttemptResult(res)) => {
+                let res = *res;
+                let _ = commit_partition_ops(&pubkey_hex, &res.partition_ops).await;
+                if let Some(groups) = res.groups {
+                    refresh_group_signal(groups);
+                }
+                if res.confirmed_now {
+                    remove_pending_send_by_intent(
+                        &item.mls_group_id_hex,
+                        &format!("commit:{}", item.event.id.to_hex()),
+                    );
+                }
+                Box::pin(apply_drained_effects(
+                    &pubkey_hex,
+                    res.effects,
+                    false,
+                    session_gen,
+                ))
+                .await;
+                drop(_guard);
+                if !res.released_welcomes.is_empty() {
+                    let _ = deliver_outbound_welcomes(
+                        &item.mls_group_id_hex,
+                        res.released_welcomes,
+                        &HashMap::new(),
+                        session_gen,
+                    )
+                    .await;
+                }
+            }
+            Ok(_) => {
+                log::warn!("Unexpected response from RecordOutboundFanoutAttempt");
+            }
+            Err(e) => {
+                log::warn!(
+                    "RecordOutboundFanoutAttempt failed for {}: {e}",
+                    item.message_id_hex
+                );
+            }
         }
     }
 }
@@ -982,10 +1320,15 @@ pub(super) async fn dispatch_convergence_release(
                 group_relays = fallback_group_relays();
             }
             let eid = outer_event.id.to_hex();
-            let accepted =
-                nostr_client::send_presigned_event_confirmed(outer_event, group_relays)
-                    .await
-                    .is_ok_and(|r| r.is_success());
+            let accepted = nostr_client::send_presigned_event_confirmed_classified(
+                outer_event,
+                group_relays,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                true,
+            )
+            .await
+            .is_ok_and(|r| r.any_accepted());
             if !auth_store::session_current(session_gen) {
                 return;
             }
@@ -1040,10 +1383,15 @@ pub(super) async fn dispatch_convergence_release(
             if group_relays.is_empty() {
                 group_relays = fallback_group_relays();
             }
-            let accepted =
-                nostr_client::send_presigned_event_confirmed(proposal_event, group_relays)
-                    .await
-                    .is_ok_and(|r| r.is_success());
+            let accepted = nostr_client::send_presigned_event_confirmed_classified(
+                proposal_event,
+                group_relays,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                true,
+            )
+            .await
+            .is_ok_and(|r| r.any_accepted());
             if !auth_store::session_current(session_gen) {
                 return;
             }
@@ -1112,9 +1460,21 @@ pub(super) async fn publish_staged_key_packages_confirmed(
     session_gen: u64,
 ) -> Result<String, String> {
     // Guarantee primary classical slot (`0x0001`) is published and confirmed FIRST.
-    packages.sort_by_key(|p| p.ciphersuite);
+    packages.sort_compact_by_key(|p| p.ciphersuite);
     let write_relays = fallback_group_relays();
     let now = timestamp::now_secs();
+
+    // Check device-group slot announcement & 15m secondary dwell policy before
+    // publishing any replacement KeyPackages (`slot_announcement.rs`).
+    let kp_health = match call_marmot_engine(MarmotWorkerRequest::CheckOwnKeyPackageHealth {
+        now_secs: now,
+        current_relays: write_relays.clone(),
+    })
+    .await
+    {
+        Ok(MarmotWorkerResponse::KeyPackageHealth(h)) => Some(*h),
+        _ => None,
+    };
 
     let mut primary_ref_hex: Option<String> = None;
     let mut confirmed_any = false;
@@ -1128,6 +1488,68 @@ pub(super) async fn publish_staged_key_packages_confirmed(
         let kp_ref = staged.kp_ref_hex.clone();
         let slot_id = staged.slot_id.clone();
         let is_primary = ciphersuite == CIPHERSUITE_CLASSICAL_0X0001;
+
+        // Device-group slot announcement gate: while this device trusts a
+        // `0x800e` device group, commit `entry.announced_key_package` to the
+        // device roster BEFORE publishing the replacement primary `kind 30443`.
+        if is_primary
+            && let Some(dg_hex) = kp_health
+                .as_ref()
+                .and_then(|h| h.trusted_device_group_id_hex.clone())
+        {
+            match call_marmot_engine(MarmotWorkerRequest::StageAnnounceKeyPackage {
+                kp_ref_hex: kp_ref.clone(),
+                now_secs: timestamp::now_secs(),
+            })
+            .await
+            {
+                Ok(MarmotWorkerResponse::OptionalStagedCommit(Some(staged_announce))) => {
+                    let lock = group_commit_lock(&dg_hex);
+                    let _guard = lock.lock().await;
+                    if !auth_store::session_current(session_gen) {
+                        return Err("Account session changed".to_string());
+                    }
+                    if let Err(e) = finish_staged_commit_flow(
+                        pubkey_hex,
+                        &dg_hex,
+                        *staged_announce,
+                        session_gen,
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "Deferring primary KeyPackage publication until device-group slot announcement commits: {e}"
+                        );
+                        wake_marmot_maintenance();
+                        return Err(format!(
+                            "Device-group KeyPackage slot announcement pending: {e}"
+                        ));
+                    }
+                }
+                Ok(MarmotWorkerResponse::OptionalStagedCommit(None)) => {}
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("StageAnnounceKeyPackage failed: {e}; deferring KP publish");
+                    wake_marmot_maintenance();
+                    return Err(format!("Device-group KeyPackage announcement failed: {e}"));
+                }
+            }
+        }
+
+        // Enforce 15-minute secondary `0x0020` advertisement dwell inside a
+        // trusted device group before publishing the first derived PQ KP so
+        // siblings never flag the derived slot as an unrecognized sign-in.
+        if !is_primary
+            && let Some(dwell_secs) = kp_health
+                .as_ref()
+                .and_then(|h| h.secondary_dwell_remaining_secs)
+            && dwell_secs > 0
+        {
+            log::info!(
+                "Holding first secondary 0x{ciphersuite:04x} KeyPackage publish for {dwell_secs}s device-group advertisement dwell"
+            );
+            continue;
+        }
 
         let builder = staged.into_event_builder()?;
         let signed = publish_queue::signing::sign_event_builder(builder).await?;
@@ -1144,6 +1566,7 @@ pub(super) async fn publish_staged_key_packages_confirmed(
         match classified {
             Ok(res) if res.any_accepted() => {
                 confirmed_any = true;
+                let accepted_relays = res.accepted_relays();
                 record_owned_kp_slots_cache(pubkey_hex, std::slice::from_ref(&slot_id));
                 if is_primary || primary_ref_hex.is_none() {
                     primary_ref_hex = Some(kp_ref.clone());
@@ -1154,6 +1577,7 @@ pub(super) async fn publish_staged_key_packages_confirmed(
                         event_id_hex,
                         kp_ref_hex: kp_ref,
                         published_at: now,
+                        published_relays: accepted_relays,
                     })
                     .await
                 {
@@ -1237,8 +1661,10 @@ pub async fn ensure_key_package_published() -> Result<String, String> {
     }
     let pubkey_hex = active_pubkey_hex()?;
     let now = timestamp::now_secs();
+    let current_relays = fallback_group_relays();
     let health = match call_marmot_engine(MarmotWorkerRequest::CheckOwnKeyPackageHealth {
         now_secs: now,
+        current_relays,
     })
     .await?
     {
@@ -1252,13 +1678,17 @@ pub async fn ensure_key_package_published() -> Result<String, String> {
             .clone()
             .or_else(|| health.owned_packages.first().map(|p| p.kp_ref_hex.clone()))
             && health.last_published_at.is_some()
+            && !health.needs_republish_for_relay_change
+            && health.primary_announced_in_device_group
+            && health.secondary_dwell_remaining_secs.is_none()
         {
             let _ = secure_storage::set_secret(&kp_ref_storage_key(&pubkey_hex), &primary);
             *MARMOT_KEY_PACKAGE_REF.write() = Some(primary.clone());
             return Ok(primary);
         }
-        // Valid bundles already exist locally but haven't been confirmed on relays yet:
-        // republish the existing bundles primary-first without minting redundant keys.
+        // Valid bundles already exist locally but haven't been confirmed on relays,
+        // need announcement, or NIP-65 write relays changed: republish existing
+        // bundles primary-first without minting redundant keys.
         return publish_staged_key_packages_confirmed(
             &pubkey_hex,
             health.owned_packages,
@@ -1444,6 +1874,7 @@ pub async fn create_group_with_options(
     let mut deletion_events: Vec<Event> = Vec::new();
     let mut inbox_cache: HashMap<String, Vec<String>> = HashMap::new();
     let mut all_inbox_urls: Vec<String> = Vec::new();
+    let mut resolved_peer_hexes: Vec<String> = Vec::with_capacity(founding_peers.len());
     if !founding_peers.is_empty() {
         let client =
             nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
@@ -1451,6 +1882,7 @@ pub async fn create_group_with_options(
             let peer_pk = PublicKey::parse(peer_input.trim())
                 .map_err(|e| format!("Invalid peer npub/hex `{peer_input}`: {e}"))?;
             let peer_hex = peer_pk.to_hex();
+            resolved_peer_hexes.push(peer_hex.clone());
             let inbox_urls: Vec<String> = dms::inbox_relay_urls_for(&client, peer_pk)
                 .await
                 .into_iter()
@@ -1466,6 +1898,19 @@ pub async fn create_group_with_options(
             let (kps, dels) = fetch_peer_key_packages(&client, peer_pk).await?;
             founding_member_kps.extend(kps);
             deletion_events.extend(dels);
+        }
+    }
+
+    // Symmetric 1:1 direct conversations (unnamed 2-account chats): both
+    // accounts are co-admins from epoch 0, matching MDK `start_direct_conversation`.
+    let mut extra_admins = extra_admins;
+    if trimmed.is_empty() && resolved_peer_hexes.len() == 1 {
+        let peer_hex = &resolved_peer_hexes[0];
+        if !extra_admins
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(peer_hex))
+        {
+            extra_admins.push(peer_hex.clone());
         }
     }
 
@@ -2079,6 +2524,21 @@ pub(super) async fn send_app_event_pinned(
             );
             return Err(e);
         }
+        // Dispatch anonymous non-NIP-42 MIP-05 `kind 446` push wake triggers
+        // for verified peer tokens in this group after enqueuing user messages.
+        let is_notifiable_outbound = matches!(
+            inner_kind,
+            KIND_INNER_CHAT_RUMOR
+                | KIND_INNER_THREAD_REPLY
+                | KIND_INNER_REACTION
+                | KIND_INNER_POLL
+                | KIND_INNER_EDIT
+                | nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT
+                | nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT
+        );
+        if is_notifiable_outbound {
+            spawn_dispatch_mip05_group_triggers(mls_group_id_hex.to_string(), session_gen);
+        }
         Ok(local_msg)
     } else if let Some(intent_id) = enc.queued_intent_id_hex
         && let Some(local_msg) = enc.local_msg
@@ -2386,7 +2846,44 @@ pub async fn update_group_settings(
         avatar_dim,
         avatar_thumbhash,
         encrypted_avatar,
+        blossom_endpoints: None,
         disband,
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::StagedCommit(s) => *s,
+        _ => return Err("Unexpected response from Marmot StageUpdateGroupMetadata".to_string()),
+    };
+    finish_staged_commit_flow(&pubkey_hex, mls_group_id_hex, staged, session_gen).await
+}
+
+/// Update a group's `0x800b` `EncryptedMediaPolicyV2` Blossom upload endpoints.
+pub async fn update_group_blossom_endpoints(
+    mls_group_id_hex: &str,
+    blossom_endpoints: Vec<String>,
+) -> Result<MarmotGroupSummary, String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let pubkey_hex = active_pubkey_hex()?;
+    let commit_lock = group_commit_lock(mls_group_id_hex);
+    let _commit_guard = commit_lock.lock().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let staged = match call_marmot_engine(MarmotWorkerRequest::StageUpdateGroupMetadata {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        name: None,
+        description: None,
+        relays: None,
+        admin_pubkeys: None,
+        retention_secs: None,
+        avatar_url: None,
+        avatar_dim: None,
+        avatar_thumbhash: None,
+        encrypted_avatar: None,
+        blossom_endpoints: Some(blossom_endpoints),
+        disband: false,
         now_secs: timestamp::now_secs(),
     })
     .await?
@@ -2417,6 +2914,17 @@ pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
     let _commit_guard = commit_lock.lock().await;
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
+    }
+    // Best-effort pre-departure MIP-05 `kind 449` removal before staging SelfRemove.
+    if let Ok(MarmotWorkerResponse::Mutation(rem)) =
+        call_marmot_engine(MarmotWorkerRequest::PushV2PrepareDepartureRemovals {
+            mls_group_id_hex: Some(mls_group_id_hex.to_string()),
+            now_secs: timestamp::now_secs(),
+        })
+        .await
+    {
+        let _ = commit_partition_ops(&pubkey_hex, &rem.partition_ops).await;
+        apply_drained_effects(&pubkey_hex, rem.effects, false, session_gen).await;
     }
     let staged = match call_marmot_engine(MarmotWorkerRequest::LeaveGroup {
         mls_group_id_hex: mls_group_id_hex.to_string(),

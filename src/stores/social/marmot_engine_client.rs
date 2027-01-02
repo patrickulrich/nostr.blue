@@ -70,9 +70,8 @@ pub(crate) fn decode_hot_messages_fail_closed(
 }
 
 /// Extract any `StoragePartitionOp`s carried in a [`MarmotWorkerResponse`] so
-/// Web `imp::call` can commit them atomically under the same engine + Web Lock
-/// as `ReloadPartitions` and `call_raw` (`W2-P1-09`).
-#[cfg(target_arch = "wasm32")]
+/// both Native (`imp::call` under `HOLDER`) and Web (`imp::call` under the
+/// engine + Web Lock) commit dirty partitions atomically before returning.
 pub(crate) fn extract_response_partition_ops(
     resp: &MarmotWorkerResponse,
 ) -> &[StoragePartitionOp] {
@@ -88,7 +87,14 @@ pub(crate) fn extract_response_partition_ops(
         | MarmotWorkerResponse::PairingStep { partition_ops, .. }
         | MarmotWorkerResponse::OutstandingSentWelcomes { partition_ops, .. }
         | MarmotWorkerResponse::PreparedReinitPhase2ExternalTree { partition_ops, .. }
-        | MarmotWorkerResponse::ReinitPhase2CommitOutcome { partition_ops, .. } => partition_ops,
+        | MarmotWorkerResponse::ReinitPhase2CommitOutcome { partition_ops, .. }
+        | MarmotWorkerResponse::PendingOutboundFanouts { partition_ops, .. }
+        | MarmotWorkerResponse::RejoinStatus { partition_ops, .. }
+        | MarmotWorkerResponse::SignInAlerts { partition_ops, .. }
+        | MarmotWorkerResponse::SignInActionResult { partition_ops, .. } => partition_ops,
+        MarmotWorkerResponse::FanoutAttemptResult(r) => &r.partition_ops,
+        MarmotWorkerResponse::OptionalStagedCommit(Some(r)) => &r.partition_ops,
+        MarmotWorkerResponse::OptionalStagedCommit(None) => &[],
         MarmotWorkerResponse::GroupMutation(r) => &r.partition_ops,
         MarmotWorkerResponse::DeclinePendingInvite(r) => match r.as_ref() {
             nostrblue_protocol::marmot_types::MarmotDeclinePendingResult::StagedLeave {
@@ -127,7 +133,9 @@ pub(crate) fn extract_response_partition_ops(
         | MarmotWorkerResponse::Mip05ServerConfigValidated { .. }
         | MarmotWorkerResponse::PushV2GroupPolicy { .. }
         | MarmotWorkerResponse::PushV2EncryptedToken { .. }
-        | MarmotWorkerResponse::PushV2TriggerGiftWraps { .. } => &[],
+        | MarmotWorkerResponse::PushV2TriggerGiftWraps { .. }
+        | MarmotWorkerResponse::PushV2GroupTriggerBatches { .. }
+        | MarmotWorkerResponse::DeviceSecuritySummary(_) => &[],
     }
 }
 
@@ -169,12 +177,16 @@ pub(crate) fn allows_cross_tab_reload(req: &MarmotWorkerRequest) -> bool {
             | MarmotWorkerRequest::ConfirmPublished { .. }
             | MarmotWorkerRequest::PublishFailed { .. }
             | MarmotWorkerRequest::RecordCommitUnknown { .. }
+            | MarmotWorkerRequest::RecordOutboundFanoutAttempt { .. }
             | MarmotWorkerRequest::PairingStartNewDevice { .. }
             | MarmotWorkerRequest::PairingHandleMessage { .. }
             | MarmotWorkerRequest::PairingAnswerExistingDevice { .. }
             | MarmotWorkerRequest::PairingConfirmSas { .. }
             | MarmotWorkerRequest::PairingCancel
             | MarmotWorkerRequest::PairingLinkDeviceCommit { .. }
+            | MarmotWorkerRequest::PairingReportSasMismatch { .. }
+            | MarmotWorkerRequest::ApplyPqSeedProofs { .. }
+            | MarmotWorkerRequest::ResetDeviceGroupForRepair { .. }
             | MarmotWorkerRequest::RestoreDirtyPartitionOps { .. }
             | MarmotWorkerRequest::AcknowledgePendingApplicationEvents { .. }
             | MarmotWorkerRequest::MarkSiblingWelcomeDelivered { .. }
@@ -342,6 +354,17 @@ mod imp {
         }
     }
 
+    pub fn has_local_vault_sync(pubkey_hex: &str) -> bool {
+        if is_loaded_for(pubkey_hex) {
+            return true;
+        }
+        let pk = pubkey_hex.trim().to_ascii_lowercase();
+        if pk.is_empty() {
+            return false;
+        }
+        db_file_path(&pk).exists()
+    }
+
     pub fn is_loaded_for(pubkey_hex: &str) -> bool {
         holder_lock()
             .lock()
@@ -468,76 +491,74 @@ mod imp {
         .map_err(|e| format!("Marmot native history page load panicked: {e}"))?
     }
 
-    pub async fn commit_partition_ops(
-        pubkey_hex: &str,
+    /// Persist dirty partitions while `holder_lock()` is already held by
+    /// `imp::call`, eliminating any crash or out-of-order commit window between
+    /// in-memory MLS mutation and encrypted SQLite durability (`P1-6`).
+    fn commit_partition_ops_under_holder(
+        guard: &mut NativeHolder,
+        pk: &str,
         ops: &[StoragePartitionOp],
+        start_store_gen: u64,
+        start_session_gen: u64,
     ) -> Result<(), String> {
         if ops.is_empty() {
             return Ok(());
         }
-        let _commit_guard = commit_lock().lock().await;
-        let pk = pubkey_hex.to_ascii_lowercase();
-        let ops_owned = ops.to_vec();
-        let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
-        let start_session_gen = crate::stores::auth_store::session_generation();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = holder_lock()
-                .lock()
-                .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
-            let restore_dirty = |holder: &NativeHolder| {
-                if let Some(session) = holder.session.as_ref()
-                    && session.identity_pubkey_hex().eq_ignore_ascii_case(&pk)
-                    && let Err(err) = session.storage().restore_dirty_from_ops(&ops_owned)
-                {
-                    log::warn!("Failed to restore Marmot dirty flags: {err}");
-                }
-            };
-            if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
-                || !crate::stores::auth_store::session_current(start_session_gen)
+        let restore_dirty = |holder: &NativeHolder| {
+            if let Some(session) = holder.session.as_ref()
+                && session.identity_pubkey_hex().eq_ignore_ascii_case(pk)
+                && let Err(err) = session.storage().restore_dirty_from_ops(ops)
             {
-                restore_dirty(&guard);
-                return Err(
-                    "Marmot account session changed before committing encrypted partitions"
-                        .to_string(),
-                );
+                log::warn!("Failed to restore Marmot dirty flags: {err}");
             }
-            let needs_open = guard
-                .store
-                .as_ref()
-                .is_none_or(|(stored_pk, _)| !stored_pk.eq_ignore_ascii_case(&pk));
-            if needs_open {
-                let open_res = (|| -> Result<NativeMarmotStore, String> {
-                    let dek = load_or_create_db_dek(&pk)?;
-                    let path = db_file_path(&pk);
-                    NativeMarmotStore::open(&path, &pk, *dek)
-                })();
-                match open_res {
-                    Ok(store) => {
-                        guard.store = Some((pk.clone(), store));
-                    }
-                    Err(err) => {
-                        restore_dirty(&guard);
-                        return Err(err);
-                    }
+        };
+        if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
+            || !crate::stores::auth_store::session_current(start_session_gen)
+        {
+            restore_dirty(guard);
+            return Err(
+                "Marmot account session changed before committing encrypted partitions".to_string(),
+            );
+        }
+        let needs_open = guard
+            .store
+            .as_ref()
+            .is_none_or(|(stored_pk, _)| !stored_pk.eq_ignore_ascii_case(pk));
+        if needs_open {
+            let open_res = (|| -> Result<NativeMarmotStore, String> {
+                let dek = load_or_create_db_dek(pk)?;
+                let path = db_file_path(pk);
+                NativeMarmotStore::open(&path, pk, *dek)
+            })();
+            match open_res {
+                Ok(store) => {
+                    guard.store = Some((pk.to_string(), store));
                 }
-            }
-            if let Some((_, store)) = guard.store.as_mut() {
-                if let Err(err) =
-                    store.apply_partition_ops(&ops_owned, crate::platform::timestamp::now_secs())
-                {
-                    restore_dirty(&guard);
+                Err(err) => {
+                    restore_dirty(guard);
                     return Err(err);
                 }
-            } else {
-                restore_dirty(&guard);
-                return Err(
-                    "Marmot native store unavailable while committing partitions".to_string(),
-                );
             }
-            Ok(())
-        })
-        .await
-        .map_err(|e| format!("Marmot native partition commit task panicked: {e}"))?
+        }
+        if let Some((_, store)) = guard.store.as_mut() {
+            if let Err(err) = store.apply_partition_ops(ops, crate::platform::timestamp::now_secs())
+            {
+                restore_dirty(guard);
+                return Err(err);
+            }
+        } else {
+            restore_dirty(guard);
+            return Err("Marmot native store unavailable while committing partitions".to_string());
+        }
+        Ok(())
+    }
+
+    /// Already committed atomically inside [`call`] before releasing `HOLDER`.
+    pub async fn commit_partition_ops(
+        _pubkey_hex: &str,
+        _ops: &[StoragePartitionOp],
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     pub async fn persist_chat_messages_delta(
@@ -666,11 +687,35 @@ mod imp {
     }
 
     pub async fn call(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {
+        let _commit_guard = commit_lock().lock().await;
+        let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
+        let start_session_gen = crate::stores::auth_store::session_generation();
+        let init_pubkey = match &req {
+            MarmotWorkerRequest::Init { pubkey_hex, .. } => Some(pubkey_hex.to_ascii_lowercase()),
+            _ => None,
+        };
         tokio::task::spawn_blocking(move || {
             let mut guard = holder_lock()
                 .lock()
                 .map_err(|_| "Marmot native session lock poisoned".to_string())?;
-            dispatch_worker_request(&mut guard.session, req)
+            let resp = dispatch_worker_request(&mut guard.session, req)?;
+            let ops = super::extract_response_partition_ops(&resp);
+            if !ops.is_empty()
+                && let Some(pk) = guard
+                    .session
+                    .as_ref()
+                    .map(|s| s.identity_pubkey_hex().to_ascii_lowercase())
+                    .or(init_pubkey)
+            {
+                commit_partition_ops_under_holder(
+                    &mut guard,
+                    &pk,
+                    ops,
+                    start_store_gen,
+                    start_session_gen,
+                )?;
+            }
+            Ok(resp)
         })
         .await
         .map_err(|e| format!("Marmot native engine task panicked: {e}"))?
@@ -1041,6 +1086,25 @@ mod imp {
         })
     }
 
+    pub fn has_local_vault_sync(pubkey_hex: &str) -> bool {
+        if is_loaded_for(pubkey_hex) {
+            return true;
+        }
+        let pk = pubkey_hex.trim().to_ascii_lowercase();
+        if pk.is_empty() {
+            return false;
+        }
+        let has_kp_ref = matches!(
+            secure_storage::lookup_secret(&format!("marmot_kp_ref_{pk}")),
+            secure_storage::SecretLookup::Found(ref v) if !v.trim().is_empty()
+        );
+        let has_kp_slots = crate::platform::storage::get::<Vec<String>>(&format!(
+            "marmot_kp_slots_{pk}"
+        ))
+        .is_ok_and(|slots| !slots.is_empty());
+        has_kp_ref || has_kp_slots
+    }
+
     pub fn is_loaded_for(pubkey_hex: &str) -> bool {
         WORKER.with(|c| c.borrow().is_some())
             && WORKER_READY.with(|r| *r.borrow())
@@ -1396,18 +1460,13 @@ mod imp {
         Ok(())
     }
 
+    /// Already committed atomically inside [`call`] under the engine + Web Lock
+    /// before returning (eliminates redundant IndexedDB double-commits, `P1-6`).
     pub async fn commit_partition_ops(
-        pubkey_hex: &str,
-        ops: &[StoragePartitionOp],
+        _pubkey_hex: &str,
+        _ops: &[StoragePartitionOp],
     ) -> Result<(), String> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let session_gen = crate::stores::auth_store::session_generation();
-        let purge_gen = WEB_PURGE_GEN.with(|g| g.get());
-        let _commit_guard = web_commit_lock().lock().await;
-        let _web_lock = acquire_web_lock(pubkey_hex).await;
-        commit_partition_ops_locked(pubkey_hex, ops, session_gen, purge_gen).await
+        Ok(())
     }
 
     /// Lossless delta-based Web IndexedDB message persistence: merges upserts into
@@ -1906,6 +1965,13 @@ mod imp {
 
 pub fn is_engine_loaded_for(pubkey_hex: &str) -> bool {
     imp::is_loaded_for(pubkey_hex)
+}
+
+/// Fast, synchronous, zero-signer check for whether this device already holds
+/// an initialized local Marmot vault for `pubkey_hex` (without spawning the Web
+/// Worker or opening SQLite).
+pub fn has_local_vault_sync(pubkey_hex: &str) -> bool {
+    imp::has_local_vault_sync(pubkey_hex)
 }
 
 pub fn snapshot_owned_kp_slots_sync(pubkey_hex: &str) -> Vec<String> {

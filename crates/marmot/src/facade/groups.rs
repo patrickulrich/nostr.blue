@@ -704,6 +704,40 @@ impl MdkAccountSession {
         disband: bool,
         now_secs: u64,
     ) -> Result<MarmotStagedCommitResult, String> {
+        self.stage_update_group_metadata_with_blossom(
+            mls_group_id_hex,
+            name,
+            description,
+            relays,
+            admin_pubkeys,
+            retention_secs,
+            avatar_url,
+            avatar_dim,
+            avatar_thumbhash,
+            encrypted_avatar,
+            None,
+            disband,
+            now_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_update_group_metadata_with_blossom(
+        &mut self,
+        mls_group_id_hex: &str,
+        name: Option<String>,
+        description: Option<String>,
+        relays: Option<Vec<String>>,
+        admin_pubkeys: Option<Vec<String>>,
+        retention_secs: Option<u64>,
+        avatar_url: Option<Option<String>>,
+        avatar_dim: Option<String>,
+        avatar_thumbhash: Option<String>,
+        encrypted_avatar: Option<Option<MarmotPreparedGroupAvatar>>,
+        blossom_endpoints: Option<Vec<String>>,
+        disband: bool,
+        now_secs: u64,
+    ) -> Result<MarmotStagedCommitResult, String> {
         self.last_known_now_secs = now_secs;
         let gid = parse_group_id(mls_group_id_hex)?;
         self.ensure_group_accepted(&gid, "UpdateGroupMetadata")?;
@@ -871,6 +905,37 @@ impl MdkAccountSession {
                     });
                 }
             }
+        }
+
+        if let Some(endpoints) = blossom_endpoints {
+            let mut clean: Vec<String> = Vec::new();
+            for ep in endpoints {
+                let trimmed = ep.trim().trim_end_matches('/').to_string();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !trimmed.starts_with("https://")
+                    || !nostrblue_protocol::validation::is_public_media_url(&trimmed)
+                {
+                    return Err(format!(
+                        "invalid 0x800b group Blossom endpoint (must be public https://): {trimmed}"
+                    ));
+                }
+                if !clean
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&trimmed))
+                {
+                    clean.push(trimmed);
+                }
+            }
+            let policy = EncryptedMediaPolicyV2::blossom_default(clean)
+                .map_err(|e| format!("invalid 0x800b EncryptedMediaPolicyV2: {e}"))?;
+            let encoded = encode_encrypted_media_policy_v2(&policy)
+                .map_err(|e| format!("failed encoding 0x800b EncryptedMediaPolicyV2: {e}"))?;
+            component_updates.push(AppComponentData {
+                component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+                data: encoded,
+            });
         }
 
         // If profile name/description changed alongside component updates, encode 0x8001 into

@@ -74,7 +74,11 @@ pub(super) fn NewConversationSheet(
                                 "Marmot Encrypted Chat / Group"
                             }
                             span { class: "px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold",
-                                "MLS · PQ"
+                                if *nostrblue_core::lifecycle::MARMOT_OPTED_IN.read() {
+                                    "MLS · PQ"
+                                } else {
+                                    "Opt-in · MLS"
+                                }
                             }
                         }
                         p { class: "text-xs text-muted-foreground mt-0.5",

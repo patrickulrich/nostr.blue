@@ -922,6 +922,10 @@ if [ -f "$PROJECT_ROOT/android/res/xml/data_extraction_rules.xml" ]; then
     cp "$PROJECT_ROOT/android/res/xml/data_extraction_rules.xml" "$DX_ANDROID/app/src/main/res/xml/"
     echo "Pre-copied data_extraction_rules.xml"
 fi
+if [ -f "$PROJECT_ROOT/android/res/xml/backup_rules.xml" ]; then
+    cp "$PROJECT_ROOT/android/res/xml/backup_rules.xml" "$DX_ANDROID/app/src/main/res/xml/"
+    echo "Pre-copied backup_rules.xml"
+fi
 if [ -f "$PROJECT_ROOT/android/res/values/strings.xml" ]; then
     cp "$PROJECT_ROOT/android/res/values/strings.xml" "$DX_ANDROID/app/src/main/res/values/strings.xml"
     echo "Pre-copied strings.xml"

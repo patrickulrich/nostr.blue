@@ -685,14 +685,31 @@ pub struct PushTokenGossipEntryV2 {
     pub owner_sig: String,
 }
 
-/// Serialized `marmot-push-v2` `kind 447` / `448` token list/announce payload.
+/// Encode the canonical 8-byte `have` prefix of a `record_digest_v2` as a
+/// 12-character standard Base64 string matching MDK `push_have_element`.
+pub fn push_have_element_v2(digest: &[u8; 32]) -> String {
+    let prefix = push_v2_have_prefix(digest);
+    BASE64_STANDARD.encode(prefix)
+}
+
+/// Serialized `marmot-push-v2` `kind 447` announce payload.
+/// Always serializes `"have": [...]` (even when empty `[]`) so MDK peers
+/// distinguish a fresh-join / repair-ask announce from a bare self-update.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushTokenListPayloadV2 {
+pub struct PushTokenAnnouncePayloadV2 {
     pub v: String,
     #[serde(default)]
     pub tokens: Vec<PushTokenGossipEntryV2>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub have: Vec<String>,
+}
+
+/// Serialized `marmot-push-v2` `kind 448` token snapshot gossip payload (no `have` field).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTokenGossipPayloadV2 {
+    pub v: String,
+    #[serde(default)]
+    pub tokens: Vec<PushTokenGossipEntryV2>,
 }
 
 /// One serialized removal entry inside a `marmot-push-v2` `kind 449` message.

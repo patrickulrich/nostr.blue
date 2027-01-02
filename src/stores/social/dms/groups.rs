@@ -42,9 +42,15 @@ pub struct DmPrefsData {
     #[serde(default = "default_auto_decrypt_known_media")]
     pub auto_decrypt_known_media: bool,
     /// Protocols shown in the unified `/dms` inbox and watched in the background.
-    /// Defaults to `[Nip17, Nip04, Marmot]` (NIP-29 and NIP-28 opt-in).
+    /// Defaults to `[Nip17, Nip04]` (Marmot MLS, NIP-29, and NIP-28 opt-in).
     #[serde(default = "default_enabled_chat_feeds")]
     pub enabled_chat_feeds: Vec<ChatFeedType>,
+    /// True once the user has explicitly opted in or out of Marmot MLS (on
+    /// `/welcome`, `/marmot`, or `/settings/messages`). Legacy blobs lacking
+    /// this flag never silently auto-enable Marmot on a fresh device without a
+    /// local vault (`P0-9`).
+    #[serde(default)]
+    pub marmot_opt_in_configured: bool,
     /// Layout for opt-in NIP-29 relay groups inside `/dms`.
     #[serde(default)]
     pub nip29_inbox_mode: Nip29InboxMode,
@@ -77,6 +83,7 @@ impl Default for DmPrefsData {
             accepted_requests: Vec::new(),
             auto_decrypt_known_media: true,
             enabled_chat_feeds: default_enabled_chat_feeds(),
+            marmot_opt_in_configured: false,
             nip29_inbox_mode: Nip29InboxMode::Inline,
             marmot_default_disappearing_secs: 0,
             marmot_link_previews_enabled: false,
@@ -122,6 +129,7 @@ impl DmPrefsData {
             accepted_requests: remote.accepted_requests.clone(),
             auto_decrypt_known_media: remote.auto_decrypt_known_media,
             enabled_chat_feeds: remote.enabled_chat_feeds.clone(),
+            marmot_opt_in_configured: remote.marmot_opt_in_configured || local.marmot_opt_in_configured,
             nip29_inbox_mode: remote.nip29_inbox_mode,
             marmot_default_disappearing_secs: remote.marmot_default_disappearing_secs,
             marmot_link_previews_enabled: remote.marmot_link_previews_enabled,
@@ -519,6 +527,7 @@ pub fn snapshot_dm_prefs() -> Option<DmPrefsData> {
         && prefs.accepted_requests.is_empty()
         && prefs.auto_decrypt_known_media
         && prefs.enabled_chat_feeds == default_enabled_chat_feeds()
+        && !prefs.marmot_opt_in_configured
         && prefs.nip29_inbox_mode == Nip29InboxMode::Inline
         && prefs.marmot_default_disappearing_secs == 0
         && !prefs.marmot_link_previews_enabled
@@ -527,6 +536,32 @@ pub fn snapshot_dm_prefs() -> Option<DmPrefsData> {
         None
     } else {
         Some(prefs)
+    }
+}
+
+fn sync_marmot_opted_in_signal(prefs: &DmPrefsData) {
+    if dioxus::core::Runtime::try_current().is_some() {
+        let on = prefs.enabled_chat_feeds.contains(&ChatFeedType::Marmot);
+        if *nostrblue_core::lifecycle::MARMOT_OPTED_IN.peek() != on {
+            *nostrblue_core::lifecycle::MARMOT_OPTED_IN.write() = on;
+        }
+    }
+}
+
+/// Normalize legacy `DmPrefsData` snapshots saved when Marmot was default-ON:
+/// if the user never explicitly configured Marmot (`!marmot_opt_in_configured`),
+/// keep `ChatFeedType::Marmot` enabled automatically ONLY when this device
+/// already holds an initialized local Marmot vault (zero new signing prompts).
+fn apply_legacy_marmot_opt_in_guard(prefs: &mut DmPrefsData, pubkey_hex: Option<&str>) {
+    if !prefs.marmot_opt_in_configured
+        && prefs.enabled_chat_feeds.contains(&ChatFeedType::Marmot)
+    {
+        let has_local_vault = pubkey_hex
+            .map(crate::stores::social::marmot_store::has_local_marmot_vault_sync)
+            .unwrap_or(false);
+        if !has_local_vault {
+            prefs.enabled_chat_feeds.retain(|f| *f != ChatFeedType::Marmot);
+        }
     }
 }
 
@@ -549,28 +584,62 @@ pub fn apply_dm_prefs(remote: &DmPrefsData) {
         bump_dm_ui_state_revision();
     }
 
+    let active_pk = auth_store::get_pubkey();
     let mut next_prefs = remote.clone();
     next_prefs.last_read = DmPrefsData::cap_last_read(&merged_read);
+    apply_legacy_marmot_opt_in_guard(&mut next_prefs, active_pk.as_deref());
     *DM_PREFS.write() = next_prefs.clone();
+    sync_marmot_opted_in_signal(&next_prefs);
     persist_dm_prefs_local(&next_prefs);
 
-    if let Some(pk) = auth_store::get_pubkey() {
+    if let Some(pk) = active_pk {
         recompute_all_conversation_unreads(&pk.to_ascii_lowercase(), &merged_read);
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct StoredDmDraft {
+    text: String,
+    saved_at: u64,
+}
+
+impl nostrblue_core::stores::content::local_draft_store::Draft for StoredDmDraft {
+    fn saved_at(&self) -> u64 {
+        self.saved_at
+    }
+}
+
+const LOCAL_DM_DRAFT_STORE: nostrblue_core::stores::content::local_draft_store::LocalDraftStore<
+    StoredDmDraft,
+> = nostrblue_core::stores::content::local_draft_store::LocalDraftStore::new("dm_draft_v1");
+
+fn hydrate_local_dm_draft_if_present(room_key: &str) -> String {
+    let Some(pk) = auth_store::get_pubkey().map(|p| p.to_ascii_lowercase()) else {
+        return String::new();
+    };
+    if let Some(stored) = LOCAL_DM_DRAFT_STORE.read(&[&pk, room_key])
+        && !stored.text.trim().is_empty()
+    {
+        DM_DRAFTS
+            .resolve()
+            .insert_entry(room_key.to_string(), stored.text.clone());
+        return stored.text;
+    }
+    String::new()
+}
+
 pub fn get_dm_draft_peek(room_key: &str) -> String {
-    DM_DRAFTS
-        .resolve()
-        .peek_entry(room_key)
-        .unwrap_or_default()
+    if let Some(existing) = DM_DRAFTS.resolve().peek_entry(room_key) {
+        return existing;
+    }
+    hydrate_local_dm_draft_if_present(room_key)
 }
 
 pub fn get_dm_draft_tracked(room_key: &str) -> String {
-    DM_DRAFTS
-        .resolve()
-        .get_tracked(room_key)
-        .unwrap_or_default()
+    if let Some(existing) = DM_DRAFTS.resolve().get_tracked(room_key) {
+        return existing;
+    }
+    hydrate_local_dm_draft_if_present(room_key)
 }
 
 pub fn set_dm_draft(room_key: &str, text: String) {
@@ -579,11 +648,24 @@ pub fn set_dm_draft(room_key: &str, text: String) {
         .peek_entry(room_key)
         .is_none_or(|existing| existing.trim().is_empty());
     let is_empty = text.trim().is_empty();
+    let owner_pk = auth_store::get_pubkey().map(|p| p.to_ascii_lowercase());
     if is_empty {
         if !was_empty {
             store.remove_entry(room_key);
         }
+        if let Some(ref pk) = owner_pk {
+            LOCAL_DM_DRAFT_STORE.clear(&[pk.as_str(), room_key]);
+        }
     } else {
+        if let Some(ref pk) = owner_pk {
+            LOCAL_DM_DRAFT_STORE.save(
+                &[pk.as_str(), room_key],
+                &StoredDmDraft {
+                    text: text.clone(),
+                    saved_at: crate::platform::timestamp::now_secs(),
+                },
+            );
+        }
         store.insert_entry(room_key.to_string(), text);
     }
     // Only notify the unified inbox projector when the room's `has_draft` badge
@@ -840,6 +922,18 @@ pub fn room_notification_mode_peek(room_key: &str) -> ChatNotificationMode {
 }
 
 pub fn set_room_notification_mode(room_key: &str, mode: ChatNotificationMode) {
+    set_room_notification_mode_inner(room_key, mode, true);
+}
+
+pub fn set_room_notification_mode_from_small_state(room_key: &str, mode: ChatNotificationMode) {
+    set_room_notification_mode_inner(room_key, mode, false);
+}
+
+fn set_room_notification_mode_inner(
+    room_key: &str,
+    mode: ChatNotificationMode,
+    emit_small_state: bool,
+) {
     let key_lower = room_key.to_ascii_lowercase();
     mutate_dm_prefs(|p| {
         p.room_notification_modes
@@ -849,12 +943,20 @@ pub fn set_room_notification_mode(room_key: &str, mode: ChatNotificationMode) {
         }
         if mode == ChatNotificationMode::Muted {
             if !p.muted_rooms.iter().any(|k| k.eq_ignore_ascii_case(&key_lower)) {
-                p.muted_rooms.push(key_lower);
+                p.muted_rooms.push(key_lower.clone());
             }
         } else {
             p.muted_rooms.retain(|k| !k.eq_ignore_ascii_case(&key_lower));
         }
     });
+    if emit_small_state && let Some(gid) = key_lower.strip_prefix("mls:") {
+        crate::stores::social::marmot_store::record_small_state_local_change_bg(
+            nostrblue_protocol::marmot_types::MarmotSmallStateLocalChange::Mute {
+                mls_group_id_hex: gid.to_string(),
+                muted: mode == ChatNotificationMode::Muted,
+            },
+        );
+    }
 }
 
 pub fn is_feed_enabled(feed: ChatFeedType) -> bool {
@@ -867,6 +969,9 @@ pub fn is_feed_enabled_peek(feed: ChatFeedType) -> bool {
 
 pub fn set_feed_enabled(feed: ChatFeedType, enabled: bool) {
     mutate_dm_prefs(|p| {
+        if feed == ChatFeedType::Marmot {
+            p.marmot_opt_in_configured = true;
+        }
         if enabled {
             if !p.enabled_chat_feeds.contains(&feed) {
                 p.enabled_chat_feeds.push(feed);
@@ -875,6 +980,15 @@ pub fn set_feed_enabled(feed: ChatFeedType, enabled: bool) {
             p.enabled_chat_feeds.retain(|f| *f != feed);
         }
     });
+    if feed == ChatFeedType::Marmot && !enabled {
+        crate::stores::social::marmot_store::set_marmot_readiness_state(
+            nostrblue_core::lifecycle::MarmotReadinessState {
+                checked: true,
+                enabled: false,
+                ..Default::default()
+            },
+        );
+    }
 }
 
 #[allow(dead_code)]
@@ -971,12 +1085,14 @@ fn mutate_dm_prefs(f: impl FnOnce(&mut DmPrefsData)) {
     let mut next = DM_PREFS.peek().clone();
     f(&mut next);
     *DM_PREFS.write() = next.clone();
+    sync_marmot_opted_in_signal(&next);
     persist_dm_prefs_local(&next);
     enqueue_dm_prefs_remote_if_safe();
 }
 
 pub fn toggle_pin_room(room_key: &str) {
     let key = room_key.to_string();
+    let mut next_pinned = false;
     mutate_dm_prefs(|p| {
         if let Some(pos) = p
             .pinned_rooms
@@ -984,9 +1100,34 @@ pub fn toggle_pin_room(room_key: &str) {
             .position(|k| k.eq_ignore_ascii_case(&key))
         {
             p.pinned_rooms.remove(pos);
+            next_pinned = false;
         } else {
             p.pinned_rooms.push(key.clone());
             p.archived_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+            next_pinned = true;
+        }
+    });
+    if let Some(gid) = key.to_ascii_lowercase().strip_prefix("mls:") {
+        crate::stores::social::marmot_store::record_small_state_local_change_bg(
+            nostrblue_protocol::marmot_types::MarmotSmallStateLocalChange::Pin {
+                mls_group_id_hex: gid.to_string(),
+                pinned: next_pinned,
+            },
+        );
+    }
+}
+
+/// Apply an incoming sibling `kind 475` pin decision without re-emitting.
+pub fn set_room_pinned_from_small_state(room_key: &str, pinned: bool) {
+    let key = room_key.to_ascii_lowercase();
+    mutate_dm_prefs(|p| {
+        if pinned {
+            if !p.pinned_rooms.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                p.pinned_rooms.push(key.clone());
+            }
+            p.archived_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+        } else {
+            p.pinned_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
         }
     });
 }
@@ -1024,6 +1165,7 @@ pub fn mute_and_archive_room(room_key: &str) {
 
 pub fn toggle_archive_room(room_key: &str) {
     let key = room_key.to_string();
+    let mut next_archived = false;
     mutate_dm_prefs(|p| {
         if let Some(pos) = p
             .archived_rooms
@@ -1031,15 +1173,34 @@ pub fn toggle_archive_room(room_key: &str) {
             .position(|k| k.eq_ignore_ascii_case(&key))
         {
             p.archived_rooms.remove(pos);
+            next_archived = false;
         } else {
             p.archived_rooms.push(key.clone());
             p.pinned_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+            next_archived = true;
         }
     });
+    if let Some(gid) = key.to_ascii_lowercase().strip_prefix("mls:") {
+        crate::stores::social::marmot_store::record_small_state_local_change_bg(
+            nostrblue_protocol::marmot_types::MarmotSmallStateLocalChange::Archive {
+                mls_group_id_hex: gid.to_string(),
+                archived: next_archived,
+            },
+        );
+    }
 }
 
 /// Idempotently archive or unarchive a room key (`dm:*`, `mls:*`, `nip29:*`).
 pub fn set_room_archived(room_key: &str, archived: bool) {
+    set_room_archived_inner(room_key, archived, true);
+}
+
+/// Apply an incoming sibling `kind 475` archive decision without re-emitting.
+pub fn set_room_archived_from_small_state(room_key: &str, archived: bool) {
+    set_room_archived_inner(room_key, archived, false);
+}
+
+fn set_room_archived_inner(room_key: &str, archived: bool, emit_small_state: bool) {
     let key = room_key.to_string();
     mutate_dm_prefs(|p| {
         if archived {
@@ -1055,6 +1216,14 @@ pub fn set_room_archived(room_key: &str, archived: bool) {
             p.archived_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
         }
     });
+    if emit_small_state && let Some(gid) = key.to_ascii_lowercase().strip_prefix("mls:") {
+        crate::stores::social::marmot_store::record_small_state_local_change_bg(
+            nostrblue_protocol::marmot_types::MarmotSmallStateLocalChange::Archive {
+                mls_group_id_hex: gid.to_string(),
+                archived,
+            },
+        );
+    }
 }
 
 pub fn accept_message_request(room_key: &str) {
@@ -1168,12 +1337,16 @@ pub fn load_read_state(pubkey_hex: &str) {
         // `UserPrefsBlob` has already loaded; on cold boot `DM_PREFS` is still
         // default-empty, so `local_prefs` must hydrate it rather than be wiped.
         let current = DM_PREFS.peek().clone();
-        let merged = if prefs_blob_loaded() {
+        let mut merged = if prefs_blob_loaded() {
             DmPrefsData::merge(&local_prefs, &current)
         } else {
             DmPrefsData::merge(&current, &local_prefs)
         };
-        *DM_PREFS.write() = merged;
+        apply_legacy_marmot_opt_in_guard(&mut merged, Some(pubkey_hex));
+        *DM_PREFS.write() = merged.clone();
+        sync_marmot_opted_in_signal(&merged);
+    } else {
+        sync_marmot_opted_in_signal(&DM_PREFS.peek());
     }
     let snapshot = read_store.snapshot_entries();
     recompute_all_conversation_unreads(&pubkey_hex.to_ascii_lowercase(), &snapshot);
@@ -1258,18 +1431,19 @@ pub fn mark_all_conversations_read() {
 /// Mark a Marmot MLS group read up to `max(now, newest_message_ts)`.
 pub fn mark_mls_group_read(mls_group_id_hex: &str) {
     let normalized = mls_group_id_hex.trim().to_ascii_lowercase();
-    let newest = crate::stores::social::marmot_store::peek_group_messages(&normalized)
+    let now = crate::platform::timestamp::now_secs();
+    let msgs = crate::stores::social::marmot_store::peek_group_messages(&normalized);
+    let newest_entry = msgs
         .iter()
         .filter(|m| {
-            nostrblue_protocol::marmot_types::is_countable_marmot_unread_message(
-                m,
-                crate::platform::timestamp::now_secs(),
-            )
+            nostrblue_protocol::marmot_types::is_countable_marmot_unread_message(m, now)
         })
-        .map(|m| m.created_at)
-        .max()
-        .unwrap_or(0);
-    let cursor = clamp_read_cursor(crate::platform::timestamp::now_secs(), newest);
+        .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.event_id.cmp(&b.event_id)));
+    let newest = newest_entry.map(|m| m.created_at).unwrap_or(0);
+    let newest_id = newest_entry
+        .map(|m| m.event_id.to_ascii_lowercase())
+        .unwrap_or_default();
+    let cursor = clamp_read_cursor(now, newest);
     let key = mls_read_key(&normalized);
     let read_store = DM_LAST_READ.resolve();
     let prev = read_store.peek_entry(&key).unwrap_or(0);
@@ -1277,6 +1451,30 @@ pub fn mark_mls_group_read(mls_group_id_hex: &str) {
         read_store.insert_entry(key, cursor);
         persist_read_state(&read_store.snapshot_entries());
         maybe_sync_read_state_remote(false);
+        bump_dm_ui_state_revision();
+        crate::stores::social::marmot_store::record_small_state_local_change_bg(
+            nostrblue_protocol::marmot_types::MarmotSmallStateLocalChange::Read {
+                mls_group_id_hex: normalized,
+                read_at: cursor,
+                read_message_id_hex: newest_id,
+            },
+        );
+    }
+}
+
+/// Apply an incoming sibling `kind 475` read position monotonically without re-emitting.
+pub fn apply_mls_read_from_small_state(mls_group_id_hex: &str, read_at: u64) {
+    let normalized = mls_group_id_hex.trim().to_ascii_lowercase();
+    let cursor = clamp_read_cursor(
+        read_at.min(crate::platform::timestamp::now_secs().saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS)),
+        read_at,
+    );
+    let key = mls_read_key(&normalized);
+    let read_store = DM_LAST_READ.resolve();
+    let prev = read_store.peek_entry(&key).unwrap_or(0);
+    if cursor > prev {
+        read_store.insert_entry(key, cursor);
+        persist_read_state(&read_store.snapshot_entries());
         bump_dm_ui_state_revision();
     }
 }
@@ -1388,7 +1586,9 @@ pub fn clear_caches() {
     *DM_OLDEST_WRAP_TS.write() = None;
     *DM_HAS_MORE_HISTORY.write() = false;
     DM_RELAY_HISTORY.write().clear();
-    *DM_PREFS.write() = DmPrefsData::default();
+    let default_prefs = DmPrefsData::default();
+    *DM_PREFS.write() = default_prefs.clone();
+    sync_marmot_opted_in_signal(&default_prefs);
     *DM_UI_STATE_REVISION.write() = 0;
     LAST_REMOTE_READ_SYNC_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
     clear_seen_dm_wraps();
@@ -1582,7 +1782,9 @@ mod delivery_tests {
         let rt = vdom.runtime();
         let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
         rt.in_scope(dioxus::core::ScopeId::ROOT, || {
-            *DM_PREFS.write() = DmPrefsData::default();
+            let default_prefs = DmPrefsData::default();
+    *DM_PREFS.write() = default_prefs.clone();
+    sync_marmot_opted_in_signal(&default_prefs);
             toggle_pin_room("room-a");
             toggle_mute_room("room-a");
             assert!(is_room_muted_peek("room-a"));
@@ -1594,7 +1796,9 @@ mod delivery_tests {
             mute_and_archive_room("room-a");
             assert!(is_room_muted_peek("room-a"));
             assert!(is_room_archived_peek("room-a"));
-            *DM_PREFS.write() = DmPrefsData::default();
+            let default_prefs = DmPrefsData::default();
+    *DM_PREFS.write() = default_prefs.clone();
+    sync_marmot_opted_in_signal(&default_prefs);
         });
     }
 
@@ -1611,8 +1815,9 @@ mod delivery_tests {
         let parsed: DmPrefsData = serde_json::from_str(legacy_json).expect("parse legacy DmPrefsData");
         assert_eq!(
             parsed.enabled_chat_feeds,
-            vec![ChatFeedType::Nip17, ChatFeedType::Nip04, ChatFeedType::Marmot]
+            vec![ChatFeedType::Nip17, ChatFeedType::Nip04]
         );
+        assert!(!parsed.marmot_opt_in_configured);
         assert_eq!(parsed.nip29_inbox_mode, Nip29InboxMode::Inline);
         assert_eq!(parsed.marmot_default_disappearing_secs, 0);
         assert!(!parsed.marmot_link_previews_enabled);

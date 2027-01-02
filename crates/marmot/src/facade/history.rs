@@ -19,6 +19,7 @@
 
 use super::*;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Canonical inner Nostr event kind for device-to-device history delivery.
 pub const KIND_HISTORY_DELIVERY: u16 = 473;
@@ -54,10 +55,16 @@ const CHACHA20_POLY1305_TAG_LEN: usize = 16;
 /// Internal tag marker instructing `encrypt_group_app_event` to build & seal a
 /// canonical `kind 473` `HistoryDelivery` inside the engine/worker.
 pub const INTERNAL_HISTORY_BUILD_TAG: &str = "nb_history_build";
+/// Internal tag marker instructing `encrypt_group_app_event` to seal a Blossom
+/// overflow `HistoryBundle` (`<= 8 MiB`) inside the engine/worker without
+/// running `ChaCha20Poly1305` on the main UI thread.
+pub const INTERNAL_HISTORY_SEAL_BLOSSOM_TAG: &str = "nb_history_seal_blossom";
 /// Internal tag marker instructing `encrypt_group_app_event` to open a downloaded
 /// Blossom overflow history bundle inside the engine/worker without putting
 /// `ChaCha20Poly1305` on the main UI thread.
 pub const INTERNAL_HISTORY_OPEN_BLOSSOM_TAG: &str = "nb_history_open_blossom";
+/// Largest integer accepted by MDK history bundles (`2^53 - 1`).
+pub const HISTORY_MAX_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Maximum inline bundle plaintext ceiling for the device group's ciphersuite.
 pub fn inline_bundle_max_plaintext(ciphersuite_id: u16) -> usize {
@@ -107,20 +114,47 @@ pub fn unpack_sealed_key_and_hash(
     Ok((key, hash))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A message's position in chat order: `(epoch, created_at, id)` matching MDK
+/// `marmot_app::history_bundle::ChatPosition`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatPosition {
-    pub group_id: String,
     pub epoch: u64,
+    pub at: u64,
+    pub id: String,
 }
 
+/// One MLS `ReInit` hop matching MDK `marmot_app::history_bundle::ReInitLink`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReInitLink {
     pub predecessor: String,
     pub successor: String,
     pub old_epoch: u64,
-    pub new_ciphersuite: u16,
+    pub ciphersuite: u16,
+}
+
+/// Verify that `links` form a valid, cycle-free chain of `ReInit` hops from
+/// `from_chat` to `to_chat` (oldest first, `<= MAX_REINIT_LINKS` hops).
+pub fn links_lead(from_chat: &str, links: &[ReInitLink], to_chat: &str) -> bool {
+    if links.is_empty() || links.len() > MAX_REINIT_LINKS {
+        return false;
+    }
+    let mut seen = BTreeSet::from([from_chat]);
+    let mut at = from_chat;
+    for link in links {
+        if validate_lower_hex("lineage.predecessor", &link.predecessor, None).is_err()
+            || validate_lower_hex("lineage.successor", &link.successor, None).is_err()
+            || link.predecessor == link.successor
+            || link.old_epoch > HISTORY_MAX_INTEGER
+            || link.predecessor != at
+            || !seen.insert(link.successor.as_str())
+        {
+            return false;
+        }
+        at = link.successor.as_str();
+    }
+    at == to_chat
 }
 
 /// Per-file decryption key bound strictly to one encrypted attachment's ciphertext
@@ -141,14 +175,13 @@ impl std::fmt::Debug for FileKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundledRetention {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_seconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
+impl Drop for FileKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
+
+impl ZeroizeOnDrop for FileKey {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,22 +189,26 @@ pub struct BundledEvent {
     pub event: serde_json::Value,
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention: Option<BundledRetention>,
+    pub retention: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub keys: Vec<FileKey>,
+    pub grant: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<FileKey>>,
 }
 
+/// Canonical `HistoryBundle` matching MDK `marmot_app::history_bundle::HistoryBundle`:
+/// - `v: 1`: `{"v":1,"chat":...,"from":P,"to":P,"events":[E,...]}`
+/// - `v: 2`: `{"v":2,"chat":...,"from":P,"to":P,"events":[E,...],"lineage":[R,...]}`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryBundle {
-    pub v: u8,
+    pub v: u64,
     pub chat: String,
-    pub position: ChatPosition,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lineage: Vec<ReInitLink>,
+    pub from: ChatPosition,
+    pub to: ChatPosition,
     pub events: Vec<BundledEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Vec<ReInitLink>>,
 }
 
 fn validate_lower_hex(field: &str, value: &str, exact_bytes: Option<usize>) -> Result<Vec<u8>, String> {
@@ -212,29 +249,62 @@ fn validate_file_key_material(key_str: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+impl ChatPosition {
+    pub fn validate(&self, field: &str) -> Result<(), String> {
+        if self.epoch > HISTORY_MAX_INTEGER || self.at > HISTORY_MAX_INTEGER {
+            return Err(format!("{field} integer exceeds JS safe integer bound"));
+        }
+        validate_lower_hex(&format!("{field}.id"), &self.id, Some(32))?;
+        Ok(())
+    }
+
+    pub fn from_bundled_event(ev: &BundledEvent) -> Option<Self> {
+        let obj = ev.event.as_object()?;
+        let id = obj.get("id")?.as_str()?.trim().to_ascii_lowercase();
+        let at = obj.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0);
+        Some(Self {
+            epoch: ev.epoch,
+            at,
+            id,
+        })
+    }
+}
+
 impl HistoryBundle {
     pub fn validate(&self) -> Result<(), String> {
         match self.v {
             1 => {
-                if !self.lineage.is_empty() {
+                if self.lineage.is_some() {
                     return Err("history bundle v1 must not include ReInit lineage".to_string());
                 }
             }
             2 => {
-                if self.lineage.is_empty() {
+                let Some(ref lineage) = self.lineage else {
+                    return Err("history bundle v2 must include ReInit lineage".to_string());
+                };
+                if lineage.is_empty() {
                     return Err("history bundle v2 must include at least one ReInitLink".to_string());
                 }
-                if self.lineage.len() > MAX_REINIT_LINKS {
+                if lineage.len() > MAX_REINIT_LINKS {
                     return Err(format!(
                         "history bundle v2 lineage exceeds maximum of {MAX_REINIT_LINKS} hops"
                     ));
                 }
-                for link in &self.lineage {
+                let mut seen = BTreeSet::from([self.chat.as_str()]);
+                let mut at = self.chat.as_str();
+                for link in lineage {
                     validate_lower_hex("lineage.predecessor", &link.predecessor, None)?;
                     validate_lower_hex("lineage.successor", &link.successor, None)?;
                     if link.predecessor == link.successor {
                         return Err("history bundle ReInitLink self-loop rejected".to_string());
                     }
+                    if link.old_epoch > HISTORY_MAX_INTEGER {
+                        return Err("history bundle ReInitLink old_epoch exceeds bound".to_string());
+                    }
+                    if link.predecessor != at || !seen.insert(link.successor.as_str()) {
+                        return Err("history bundle v2 lineage does not form a valid chain from chat".to_string());
+                    }
+                    at = link.successor.as_str();
                 }
             }
             other => {
@@ -242,14 +312,31 @@ impl HistoryBundle {
             }
         }
         validate_lower_hex("chat", &self.chat, None)?;
-        validate_lower_hex("position.group_id", &self.position.group_id, None)?;
+        self.from.validate("from")?;
+        self.to.validate("to")?;
+        if self.from > self.to {
+            return Err("history bundle from position must not exceed to position".to_string());
+        }
         for ev in &self.events {
             if !ev.event.is_object() {
                 return Err("bundled event payload must be a JSON object".to_string());
             }
-            for fk in &ev.keys {
-                validate_lower_hex("keys.ciphertext_sha256", &fk.ciphertext_sha256, Some(32))?;
-                validate_file_key_material(&fk.key)?;
+            if ev.epoch > HISTORY_MAX_INTEGER {
+                return Err("bundled event epoch exceeds bound".to_string());
+            }
+            if let Some(ret) = ev.retention
+                && ret > HISTORY_MAX_INTEGER
+            {
+                return Err("bundled event retention exceeds bound".to_string());
+            }
+            if let Some(ref keys) = ev.keys {
+                if keys.is_empty() {
+                    return Err("bundled event keys array must be omitted when empty".to_string());
+                }
+                for fk in keys {
+                    validate_lower_hex("keys.ciphertext_sha256", &fk.ciphertext_sha256, Some(32))?;
+                    validate_file_key_material(&fk.key)?;
+                }
             }
         }
         Ok(())
@@ -543,22 +630,43 @@ pub enum HistoryPartitionPlan {
     Blossom(Vec<HistoryBundle>),
 }
 
+fn bundle_bounds(events: &[BundledEvent], fallback: &ChatPosition) -> (ChatPosition, ChatPosition) {
+    let mut from: Option<ChatPosition> = None;
+    let mut to: Option<ChatPosition> = None;
+    for ev in events {
+        if let Some(pos) = ChatPosition::from_bundled_event(ev) {
+            if from.as_ref().is_none_or(|f| pos < *f) {
+                from = Some(pos.clone());
+            }
+            if to.as_ref().is_none_or(|t| pos > *t) {
+                to = Some(pos);
+            }
+        }
+    }
+    (
+        from.unwrap_or_else(|| fallback.clone()),
+        to.unwrap_or_else(|| fallback.clone()),
+    )
+}
+
 fn chunk_events_into_bundles(
-    v: u8,
+    v: u64,
     chat: &str,
-    position: &ChatPosition,
+    fallback_pos: &ChatPosition,
     lineage: &[ReInitLink],
     events: &[BundledEvent],
     max_plaintext: usize,
     max_bundles: usize,
 ) -> Option<Vec<HistoryBundle>> {
+    let lineage_opt = (!lineage.is_empty()).then(|| lineage.to_vec());
     if events.is_empty() {
         let single = HistoryBundle {
             v,
             chat: chat.to_string(),
-            position: position.clone(),
-            lineage: lineage.to_vec(),
+            from: fallback_pos.clone(),
+            to: fallback_pos.clone(),
             events: Vec::new(),
+            lineage: lineage_opt,
         };
         let len = serde_json::to_vec(&single).ok()?.len();
         return (len <= max_plaintext).then(|| vec![single]);
@@ -568,12 +676,14 @@ fn chunk_events_into_bundles(
 
     for ev in events {
         current.push(ev.clone());
+        let (from, to) = bundle_bounds(&current, fallback_pos);
         let candidate = HistoryBundle {
             v,
             chat: chat.to_string(),
-            position: position.clone(),
-            lineage: lineage.to_vec(),
+            from,
+            to,
             events: current.clone(),
+            lineage: lineage_opt.clone(),
         };
         let serialized_len = serde_json::to_vec(&candidate).ok()?.len();
         if serialized_len <= max_plaintext {
@@ -585,23 +695,27 @@ fn chunk_events_into_bundles(
             // Even a single event exceeds `max_plaintext`.
             return None;
         }
+        let (chunk_from, chunk_to) = bundle_bounds(&current, fallback_pos);
         bundles.push(HistoryBundle {
             v,
             chat: chat.to_string(),
-            position: position.clone(),
-            lineage: lineage.to_vec(),
+            from: chunk_from,
+            to: chunk_to,
             events: std::mem::take(&mut current),
+            lineage: lineage_opt.clone(),
         });
         if bundles.len() >= max_bundles {
             return None;
         }
         current.push(popped);
+        let (s_from, s_to) = bundle_bounds(&current, fallback_pos);
         let single_check = HistoryBundle {
             v,
             chat: chat.to_string(),
-            position: position.clone(),
-            lineage: lineage.to_vec(),
+            from: s_from,
+            to: s_to,
             events: current.clone(),
+            lineage: lineage_opt.clone(),
         };
         if serde_json::to_vec(&single_check).ok()?.len() > max_plaintext {
             return None;
@@ -611,12 +725,14 @@ fn chunk_events_into_bundles(
         if bundles.len() >= max_bundles {
             return None;
         }
+        let (chunk_from, chunk_to) = bundle_bounds(&current, fallback_pos);
         bundles.push(HistoryBundle {
             v,
             chat: chat.to_string(),
-            position: position.clone(),
-            lineage: lineage.to_vec(),
+            from: chunk_from,
+            to: chunk_to,
             events: current,
+            lineage: lineage_opt,
         });
     }
     Some(bundles)
@@ -626,7 +742,7 @@ fn chunk_events_into_bundles(
 /// classical / `22,528 B` PQ) or overflow Blossom chunks (`<= 16` × `8 MiB`).
 pub fn partition_history_bundles(
     chat: &str,
-    position: ChatPosition,
+    fallback_pos: ChatPosition,
     lineage: Vec<ReInitLink>,
     events: Vec<BundledEvent>,
     ciphersuite_id: u16,
@@ -636,12 +752,12 @@ pub fn partition_history_bundles(
             "history bundle lineage exceeds maximum of {MAX_REINIT_LINKS} hops"
         ));
     }
-    let v = if lineage.is_empty() { 1 } else { 2 };
+    let v = if lineage.is_empty() { 1u64 } else { 2u64 };
     let inline_cap = inline_bundle_max_plaintext(ciphersuite_id);
     if let Some(inline) = chunk_events_into_bundles(
         v,
         chat,
-        &position,
+        &fallback_pos,
         &lineage,
         &events,
         inline_cap,
@@ -655,7 +771,7 @@ pub fn partition_history_bundles(
     let blossom = chunk_events_into_bundles(
         v,
         chat,
-        &position,
+        &fallback_pos,
         &lineage,
         &events,
         HISTORY_BUNDLE_MAX_PLAINTEXT,
@@ -670,6 +786,15 @@ pub fn partition_history_bundles(
         b.validate()?;
     }
     Ok(HistoryPartitionPlan::Blossom(blossom))
+}
+
+/// Internal request serialized into `EncryptGroupAppEvent { inner_kind: 473 }`
+/// with `INTERNAL_HISTORY_SEAL_BLOSSOM_TAG` so the engine/worker seals a
+/// Blossom-overflow `HistoryBundle` (`<= 8 MiB`) and returns the ciphertext +
+/// one-use key + SHA-256 for upload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SealBlossomHistorySpec {
+    pub bundle: HistoryBundle,
 }
 
 /// Internal request serialized into `EncryptGroupAppEvent { inner_kind: 473 }`
@@ -763,13 +888,19 @@ pub(super) fn bundled_event_to_decrypted_message(
 
     // Preserve per-file decryption keys on imported attachments WITHOUT ever
     // populating raw epoch `media_secret_hex`.
-    for fk in &bundled.keys {
-        tags.push(vec![
-            "marmot_file_key".to_string(),
-            fk.ciphertext_sha256.clone(),
-            fk.key.clone(),
-        ]);
+    if let Some(ref keys) = bundled.keys {
+        for fk in keys {
+            tags.push(vec![
+                "marmot_file_key".to_string(),
+                fk.ciphertext_sha256.clone(),
+                fk.key.clone(),
+            ]);
+        }
     }
+
+    let retention_seconds = bundled.retention.unwrap_or(0);
+    let expires_at = (retention_seconds > 0 && created_at > 0)
+        .then(|| created_at.saturating_add(retention_seconds));
 
     Some(DecryptedMarmotMessage {
         event_id,
@@ -782,24 +913,31 @@ pub(super) fn bundled_event_to_decrypted_message(
         content,
         created_at,
         epoch: bundled.epoch,
-        expires_at: bundled.retention.as_ref().and_then(|r| r.expires_at),
-        retention_seconds: bundled
-            .retention
-            .as_ref()
-            .and_then(|r| r.retention_seconds)
-            .unwrap_or(0),
-        moderation_grant: bundled.grant.as_deref().map(|g| {
-            let trimmed = g.trim();
-            !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("false")
-                && !trimmed.eq_ignore_ascii_case("none")
-                && !trimmed.eq_ignore_ascii_case("deny")
-        }),
+        expires_at,
+        retention_seconds,
+        moderation_grant: bundled.grant,
         invalidated: false,
         origin_commit_id: None,
         // NEVER import raw epoch media exporter secrets via history delivery.
         media_secret_hex: None,
     })
+}
+
+/// Resolve the target conversation group ID for a validated `HistoryBundle`
+/// delivered for `delivery_chat_hex`:
+/// - `v == 1`: `bundle.chat` MUST equal `delivery_chat_hex`.
+/// - `v == 2`: `bundle.lineage` MUST lead from `bundle.chat` to `delivery_chat_hex`,
+///   routing pre-`ReInit` messages directly into the active successor conversation.
+fn bundle_matches_delivery_chat(bundle: &HistoryBundle, delivery_chat_hex: &str) -> bool {
+    let delivery_lower = delivery_chat_hex.trim().to_ascii_lowercase();
+    match bundle.v {
+        1 => bundle.chat.eq_ignore_ascii_case(&delivery_lower) && bundle.lineage.is_none(),
+        2 => bundle
+            .lineage
+            .as_deref()
+            .is_some_and(|links| links_lead(&bundle.chat, links, &delivery_lower)),
+        _ => false,
+    }
 }
 
 impl MdkAccountSession {
@@ -847,7 +985,15 @@ impl MdkAccountSession {
         let (chat_bytes, bundle_key, ciphertext_sha256, payload) = if let Some(bundle) = spec.bundle {
             let max_inline = inline_bundle_max_plaintext(u16::from(dg_suite));
             let sealed_bundle = seal_history_bundle(&bundle, max_inline)?;
-            let chat = validate_lower_hex("bundle.chat", &bundle.chat, None)?;
+            // For `v: 2` ReInit-lineage bundles, `delivery.chat` names the active
+            // successor group at the end of `lineage` so the newly linked device
+            // matches it to the chat it joined.
+            let delivery_chat_hex = bundle
+                .lineage
+                .as_ref()
+                .and_then(|links| links.last().map(|l| l.successor.as_str()))
+                .unwrap_or(bundle.chat.as_str());
+            let chat = validate_lower_hex("bundle.chat", delivery_chat_hex, None)?;
             (
                 chat,
                 sealed_bundle.key,
@@ -912,6 +1058,58 @@ impl MdkAccountSession {
         )
     }
 
+    /// Seal a Blossom overflow `HistoryBundle` (`<= 8 MiB`) inside the engine/worker
+    /// and return `{"key_hex","ciphertext_sha256_hex","ciphertext_b64"}` in
+    /// `local_msg.content` so the caller can upload the ciphertext to Blossom and
+    /// then emit a `blossom`-variant `kind 473` delivery.
+    pub fn seal_blossom_history_bundle_for_upload(
+        &mut self,
+        spec: SealBlossomHistorySpec,
+        now_secs: u64,
+    ) -> Result<MarmotEncryptedAppResult, String> {
+        let now = self.refresh_now(now_secs);
+        let sealed = seal_history_bundle(&spec.bundle, HISTORY_BUNDLE_MAX_PLAINTEXT)?;
+        let content = serde_json::to_string(&serde_json::json!({
+            "key_hex": hex::encode(sealed.key.as_slice()),
+            "ciphertext_sha256_hex": hex::encode(sealed.ciphertext_sha256),
+            "ciphertext_b64": BASE64_STANDARD.encode(&sealed.ciphertext),
+        }))
+        .map_err(|e| format!("failed serializing sealed Blossom history bundle: {e}"))?;
+        let delivery_chat_hex = spec
+            .bundle
+            .lineage
+            .as_ref()
+            .and_then(|links| links.last().map(|l| l.successor.as_str()))
+            .unwrap_or(spec.bundle.chat.as_str())
+            .to_ascii_lowercase();
+        Ok(MarmotEncryptedAppResult {
+            outer_event: None,
+            local_msg: Some(DecryptedMarmotMessage {
+                event_id: hex::encode(sealed.ciphertext_sha256),
+                outer_event_id: String::new(),
+                mls_group_id_hex: delivery_chat_hex,
+                nostr_group_id_hex: String::new(),
+                sender_pubkey_hex: self.pubkey_hex.clone(),
+                kind: KIND_HISTORY_DELIVERY,
+                tags: Vec::new(),
+                content,
+                created_at: now,
+                epoch: 0,
+                expires_at: None,
+                retention_seconds: 0,
+                moderation_grant: None,
+                invalidated: false,
+                origin_commit_id: None,
+                media_secret_hex: None,
+            }),
+            queued_intent_id_hex: None,
+            group_relays: Vec::new(),
+            identity_pubkey_hex: self.pubkey_hex.clone(),
+            partition_ops: Vec::new(),
+            effects: MarmotDrainedEffects::default(),
+        })
+    }
+
     /// Decrypt a Blossom-downloaded overflow history bundle inside the engine/worker
     /// and return its imported [`DecryptedMarmotMessage`] items via `effects.messages`.
     pub fn open_downloaded_blossom_history(
@@ -947,10 +1145,11 @@ impl MdkAccountSession {
             &ciphertext,
             HISTORY_BUNDLE_MAX_PLAINTEXT,
         )?;
-        if !bundle.chat.eq_ignore_ascii_case(&spec.chat_hex) {
-            return Err("Blossom history bundle chat ID mismatch".to_string());
+        if !bundle_matches_delivery_chat(&bundle, &spec.chat_hex) {
+            return Err("Blossom history bundle chat ID / lineage mismatch".to_string());
         }
-        let nostr_gid = parse_group_id(&bundle.chat)
+        let target_chat_hex = spec.chat_hex.trim().to_ascii_lowercase();
+        let nostr_gid = parse_group_id(&target_chat_hex)
             .ok()
             .and_then(|gid| self.extract_group_summary(&gid).ok())
             .map(|s| s.nostr_group_id_hex)
@@ -958,7 +1157,7 @@ impl MdkAccountSession {
         let mut effects = self.drain_effects(now)?;
         for ev in &bundle.events {
             if let Some(msg) = bundled_event_to_decrypted_message(
-                &bundle.chat,
+                &target_chat_hex,
                 &nostr_gid,
                 &self.pubkey_hex,
                 ev,
@@ -1034,9 +1233,10 @@ impl MdkAccountSession {
                 else {
                     return true;
                 };
-                if !bundle.chat.eq_ignore_ascii_case(&chat_hex) {
+                if !bundle_matches_delivery_chat(&bundle, &chat_hex) {
                     return true;
                 }
+                let mut imported_ids = Vec::new();
                 for ev in &bundle.events {
                     if let Some(msg) = bundled_event_to_decrypted_message(
                         &chat_hex,
@@ -1044,21 +1244,56 @@ impl MdkAccountSession {
                         &self.pubkey_hex,
                         ev,
                     ) {
+                        imported_ids.push(msg.event_id.clone());
                         effects.messages.push(msg);
                     }
+                }
+                if !imported_ids.is_empty() {
+                    let from_slot_hex = hex::encode(delivery.from);
+                    let label = roster
+                        .devices
+                        .get(&delivery.from)
+                        .map(|d| d.label.clone())
+                        .filter(|l| !l.trim().is_empty());
+                    effects.imported_history_batches.push(MarmotHistoryImportBatch {
+                        mls_group_id_hex: chat_hex,
+                        provenance: MarmotHistoryImportProvenance::Device {
+                            slot_id_hex: from_slot_hex,
+                            label,
+                        },
+                        message_ids: imported_ids,
+                        imported_at: now_secs,
+                        in_progress: false,
+                    });
                 }
                 true
             }
             HistoryDeliveryPayload::Blossom(servers) => {
+                let from_slot_hex = hex::encode(delivery.from);
+                let label = roster
+                    .devices
+                    .get(&delivery.from)
+                    .map(|d| d.label.clone())
+                    .filter(|l| !l.trim().is_empty());
                 let desc = OpenedBlossomHistoryDescriptor {
                     chat_hex: chat_hex.clone(),
-                    from_slot_hex: hex::encode(delivery.from),
+                    from_slot_hex: from_slot_hex.clone(),
                     key_b64: BASE64_STANDARD.encode(bundle_key.as_slice()),
                     ciphertext_sha256_hex: hex::encode(expected_sha),
                     blossom_servers: servers,
                 };
                 if let Ok(content) = serde_json::to_string(&desc) {
                     let dg_hex = hex::encode(device_group_id.as_slice());
+                    effects.imported_history_batches.push(MarmotHistoryImportBatch {
+                        mls_group_id_hex: chat_hex.clone(),
+                        provenance: MarmotHistoryImportProvenance::Device {
+                            slot_id_hex: from_slot_hex,
+                            label,
+                        },
+                        message_ids: Vec::new(),
+                        imported_at: now_secs,
+                        in_progress: true,
+                    });
                     effects.messages.push(DecryptedMarmotMessage {
                         event_id: app_ev.id.clone(),
                         outer_event_id: String::new(),
@@ -1149,13 +1384,12 @@ mod tests {
     use super::*;
 
     fn sample_event(id_byte: u8, body: &str, with_file_key: bool) -> BundledEvent {
-        let mut keys = Vec::new();
-        if with_file_key {
-            keys.push(FileKey {
+        let keys = with_file_key.then(|| {
+            vec![FileKey {
                 ciphertext_sha256: hex::encode([id_byte; 32]),
-                key: BASE64_STANDARD.encode([id_byte.wrapping_add(1); 32]),
-            });
-        }
+                key: hex::encode([id_byte.wrapping_add(1); 32]),
+            }]
+        });
         BundledEvent {
             event: serde_json::json!({
                 "id": hex::encode([id_byte; 32]),
@@ -1166,11 +1400,8 @@ mod tests {
                 "content": body,
             }),
             epoch: 4,
-            retention: Some(BundledRetention {
-                retention_seconds: Some(86_400),
-                expires_at: Some(1_750_086_400),
-            }),
-            grant: Some("mod-grant-v1".to_string()),
+            retention: Some(86_400),
+            grant: Some(true),
             keys,
         }
     }
@@ -1178,15 +1409,15 @@ mod tests {
     #[test]
     fn v1_bundle_seal_open_round_trip_and_tamper_rejection() {
         let chat = hex::encode([0xaa; 32]);
+        let ev = sample_event(1, "hello from history", true);
+        let pos = ChatPosition::from_bundled_event(&ev).expect("pos");
         let bundle = HistoryBundle {
             v: 1,
             chat: chat.clone(),
-            position: ChatPosition {
-                group_id: chat.clone(),
-                epoch: 4,
-            },
-            lineage: Vec::new(),
-            events: vec![sample_event(1, "hello from history", true)],
+            from: pos.clone(),
+            to: pos,
+            events: vec![ev],
+            lineage: None,
         };
 
         let sealed = seal_history_bundle(&bundle, INLINE_BUNDLE_MAX_PLAINTEXT).expect("seal v1");
@@ -1236,12 +1467,12 @@ mod tests {
         assert!(converted.media_secret_hex.is_none());
         assert_eq!(converted.moderation_grant, Some(true));
         assert_eq!(converted.retention_seconds, 86_400);
+        assert_eq!(converted.expires_at, Some(1_750_000_001 + 86_400));
         assert!(converted.tags.iter().any(|t| t[0] == "marmot_file_key"));
     }
 
     #[test]
-    fn v2_bundle_lineage_cap_64_enforced() {
-        let chat = hex::encode([0xcc; 32]);
+    fn v2_bundle_lineage_cap_64_and_chain_routing_enforced() {
         let make_links = |count: usize| -> Vec<ReInitLink> {
             (0..count)
                 .map(|i| {
@@ -1253,22 +1484,28 @@ mod tests {
                         predecessor: hex::encode(p),
                         successor: hex::encode(s),
                         old_epoch: i as u64 + 1,
-                        new_ciphersuite: CIPHERSUITE_PQ_0X0020,
+                        ciphersuite: CIPHERSUITE_PQ_0X0020,
                     }
                 })
                 .collect()
         };
 
+        let links_64 = make_links(MAX_REINIT_LINKS);
+        let chat_start = links_64.first().unwrap().predecessor.clone();
+        let chat_end = links_64.last().unwrap().successor.clone();
+        let ev = sample_event(2, "post-reinit", false);
+        let pos = ChatPosition::from_bundled_event(&ev).expect("pos");
+
         let ok_v2 = HistoryBundle {
             v: 2,
-            chat: chat.clone(),
-            position: ChatPosition {
-                group_id: chat.clone(),
-                epoch: 9,
-            },
-            lineage: make_links(MAX_REINIT_LINKS),
-            events: vec![sample_event(2, "post-reinit", false)],
+            chat: chat_start.clone(),
+            from: pos.clone(),
+            to: pos.clone(),
+            events: vec![ev],
+            lineage: Some(links_64),
         };
+        assert!(bundle_matches_delivery_chat(&ok_v2, &chat_end));
+        assert!(!bundle_matches_delivery_chat(&ok_v2, &chat_start));
         let sealed = seal_history_bundle(&ok_v2, INLINE_BUNDLE_MAX_PLAINTEXT).expect("64 hops ok");
         let opened = open_history_bundle(
             &sealed.key,
@@ -1277,17 +1514,15 @@ mod tests {
             INLINE_BUNDLE_MAX_PLAINTEXT,
         )
         .expect("open 64-hop v2");
-        assert_eq!(opened.lineage.len(), MAX_REINIT_LINKS);
+        assert_eq!(opened.lineage.as_ref().map(Vec::len), Some(MAX_REINIT_LINKS));
 
         let too_many = HistoryBundle {
             v: 2,
-            chat: chat.clone(),
-            position: ChatPosition {
-                group_id: chat,
-                epoch: 9,
-            },
-            lineage: make_links(MAX_REINIT_LINKS + 1),
+            chat: chat_start,
+            from: pos.clone(),
+            to: pos,
             events: Vec::new(),
+            lineage: Some(make_links(MAX_REINIT_LINKS + 1)),
         };
         assert!(seal_history_bundle(&too_many, HISTORY_BUNDLE_MAX_PLAINTEXT).is_err());
     }
@@ -1297,7 +1532,8 @@ mod tests {
         let forbidden_json = r#"{
             "v": 1,
             "chat": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "position": {"group_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "epoch": 1},
+            "from": {"epoch": 1, "at": 1750000000, "id": "1111111111111111111111111111111111111111111111111111111111111111"},
+            "to": {"epoch": 1, "at": 1750000000, "id": "1111111111111111111111111111111111111111111111111111111111111111"},
             "events": [{
                 "event": {"id": "1111111111111111111111111111111111111111111111111111111111111111", "kind": 9, "content": "hi", "tags": []},
                 "epoch": 1,
@@ -1307,24 +1543,27 @@ mod tests {
         assert!(serde_json::from_str::<HistoryBundle>(forbidden_json).is_err());
 
         // Short / invalid per-file key is also rejected.
+        let pos = ChatPosition {
+            epoch: 1,
+            at: 1_750_000_000,
+            id: hex::encode([1u8; 32]),
+        };
         let bad_fk = HistoryBundle {
             v: 1,
             chat: hex::encode([0xaa; 32]),
-            position: ChatPosition {
-                group_id: hex::encode([0xaa; 32]),
-                epoch: 1,
-            },
-            lineage: Vec::new(),
+            from: pos.clone(),
+            to: pos,
             events: vec![BundledEvent {
                 event: serde_json::json!({"id": hex::encode([1u8; 32]), "kind": 9, "content": "x", "tags": []}),
                 epoch: 1,
                 retention: None,
                 grant: None,
-                keys: vec![FileKey {
+                keys: Some(vec![FileKey {
                     ciphertext_sha256: hex::encode([2u8; 32]),
                     key: BASE64_STANDARD.encode([0u8; 16]),
-                }],
+                }]),
             }],
+            lineage: None,
         };
         assert!(bad_fk.validate().is_err());
     }
@@ -1344,8 +1583,9 @@ mod tests {
 
         let chat = hex::encode([0xdd; 32]);
         let pos = ChatPosition {
-            group_id: chat.clone(),
             epoch: 3,
+            at: 1_750_000_000,
+            id: hex::encode([1u8; 32]),
         };
         // Small set fits inline.
         let small = vec![sample_event(1, "small msg", false)];

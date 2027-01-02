@@ -689,6 +689,221 @@ impl MarmotEngineStorage {
         Ok(())
     }
 
+    pub fn get_group_last_activity_secs(&self, gid: &GroupId) -> u64 {
+        let Ok(state) = self.lock() else {
+            return 0;
+        };
+        state
+            .groups
+            .get(gid.as_slice())
+            .map(|gp| gp.last_group_activity_secs)
+            .unwrap_or(0)
+    }
+
+    pub fn record_group_activity_secs(&self, gid: &GroupId, now_secs: u64) -> StorageResult<()> {
+        if now_secs == 0 {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let key = gid.as_slice().to_vec();
+        if let Some(gp) = state.groups.get(&key)
+            && gp.last_group_activity_secs >= now_secs
+        {
+            return Ok(());
+        }
+        state.save_group_for_tx(&key);
+        let gp = state.groups.entry(key.clone()).or_default();
+        if now_secs > gp.last_group_activity_secs {
+            gp.last_group_activity_secs = now_secs;
+            state.mark_group_dirty(&key);
+        }
+        Ok(())
+    }
+
+    pub fn set_pending_fanout_welcomes(
+        &self,
+        message_id_hex: &str,
+        welcomes: Vec<nostrblue_protocol::marmot_types::MarmotOutboundWelcome>,
+    ) -> StorageResult<()> {
+        let key = message_id_hex.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        if welcomes.is_empty() {
+            state.account.pending_fanout_welcomes.remove(&key);
+        } else {
+            state.account.pending_fanout_welcomes.insert(key, welcomes);
+        }
+        state.mark_account_dirty();
+        Ok(())
+    }
+
+    pub fn peek_pending_fanout_welcomes(
+        &self,
+        message_id_hex: &str,
+    ) -> Vec<nostrblue_protocol::marmot_types::MarmotOutboundWelcome> {
+        let key = message_id_hex.trim().to_ascii_lowercase();
+        let Ok(state) = self.lock() else {
+            return Vec::new();
+        };
+        state
+            .account
+            .pending_fanout_welcomes
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn take_pending_fanout_welcomes(
+        &self,
+        message_id_hex: &str,
+    ) -> StorageResult<Vec<nostrblue_protocol::marmot_types::MarmotOutboundWelcome>> {
+        let key = message_id_hex.trim().to_ascii_lowercase();
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        if let Some(welcomes) = state.account.pending_fanout_welcomes.remove(&key) {
+            state.save_account_for_tx();
+            state.mark_account_dirty();
+            Ok(welcomes)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn get_or_set_secondary_advertised_since(
+        &self,
+        dg_hex: &str,
+        ciphersuite: u16,
+        now_secs: u64,
+    ) -> StorageResult<u64> {
+        let key = (dg_hex.trim().to_ascii_lowercase(), ciphersuite);
+        let mut state = self.lock()?;
+        if let Some(&since) = state.account.secondary_advertised_since.get(&key) {
+            return Ok(since);
+        }
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        state.account.secondary_advertised_since.insert(key, now_secs);
+        state.mark_account_dirty();
+        Ok(now_secs)
+    }
+
+    pub fn clear_secondary_advertised_since(
+        &self,
+        dg_hex: &str,
+        ciphersuite: u16,
+    ) -> StorageResult<()> {
+        let key = (dg_hex.trim().to_ascii_lowercase(), ciphersuite);
+        let mut state = self.lock()?;
+        if state.account.secondary_advertised_since.contains_key(&key) {
+            state.ensure_writable()?;
+            state.save_account_for_tx();
+            state.account.secondary_advertised_since.remove(&key);
+            state.mark_account_dirty();
+        }
+        Ok(())
+    }
+
+    pub fn get_kp_published_relays(&self, ciphersuite: u16) -> Vec<String> {
+        let Ok(state) = self.lock() else {
+            return Vec::new();
+        };
+        state
+            .account
+            .kp_published_relays
+            .get(&ciphersuite)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_kp_published_relays(
+        &self,
+        ciphersuite: u16,
+        relays: Vec<String>,
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        if state.account.kp_published_relays.get(&ciphersuite) != Some(&relays) {
+            state.save_account_for_tx();
+            if relays.is_empty() {
+                state.account.kp_published_relays.remove(&ciphersuite);
+            } else {
+                state.account.kp_published_relays.insert(ciphersuite, relays);
+            }
+            state.mark_account_dirty();
+        }
+        Ok(())
+    }
+
+    pub fn list_group_recoveries(
+        &self,
+    ) -> StorageResult<Vec<partitions::StoredGroupRecoveryRecord>> {
+        let state = self.lock()?;
+        Ok(state.account.group_recoveries.clone())
+    }
+
+    pub fn upsert_group_recovery(
+        &self,
+        record: &partitions::StoredGroupRecoveryRecord,
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        if let Some(existing) = state.account.group_recoveries.iter_mut().find(|r| {
+            r.group_id_hex == record.group_id_hex
+                && r.role == record.role
+                && r.request_id == record.request_id
+        }) {
+            *existing = record.clone();
+        } else {
+            state.account.group_recoveries.push(record.clone());
+        }
+        state.mark_account_dirty();
+        Ok(())
+    }
+
+    pub fn delete_group_recovery(
+        &self,
+        group_id_hex: &str,
+        role: partitions::StoredGroupRecoveryRole,
+        request_id: &[u8; 32],
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let before = state.account.group_recoveries.len();
+        state.account.group_recoveries.retain(|r| {
+            !(r.group_id_hex == group_id_hex && r.role == role && &r.request_id == request_id)
+        });
+        if state.account.group_recoveries.len() != before {
+            state.save_account_for_tx();
+            state.mark_account_dirty();
+        }
+        Ok(())
+    }
+
+    pub fn delete_group_recoveries_for_group_role(
+        &self,
+        group_id_hex: &str,
+        role: partitions::StoredGroupRecoveryRole,
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let before = state.account.group_recoveries.len();
+        state
+            .account
+            .group_recoveries
+            .retain(|r| !(r.group_id_hex == group_id_hex && r.role == role));
+        if state.account.group_recoveries.len() != before {
+            state.save_account_for_tx();
+            state.mark_account_dirty();
+        }
+        Ok(())
+    }
+
     /// Read durable `marmot-app` pending-confirmation projection state for `gid`.
     pub fn get_group_confirmation(&self, gid: &GroupId) -> partitions::StoredGroupConfirmation {
         let Ok(state) = self.lock() else {
@@ -1668,6 +1883,148 @@ impl MarmotEngineStorage {
         state.dirty_group_anchors.clear();
         state.deleted_group_anchors.clear();
         Ok(ops)
+    }
+
+    /// Persist a newly adopted `0x8011` account ML-DSA-44 seed (`kind 478`).
+    pub fn set_ml_dsa_seed(&self, seed: [u8; 32]) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        state.account.ml_dsa_seed = Some(seed);
+        state.mark_account_dirty();
+        Ok(())
+    }
+
+    pub fn pq_seed_state(&self) -> StorageResult<partitions::StoredPqSeedState> {
+        let state = self.lock()?;
+        Ok(state.account.pq_seed_state.clone())
+    }
+
+    pub fn update_pq_seed_state<F, R>(&self, f: F) -> StorageResult<R>
+    where
+        F: FnOnce(&mut partitions::StoredPqSeedState) -> R,
+    {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        let res = f(&mut state.account.pq_seed_state);
+        state.mark_account_dirty();
+        Ok(res)
+    }
+
+    pub fn with_small_state_mut<F, R>(&self, f: F) -> StorageResult<R>
+    where
+        F: FnOnce(
+            &mut BTreeMap<(String, String), partitions::StoredSmallStateItem>,
+            &mut BTreeMap<(String, String), partitions::StoredSmallStateInviteDecision>,
+            &mut partitions::StoredSmallStateSchedule,
+        ) -> R,
+    {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        let acct = &mut state.account;
+        let res = f(
+            &mut acct.small_state_items,
+            &mut acct.small_state_invites,
+            &mut acct.small_state_schedule,
+        );
+        state.mark_account_dirty();
+        Ok(res)
+    }
+
+    pub fn with_sign_in_state_mut<F, R>(&self, f: F) -> StorageResult<R>
+    where
+        F: FnOnce(
+            &mut bool,
+            &mut BTreeMap<String, partitions::StoredUnrecognizedSignIn>,
+            &mut Vec<partitions::StoredCompromiseWarning>,
+        ) -> R,
+    {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        let acct = &mut state.account;
+        let res = f(
+            &mut acct.sign_in_baseline_taken,
+            &mut acct.unrecognized_sign_ins,
+            &mut acct.compromise_warnings,
+        );
+        state.mark_account_dirty();
+        Ok(res)
+    }
+
+    pub fn sign_in_alerts_raw(
+        &self,
+    ) -> StorageResult<(
+        Vec<partitions::StoredUnrecognizedSignIn>,
+        Vec<partitions::StoredCompromiseWarning>,
+    )> {
+        let state = self.lock()?;
+        Ok((
+            state.account.unrecognized_sign_ins.values().cloned().collect(),
+            state.account.compromise_warnings.clone(),
+        ))
+    }
+
+    pub fn local_push_v2_config(&self) -> StorageResult<Option<partitions::StoredLocalPushConfigV2>> {
+        let state = self.lock()?;
+        Ok(state.account.local_push_v2_config.clone())
+    }
+
+    pub fn set_local_push_v2_config(
+        &self,
+        cfg: Option<partitions::StoredLocalPushConfigV2>,
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        state.account.local_push_v2_config = cfg;
+        state.mark_account_dirty();
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn with_group_push_v2_mut<F, R>(&self, group_id: &GroupId, f: F) -> StorageResult<R>
+    where
+        F: FnOnce(
+            &mut BTreeMap<(String, u32, String, String), partitions::StoredPushTokenRecordV2>,
+            &mut BTreeMap<(String, u32, String, String), partitions::StoredPushTokenTombstoneV2>,
+            &mut Option<(String, String)>,
+        ) -> R,
+    {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let gid_bytes = group_id.as_slice().to_vec();
+        state.save_group_for_tx(&gid_bytes);
+        let partition = state.groups.entry(gid_bytes.clone()).or_default();
+        let res = f(
+            &mut partition.push_v2_tokens,
+            &mut partition.push_v2_tombstones,
+            &mut partition.push_v2_own_announced_binding,
+        );
+        state.mark_group_dirty(&gid_bytes);
+        Ok(res)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn list_group_push_v2_tokens(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<(
+        Vec<partitions::StoredPushTokenRecordV2>,
+        Vec<partitions::StoredPushTokenTombstoneV2>,
+        Option<(String, String)>,
+    )> {
+        let state = self.lock()?;
+        let Some(p) = state.groups.get(group_id.as_slice()) else {
+            return Ok((Vec::new(), Vec::new(), None));
+        };
+        Ok((
+            p.push_v2_tokens.values().cloned().collect(),
+            p.push_v2_tombstones.values().cloned().collect(),
+            p.push_v2_own_announced_binding.clone(),
+        ))
     }
 
     /// Re-mark partitions dirty after an external `commit_partition_ops` write

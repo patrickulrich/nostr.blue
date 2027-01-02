@@ -450,6 +450,165 @@ impl MdkAccountSession {
         Ok(needs)
     }
 
+    /// Evaluate automatic Post-Quantum (`0x0020`) `ReInit` upgrade scheduling
+    /// for one live non-device classical (`0x0001`) group (porting MDK
+    /// `reinit_auto_upgrade.rs` tiered state machine).
+    ///
+    /// Returns `Some(ReInitAutoUpgradeStep::RequestOffers)` or
+    /// `Some(ReInitAutoUpgradeStep::Commit)` when an action is due now.
+    pub(super) fn evaluate_reinit_auto_upgrade(
+        &self,
+        gid: &GroupId,
+        state: &mut GroupMaintenanceState,
+        seed: u64,
+        now_secs: u64,
+    ) -> (bool, Option<cgka_traits::maintenance::ReInitAutoUpgradeStep>) {
+        use cgka_traits::maintenance::{
+            ReInitAutoUpgrade, ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep,
+        };
+        const REINIT_OFFER_REREQUEST_SECS: u64 = 24 * 60 * 60;
+
+        if self.is_device_group_id(gid) {
+            return (false, None);
+        }
+        let Ok(engine) = self.engine() else {
+            return (false, None);
+        };
+        let Ok(current_suite) = engine.group_ciphersuite(gid) else {
+            return (false, None);
+        };
+        if u16::from(current_suite) != CIPHERSUITE_CLASSICAL_0X0001 {
+            let changed = state.reinit_auto_upgrade.take().is_some();
+            return (changed, None);
+        }
+        let own_bytes = self.pubkey.to_bytes();
+        let is_admin = engine
+            .admin_pubkeys(gid)
+            .ok()
+            .is_some_and(|admins| admins.iter().any(|a| a == &own_bytes));
+        if !is_admin {
+            let changed = state.reinit_auto_upgrade.take().is_some();
+            return (changed, None);
+        }
+        let Ok(target_suite) = Ciphersuite::try_from(CIPHERSUITE_PQ_0X0020) else {
+            return (false, None);
+        };
+        let Ok(readiness) = engine.reinit_readiness(gid, target_suite) else {
+            return (false, None);
+        };
+        let Ok(record) = self.storage.get_group(gid) else {
+            return (false, None);
+        };
+        let distinct_accounts: HashSet<&[u8]> = record
+            .members
+            .iter()
+            .map(|m| m.id.as_slice())
+            .collect();
+        // Tier 1 (1:1 DMs + notes to self): 30–300s stagger; Tier 2 (multi-member): 120–600s.
+        let (min_delay, span) = if distinct_accounts.len() <= 2 {
+            (30u64, 271u64)
+        } else {
+            (120u64, 481u64)
+        };
+        let delay = min_delay.saturating_add(seed % span);
+
+        let before = state.reinit_auto_upgrade.clone();
+        let next = if !readiness.all_capabilities_ready {
+            None
+        } else {
+            let cur = state
+                .reinit_auto_upgrade
+                .as_ref()
+                .filter(|c| c.target_ciphersuite == CIPHERSUITE_PQ_0X0020);
+            match cur {
+                Some(c)
+                    if readiness.all_offers_ready
+                        && c.step == ReInitAutoUpgradeStep::Commit =>
+                {
+                    Some(c.clone())
+                }
+                Some(c) if readiness.all_offers_ready => Some(ReInitAutoUpgrade {
+                    target_ciphersuite: CIPHERSUITE_PQ_0X0020,
+                    step: ReInitAutoUpgradeStep::Commit,
+                    due_at: MdkTimestamp(now_secs.saturating_add(delay)),
+                    request: c.request.clone(),
+                    undeliverable: None,
+                }),
+                None if readiness.all_offers_ready => Some(ReInitAutoUpgrade {
+                    target_ciphersuite: CIPHERSUITE_PQ_0X0020,
+                    step: ReInitAutoUpgradeStep::Commit,
+                    due_at: MdkTimestamp(now_secs.saturating_add(delay)),
+                    request: None,
+                    undeliverable: None,
+                }),
+                Some(c) if c.step == ReInitAutoUpgradeStep::Commit => Some(ReInitAutoUpgrade {
+                    target_ciphersuite: CIPHERSUITE_PQ_0X0020,
+                    step: ReInitAutoUpgradeStep::RequestOffers,
+                    due_at: MdkTimestamp(now_secs.saturating_add(delay)),
+                    request: None,
+                    undeliverable: None,
+                }),
+                Some(c)
+                    if c.request.as_ref().is_some_and(|r| {
+                        r.sent_at.is_some()
+                            && (r.epoch != record.epoch
+                                || now_secs.saturating_sub(r.sent_at.map(|t| t.0).unwrap_or(0))
+                                    >= REINIT_OFFER_REREQUEST_SECS)
+                    }) =>
+                {
+                    Some(ReInitAutoUpgrade {
+                        target_ciphersuite: CIPHERSUITE_PQ_0X0020,
+                        step: ReInitAutoUpgradeStep::RequestOffers,
+                        due_at: MdkTimestamp(now_secs.saturating_add(delay)),
+                        request: None,
+                        undeliverable: None,
+                    })
+                }
+                Some(c) => Some(c.clone()),
+                None => Some(ReInitAutoUpgrade {
+                    target_ciphersuite: CIPHERSUITE_PQ_0X0020,
+                    step: ReInitAutoUpgradeStep::RequestOffers,
+                    due_at: MdkTimestamp(now_secs.saturating_add(delay)),
+                    request: None,
+                    undeliverable: None,
+                }),
+            }
+        };
+
+        let mut action = None;
+        state.reinit_auto_upgrade = next;
+        if let Some(ref mut sched) = state.reinit_auto_upgrade
+            && now_secs >= sched.due_at.0
+        {
+            match sched.step {
+                ReInitAutoUpgradeStep::RequestOffers => {
+                    let already_sent_recently = sched.request.as_ref().is_some_and(|r| {
+                        r.epoch == record.epoch
+                            && r.sent_at.is_some_and(|t| {
+                                now_secs.saturating_sub(t.0) < REINIT_OFFER_REREQUEST_SECS
+                            })
+                    });
+                    if !already_sent_recently {
+                        sched.request = Some(ReInitAutoUpgradeRequest {
+                            request_id: format!("auto-{}-{now_secs}", record.epoch.0),
+                            epoch: record.epoch,
+                            sent_at: Some(MdkTimestamp(now_secs)),
+                        });
+                        sched.due_at =
+                            MdkTimestamp(now_secs.saturating_add(REINIT_OFFER_REREQUEST_SECS));
+                        action = Some(ReInitAutoUpgradeStep::RequestOffers);
+                    }
+                }
+                ReInitAutoUpgradeStep::Commit => {
+                    // Pace retries if commit publish defers.
+                    sched.due_at = MdkTimestamp(now_secs.saturating_add(300));
+                    action = Some(ReInitAutoUpgradeStep::Commit);
+                }
+            }
+        }
+        (state.reinit_auto_upgrade != before, action)
+    }
+
     /// Step 1 of external ratchet-tree (`0xF2E1`) PQ ReInit Phase 2: calls
     /// `Engine::prepare_reinit_phase2_reference` so the caller can upload the
     /// encrypted padded ratchet-tree blob to Blossom before committing `G_new`.

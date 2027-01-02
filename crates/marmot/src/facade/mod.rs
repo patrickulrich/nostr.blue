@@ -97,7 +97,7 @@ use cgka_traits::storage::{
 };
 use cgka_traits::transport::{Timestamp as MdkTimestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::transport_adapter::{
-    FanoutAcknowledgement, FanoutPendingKind, OutboundFanout, TransportEndpoint,
+    FanoutAcknowledgement, FanoutMlsState, FanoutPendingKind, OutboundFanout, TransportEndpoint,
     TransportEndpointFailure, TransportEndpointFailureKind, TransportPublishRequest,
     TransportPublishTarget,
 };
@@ -112,9 +112,9 @@ use cgka_traits::{
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use marmot_pairing::{
-    AccountKey, ExistingDeviceEvent, ExistingDevicePairing, KeyPackageEventId, KeyPackageRef,
-    NewDeviceConfirmation, NewDeviceEvent, NewDevicePairing, PairingMessage, PublishedKeyPackage,
-    SessionId, SignatureKey, SlotId,
+    AccountKey, CancelReason, EndReason, ExistingDeviceEvent, ExistingDevicePairing,
+    KeyPackageEventId, KeyPackageRef, NewDeviceConfirmation, NewDeviceEvent, NewDevicePairing,
+    PairingMessage, PublishedKeyPackage, SessionId, SignatureKey, SlotId,
 };
 use nostr::prelude::{
     Event, EventBuilder, FinalizeUnsignedEvent, Keys, Kind, PublicKey, Tag,
@@ -122,20 +122,24 @@ use nostr::prelude::{
 };
 use nostrblue_protocol::marmot_types::{
     AddMemberBundle, CIPHERSUITE_CLASSICAL_0X0001, CIPHERSUITE_PQ_0X0020, DecryptedMarmotMessage,
-    GroupLifecycle, KIND_INNER_SYSTEM, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE,
-    KIND_PRIVATE_KP_HANDOFF, KIND_PRIVATE_KP_REQUEST, KIND_REINIT_KP_OFFER,
-    KIND_REINIT_KP_REQUEST, KIND_SIBLING_WELCOME, KIND_WELCOME_RUMOR, LoadedMarmotPartitions,
-    MarmotAppInvalidation, MarmotAutoProposalItem, MarmotAutoPublishItem,
+    GroupLifecycle, KIND_ACCOUNT_PQ_SEED, KIND_INNER_SYSTEM, KIND_KEY_PACKAGE,
+    KIND_LEGACY_KEY_PACKAGE, KIND_MIP05_TOKEN_LIST, KIND_MIP05_TOKEN_REMOVAL,
+    KIND_MIP05_TOKEN_UPDATE, KIND_PRIVATE_KP_HANDOFF, KIND_PRIVATE_KP_REQUEST,
+    KIND_REINIT_KP_OFFER, KIND_REINIT_KP_REQUEST, KIND_SIBLING_WELCOME,
+    KIND_SMALL_STATE_BROADCAST_REQUEST, KIND_SMALL_STATE_UPDATE, KIND_WELCOME_RUMOR,
+    LoadedMarmotPartitions, MarmotAppInvalidation, MarmotAutoProposalItem, MarmotAutoPublishItem,
     MarmotCondemnedRatchetTreeBlob, MarmotConvergenceRelease, MarmotConvergenceResult,
     MarmotDeclinePendingResult, MarmotDeviceLinkResult, MarmotDiagnosticsSnapshot,
-    MarmotDrainedEffects, MarmotEncryptedAppResult, MarmotEpochPin, MarmotGroupAlert,
-    MarmotGroupMutationResult, MarmotGroupSummary, MarmotInboxIngestResult, MarmotInitResult,
+    MarmotDrainedEffects, MarmotEncryptedAppResult, MarmotEpochPin, MarmotFanoutAttemptResult,
+    MarmotGroupAlert, MarmotGroupMutationResult, MarmotGroupSummary, MarmotHistoryImportBatch,
+    MarmotHistoryImportProvenance, MarmotInboxIngestResult, MarmotInitResult,
     MarmotInspectedPeerKpSummary, MarmotLinkedDeviceInfo, MarmotMaintenancePlan,
-    MarmotMutationResult, MarmotOutboundWelcome, MarmotOutstandingSentWelcome,
-    MarmotOwnedKeyPackageHealth, MarmotPairingStatus, MarmotPeerPqKeyAlert,
-    MarmotPendingSiblingRatchetTreeJoin, MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar,
-    MarmotPreparedRatchetTreeBlob, MarmotProcessEventOutcome, MarmotProcessedEvent,
-    MarmotReinitPhase2Result, MarmotReinitReadiness, MarmotRejoinUnwrapped, MarmotSasEmoji,
+    MarmotMutationResult, MarmotOutboundRecoveryRumor, MarmotOutboundWelcome,
+    MarmotOutstandingSentWelcome, MarmotOwnedKeyPackageHealth, MarmotPairingStatus,
+    MarmotPeerPqKeyAlert, MarmotPendingOutboundFanout, MarmotPendingSiblingRatchetTreeJoin,
+    MarmotPendingWelcomeInfo, MarmotPreparedGroupAvatar, MarmotPreparedRatchetTreeBlob,
+    MarmotProcessEventOutcome, MarmotProcessedEvent, MarmotReinitPhase2Result,
+    MarmotReinitReadiness, MarmotRejoinStatusSnapshot, MarmotRejoinUnwrapped, MarmotSasEmoji,
     MarmotSiblingWelcomeCarrierRef, MarmotStagedCommitResult, MarmotSystemRowInvalidation,
     MAX_RATCHET_TREE_BLOB_SIZE_BYTES, StagedKeyPackageData, StoragePartitionOp,
     validate_nostr_relay_url,
@@ -162,7 +166,12 @@ pub mod key_packages;
 mod maintenance;
 mod messages;
 mod pairing;
+pub mod pq_seed;
+mod push_gossip;
+mod recovery;
 mod reinit;
+mod sign_in_alerts;
+pub mod small_state;
 mod welcomes;
 pub use history::KIND_HISTORY_DELIVERY;
 const OPERATED_CIPHERSUITE_IDS: [u16; 2] = [CIPHERSUITE_CLASSICAL_0X0001, CIPHERSUITE_PQ_0X0020];
@@ -366,6 +375,10 @@ impl PinnableWallClock {
         Self {
             pinned_secs: Arc::new(AtomicU64::new(secs)),
         }
+    }
+
+    fn pin(&self, secs: u64) {
+        self.pinned_secs.store(secs, Ordering::Release);
     }
 
     fn unpin(&self) {
@@ -659,7 +672,10 @@ pub struct MdkAccountSession {
     pending_pairing_device_group_id: Option<GroupId>,
     pairing_peer_ciphersuite: Option<Ciphersuite>,
     pairing_peer_slot: Option<(SessionId, String)>,
+    pairing_started_at: Option<u64>,
     in_flight_sibling_welcome_carriers: HashSet<Vec<u8>>,
+    build_clock: Option<PinnableWallClock>,
+    pq_seed_repeat_attempts: HashMap<String, u32>,
     last_known_now_secs: u64,
 }
 
@@ -736,6 +752,8 @@ impl MdkAccountSession {
         fresh.pending_pairing_device_group_id = self.pending_pairing_device_group_id.take();
         fresh.pairing_peer_ciphersuite = self.pairing_peer_ciphersuite.take();
         fresh.pairing_peer_slot = self.pairing_peer_slot.take();
+        fresh.pairing_started_at = self.pairing_started_at.take();
+        fresh.pq_seed_repeat_attempts = std::mem::take(&mut self.pq_seed_repeat_attempts);
         fresh.in_flight_sibling_welcome_carriers =
             std::mem::take(&mut self.in_flight_sibling_welcome_carriers);
         for (wid, entry) in self.pending_ratchet_tree_welcomes.drain() {
@@ -827,7 +845,10 @@ impl MdkAccountSession {
             pending_pairing_device_group_id: None,
             pairing_peer_ciphersuite: None,
             pairing_peer_slot: None,
+            pairing_started_at: None,
             in_flight_sibling_welcome_carriers: HashSet::new(),
+            build_clock: None,
+            pq_seed_repeat_attempts: HashMap::new(),
             last_known_now_secs: now_secs,
         };
 
@@ -1009,6 +1030,7 @@ impl MdkAccountSession {
                     let _ = engine.set_device_tag_group(Some(trusted_dg));
                 }
 
+                self.build_clock = Some(pinnable_clock);
                 self.engine = Some(engine);
                 let mut effects = self.drain_effects(self.last_known_now_secs)?;
                 self.retry_stashed_sibling_welcomes(self.last_known_now_secs, &mut effects);
@@ -1536,10 +1558,29 @@ impl MdkAccountSession {
                         }
                         if matches!(
                             inner_kind,
+                            KIND_MIP05_TOKEN_UPDATE
+                                | KIND_MIP05_TOKEN_LIST
+                                | KIND_MIP05_TOKEN_REMOVAL
+                        ) {
+                            self.handle_incoming_push_gossip(
+                                &group_id,
+                                inner_kind,
+                                &app_ev,
+                                now_secs,
+                                effects,
+                            );
+                            worker_ack_ids.push(message_id);
+                            continue;
+                        }
+                        if matches!(
+                            inner_kind,
                             KIND_PRIVATE_KP_REQUEST
                                 | KIND_PRIVATE_KP_HANDOFF
                                 | KIND_SIBLING_WELCOME
                                 | KIND_HISTORY_DELIVERY
+                                | KIND_SMALL_STATE_UPDATE
+                                | KIND_SMALL_STATE_BROADCAST_REQUEST
+                                | KIND_ACCOUNT_PQ_SEED
                         ) {
                             let is_trusted_dg = self
                                 .storage
@@ -1620,6 +1661,8 @@ impl MdkAccountSession {
                 } => {
                     effects.epoch_or_state_changed = true;
                     note_pq_scan(&group_id, false);
+                    let member_added =
+                        matches!(change, cgka_traits::engine::GroupStateChange::MemberAdded { .. });
                     if let Ok(mat) =
                         group_system_event_material(&group_id, epoch.0, actor.as_ref(), &change)
                     {
@@ -1651,6 +1694,10 @@ impl MdkAccountSession {
                                 .map(|id| hex::encode(id.as_slice())),
                             media_secret_hex: None,
                         });
+                    }
+                    self.prune_stale_push_tokens_for_group(&group_id, now_secs, effects);
+                    if member_added {
+                        self.emit_push_v2_snapshot_for_group(&group_id, None, now_secs, effects);
                     }
                 }
                 GroupEvent::AppMessageInvalidated {
@@ -1699,7 +1746,7 @@ impl MdkAccountSession {
                     effects.epoch_or_state_changed = true;
                     // Activate any freshly joined `0x800e` device group BEFORE
                     // `flush_owed_sibling_welcomes` runs at the end of `drain_effects`.
-                    self.activate_joined_device_group_if_needed(&group_id);
+                    self.activate_joined_device_group_if_needed(&group_id, now_secs);
                     let gid_hex = hex::encode(group_id.as_slice());
                     if !effects.joined_group_ids.contains(&gid_hex) {
                         effects.joined_group_ids.push(gid_hex.clone());
@@ -1792,6 +1839,9 @@ impl MdkAccountSession {
                         effects.unarchive_group_ids.push(gid_hex);
                     }
                     note_pq_scan(&group_id, true);
+                    if !is_device_group && !self.storage.get_group_confirmation(&group_id).is_unaccepted() {
+                        self.emit_push_v2_announce_for_group(&group_id, now_secs, effects);
+                    }
                 }
                 GroupEvent::LocalGroupCopyTerminated {
                     group_id,
@@ -1893,6 +1943,7 @@ impl MdkAccountSession {
                 | GroupEvent::GroupMemberLeavesRemoved { group_id, .. } => {
                     effects.epoch_or_state_changed = true;
                     note_pq_scan(&group_id, false);
+                    self.prune_stale_push_tokens_for_group(&group_id, now_secs, effects);
                 }
                 GroupEvent::QueuedIntentRefused {
                     group_id,

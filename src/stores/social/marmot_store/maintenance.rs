@@ -19,6 +19,10 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
     let Ok(pubkey_hex) = active_pubkey_hex() else {
         return;
     };
+    flush_pending_outbound_fanouts(session_gen).await;
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
     let _ = sweep_expired_messages_with_cold_prune(true).await;
 
     let plan = match call_marmot_engine(MarmotWorkerRequest::RunMaintenancePass { now_secs: now })
@@ -103,6 +107,7 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
             && let Ok(MarmotWorkerResponse::Mutation(m)) =
                 call_marmot_engine(MarmotWorkerRequest::MarkRatchetTreeBlobDeleted {
                     blob_sha256_hex: blob.blob_sha256_hex,
+                    now_secs: timestamp::now_secs(),
                 })
                 .await
             && let Err(e) = commit_partition_ops(&pubkey_hex, &m.partition_ops).await
@@ -111,12 +116,59 @@ pub async fn run_maintenance_pass_if_due(session_gen: u64, force: bool) {
         }
     }
 
-    // 3. Enforce canonical 6–7d KeyPackage periodic refresh, capability changes,
+    // 3. Publish validated Coordinator `kind 1159` group-recovery commits
+    //    (`SendIntent::RecoverMembers`) and deliver replacement Welcomes.
+    for (gid, staged_recovery) in plan.due_recovery_commits {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let lock = group_commit_lock(&gid);
+        let _guard = lock.lock().await;
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        if let Err(e) = finish_staged_commit_flow(&pubkey_hex, &gid, staged_recovery, session_gen)
+            .await
+        {
+            log::warn!("Coordinator recovery commit for {gid} deferred: {e}");
+        }
+    }
+
+    // 4. Execute automatic Post-Quantum (`0x0020`) `ReInit` upgrade steps
+    //    (paced to at most 1 action per pass by MDK maintenance planner).
+    for gid in plan.due_reinit_request_groups {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        if let Err(e) = request_reinit_key_packages(&gid).await {
+            log::debug!("Auto-ReInit kind-462 request for {gid} deferred: {e}");
+        }
+    }
+    for gid in plan.due_reinit_commit_groups {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        if let Err(e) = upgrade_group_to_post_quantum(&gid).await {
+            log::debug!("Auto-ReInit commit for {gid} deferred: {e}");
+        }
+    }
+
+    // 5. Enforce canonical 6–7d KeyPackage periodic refresh, capability changes,
     //    and post-forget immediate rotation.
     if auth_store::session_current(session_gen)
         && let Err(e) = ensure_key_package_published().await
     {
         log::debug!("Maintenance KeyPackage health refresh skipped: {e}");
+    }
+
+    // 6. Inspect own `kind 30443` slots on relays against trusted `0x800e`
+    //    roster to surface unrecognized sign-ins and compromise warnings.
+    let has_device_group = MARMOT_GROUPS.peek().iter().any(|g| g.is_device_group);
+    if auth_store::session_current(session_gen)
+        && has_device_group
+        && let Err(e) = check_sign_in_alerts().await
+    {
+        log::debug!("Maintenance sign-in slot check skipped: {e}");
     }
 }
 
@@ -132,6 +184,7 @@ pub async fn retry_group_hydration(mls_group_id_hex: &str) -> Result<(), String>
     }
     let res = match call_marmot_engine(MarmotWorkerRequest::RetryGroupHydration {
         mls_group_id_hex: mls_group_id_hex.to_string(),
+        now_secs: timestamp::now_secs(),
     })
     .await?
     {
@@ -163,6 +216,7 @@ pub async fn check_own_key_package_health() -> Result<MarmotOwnedKeyPackageHealt
     ensure_initialized_async().await?;
     match call_marmot_engine(MarmotWorkerRequest::CheckOwnKeyPackageHealth {
         now_secs: timestamp::now_secs(),
+        current_relays: fallback_group_relays(),
     })
     .await?
     {

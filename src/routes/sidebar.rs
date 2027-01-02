@@ -521,8 +521,15 @@ pub(super) fn SidebarNav() -> Element {
                     || !matches!(item, SidebarItem::Profile | SidebarItem::Settings)
             })
             .collect();
-    let pinned_items =
+    let mut pinned_items =
         sidebar_store::compute_page_items(&sidebar_visible, sidebar_slot_count, 0);
+    // Guarantee `/dms` (`SidebarItem::Messages`) is always accessible on the
+    // desktop sidebar whenever signed in, even if custom ordering pushed it
+    // past `sidebar_slot_count` (`P0-9`).
+    if auth.is_authenticated && !pinned_items.contains(&SidebarItem::Messages) {
+        let insert_at = pinned_items.len().min(3);
+        pinned_items.insert(insert_at, SidebarItem::Messages);
+    }
     let total_app_count = sidebar_visible.len();
 
     let is_home_page = matches!(current_route, Route::Home { .. });

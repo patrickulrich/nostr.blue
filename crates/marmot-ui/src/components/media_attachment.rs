@@ -5,21 +5,59 @@
 //! `use_drop` revocation and base64 data URIs on native), and provides 1-tap
 //! encrypted file download via `nostrblue_platform::download::save_bytes`.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use dioxus::prelude::*;
 use nostrblue_core::hooks::use_stale_guard;
 use nostrblue_core::lifecycle::marmot_ui_port;
 use nostrblue_core::stores::media::blossom_store;
 use nostrblue_core::utils::validation::{is_public_media_url, parse_http_url};
-use nostrblue_icons::{DownloadIcon, FileIcon, LockIcon, SpinnerIcon};
+use nostrblue_icons::{AlertTriangleIcon, DownloadIcon, FileIcon, LockIcon, SpinnerIcon};
 use nostrblue_platform::download::{create_object_url, revoke_object_url, save_bytes};
 use nostrblue_protocol::marmot_media::{
-    MarmotMediaAttachment, VerifiedMarmotMediaKind, sanitize_marmot_filename,
-    verify_marmot_media_for_inline,
+    MarmotAttachmentRiskReport, MarmotMediaAttachment, VerifiedMarmotMediaKind,
+    analyze_marmot_attachment, sanitize_marmot_filename,
 };
-use nostrblue_shared_ui::components::{Modal, ModalSize};
+use nostrblue_protocol::thumbhash::{DecodedThumbHash, decode_thumbhash_data_url};
+use nostrblue_shared_ui::components::{ConfirmModal, Modal, ModalSize};
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
+
+const THUMBHASH_CACHE_CAP: usize = 96;
+
+#[derive(Default)]
+struct BoundedThumbHashCache {
+    map: HashMap<String, Option<DecodedThumbHash>>,
+    order: VecDeque<String>,
+}
+
+static THUMBHASH_CACHE: LazyLock<Mutex<BoundedThumbHashCache>> =
+    LazyLock::new(|| Mutex::new(BoundedThumbHashCache::default()));
+
+fn cached_thumbhash_preview(raw: Option<&str>) -> Option<DecodedThumbHash> {
+    let key = raw?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Ok(cache) = THUMBHASH_CACHE.lock()
+        && let Some(hit) = cache.map.get(key)
+    {
+        return hit.clone();
+    }
+    let decoded = decode_thumbhash_data_url(key);
+    if let Ok(mut cache) = THUMBHASH_CACHE.lock() {
+        if !cache.map.contains_key(key) {
+            if cache.order.len() >= THUMBHASH_CACHE_CAP
+                && let Some(evicted) = cache.order.pop_front()
+            {
+                cache.map.remove(&evicted);
+            }
+            cache.order.push_back(key.to_string());
+        }
+        cache.map.insert(key.to_string(), decoded.clone());
+    }
+    decoded
+}
 
 /// Max automatic-decrypt attachment size (10 MiB); larger encrypted files stay
 /// click-to-decrypt so mobile/web RAM never spikes on big video drops.
@@ -96,6 +134,7 @@ enum MediaState {
     Loading,
     Ready {
         kind: VerifiedMarmotMediaKind,
+        risk_report: MarmotAttachmentRiskReport,
         src: Option<String>,
         is_object_url: bool,
         bytes: Arc<Vec<u8>>,
@@ -114,6 +153,7 @@ pub fn MarmotMediaAttachmentView(
     let toast = consume_toast();
     let mut state = use_signal(|| MediaState::Idle);
     let mut show_lightbox = use_signal(|| false);
+    let mut show_risk_save_confirm = use_signal(|| false);
     let mut last_att_key = use_signal(|| attachment.ciphertext_sha256.clone());
     let stale = use_stale_guard();
 
@@ -158,8 +198,9 @@ pub fn MarmotMediaAttachmentView(
                         if stale.is_stale(stamp) {
                             return;
                         }
-                        let verified_kind =
-                            verify_marmot_media_for_inline(&att.media_type, &bytes);
+                        let risk_report =
+                            analyze_marmot_attachment(&att.media_type, &att.filename, &bytes);
+                        let verified_kind = risk_report.verified_kind;
                         let (src, is_object_url) = if let Some(safe_mime) =
                             verified_kind.inline_mime()
                         {
@@ -177,6 +218,7 @@ pub fn MarmotMediaAttachmentView(
                         };
                         state.set(MediaState::Ready {
                             kind: verified_kind,
+                            risk_report,
                             src,
                             is_object_url,
                             bytes: Arc::new(bytes),
@@ -245,10 +287,11 @@ pub fn MarmotMediaAttachmentView(
     ));
 
     let filename = sanitize_marmot_filename(&attachment.filename);
-    let has_thumbhash = attachment
-        .thumbhash
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty());
+    let thumbhash_preview = if compact_emoji {
+        None
+    } else {
+        cached_thumbhash_preview(attachment.thumbhash.as_deref())
+    };
     let idle_label = if withhold_remote {
         "Encrypted attachment withheld (pending or blocked)".to_string()
     } else if !is_trusted_origin {
@@ -279,6 +322,34 @@ pub fn MarmotMediaAttachmentView(
                         LockIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
                     }
                 }
+            } else if let Some(ref th) = thumbhash_preview {
+                let ratio_style = format!(
+                    "aspect-ratio: {:.3};",
+                    th.aspect_ratio.clamp(0.4, 2.5)
+                );
+                rsx! {
+                    button {
+                        r#type: "button",
+                        disabled: withhold_remote,
+                        title: "{filename}",
+                        style: "{ratio_style}",
+                        class: "relative w-56 max-w-full max-h-64 overflow-hidden rounded-xl border border-border bg-muted/40 flex items-center justify-center cursor-pointer disabled:cursor-not-allowed group",
+                        onclick: move |_| {
+                            if !withhold_remote {
+                                trigger_decrypt();
+                            }
+                        },
+                        img {
+                            src: "{th.data_url}",
+                            alt: "Encrypted preview placeholder",
+                            class: "absolute inset-0 w-full h-full object-cover scale-110 blur-md opacity-90",
+                        }
+                        div { class: "relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-background/85 backdrop-blur-xs border border-border/80 text-xs font-medium text-foreground shadow-sm max-w-[90%]",
+                            LockIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
+                            span { class: "truncate", "{idle_label}" }
+                        }
+                    }
+                }
             } else {
                 rsx! {
                     button {
@@ -293,27 +364,46 @@ pub fn MarmotMediaAttachmentView(
                         },
                         LockIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
                         span { class: "truncate", "{idle_label}" }
-                        if has_thumbhash {
-                            span { class: "px-1.5 py-0.5 rounded bg-background/70 text-[10px] text-muted-foreground shrink-0",
-                                "Preview ready"
-                            }
+                    }
+                }
+            }
+        }
+        MediaState::Loading => {
+            if let Some(ref th) = thumbhash_preview {
+                let ratio_style = format!(
+                    "aspect-ratio: {:.3};",
+                    th.aspect_ratio.clamp(0.4, 2.5)
+                );
+                rsx! {
+                    div {
+                        style: "{ratio_style}",
+                        class: "relative w-56 max-w-full max-h-64 overflow-hidden rounded-xl border border-border bg-muted/40 flex items-center justify-center",
+                        img {
+                            src: "{th.data_url}",
+                            alt: "Decrypting encrypted image",
+                            class: "absolute inset-0 w-full h-full object-cover scale-110 blur-md opacity-85",
+                        }
+                        div { class: "relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-background/85 backdrop-blur-xs border border-border/80 text-xs text-foreground shadow-sm",
+                            SpinnerIcon { class: "w-3.5 h-3.5 animate-spin shrink-0".to_string() }
+                            span { class: "truncate", "Decrypting {filename}…" }
+                        }
+                    }
+                }
+            } else {
+                rsx! {
+                    div { class: if compact_emoji {
+                            "inline-flex items-center justify-center w-6 h-6 rounded bg-muted/60"
+                        } else {
+                            "inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-muted/40 text-xs text-muted-foreground"
+                        },
+                        SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                        if !compact_emoji {
+                            span { "Decrypting {filename}…" }
                         }
                     }
                 }
             }
         }
-        MediaState::Loading => rsx! {
-            div { class: if compact_emoji {
-                    "inline-flex items-center justify-center w-6 h-6 rounded bg-muted/60"
-                } else {
-                    "inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-muted/40 text-xs text-muted-foreground"
-                },
-                SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
-                if !compact_emoji {
-                    span { "Decrypting {filename}…" }
-                }
-            }
-        },
         MediaState::Failed(err) => {
             let err_msg = err.clone();
             rsx! {
@@ -333,9 +423,14 @@ pub fn MarmotMediaAttachmentView(
             }
         }
         MediaState::Ready {
-            kind, src, bytes, ..
+            kind,
+            risk_report,
+            src,
+            bytes,
+            ..
         } => {
             let bytes_arc = Arc::clone(bytes);
+            let risk_report = risk_report.clone();
             match (*kind, src.as_deref()) {
                 (VerifiedMarmotMediaKind::Image(safe_mime), Some(src_str)) => {
                     let src_owned = src_str.to_string();
@@ -454,21 +549,78 @@ pub fn MarmotMediaAttachmentView(
                 }
                 _ => {
                     let dl_bytes = Arc::clone(&bytes_arc);
-                    let dl_name = filename.clone();
+                    let dl_name = risk_report.sanitized_filename.clone();
+                    let dl_bytes_confirm = Arc::clone(&bytes_arc);
+                    let dl_name_confirm = risk_report.sanitized_filename.clone();
+                    let needs_confirm = risk_report.requires_save_confirmation;
+                    let risk_summary = risk_report
+                        .risks
+                        .iter()
+                        .map(|r| r.warning_text())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let detected_label = risk_report.detected_magic_label;
                     rsx! {
-                        div { class: "inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border border-border bg-card max-w-xs",
-                            FileIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
-                            span { class: "text-xs font-medium text-foreground truncate flex-1", "{filename}" }
-                            button {
-                                r#type: "button",
-                                class: "p-1.5 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer shrink-0",
-                                title: "Save file",
-                                onclick: move |_| {
-                                    if let Err(err) = save_bytes(&dl_name, &dl_bytes, "application/octet-stream") {
-                                        toast.error(format!("Download failed: {err}"), ToastOptions::new());
-                                    }
+                        div { class: "space-y-1.5 max-w-xs",
+                            div { class: if needs_confirm {
+                                    "inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border border-amber-500/45 bg-amber-500/10 max-w-xs"
+                                } else {
+                                    "inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border border-border bg-card max-w-xs"
                                 },
-                                DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                                if needs_confirm {
+                                    AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                                } else {
+                                    FileIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                                }
+                                div { class: "min-w-0 flex-1",
+                                    p { class: "text-xs font-medium text-foreground truncate", "{dl_name}" }
+                                    if let Some(magic) = detected_label {
+                                        p { class: "text-[10px] text-amber-700 dark:text-amber-300 truncate",
+                                            "Detected: {magic}"
+                                        }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-1.5 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer shrink-0",
+                                    title: if needs_confirm { "Review warning before saving" } else { "Save file" },
+                                    onclick: move |_| {
+                                        if needs_confirm {
+                                            show_risk_save_confirm.set(true);
+                                        } else if let Err(err) = save_bytes(&dl_name, &dl_bytes, "application/octet-stream") {
+                                            toast.error(format!("Download failed: {err}"), ToastOptions::new());
+                                        }
+                                    },
+                                    DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                            if needs_confirm {
+                                p { class: "text-[11px] text-amber-700 dark:text-amber-300 leading-snug",
+                                    "{risk_summary}"
+                                }
+                            }
+                            if *show_risk_save_confirm.read() {
+                                ConfirmModal {
+                                    title: "Potentially Unsafe Attachment".to_string(),
+                                    message: format!(
+                                        "{} Save sanitized file \"{}\" anyway?",
+                                        risk_summary, dl_name_confirm
+                                    ),
+                                    confirm_text: Some("Save Anyway".to_string()),
+                                    cancel_text: Some("Cancel".to_string()),
+                                    destructive: true,
+                                    on_cancel: move |_| show_risk_save_confirm.set(false),
+                                    on_confirm: move |_| {
+                                        show_risk_save_confirm.set(false);
+                                        if let Err(err) = save_bytes(
+                                            &dl_name_confirm,
+                                            &dl_bytes_confirm,
+                                            "application/octet-stream",
+                                        ) {
+                                            toast.error(format!("Download failed: {err}"), ToastOptions::new());
+                                        }
+                                    },
+                                }
                             }
                         }
                     }

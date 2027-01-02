@@ -1223,6 +1223,10 @@ pub struct OnboardingDiscovery {
     pub has_nip65_relays: bool,
     pub has_dm_relays: bool,
     pub has_blossom_servers: bool,
+    pub marmot_enabled: bool,
+    pub has_local_marmot_vault: bool,
+    pub has_marmot_key_packages: bool,
+    pub marmot_has_pq_kp: bool,
     pub profile_status: DiscoveryStatus,
     pub nip65_relays_status: DiscoveryStatus,
     pub dm_relays_status: DiscoveryStatus,
@@ -1230,6 +1234,7 @@ pub struct OnboardingDiscovery {
     pub contacts_status: DiscoveryStatus,
     pub prefs_status: DiscoveryStatus,
     pub funds_key_status: DiscoveryStatus,
+    pub marmot_kp_status: DiscoveryStatus,
 }
 
 impl OnboardingDiscovery {
@@ -1244,6 +1249,7 @@ impl OnboardingDiscovery {
             contacts_status: DiscoveryStatus::ConfirmedAbsent,
             prefs_status: DiscoveryStatus::ConfirmedAbsent,
             funds_key_status: DiscoveryStatus::ConfirmedAbsent,
+            marmot_kp_status: DiscoveryStatus::ConfirmedAbsent,
             ..Self::default()
         }
     }
@@ -1257,6 +1263,29 @@ impl OnboardingDiscovery {
             || self.has_bch_address
             || self.has_legacy_bch_wallet_event
             || self.has_legacy_mostro_mnemonic
+    }
+
+    /// Missing prerequisites required to run Marmot MLS cleanly.
+    /// Always empty when `self.marmot_enabled` is false so opted-out users
+    /// never see unsolicited Marmot warnings.
+    pub fn marmot_prerequisites_missing(&self) -> Vec<&'static str> {
+        if !self.marmot_enabled {
+            return Vec::new();
+        }
+        let mut missing = Vec::new();
+        if self.nip65_relays_status.is_confirmed_absent() {
+            missing.push("NIP-65 relays (kind 10002)");
+        }
+        if self.dm_relays_status.is_confirmed_absent() {
+            missing.push("DM / Welcome inbox relays (kind 10050)");
+        }
+        if self.blossom_servers_status.is_confirmed_absent() {
+            missing.push("Blossom media servers (kind 10063)");
+        }
+        if !self.has_local_marmot_vault || self.marmot_kp_status.is_confirmed_absent() {
+            missing.push("Device KeyPackages (kind 30443)");
+        }
+        missing
     }
 
     /// True when the returning user already has follows AND (when built-in
@@ -1286,13 +1315,15 @@ impl OnboardingDiscovery {
     }
 
     /// True only when at least one core Nostr network list or profile was
-    /// authoritatively confirmed absent (never triggers on timeout/fetch failure).
+    /// authoritatively confirmed absent (never triggers on timeout/fetch failure),
+    /// or when Marmot is opted in and missing a required prerequisite.
     pub fn has_missing_network_health(&self) -> bool {
         self.profile_status.is_confirmed_absent()
             || self.nip65_relays_status.is_confirmed_absent()
             || self.dm_relays_status.is_confirmed_absent()
             || self.blossom_servers_status.is_confirmed_absent()
             || self.contacts_status.is_confirmed_absent()
+            || !self.marmot_prerequisites_missing().is_empty()
     }
 }
 

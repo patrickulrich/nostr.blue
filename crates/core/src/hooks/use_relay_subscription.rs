@@ -182,6 +182,26 @@ pub fn use_relay_subscription_targets(
     use_relay_subscription_inner(None, close_opts, None, Some(targets), None, on_event);
 }
 
+/// Same as [`use_relay_subscription_targets`], associating the active
+/// per-relay subscriptions with a logical `RelayCursors` `holder_id` so EOSE
+/// frames observed by `NotificationDispatcher` advance that holder's cursors.
+#[allow(clippy::arc_with_non_send_sync)]
+pub fn use_relay_subscription_targets_holder(
+    holder_id: &'static str,
+    targets: Vec<(String, Vec<Filter>)>,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    on_event: impl FnMut(&nostr::event::Event) + 'static,
+) {
+    use_relay_subscription_inner(
+        None,
+        close_opts,
+        None,
+        Some(targets),
+        Some(holder_id),
+        on_event,
+    );
+}
+
 #[allow(clippy::arc_with_non_send_sync)]
 fn use_relay_subscription_inner(
     filter: Option<Filter>,

@@ -24,10 +24,15 @@ use nostr::nips::nip19::FromBech32;
 use nostr::prelude::PublicKey;
 use nostrblue_core::route_paths;
 use nostrblue_core::stores::profiles;
+use nostrblue_icons::AlertTriangleIcon;
 use nostrblue_platform::timestamp::now_secs;
 use nostrblue_platform::timezone::{local_iana_timezone, zoned_parts_from_utc};
 use nostrblue_protocol::format::truncate_pubkey;
-use nostrblue_shared_ui::components::LinkPreview;
+use nostrblue_protocol::marmot_link_safety::{
+    AutolinkSourceKind, LinkClass, LinkConfirmationReason, LinkDisplayHost, LinkVerdict,
+    evaluate_autolink_verdict, evaluate_link_verdict,
+};
+use nostrblue_shared_ui::components::{LinkPreview, Modal, ModalSize};
 
 /// Zero-allocation mention `p`-tag extractor using `marmot-markdown`'s exact
 /// AST traversal (automatically excluding inline code, fenced code blocks, and
@@ -193,6 +198,101 @@ fn collect_web_preview_urls(blocks: &[Block], out: &mut Vec<String>) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingExternalLinkConfirm {
+    canonical_url: String,
+    display_host: Option<LinkDisplayHost>,
+    reasons: Vec<LinkConfirmationReason>,
+}
+
+const MAX_LINK_LABEL_DEPTH: usize = 32;
+
+fn map_link_class(kind: LinkDestinationKind) -> LinkClass {
+    match kind {
+        LinkDestinationKind::Web => LinkClass::Web,
+        LinkDestinationKind::Contact => LinkClass::Contact,
+        LinkDestinationKind::Nostr => LinkClass::Nostr,
+        LinkDestinationKind::App => LinkClass::App,
+        LinkDestinationKind::Relative => LinkClass::Relative,
+        LinkDestinationKind::Unknown => LinkClass::Unknown,
+        LinkDestinationKind::Dangerous => LinkClass::Dangerous,
+        LinkDestinationKind::Sensitive => LinkClass::Sensitive,
+    }
+}
+
+fn collect_link_label(inlines: &[Inline], depth: usize, text: &mut String, plain: &mut bool) {
+    if depth > MAX_LINK_LABEL_DEPTH {
+        *plain = false;
+        return;
+    }
+    for inline in inlines {
+        match inline {
+            Inline::Text(t) | Inline::Code(t) => text.push_str(t),
+            Inline::Autolink { url, .. } => text.push_str(url),
+            Inline::Emph(ch) | Inline::Strong(ch) | Inline::Strikethrough(ch) => {
+                collect_link_label(ch, depth + 1, text, plain);
+            }
+            _ => *plain = false,
+        }
+    }
+}
+
+fn verdict_for_markdown_link(
+    dest: &str,
+    classification: LinkDestinationKind,
+    children: &[Inline],
+) -> LinkVerdict {
+    let mut text = String::new();
+    let mut plain = true;
+    collect_link_label(children, 0, &mut text, &mut plain);
+    evaluate_link_verdict(dest, map_link_class(classification), &text, plain)
+}
+
+fn verdict_for_autolink(
+    url: &str,
+    kind: AutolinkKind,
+    classification: LinkDestinationKind,
+) -> LinkVerdict {
+    let src_kind = match kind {
+        AutolinkKind::Uri => AutolinkSourceKind::Uri,
+        AutolinkKind::Email => AutolinkSourceKind::Email,
+        AutolinkKind::Www => AutolinkSourceKind::Www,
+    };
+    evaluate_autolink_verdict(url, src_kind, map_link_class(classification))
+}
+
+fn resolve_in_app_route(url: &str) -> Option<route_paths::RoutePath> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("marmot:")
+        .or_else(|| trimmed.strip_prefix("MARMOT:"))
+    {
+        let group_hex = rest
+            .trim_start_matches('/')
+            .strip_prefix("group/")
+            .or_else(|| rest.trim_start_matches('/').strip_prefix("chat/"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        return Some(route_paths::RoutePath::new(format!("/marmot/{group_hex}")));
+    }
+    let bare = trimmed
+        .strip_prefix("nostr:")
+        .or_else(|| trimmed.strip_prefix("NOSTR:"))
+        .unwrap_or(trimmed);
+    if let Ok(pk) = PublicKey::from_bech32(bare) {
+        return Some(route_paths::profile(&pk.to_hex()));
+    }
+    if let Ok(np) = nostr::nips::nip19::Nip19Profile::from_bech32(bare) {
+        return Some(route_paths::profile(&np.public_key.to_hex()));
+    }
+    let lower = bare.to_ascii_lowercase();
+    if lower.starts_with("note1") || lower.starts_with("nevent1") {
+        return Some(route_paths::note(bare));
+    }
+    None
+}
+
+#[cfg(test)]
 fn is_actionable_classification(kind: LinkDestinationKind) -> bool {
     matches!(
         kind,
@@ -263,11 +363,15 @@ fn render_nostr_entity_inline(entity: &NostrEntity, is_own: bool) -> Element {
     }
 }
 
-fn render_inlines(inlines: &[Inline], is_own: bool) -> Element {
+fn render_inlines(
+    inlines: &[Inline],
+    is_own: bool,
+    on_confirm_link: Callback<PendingExternalLinkConfirm>,
+) -> Element {
     let link_cls = if is_own {
-        "underline decoration-current/70 hover:opacity-85 break-all"
+        "underline decoration-current/70 hover:opacity-85 break-all cursor-pointer"
     } else {
-        "text-primary underline decoration-primary/50 hover:opacity-85 break-all"
+        "text-primary underline decoration-primary/50 hover:opacity-85 break-all cursor-pointer"
     };
     let code_cls = if is_own {
         "px-1 py-0.5 rounded bg-black/20 font-mono text-[12px]"
@@ -288,13 +392,13 @@ fn render_inlines(inlines: &[Inline], is_own: bool) -> Element {
                     code { key: "math-{idx}", class: "{code_cls}", "${expr}$" }
                 },
                 Inline::Emph(ch) => rsx! {
-                    em { key: "em-{idx}", {render_inlines(ch, is_own)} }
+                    em { key: "em-{idx}", {render_inlines(ch, is_own, on_confirm_link)} }
                 },
                 Inline::Strong(ch) => rsx! {
-                    strong { key: "strong-{idx}", {render_inlines(ch, is_own)} }
+                    strong { key: "strong-{idx}", {render_inlines(ch, is_own, on_confirm_link)} }
                 },
                 Inline::Strikethrough(ch) => rsx! {
-                    del { key: "del-{idx}", {render_inlines(ch, is_own)} }
+                    del { key: "del-{idx}", {render_inlines(ch, is_own, on_confirm_link)} }
                 },
                 Inline::Link {
                     dest,
@@ -302,38 +406,75 @@ fn render_inlines(inlines: &[Inline], is_own: bool) -> Element {
                     children,
                     classification,
                 } => {
-                    if is_actionable_classification(*classification) {
-                        let title_attr = title.as_deref().unwrap_or(dest.as_str());
-                        if *classification == LinkDestinationKind::Nostr {
-                            let bare = dest.strip_prefix("nostr:").unwrap_or(dest);
-                            rsx! {
-                                span { key: "nlink-{idx}", title: "{title_attr}",
-                                    {render_inlines(children, is_own)}
-                                    " ("
-                                    span { class: "font-mono text-[11px] opacity-80 break-all", "{bare}" }
-                                    ")"
+                    match verdict_for_markdown_link(dest, *classification, children) {
+                        LinkVerdict::InApp { url } => {
+                            if let Some(route) = resolve_in_app_route(&url) {
+                                rsx! {
+                                    Link {
+                                        key: "inapp-{idx}",
+                                        to: route,
+                                        class: "{link_cls}",
+                                        {render_inlines(children, is_own, on_confirm_link)}
+                                    }
                                 }
-                            }
-                        } else {
-                            rsx! {
-                                a {
-                                    key: "link-{idx}",
-                                    href: "{dest}",
-                                    title: "{title_attr}",
-                                    target: "_blank",
-                                    rel: "noopener noreferrer",
-                                    class: "{link_cls}",
-                                    {render_inlines(children, is_own)}
+                            } else {
+                                let bare = url.strip_prefix("nostr:").unwrap_or(&url);
+                                rsx! {
+                                    span { key: "nlink-{idx}",
+                                        {render_inlines(children, is_own, on_confirm_link)}
+                                        " ("
+                                        span { class: "font-mono text-[11px] opacity-80 break-all", "{bare}" }
+                                        ")"
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        // Dangerous / Sensitive (nsec!) / App / Relative / Unknown stay strictly inert.
-                        rsx! {
-                            span { key: "inert-link-{idx}", class: "opacity-85",
-                                {render_inlines(children, is_own)}
-                                if !dest.is_empty() {
-                                    " [{dest}]"
+                        LinkVerdict::External {
+                            url,
+                            display_host,
+                            confirmation_reasons,
+                        } => {
+                            let title_attr = title.as_deref().unwrap_or(url.as_str());
+                            if confirmation_reasons.is_empty() {
+                                rsx! {
+                                    a {
+                                        key: "link-{idx}",
+                                        href: "{url}",
+                                        title: "{title_attr}",
+                                        target: "_blank",
+                                        rel: "noopener noreferrer",
+                                        class: "{link_cls}",
+                                        {render_inlines(children, is_own, on_confirm_link)}
+                                    }
+                                }
+                            } else {
+                                let pending = PendingExternalLinkConfirm {
+                                    canonical_url: url.clone(),
+                                    display_host,
+                                    reasons: confirmation_reasons,
+                                };
+                                rsx! {
+                                    button {
+                                        key: "link-confirm-{idx}",
+                                        r#type: "button",
+                                        title: "Verify link destination before opening",
+                                        class: "{link_cls} inline text-left align-baseline bg-transparent border-0 p-0 font-inherit",
+                                        onclick: move |e| {
+                                            e.stop_propagation();
+                                            on_confirm_link.call(pending.clone());
+                                        },
+                                        {render_inlines(children, is_own, on_confirm_link)}
+                                    }
+                                }
+                            }
+                        }
+                        LinkVerdict::Inert => {
+                            rsx! {
+                                span { key: "inert-link-{idx}", class: "opacity-85",
+                                    {render_inlines(children, is_own, on_confirm_link)}
+                                    if !dest.is_empty() {
+                                        " [{dest}]"
+                                    }
                                 }
                             }
                         }
@@ -344,32 +485,61 @@ fn render_inlines(inlines: &[Inline], is_own: bool) -> Element {
                     kind,
                     classification,
                 } => {
-                    if is_actionable_classification(*classification) {
-                        let href = match kind {
-                            AutolinkKind::Www => format!("https://{url}"),
-                            AutolinkKind::Email => {
-                                if url.starts_with("mailto:") {
-                                    url.clone()
-                                } else {
-                                    format!("mailto:{url}")
+                    match verdict_for_autolink(url, *kind, *classification) {
+                        LinkVerdict::InApp { url: in_app_url } => {
+                            if let Some(route) = resolve_in_app_route(&in_app_url) {
+                                rsx! {
+                                    Link {
+                                        key: "auto-inapp-{idx}",
+                                        to: route,
+                                        class: "{link_cls}",
+                                        "{url}"
+                                    }
+                                }
+                            } else {
+                                rsx! { span { key: "auto-inapp-inert-{idx}", "{url}" } }
+                            }
+                        }
+                        LinkVerdict::External {
+                            url: canonical,
+                            display_host,
+                            confirmation_reasons,
+                        } => {
+                            if confirmation_reasons.is_empty() {
+                                rsx! {
+                                    a {
+                                        key: "auto-{idx}",
+                                        href: "{canonical}",
+                                        target: "_blank",
+                                        rel: "noopener noreferrer",
+                                        class: "{link_cls}",
+                                        "{url}"
+                                    }
+                                }
+                            } else {
+                                let pending = PendingExternalLinkConfirm {
+                                    canonical_url: canonical,
+                                    display_host,
+                                    reasons: confirmation_reasons,
+                                };
+                                rsx! {
+                                    button {
+                                        key: "auto-confirm-{idx}",
+                                        r#type: "button",
+                                        title: "Verify link destination before opening",
+                                        class: "{link_cls} inline text-left align-baseline bg-transparent border-0 p-0 font-inherit",
+                                        onclick: move |e| {
+                                            e.stop_propagation();
+                                            on_confirm_link.call(pending.clone());
+                                        },
+                                        "{url}"
+                                    }
                                 }
                             }
-                            AutolinkKind::Uri => url.clone(),
-                        };
-                        rsx! {
-                            a {
-                                key: "auto-{idx}",
-                                href: "{href}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "{link_cls}",
-                                "{url}"
-                            }
                         }
-                    } else {
-                        rsx! {
+                        LinkVerdict::Inert => rsx! {
                             span { key: "inert-auto-{idx}", "{url}" }
-                        }
+                        },
                     }
                 }
                 Inline::Image {
@@ -378,28 +548,45 @@ fn render_inlines(inlines: &[Inline], is_own: bool) -> Element {
                     classification,
                     ..
                 } => {
-                    // Never auto-fetch untrusted remote images inside encrypted chats.
-                    if *classification == LinkDestinationKind::Web {
-                        rsx! {
-                            a {
-                                key: "img-inert-{idx}",
-                                href: "{dest}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "{link_cls} text-xs",
-                                "[image: "
-                                if alt.is_empty() { "{dest}" } else { {render_inlines(alt, is_own)} }
-                                "]"
+                    // Never auto-fetch untrusted remote images inside encrypted chats;
+                    // route web image destinations through the exact same R4 confirmation verdict.
+                    match verdict_for_markdown_link(dest, *classification, alt) {
+                        LinkVerdict::External {
+                            url: canonical,
+                            display_host,
+                            confirmation_reasons,
+                        } if *classification == LinkDestinationKind::Web => {
+                            let pending = PendingExternalLinkConfirm {
+                                canonical_url: canonical,
+                                display_host,
+                                reasons: if confirmation_reasons.is_empty() {
+                                    vec![LinkConfirmationReason::LabelNotUrl]
+                                } else {
+                                    confirmation_reasons
+                                },
+                            };
+                            rsx! {
+                                button {
+                                    key: "img-inert-{idx}",
+                                    r#type: "button",
+                                    class: "{link_cls} text-xs inline bg-transparent border-0 p-0",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        on_confirm_link.call(pending.clone());
+                                    },
+                                    "[image: "
+                                    if alt.is_empty() { "{dest}" } else { {render_inlines(alt, is_own, on_confirm_link)} }
+                                    "]"
+                                }
                             }
                         }
-                    } else {
-                        rsx! {
+                        _ => rsx! {
                             span { key: "img-text-{idx}", class: "text-xs opacity-85",
                                 "[image: "
-                                if alt.is_empty() { "{dest}" } else { {render_inlines(alt, is_own)} }
+                                if alt.is_empty() { "{dest}" } else { {render_inlines(alt, is_own, on_confirm_link)} }
                                 "]"
                             }
-                        }
+                        },
                     }
                 }
                 Inline::NostrMention(entity) | Inline::NostrUri(entity) => rsx! {
@@ -434,7 +621,11 @@ fn alignment_class(align: Alignment) -> &'static str {
     }
 }
 
-fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
+fn render_blocks(
+    blocks: &[Block],
+    is_own: bool,
+    on_confirm_link: Callback<PendingExternalLinkConfirm>,
+) -> Element {
     let quote_cls = if is_own {
         "border-l-2 border-current/45 pl-2.5 my-1 opacity-90 space-y-1"
     } else {
@@ -452,7 +643,7 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                 match block {
                     Block::Paragraph { inlines } => rsx! {
                         p { key: "p-{idx}", class: "whitespace-pre-wrap break-words",
-                            {render_inlines(inlines, is_own)}
+                            {render_inlines(inlines, is_own, on_confirm_link)}
                         }
                     },
                     Block::Heading { level, inlines } => {
@@ -463,7 +654,7 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                         };
                         rsx! {
                             p { key: "h-{idx}", class: "{cls}",
-                                {render_inlines(inlines, is_own)}
+                                {render_inlines(inlines, is_own, on_confirm_link)}
                             }
                         }
                     }
@@ -482,7 +673,7 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                     },
                     Block::BlockQuote { blocks: inner, .. } => rsx! {
                         blockquote { key: "bq-{idx}", class: "{quote_cls}",
-                            {render_blocks(inner, is_own)}
+                            {render_blocks(inner, is_own, on_confirm_link)}
                         }
                     },
                     Block::List { kind, items, .. } => {
@@ -497,7 +688,7 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                                                     if checked { "[x]" } else { "[ ]" }
                                                 }
                                             }
-                                            {render_blocks(&item.blocks, is_own)}
+                                            {render_blocks(&item.blocks, is_own, on_confirm_link)}
                                         }
                                     }
                                 }
@@ -512,7 +703,7 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                                                     if checked { "[x]" } else { "[ ]" }
                                                 }
                                             }
-                                            {render_blocks(&item.blocks, is_own)}
+                                            {render_blocks(&item.blocks, is_own, on_confirm_link)}
                                         }
                                     }
                                 }
@@ -536,7 +727,7 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                                                         "px-2 py-1 font-semibold {}",
                                                         alignment_class(alignments.get(ci).copied().unwrap_or(Alignment::None))
                                                     ),
-                                                    {render_inlines(&cell.inlines, is_own)}
+                                                    {render_inlines(&cell.inlines, is_own, on_confirm_link)}
                                                 }
                                             }
                                         }
@@ -552,7 +743,7 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                                                         "px-2 py-1 {}",
                                                         alignment_class(alignments.get(ci).copied().unwrap_or(Alignment::None))
                                                     ),
-                                                    {render_inlines(&cell.inlines, is_own)}
+                                                    {render_inlines(&cell.inlines, is_own, on_confirm_link)}
                                                 }
                                             }
                                         }
@@ -575,11 +766,11 @@ fn render_blocks(blocks: &[Block], is_own: bool) -> Element {
                                 if summary.is_empty() {
                                     "Details"
                                 } else {
-                                    {render_inlines(summary, is_own)}
+                                    {render_inlines(summary, is_own, on_confirm_link)}
                                 }
                             }
                             div { class: "pt-1.5",
-                                {render_blocks(body, is_own)}
+                                {render_blocks(body, is_own, on_confirm_link)}
                             }
                         }
                     },
@@ -597,15 +788,23 @@ pub fn MarmotMarkdownView(
     #[props(default = false)] withhold_remote: bool,
     #[props(default = false)] link_previews_enabled: bool,
 ) -> Element {
+    let mut pending_confirm: Signal<Option<PendingExternalLinkConfirm>> = use_signal(|| None);
+    let confirm_open = use_memo(move || pending_confirm.read().is_some());
+    let on_confirm_link = use_callback(move |req: PendingExternalLinkConfirm| {
+        pending_confirm.set(Some(req));
+    });
+
     let doc: Document = marmot_markdown::parse(&body);
     let mut preview_urls: Vec<String> = Vec::new();
     if !withhold_remote && link_previews_enabled {
         collect_web_preview_urls(&doc.blocks, &mut preview_urls);
     }
 
+    let pending_snap = pending_confirm.read().clone();
+
     rsx! {
         div { class: "space-y-1.5",
-            {render_blocks(&doc.blocks, is_own)}
+            {render_blocks(&doc.blocks, is_own, on_confirm_link)}
             if !preview_urls.is_empty() {
                 div { class: "space-y-1.5 pt-1",
                     for url in preview_urls {
@@ -613,6 +812,63 @@ pub fn MarmotMarkdownView(
                             key: "lp-{url}",
                             url: url.clone(),
                             author_pubkey: Some(sender_pubkey_hex.clone()),
+                        }
+                    }
+                }
+            }
+            if let Some(req) = pending_snap {
+                Modal {
+                    open: confirm_open,
+                    on_close: move |_| pending_confirm.set(None),
+                    title: Some("Verify External Link".to_string()),
+                    size: Some(ModalSize::Md),
+                    div { class: "p-4 space-y-3.5 text-foreground",
+                        div { class: "flex items-start gap-2.5 p-3 rounded-xl border border-amber-500/35 bg-amber-500/10 text-xs",
+                            AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0 mt-0.5".to_string() }
+                            div { class: "space-y-1 min-w-0",
+                                p { class: "font-semibold text-foreground", "Check where this link goes before opening" }
+                                ul { class: "list-disc pl-4 space-y-0.5 text-muted-foreground",
+                                    for reason in &req.reasons {
+                                        li { "{reason.description()}" }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref host) = req.display_host {
+                            div { class: "rounded-xl border border-border bg-muted/40 p-3 space-y-1 text-xs",
+                                div { class: "flex items-center justify-between gap-2",
+                                    span { class: "text-muted-foreground", "Destination host (ASCII)" }
+                                    code { class: "font-mono font-semibold text-foreground break-all", "{host.ascii}" }
+                                }
+                                if host.unicode != host.ascii {
+                                    div { class: "flex items-center justify-between gap-2",
+                                        span { class: "text-muted-foreground", "Unicode rendering" }
+                                        code { class: "font-mono text-amber-700 dark:text-amber-300 break-all", "{host.unicode}" }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "space-y-1",
+                            p { class: "text-[11px] font-semibold text-muted-foreground", "Full canonical URL" }
+                            div { class: "max-h-28 overflow-y-auto rounded-xl border border-border bg-background px-3 py-2 font-mono text-[11px] break-all select-all text-foreground",
+                                "{req.canonical_url}"
+                            }
+                        }
+                        div { class: "flex items-center justify-end gap-2 pt-1",
+                            button {
+                                r#type: "button",
+                                class: "px-3.5 py-2 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                                onclick: move |_| pending_confirm.set(None),
+                                "Cancel"
+                            }
+                            a {
+                                href: "{req.canonical_url}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground hover:opacity-90 text-xs font-semibold cursor-pointer",
+                                onclick: move |_| pending_confirm.set(None),
+                                "Open Link"
+                            }
                         }
                     }
                 }

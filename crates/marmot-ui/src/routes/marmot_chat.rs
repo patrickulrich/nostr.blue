@@ -10,12 +10,14 @@ use base64::Engine as _;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use nostrblue_core::hooks::{
-    FileSpec, PickedFile, use_file_picker, use_mute_block_cache, use_stale_guard,
+    FileSpec, PickedFile, compute_chat_tail_window, use_file_picker, use_mute_block_cache,
+    use_stale_guard,
 };
 use nostrblue_core::lifecycle::{
     ACTIVE_MLS_GROUP, CALL_OVERLAY_ACTIVE, MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER,
-    MARMOT_GROUPS, MARMOT_MESSAGES, MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS,
-    MarmotDeclineInviteOutcome, MarmotPendingSendState, marmot_ui_port,
+    MARMOT_GROUPS, MARMOT_HISTORY_NOTICES, MARMOT_IMPORT_STATE, MARMOT_MESSAGES,
+    MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS, MARMOT_REJOIN_STATUS, MarmotDeclineInviteOutcome,
+    MarmotGroupRejoinStatus, MarmotPendingSendState, marmot_ui_port,
 };
 use nostrblue_core::route_paths;
 use nostrblue_core::stores::entity_store::EntityStoreExt;
@@ -45,6 +47,7 @@ use nostrblue_shared_ui::components::{
     EmojiPicker, Modal, ModalSize, Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle,
     UserAvatar,
 };
+use nostrblue_ui::ConfirmModal;
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
 use crate::components::event_inspector_modal::{
@@ -88,6 +91,7 @@ struct MarmotChatActions {
     on_reaction_details: Callback<Vec<ReactionEntry>>,
     on_delete: Callback<DecryptedMarmotMessage>,
     on_report: Callback<DecryptedMarmotMessage>,
+    on_forward: Callback<DecryptedMarmotMessage>,
 }
 
 async fn upload_picked_files(
@@ -100,8 +104,8 @@ async fn upload_picked_files(
     let Some(port) = marmot_ui_port() else {
         return 0;
     };
-    let mut uploaded = 0usize;
-    for (idx, file) in files.into_iter().enumerate() {
+    let mut batch: Vec<(Vec<u8>, String, String)> = Vec::new();
+    for file in files {
         if file.bytes.is_empty() {
             continue;
         }
@@ -113,33 +117,25 @@ async fn upload_picked_files(
             );
             continue;
         }
-        let file_caption = if idx == 0 {
-            caption.clone()
-        } else {
-            String::new()
-        };
-        let file_reply = if idx == 0 { reply_id.clone() } else { None };
-        match port
-            .send_group_media(
-                gid.clone(),
-                file.bytes,
-                file.mime_type,
-                file.name.clone(),
-                file_caption,
-                file_reply,
-            )
-            .await
-        {
-            Ok(_) => uploaded += 1,
-            Err(e) => {
-                toast.error(
-                    format!("Encrypted upload failed ({}): {e}", file.name),
-                    ToastOptions::new(),
-                );
-            }
+        batch.push((file.bytes, file.name, file.mime_type));
+    }
+    if batch.is_empty() {
+        return 0;
+    }
+    let count = batch.len();
+    match port
+        .send_group_media_batch(gid, batch, caption, reply_id)
+        .await
+    {
+        Ok(_) => count,
+        Err(e) => {
+            toast.error(
+                format!("Encrypted upload failed: {e}"),
+                ToastOptions::new(),
+            );
+            0
         }
     }
-    uploaded
 }
 
 /// Route `/marmot/:group_id`:
@@ -183,17 +179,21 @@ pub fn MarmotChatWorkspace(
     let (_, blocked_users_sig, _) = use_mute_block_cache();
     let mut invite_decision_busy = use_signal(|| false);
     let mut decline_admin_step_down_count: Signal<Option<usize>> = use_signal(|| None);
+    let mut show_reset_local_confirm = use_signal(|| false);
+    let mut rejoin_retry_busy = use_signal(|| false);
     let mut decline_admin_depletion = use_signal(|| false);
 
-    // Ensure engine initialization completes when landing directly on `/marmot/:group_id`.
+    // Ensure engine initialization completes when landing directly on `/marmot/:group_id`
+    // ONLY if Marmot is opted in (`P0-9`).
+    let marmot_opted_in = *nostrblue_core::lifecycle::MARMOT_OPTED_IN.read();
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let relays_applied = *relay::USER_RELAYS_APPLIED.read();
     let mut init_settled = use_signal(|| false);
     let init_guard = use_stale_guard();
     use_effect(use_reactive(
-        (&is_auth, &has_signer, &relays_applied),
-        move |(authed, signer_ready, relays_ready)| {
-            if !authed || !signer_ready || !relays_ready {
+        (&is_auth, &has_signer, &relays_applied, &marmot_opted_in),
+        move |(authed, signer_ready, relays_ready, opted_in)| {
+            if !authed || !signer_ready || !relays_ready || !opted_in {
                 return;
             }
             let stamp = init_guard.bump();
@@ -232,14 +232,21 @@ pub fn MarmotChatWorkspace(
     let mut reaction_details_target: Signal<Option<Vec<ReactionEntry>>> = use_signal(|| None);
     let mut delete_confirm_target: Signal<Option<DecryptedMarmotMessage>> = use_signal(|| None);
     let mut report_target: Signal<Option<DecryptedMarmotMessage>> = use_signal(|| None);
+    let mut forward_target: Signal<Option<DecryptedMarmotMessage>> = use_signal(|| None);
+    let forward_open = use_memo(move || forward_target.read().is_some());
+    let mut forwarding_busy = use_signal(|| false);
+    let mut unread_cutoff_ts: Signal<Option<u64>> = use_signal(|| None);
+    let mut unread_pill_dismissed = use_signal(|| false);
 
-    // Track ACTIVE_MLS_GROUP & mark room read on open / reactive group_id switch.
+    // Track ACTIVE_MLS_GROUP, capture prior last-read boundary for the unread divider,
+    // and mark room read on open / reactive group_id switch.
     use_effect(move || {
         let gid = group_id.read().to_ascii_lowercase();
         *ACTIVE_MLS_GROUP.write() = Some(gid.clone());
         reply_target.set(None);
         edit_target.set(None);
         thread_root_id.set(None);
+        forward_target.set(None);
         decline_admin_step_down_count.set(None);
         decline_admin_depletion.set(false);
         visible_limit.set(100);
@@ -247,8 +254,13 @@ pub fn MarmotChatWorkspace(
         search_query.set(String::new());
         active_search_idx.set(0);
         pending_scroll_el_id.set(None);
+        unread_pill_dismissed.set(false);
         if let Some(port) = marmot_ui_port() {
+            let prev_read = port.group_last_read_ts(&gid);
+            unread_cutoff_ts.set((prev_read > 0).then_some(prev_read));
             port.mark_group_read(&gid);
+        } else {
+            unread_cutoff_ts.set(None);
         }
     });
     use_drop(move || {
@@ -382,6 +394,9 @@ pub fn MarmotChatWorkspace(
     let on_report = use_callback(move |msg: DecryptedMarmotMessage| {
         report_target.set(Some(msg));
     });
+    let on_forward = use_callback(move |msg: DecryptedMarmotMessage| {
+        forward_target.set(Some(msg));
+    });
     use_context_provider(|| MarmotChatActions {
         on_reply,
         on_edit,
@@ -393,6 +408,7 @@ pub fn MarmotChatWorkspace(
         on_reaction_details,
         on_delete,
         on_report,
+        on_forward,
     });
 
     let gid_lower = group_id.read().to_ascii_lowercase();
@@ -440,20 +456,80 @@ pub fn MarmotChatWorkspace(
         .resolve()
         .get_tracked(&canonical_gid)
         .unwrap_or_default();
+    let history_notices = MARMOT_HISTORY_NOTICES
+        .resolve()
+        .get_tracked(&canonical_gid)
+        .unwrap_or_default();
+    let rejoin_status = MARMOT_REJOIN_STATUS
+        .resolve()
+        .get_tracked(&canonical_gid)
+        .unwrap_or_default();
+    let import_state = MARMOT_IMPORT_STATE
+        .resolve()
+        .get_tracked(&canonical_gid.to_ascii_lowercase())
+        .unwrap_or_default();
+    let imported_first_ids: std::collections::HashMap<String, String> = {
+        let mut map = std::collections::HashMap::new();
+        for batch in &import_state.batches {
+            if let Some(first_id) = batch.message_ids.first() {
+                let label = match &batch.provenance {
+                    nostrblue_protocol::marmot_types::MarmotHistoryImportProvenance::Device {
+                        label,
+                        ..
+                    } => match label {
+                        Some(l) if !l.trim().is_empty() => format!("Imported from {l}"),
+                        _ => "Imported from linked device".to_string(),
+                    },
+                    nostrblue_protocol::marmot_types::MarmotHistoryImportProvenance::AnotherDevice => {
+                        "Imported from another device".to_string()
+                    }
+                    nostrblue_protocol::marmot_types::MarmotHistoryImportProvenance::Backup => {
+                        "Restored from backup".to_string()
+                    }
+                };
+                map.entry(first_id.to_ascii_lowercase()).or_insert(label);
+            }
+        }
+        map
+    };
     let pending_sends = MARMOT_PENDING_SENDS
         .resolve()
         .get_tracked(&canonical_gid)
         .unwrap_or_default();
     let total_visible = index.visible.len();
     let lim = *visible_limit.read();
-    let start_idx = total_visible.saturating_sub(lim);
-    let page_messages = index.visible[start_idx..].to_vec();
+    let (tail_range, hidden_older_count) = compute_chat_tail_window(total_visible, lim);
+    let start_idx = tail_range.start;
+    let page_messages = index.visible[tail_range].to_vec();
     let tail_key = page_messages.last().map(|m| m.event_id.clone());
     let has_older_persisted = MARMOT_GROUP_HAS_OLDER
         .resolve()
         .get_tracked(&canonical_gid)
         .unwrap_or(false);
-    let has_more = start_idx > 0 || has_older_persisted;
+    let has_more = hidden_older_count > 0 || has_older_persisted;
+
+    // Unread boundary divider & jump-to-unread target captured at chat open.
+    let unread_cutoff = *unread_cutoff_ts.read();
+    let (first_unread_event_id, unread_entry_count): (Option<String>, usize) = match unread_cutoff {
+        Some(cutoff) => {
+            let mut first_id = None;
+            let mut count = 0usize;
+            for m in &index.visible {
+                if m.kind != KIND_INNER_SYSTEM
+                    && !m.is_content_scrubbed()
+                    && m.created_at > cutoff
+                    && (our_pk.is_empty() || !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk))
+                {
+                    if first_id.is_none() {
+                        first_id = Some(m.event_id.clone());
+                    }
+                    count += 1;
+                }
+            }
+            (first_id, count)
+        }
+        None => (None, 0),
+    };
 
     let display_title = resolve_group_display_title(&group, &our_pk);
     let is_admin = !our_pk.is_empty()
@@ -527,7 +603,7 @@ pub fn MarmotChatWorkspace(
         None
     };
     let visible_ids_for_jump: Vec<String> = index.visible.iter().map(|m| m.event_id.clone()).collect();
-    let jump_to_marmot_hit = move |target_id: String, all_ids: &[String]| {
+    let mut jump_to_marmot_hit = move |target_id: String, all_ids: &[String]| {
         if let Some(pos) = all_ids.iter().position(|id| id == &target_id) {
             let needed = all_ids.len().saturating_sub(pos).saturating_add(10);
             if needed > *visible_limit.peek() {
@@ -1000,29 +1076,68 @@ pub fn MarmotChatWorkspace(
                                     }
                                     div { class: "flex items-center gap-1.5 shrink-0",
                                         if kind_str == "unrecoverable" {
+                                            match rejoin_status {
+                                                MarmotGroupRejoinStatus::Pending { attempts } => rsx! {
+                                                    span { class: "px-2 py-0.5 rounded-md bg-background/60 text-foreground text-[11px] font-medium",
+                                                        "Rejoining automatically… (attempt {attempts})"
+                                                    }
+                                                },
+                                                MarmotGroupRejoinStatus::Parked { attempts } => {
+                                                    let gid_retry = gid_action.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *rejoin_retry_busy.read(),
+                                                            class: "px-2 py-0.5 rounded-md bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                                            onclick: move |_| {
+                                                                let gid = gid_retry.clone();
+                                                                let toast = toast;
+                                                                rejoin_retry_busy.set(true);
+                                                                spawn(async move {
+                                                                    if let Some(port) = marmot_ui_port() {
+                                                                        match port.retry_group_rejoin(gid).await {
+                                                                            Ok(_) => toast.info("Automatic rejoin requested from group admins".to_string(), ToastOptions::new()),
+                                                                            Err(e) => toast.error(format!("Rejoin request failed: {e}"), ToastOptions::new()),
+                                                                        }
+                                                                    }
+                                                                    rejoin_retry_busy.set(false);
+                                                                });
+                                                            },
+                                                            "Retry Rejoin ({attempts})"
+                                                        }
+                                                    }
+                                                }
+                                                MarmotGroupRejoinStatus::Inactive => {
+                                                    let gid_retry = gid_action.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *rejoin_retry_busy.read(),
+                                                            class: "px-2 py-0.5 rounded-md bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                                            onclick: move |_| {
+                                                                let gid = gid_retry.clone();
+                                                                let toast = toast;
+                                                                rejoin_retry_busy.set(true);
+                                                                spawn(async move {
+                                                                    if let Some(port) = marmot_ui_port() {
+                                                                        match port.retry_group_rejoin(gid).await {
+                                                                            Ok(_) => toast.info("Automatic rejoin requested from group admins".to_string(), ToastOptions::new()),
+                                                                            Err(e) => toast.error(format!("Rejoin request failed: {e}"), ToastOptions::new()),
+                                                                        }
+                                                                    }
+                                                                    rejoin_retry_busy.set(false);
+                                                                });
+                                                            },
+                                                            "Request Auto-Rejoin"
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             button {
                                                 r#type: "button",
-                                                class: "px-2 py-0.5 rounded-md bg-destructive text-destructive-foreground text-[11px] font-semibold cursor-pointer",
+                                                class: "px-2 py-0.5 rounded-md border border-destructive/40 text-destructive text-[11px] font-medium hover:bg-destructive/10 cursor-pointer",
                                                 onclick: move |_| {
-                                                    let gid = gid_action.clone();
-                                                    let toast = toast;
-                                                    spawn(async move {
-                                                        if let Some(port) = marmot_ui_port() {
-                                                            match port.delete_solo_group(gid).await {
-                                                                Ok(()) => {
-                                                                    toast.info("Local group reset; ask an admin to re-invite you".to_string(), ToastOptions::new());
-                                                                    if let Some(cb) = on_back {
-                                                                        cb.call(());
-                                                                    } else if embedded {
-                                                                        let _ = nav.replace(route_paths::dms());
-                                                                    } else {
-                                                                        let _ = nav.replace(route_paths::marmot());
-                                                                    }
-                                                                }
-                                                                Err(e) => toast.error(format!("Reset failed: {e}"), ToastOptions::new()),
-                                                            }
-                                                        }
-                                                    });
+                                                    show_reset_local_confirm.set(true);
                                                 },
                                                 "Reset Local State"
                                             }
@@ -1040,6 +1155,107 @@ pub fn MarmotChatWorkspace(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref transfer_label) = import_state.in_progress_label {
+                div { class: "border-b border-border bg-primary/5 px-4 py-1.5 text-xs text-muted-foreground flex items-center gap-2 shrink-0",
+                    SpinnerIcon { class: "w-3.5 h-3.5 animate-spin text-primary shrink-0".to_string() }
+                    span { "Receiving earlier messages from {transfer_label}…" }
+                }
+            }
+
+            if !history_notices.is_empty() {
+                div { class: "border-b border-border bg-muted/40 px-4 py-2 text-xs text-muted-foreground flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        ClockIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                        span { class: "break-words",
+                            "{history_notices[0].detail}"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        title: "Dismiss notice",
+                        class: "p-1 rounded hover:bg-background/50 cursor-pointer shrink-0",
+                        onclick: {
+                            let gid_notice = canonical_gid.clone();
+                            move |_| {
+                                if let Some(port) = marmot_ui_port() {
+                                    port.dismiss_history_notice(&gid_notice);
+                                }
+                            }
+                        },
+                        XIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
+                }
+            }
+
+            if *show_reset_local_confirm.read() {
+                ConfirmModal {
+                    title: "Reset local group state?".to_string(),
+                    message: "This removes your local MLS copy of this conversation. Try automatic rejoin first; resetting requires an admin to re-invite you manually.".to_string(),
+                    confirm_text: Some("Reset Local State".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    destructive: true,
+                    on_cancel: move |_| show_reset_local_confirm.set(false),
+                    on_confirm: {
+                        let gid = canonical_gid.clone();
+                        move |_| {
+                            show_reset_local_confirm.set(false);
+                            let gid = gid.clone();
+                            let toast = toast;
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.delete_solo_group(gid).await {
+                                        Ok(()) => {
+                                            toast.info("Local group reset; ask an admin to re-invite you".to_string(), ToastOptions::new());
+                                            if let Some(cb) = on_back {
+                                                cb.call(());
+                                            } else if embedded {
+                                                let _ = nav.replace(route_paths::dms());
+                                            } else {
+                                                let _ = nav.replace(route_paths::marmot());
+                                            }
+                                        }
+                                        Err(e) => toast.error(format!("Reset failed: {e}"), ToastOptions::new()),
+                                    }
+                                }
+                            });
+                        }
+                    },
+                }
+            }
+
+            // Jump-to-unread pill when entering a group with unread messages
+            if unread_entry_count > 0
+                && !*unread_pill_dismissed.read()
+                && let Some(ref unread_id) = first_unread_event_id
+            {
+                {
+                    let target_unread_id = unread_id.clone();
+                    let all_ids_unread = visible_ids_for_jump.clone();
+                    rsx! {
+                        div { class: "flex items-center justify-center px-3 py-1.5 border-b border-primary/25 bg-primary/10 shrink-0",
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary text-primary-foreground text-[11px] font-semibold shadow-xs hover:opacity-90 cursor-pointer",
+                                onclick: move |_| {
+                                    jump_to_marmot_hit(target_unread_id.clone(), &all_ids_unread);
+                                    unread_pill_dismissed.set(true);
+                                },
+                                "{unread_entry_count} "
+                                if unread_entry_count == 1 { "new message" } else { "new messages" }
+                                " · Jump to unread"
+                            }
+                            button {
+                                r#type: "button",
+                                aria_label: "Dismiss unread banner",
+                                class: "ml-2 p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer",
+                                onclick: move |_| unread_pill_dismissed.set(true),
+                                XIcon { class: "w-3.5 h-3.5".to_string() }
                             }
                         }
                     }
@@ -1152,11 +1368,33 @@ pub fn MarmotChatWorkspace(
 
                                 let msg_event_id = msg.event_id.clone();
                                 let msg_kind = msg.kind;
+                                let import_divider = imported_first_ids.get(&key_lower).cloned();
+                                let is_first_unread = first_unread_event_id
+                                    .as_deref()
+                                    .is_some_and(|uid| uid == msg_event_id);
                                 rsx! {
                                     div {
                                         key: "m-msg-{msg_event_id}",
                                         id: "m-row-{msg_event_id}",
                                         class: "{row_highlight_cls}",
+                                        if is_first_unread {
+                                            div { class: "flex items-center gap-2 py-2 px-4 text-[11px] font-semibold text-primary",
+                                                div { class: "h-px flex-1 bg-primary/45" }
+                                                span { class: "px-2.5 py-0.5 rounded-full border border-primary/40 bg-primary/10 shrink-0",
+                                                    "New messages"
+                                                }
+                                                div { class: "h-px flex-1 bg-primary/45" }
+                                            }
+                                        }
+                                        if let Some(imp_label) = import_divider {
+                                            div { class: "flex items-center gap-2 py-2 px-4 text-[11px] text-muted-foreground",
+                                                div { class: "h-px flex-1 bg-border/70" }
+                                                span { class: "px-2.5 py-0.5 rounded-full border border-border/70 bg-muted/50 shrink-0",
+                                                    "{imp_label}"
+                                                }
+                                                div { class: "h-px flex-1 bg-border/70" }
+                                            }
+                                        }
                                         if show_divider {
                                             ChatDateDivider { label: day_label }
                                         }
@@ -1603,6 +1841,150 @@ pub fn MarmotChatWorkspace(
                 }
             }
 
+            // Forward message picker modal across accepted Marmot chats
+            if let Some(fwd_msg) = forward_target.read().clone() {
+                {
+                    let eligible_groups: Vec<_> = MARMOT_GROUPS
+                        .read()
+                        .iter()
+                        .filter(|g| {
+                            !g.is_device_group
+                                && !g.pending_confirmation
+                                && !g.is_removed
+                                && g.lifecycle != GroupLifecycle::Disbanded
+                        })
+                        .cloned()
+                        .collect();
+                    let source_gid = canonical_gid.clone();
+                    let fwd_text = index
+                        .effective_content(&fwd_msg)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| fwd_msg.content.clone());
+                    let fwd_atts = extract_imeta_attachments(&fwd_msg.tags);
+                    rsx! {
+                        Modal {
+                            open: forward_open,
+                            on_close: move |_| forward_target.set(None),
+                            title: Some("Forward Message".to_string()),
+                            size: Some(ModalSize::Md),
+                            div { class: "p-4 space-y-3",
+                                p { class: "text-xs text-muted-foreground",
+                                    "Choose an encrypted Marmot chat to forward this message to:"
+                                }
+                                if !fwd_text.trim().is_empty() {
+                                    div { class: "rounded-xl border border-border bg-muted/40 px-3 py-2 text-xs text-foreground line-clamp-3",
+                                        "{fwd_text}"
+                                    }
+                                }
+                                if !fwd_atts.is_empty() {
+                                    p { class: "text-[11px] text-muted-foreground",
+                                        "Includes {fwd_atts.len()} encrypted attachment(s) — re-encrypted for the destination group."
+                                    }
+                                }
+                                div { class: "max-h-72 overflow-y-auto divide-y divide-border/50 rounded-xl border border-border",
+                                    if eligible_groups.is_empty() {
+                                        p { class: "p-4 text-xs text-muted-foreground text-center",
+                                            "No other active Marmot chats available."
+                                        }
+                                    } else {
+                                        for target_g in eligible_groups {
+                                            {
+                                                let dest_gid = target_g.mls_group_id_hex.clone();
+                                                let dest_title = resolve_group_display_title(&target_g, &our_pk);
+                                                let src_gid_click = source_gid.clone();
+                                                let text_click = fwd_text.clone();
+                                                let atts_click = fwd_atts.clone();
+                                                let dest_title_toast = dest_title.clone();
+                                                rsx! {
+                                                    button {
+                                                        key: "fwd-{dest_gid}",
+                                                        r#type: "button",
+                                                        disabled: *forwarding_busy.read(),
+                                                        class: "w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                                                        onclick: move |_| {
+                                                            if *forwarding_busy.peek() {
+                                                                return;
+                                                            }
+                                                            forwarding_busy.set(true);
+                                                            let dest = dest_gid.clone();
+                                                            let src = src_gid_click.clone();
+                                                            let body = text_click.clone();
+                                                            let atts = atts_click.clone();
+                                                            let label = dest_title_toast.clone();
+                                                            let toast = toast;
+                                                            spawn(async move {
+                                                                let Some(port) = marmot_ui_port() else {
+                                                                    forwarding_busy.set(false);
+                                                                    return;
+                                                                };
+                                                                let res = if !atts.is_empty() {
+                                                                    let mut re_items = Vec::new();
+                                                                    let mut fetch_err = None;
+                                                                    for att in atts {
+                                                                        match port
+                                                                            .fetch_and_decrypt_group_media(
+                                                                                src.clone(),
+                                                                                att.clone(),
+                                                                            )
+                                                                            .await
+                                                                        {
+                                                                            Ok(bytes) => re_items.push((
+                                                                                bytes,
+                                                                                att.filename,
+                                                                                att.media_type,
+                                                                            )),
+                                                                            Err(e) => {
+                                                                                fetch_err = Some(e);
+                                                                                break;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    if let Some(err) = fetch_err {
+                                                                        Err(err)
+                                                                    } else {
+                                                                        port.send_group_media_batch(
+                                                                            dest, re_items, body, None,
+                                                                        )
+                                                                        .await
+                                                                        .map(|_| ())
+                                                                    }
+                                                                } else {
+                                                                    port.send_group_message(dest, body, None)
+                                                                        .await
+                                                                        .map(|_| ())
+                                                                };
+                                                                match res {
+                                                                    Ok(()) => {
+                                                                        toast.success(
+                                                                            format!("Forwarded to {label}"),
+                                                                            ToastOptions::new(),
+                                                                        );
+                                                                        forward_target.set(None);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        toast.error(
+                                                                            format!("Forward failed: {e}"),
+                                                                            ToastOptions::new(),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                forwarding_busy.set(false);
+                                                            });
+                                                        },
+                                                        span { class: "text-xs font-medium text-foreground truncate", "{dest_title}" }
+                                                        span { class: "text-[11px] text-primary font-semibold shrink-0", "Send" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Admin Moderation Queue Sheet (`kind 1984` -> dismiss `1985` / admin remove `4891`)
             if is_admin {
                 Sheet {
@@ -1790,6 +2172,7 @@ fn MarmotComposer(
             .unwrap_or_default()
     });
     let mut edit_buffer = use_signal(String::new);
+    let mut composer_custom_emojis: Signal<Vec<(String, String)>> = use_signal(Vec::new);
     let mut show_voice_recorder = use_signal(|| false);
     let sending = use_signal(|| false);
 
@@ -1798,6 +2181,7 @@ fn MarmotComposer(
         let gid = group_id.read().to_ascii_lowercase();
         let rk = format!("mls:{gid}");
         edit_buffer.set(String::new());
+        composer_custom_emojis.set(Vec::new());
         show_voice_recorder.set(false);
         if let Some(port) = marmot_ui_port() {
             draft.set(port.get_draft_peek(&rk));
@@ -1824,14 +2208,14 @@ fn MarmotComposer(
         draft.read().clone()
     };
 
-    let upload_single = {
+    let upload_batch = {
         let gid = canonical_gid.clone();
         let rk = room_key.clone();
-        move |file: PickedFile| {
+        move |files: Vec<PickedFile>| {
             let mut uploading_media = uploading_media;
             let mut draft = draft;
             let mut reply_target = reply_target;
-            if *uploading_media.peek() || composer_blocked {
+            if files.is_empty() || *uploading_media.peek() || composer_blocked {
                 return;
             }
             let gid = gid.clone();
@@ -1846,7 +2230,7 @@ fn MarmotComposer(
             let toast = toast;
             uploading_media.set(true);
             spawn(async move {
-                let uploaded = upload_picked_files(gid, vec![file], caption, reply_id, toast).await;
+                let uploaded = upload_picked_files(gid, files, caption, reply_id, toast).await;
                 if uploaded > 0 {
                     if clear_draft {
                         draft.set(String::new());
@@ -1861,21 +2245,35 @@ fn MarmotComposer(
         }
     };
 
-    let on_media_picked = {
-        let upload_for_picker = upload_single.clone();
-        move |res: Result<PickedFile, String>| match res {
-            Ok(picked) => upload_for_picker(picked),
-            Err(err) => {
-                if !err.to_ascii_lowercase().contains("cancel") {
-                    toast.error(err, ToastOptions::new());
+    let on_media_picked_multi = {
+        let upload_for_picker = upload_batch.clone();
+        move |results: Vec<Result<PickedFile, String>>| {
+            let mut picked = Vec::new();
+            for res in results {
+                match res {
+                    Ok(f) => picked.push(f),
+                    Err(err) => {
+                        if !err.to_ascii_lowercase().contains("cancel") {
+                            toast.error(err, ToastOptions::new());
+                        }
+                    }
                 }
+            }
+            if !picked.is_empty() {
+                upload_for_picker(picked);
             }
         }
     };
-    let on_media_picked_input = on_media_picked.clone();
-    let upload_for_voice = upload_single.clone();
+    let on_media_picked_input = on_media_picked_multi.clone();
+    let upload_for_voice = {
+        let ub = upload_batch.clone();
+        move |file: PickedFile| ub(vec![file])
+    };
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
-    let upload_for_paste = upload_single;
+    let upload_for_paste = {
+        let ub = upload_batch;
+        move |file: PickedFile| ub(vec![file])
+    };
 
     let send_text = {
         let gid = canonical_gid.clone();
@@ -1915,21 +2313,26 @@ fn MarmotComposer(
                 } else {
                     let reply_id = replying.map(|m| m.event_id);
                     let mention_tags = extract_mention_p_tags(&text);
-                    if mention_tags.is_empty() {
+                    let emoji_tags: Vec<Vec<String>> = composer_custom_emojis
+                        .peek()
+                        .iter()
+                        .filter(|(sc, _)| text.contains(&format!(":{sc}:")))
+                        .map(|(sc, url)| vec!["emoji".to_string(), sc.clone(), url.clone()])
+                        .collect();
+                    if mention_tags.is_empty() && emoji_tags.is_empty() {
                         port.send_group_message(gid, text, reply_id)
                             .await
                             .map(|_| false)
                     } else {
-                        let mut tags = Vec::with_capacity(mention_tags.len() + 1);
+                        let mut tags =
+                            Vec::with_capacity(mention_tags.len() + emoji_tags.len() + 2);
                         if let Some(ref rid) = reply_id {
-                            tags.push(vec![
-                                "e".to_string(),
-                                rid.clone(),
-                                String::new(),
-                                "reply".to_string(),
-                            ]);
+                            tags.extend(nostrblue_protocol::marmot_types::build_marmot_reply_tags(
+                                rid,
+                            ));
                         }
                         tags.extend(mention_tags);
+                        tags.extend(emoji_tags);
                         port.send_group_rumor(gid, KIND_INNER_CHAT_RUMOR, text, tags)
                             .await
                             .map(|_| false)
@@ -1942,6 +2345,7 @@ fn MarmotComposer(
                             edit_buffer.set(String::new());
                         } else {
                             draft.set(String::new());
+                            composer_custom_emojis.set(Vec::new());
                             reply_target.set(None);
                             port.set_draft(&rk, String::new());
                         }
@@ -2029,22 +2433,23 @@ fn MarmotComposer(
                 }
             }
 
-            // Hidden cross-platform file picker input
+            // Hidden cross-platform multi-file picker input
             input {
                 r#type: "file",
+                multiple: true,
                 id: "{file_picker.input_id()}",
                 accept: MARMOT_MEDIA_SPEC.accept,
                 class: "hidden",
-                onchange: move |_| file_picker.take_input(MARMOT_MEDIA_SPEC, on_media_picked_input.clone()),
+                onchange: move |_| file_picker.take_input_multiple(MARMOT_MEDIA_SPEC, on_media_picked_input.clone()),
             }
 
             div { class: "flex items-end gap-1.5 sm:gap-2",
                 button {
                     r#type: "button",
-                    title: "Send encrypted file or image",
+                    title: "Send encrypted files or images (supports multiple)",
                     disabled: *uploading_media.read(),
                     class: "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50 shrink-0",
-                    onclick: move |_| file_picker.pick(MARMOT_MEDIA_SPEC, on_media_picked.clone()),
+                    onclick: move |_| file_picker.pick_multiple(MARMOT_MEDIA_SPEC, on_media_picked_multi.clone()),
                     if *uploading_media.read() {
                         SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
                     } else {
@@ -2081,7 +2486,16 @@ fn MarmotComposer(
                         move |sel| {
                             let ins = match sel {
                                 nostrblue_core::utils::custom_emoji::EmojiSelection::Native { emoji } => emoji,
-                                nostrblue_core::utils::custom_emoji::EmojiSelection::Custom { shortcode, .. } => format!(":{shortcode}:"),
+                                nostrblue_core::utils::custom_emoji::EmojiSelection::Custom { shortcode, url, .. } => {
+                                    if nostrblue_protocol::validation::is_public_media_url(&url) {
+                                        let mut list = composer_custom_emojis.peek().clone();
+                                        if !list.iter().any(|(s, _)| s == &shortcode) {
+                                            list.push((shortcode.clone(), url));
+                                            composer_custom_emojis.set(list);
+                                        }
+                                    }
+                                    format!(":{shortcode}:")
+                                }
                             };
                             if edit_target.peek().is_some() {
                                 let mut cur = edit_buffer.peek().clone();
@@ -2540,6 +2954,7 @@ fn MarmotMessageRow(
     let msg_for_edit = message.clone();
     let msg_for_del = message.clone();
     let msg_for_rep = message.clone();
+    let msg_for_fwd = message.clone();
     let msg_for_insp_unknown = message.clone();
     let msg_for_insp_bar = message.clone();
     let msg_for_hist = message.clone();
@@ -2857,6 +3272,15 @@ fn MarmotMessageRow(
                             class: "px-1.5 py-0.5 rounded hover:bg-accent text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer",
                             onclick: move |_| actions.on_open_thread.call(thread_root_bar.clone()),
                             "Thread"
+                        }
+                        if message.kind != KIND_INNER_POLL {
+                            button {
+                                r#type: "button",
+                                title: "Forward to another Marmot chat",
+                                class: "px-1.5 py-0.5 rounded hover:bg-accent text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer",
+                                onclick: move |_| actions.on_forward.call(msg_for_fwd.clone()),
+                                "Forward"
+                            }
                         }
                         if is_mine && message.kind != KIND_INNER_POLL {
                             button {

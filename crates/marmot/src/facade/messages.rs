@@ -61,15 +61,38 @@ impl MdkAccountSession {
         self.last_known_now_secs
     }
 
-    /// Record durable `OutboundFanout` possible exposure for a staged commit
-    /// whose relay publish returned `CompletionUnknown` (transport/timeout/
-    /// disconnect after wire frames may have been written).
     pub fn record_commit_unknown(
         &mut self,
         mls_group_id_hex: &str,
         pending_ref: u64,
         commit_event: &Event,
         target_relays: &[String],
+        now_secs: u64,
+    ) -> Result<MarmotMutationResult, String> {
+        self.record_commit_unknown_with_welcomes(
+            mls_group_id_hex,
+            pending_ref,
+            commit_event,
+            target_relays,
+            &[],
+            Vec::new(),
+            now_secs,
+        )
+    }
+
+    /// Record durable `OutboundFanout` possible exposure for a staged commit
+    /// whose relay publish returned `CompletionUnknown` (transport/timeout/
+    /// disconnect after wire frames may have been written), persisting any
+    /// `post_confirmation_welcomes` so they survive cold restarts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_commit_unknown_with_welcomes(
+        &mut self,
+        mls_group_id_hex: &str,
+        pending_ref: u64,
+        commit_event: &Event,
+        target_relays: &[String],
+        failed_relays: &[(String, String, bool)],
+        post_confirmation_welcomes: Vec<MarmotOutboundWelcome>,
         now_secs: u64,
     ) -> Result<MarmotMutationResult, String> {
         let now = self.refresh_now(now_secs);
@@ -104,6 +127,24 @@ impl MdkAccountSession {
             .engine()?
             .pending_fanout_kind(pending)
             .unwrap_or(FanoutPendingKind::GroupEvolution);
+        // Convert sealed `PreWrapped` Welcomes into `TransportMessage`s for
+        // MDK's `OutboundFanout` contract while persisting the full typed list
+        // (including `ClassicalRumor` welcomes and `rewrap_material_b64`) in
+        // `AccountPartition::pending_fanout_welcomes`.
+        let mut transport_welcomes: Vec<TransportMessage> = Vec::new();
+        for w in &post_confirmation_welcomes {
+            if let MarmotOutboundWelcome::PreWrapped {
+                recipient_pubkey_hex,
+                gift_wrap_event,
+                ..
+            } = w
+                && let Ok(mut tm) = nostr_event_to_transport_message(gift_wrap_event)
+                && let Ok(recip) = parse_member_id(recipient_pubkey_hex)
+            {
+                tm.envelope = TransportEnvelope::Welcome { recipient: recip };
+                transport_welcomes.push(tm);
+            }
+        }
         let mut fanout = OutboundFanout::stage_with_post_confirmation_welcomes(
             request,
             Some(pending),
@@ -111,10 +152,30 @@ impl MdkAccountSession {
             now_ms,
             Some(transport_msg.id.clone()),
             Some(pending_kind),
-            Vec::new(),
+            transport_welcomes,
         )
         .map_err(|e| format!("failed staging outbound fanout: {e}"))?;
         for (idx, endpoint) in endpoints.into_iter().enumerate() {
+            let matched = failed_relays
+                .iter()
+                .find(|(u, _, _)| u.trim().eq_ignore_ascii_case(endpoint.0.trim()));
+            let (reason, kind, pre_send) = match matched {
+                Some((_, r, true)) => (
+                    r.clone(),
+                    TransportEndpointFailureKind::PossiblyExposed,
+                    false,
+                ),
+                Some((_, r, false)) => (
+                    r.clone(),
+                    TransportEndpointFailureKind::RetryableUnavailable,
+                    true,
+                ),
+                None => (
+                    "completion_unknown".to_string(),
+                    TransportEndpointFailureKind::PossiblyExposed,
+                    false,
+                ),
+            };
             fanout
                 .mark_attempt_started_at(idx, now_ms)
                 .map_err(|e| format!("failed marking fanout attempt start: {e}"))?;
@@ -123,20 +184,26 @@ impl MdkAccountSession {
                     idx,
                     TransportEndpointFailure {
                         endpoint,
-                        reason: "completion_unknown".to_string(),
-                        kind: TransportEndpointFailureKind::PossiblyExposed,
+                        reason,
+                        kind,
                         rejection_category: None,
                         size_class: None,
                         required_pow_difficulty: None,
-                        pre_send: false,
+                        pre_send,
                     },
                     now_ms,
                 )
                 .map_err(|e| format!("failed recording fanout exposure: {e}"))?;
         }
+        let msg_id_hex = hex::encode(fanout.message_id().as_slice());
         self.storage
             .put_outbound_fanout(&fanout)
             .map_err(|e| format!("failed persisting possibly-exposed fanout: {e}"))?;
+        if !post_confirmation_welcomes.is_empty() {
+            self.storage
+                .set_pending_fanout_welcomes(&msg_id_hex, post_confirmation_welcomes)
+                .map_err(|e| format!("failed persisting post-confirmation welcomes: {e}"))?;
+        }
         let partition_ops = self
             .storage
             .take_dirty_partition_ops()
@@ -155,26 +222,111 @@ impl MdkAccountSession {
         mls_group_id_hex: &str,
         pending_ref: u64,
     ) -> Result<MarmotGroupMutationResult, String> {
+        self.confirm_published_with_relays(mls_group_id_hex, pending_ref, &[], &[], None)
+    }
+
+    pub fn confirm_published_with_relays(
+        &mut self,
+        mls_group_id_hex: &str,
+        pending_ref: u64,
+        acked_relays: &[String],
+        target_relays: &[String],
+        commit_event: Option<&Event>,
+    ) -> Result<MarmotGroupMutationResult, String> {
         let gid = parse_group_id(mls_group_id_hex)?;
         let pending = PendingStateRef::new(pending_ref);
-        let matching_fanout = self
+        let now = self.effective_now_secs();
+        let now_ms = now.saturating_mul(1000);
+        let existing_fanout = self
             .storage
             .list_outbound_fanouts_for_group(&gid)
             .unwrap_or_default()
             .into_iter()
             .find(|f| f.pending_ref() == Some(pending));
-        if let Some(mut fanout) = matching_fanout {
+
+        let mut fanout_opt = existing_fanout;
+        if fanout_opt.is_none()
+            && let Some(ev) = commit_event
+            && target_relays.len() > acked_relays.len()
+            && let Ok(transport_msg) = nostr_event_to_transport_message(ev)
+            && let TransportEnvelope::GroupMessage { transport_group_id } = &transport_msg.envelope
+        {
+            let endpoints: Vec<TransportEndpoint> = target_relays
+                .iter()
+                .map(|r| TransportEndpoint::from(r.as_str()))
+                .collect();
+            let account_id = MemberId::new(self.pubkey.to_bytes().to_vec());
+            let request = TransportPublishRequest {
+                account_id,
+                message: transport_msg.clone(),
+                target: TransportPublishTarget::Group {
+                    group_id: gid.clone(),
+                    transport_group_id: transport_group_id.clone(),
+                    endpoints,
+                },
+                required_acks: 1,
+            };
+            let pending_kind = self
+                .engine()?
+                .pending_fanout_kind(pending)
+                .unwrap_or(FanoutPendingKind::GroupEvolution);
+            if let Ok(staged) = OutboundFanout::stage_with_post_confirmation_welcomes(
+                request,
+                Some(pending),
+                Some(gid.clone()),
+                now_ms,
+                Some(transport_msg.id.clone()),
+                Some(pending_kind),
+                Vec::new(),
+            ) {
+                fanout_opt = Some(staged);
+            }
+        }
+
+        let mut released_welcomes = Vec::new();
+        if let Some(mut fanout) = fanout_opt {
             let msg_id = fanout.message_id().clone();
-            let _ = fanout.acknowledge_target(0, FanoutAcknowledgement::ReadBack);
-            self.engine_mut()?
-                .confirm_published_fanout(pending, &mut fanout)
-                .map_err(|e| format!("confirm_published_fanout failed: {e}"))?;
-            let _ = self.storage.delete_outbound_fanout(&msg_id);
+            let msg_id_hex = hex::encode(msg_id.as_slice());
+            let mut matched_any = false;
+            for url in acked_relays {
+                let ep = TransportEndpoint::from(url.as_str());
+                if let Some(idx) = fanout.target_index_of(&ep) {
+                    let _ = fanout.acknowledge_target(idx, FanoutAcknowledgement::ReadBack);
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                let _ = fanout.acknowledge_target(0, FanoutAcknowledgement::ReadBack);
+            }
+            fanout.mark_post_confirmation_welcomes_released();
+            released_welcomes = self
+                .storage
+                .take_pending_fanout_welcomes(&msg_id_hex)
+                .unwrap_or_default();
+            let has_tail_targets = !fanout.outstanding_target_indexes().is_empty();
+            if has_tail_targets {
+                // Persist first so `confirm_published_fanout` updates the live
+                // row and keeps unacknowledged relays queued for tail replication.
+                let _ = self.storage.put_outbound_fanout(&fanout);
+                self.engine_mut()?
+                    .confirm_published_fanout(pending, &mut fanout)
+                    .map_err(|e| format!("confirm_published_fanout failed: {e}"))?;
+                let _ = self.storage.put_outbound_fanout(&fanout);
+            } else {
+                let _ = self.storage.put_outbound_fanout(&fanout);
+                self.engine_mut()?
+                    .confirm_published_fanout_and_retire(pending, &mut fanout)
+                    .map_err(|e| format!("confirm_published_fanout_and_retire failed: {e}"))?;
+                let _ = self.storage.delete_outbound_fanout(&msg_id);
+            }
         } else {
             self.engine_mut()?
                 .confirm_published(pending)
                 .map_err(|e| format!("confirm_published failed: {e}"))?;
         }
+        self.last_group_activity_secs
+            .insert(gid.as_slice().to_vec(), now);
+        let _ = self.storage.record_group_activity_secs(&gid, now);
         let effects = self.drain_effects(self.last_known_now_secs)?;
         let summary = self.extract_group_summary(&gid)?;
         let groups = self.list_groups();
@@ -186,7 +338,7 @@ impl MdkAccountSession {
             summary,
             identity_pubkey_hex: self.pubkey_hex.clone(),
             groups,
-            welcomes: Vec::new(),
+            welcomes: released_welcomes,
             partition_ops,
             effects,
         })
@@ -210,6 +362,8 @@ impl MdkAccountSession {
                             .to_string(),
                     );
                 }
+                let msg_id_hex = hex::encode(existing.message_id().as_slice());
+                let _ = self.storage.take_pending_fanout_welcomes(&msg_id_hex);
                 let _ = self.storage.delete_outbound_fanout(existing.message_id());
             }
         }
@@ -227,6 +381,254 @@ impl MdkAccountSession {
             identity_pubkey_hex: self.pubkey_hex.clone(),
             groups,
             pending_welcomes: None,
+            partition_ops,
+            effects,
+        })
+    }
+
+    /// List durable [`OutboundFanout`] rows with outstanding relay targets due
+    /// for tail replication or `CompletionUnknown` recovery (pruning confirmed
+    /// secondary targets older than 24h and deleting fully-settled rows).
+    pub fn list_pending_outbound_fanouts(
+        &mut self,
+        now_secs: u64,
+    ) -> Result<(Vec<MarmotPendingOutboundFanout>, Vec<StoragePartitionOp>), String> {
+        const SECONDARY_FANOUT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+        const BASE_BACKOFF_MS: u64 = 5_000;
+        const MAX_BACKOFF_MS: u64 = 3_600_000;
+
+        let now = self.refresh_now(now_secs);
+        let now_ms = now.saturating_mul(1000);
+        let fanouts = self
+            .storage
+            .list_outbound_fanouts()
+            .map_err(|e| format!("list_outbound_fanouts failed: {e}"))?;
+        let mut due_items = Vec::new();
+
+        for mut fanout in fanouts {
+            let msg_id = fanout.message_id().clone();
+            let msg_id_hex = hex::encode(msg_id.as_slice());
+            let outstanding = fanout.outstanding_target_indexes();
+            let is_pending = matches!(fanout.mls_state(), FanoutMlsState::Pending(_));
+
+            // Retire confirmed fanouts with zero outstanding targets or past 24h secondary TTL.
+            if !is_pending {
+                if outstanding.is_empty() {
+                    let _ = self.storage.take_pending_fanout_welcomes(&msg_id_hex);
+                    let _ = self.storage.delete_outbound_fanout(&msg_id);
+                    continue;
+                }
+                if now_ms.saturating_sub(fanout.created_at_ms()) >= SECONDARY_FANOUT_TTL_MS {
+                    let _ = fanout.abandon_secondary_targets(&outstanding);
+                    let _ = self.storage.take_pending_fanout_welcomes(&msg_id_hex);
+                    let _ = self.storage.delete_outbound_fanout(&msg_id);
+                    continue;
+                }
+            }
+
+            let mut remaining_relays = Vec::new();
+            for idx in outstanding {
+                let attempts = fanout.target_attempt_count(idx);
+                let backoff_ms = if attempts == 0 {
+                    0
+                } else {
+                    BASE_BACKOFF_MS
+                        .saturating_mul(1u64 << attempts.saturating_sub(1).min(10))
+                        .min(MAX_BACKOFF_MS)
+                };
+                let last_ms = fanout.target_last_attempt_at_ms(idx).unwrap_or(0);
+                if now_ms >= last_ms.saturating_add(backoff_ms)
+                    && let Some(ep) = fanout.target_endpoint(idx)
+                    && !ep.0.is_empty()
+                    && ep.0 != "unknown-relay"
+                {
+                    remaining_relays.push(ep.0.clone());
+                }
+            }
+            if remaining_relays.is_empty() {
+                continue;
+            }
+            let Ok(event) = transport_message_to_nostr_event(&fanout.request().message) else {
+                continue;
+            };
+            let mls_group_id_hex = fanout
+                .group_id()
+                .map(|g| hex::encode(g.as_slice()))
+                .unwrap_or_default();
+            let post_confirmation_welcomes = if is_pending {
+                self.storage.peek_pending_fanout_welcomes(&msg_id_hex)
+            } else {
+                Vec::new()
+            };
+            due_items.push(MarmotPendingOutboundFanout {
+                message_id_hex: msg_id_hex,
+                mls_group_id_hex,
+                pending_ref: fanout.pending_ref().map(|p| p.as_u64()),
+                is_confirmed: fanout.mls_state() == FanoutMlsState::Confirmed,
+                event,
+                remaining_relays,
+                post_confirmation_welcomes,
+            });
+        }
+
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok((due_items, partition_ops))
+    }
+
+    /// Record the per-relay outcome of a tail-replication or recovery attempt
+    /// on a durable [`OutboundFanout`]. Promotes any newly-acknowledged pending
+    /// MLS commit immediately and returns its released `post_confirmation_welcomes`.
+    pub fn record_outbound_fanout_attempt(
+        &mut self,
+        message_id_hex: &str,
+        acked_relays: &[String],
+        rejected_relays: &[(String, String)],
+        ambiguous_relays: &[(String, String)],
+        now_secs: u64,
+    ) -> Result<MarmotFanoutAttemptResult, String> {
+        let now = self.refresh_now(now_secs);
+        let now_ms = now.saturating_mul(1000);
+        let normalized_id = message_id_hex.trim().to_ascii_lowercase();
+        let fanouts = self
+            .storage
+            .list_outbound_fanouts()
+            .map_err(|e| format!("list_outbound_fanouts failed: {e}"))?;
+        let Some(mut fanout) = fanouts
+            .into_iter()
+            .find(|f| hex::encode(f.message_id().as_slice()) == normalized_id)
+        else {
+            return Ok(MarmotFanoutAttemptResult {
+                confirmed_now: false,
+                fully_settled: true,
+                released_welcomes: Vec::new(),
+                groups: None,
+                partition_ops: Vec::new(),
+                effects: MarmotDrainedEffects::default(),
+            });
+        };
+
+        let msg_id = fanout.message_id().clone();
+        let pending_before = fanout.pending_ref();
+
+        for url in acked_relays {
+            let ep = TransportEndpoint::from(url.as_str());
+            if let Some(idx) = fanout.target_index_of(&ep) {
+                if pending_before.is_some() {
+                    let _ = fanout.acknowledge_target(idx, FanoutAcknowledgement::ReadBack);
+                } else {
+                    let _ = fanout.mark_attempt_started_at(idx, now_ms);
+                    let _ = fanout.mark_target_accepted(idx);
+                }
+            }
+        }
+        for (url, reason) in rejected_relays {
+            let ep = TransportEndpoint::from(url.as_str());
+            if let Some(idx) = fanout.target_index_of(&ep) {
+                let _ = fanout.mark_attempt_started_at(idx, now_ms);
+                let _ = fanout.record_target_failure_at(
+                    idx,
+                    TransportEndpointFailure {
+                        endpoint: ep,
+                        reason: reason.clone(),
+                        kind: TransportEndpointFailureKind::TerminalRejected,
+                        rejection_category: None,
+                        size_class: None,
+                        required_pow_difficulty: None,
+                        pre_send: false,
+                    },
+                    now_ms,
+                );
+            }
+        }
+        for (url, reason) in ambiguous_relays {
+            let ep = TransportEndpoint::from(url.as_str());
+            if let Some(idx) = fanout.target_index_of(&ep) {
+                let _ = fanout.mark_attempt_started_at(idx, now_ms);
+                let _ = fanout.record_target_failure_at(
+                    idx,
+                    TransportEndpointFailure {
+                        endpoint: ep,
+                        reason: reason.clone(),
+                        kind: TransportEndpointFailureKind::PossiblyExposed,
+                        rejection_category: None,
+                        size_class: None,
+                        required_pow_difficulty: None,
+                        pre_send: false,
+                    },
+                    now_ms,
+                );
+            }
+        }
+
+        let mut confirmed_now = false;
+        let mut released_welcomes = Vec::new();
+        let mut groups = None;
+        let mut effects = MarmotDrainedEffects::default();
+
+        if let Some(pending) = pending_before
+            && fanout.outcome().accepted_targets > 0
+        {
+            fanout.mark_post_confirmation_welcomes_released();
+            released_welcomes = self
+                .storage
+                .take_pending_fanout_welcomes(&normalized_id)
+                .unwrap_or_default();
+            let _ = self.storage.put_outbound_fanout(&fanout);
+            match self
+                .engine_mut()?
+                .confirm_published_fanout(pending, &mut fanout)
+            {
+                Ok(_) => {
+                    confirmed_now = true;
+                    if let Some(gid) = fanout.group_id().cloned() {
+                        self.last_group_activity_secs
+                            .insert(gid.as_slice().to_vec(), now);
+                        let _ = self.storage.record_group_activity_secs(&gid, now);
+                    }
+                    effects = self.drain_effects(now)?;
+                    groups = Some(self.list_groups());
+                }
+                Err(EngineError::UnknownPending) => {
+                    // Already settled by incoming relay echo / convergence.
+                    let _ = self.storage.delete_outbound_fanout(&msg_id);
+                    let partition_ops = self
+                        .storage
+                        .take_dirty_partition_ops()
+                        .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+                    return Ok(MarmotFanoutAttemptResult {
+                        confirmed_now: false,
+                        fully_settled: true,
+                        released_welcomes,
+                        groups: Some(self.list_groups()),
+                        partition_ops,
+                        effects,
+                    });
+                }
+                Err(e) => return Err(format!("confirm_published_fanout failed: {e}")),
+            }
+        }
+
+        let fully_settled = fanout.outstanding_target_indexes().is_empty()
+            && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_));
+        if fully_settled {
+            let _ = self.storage.delete_outbound_fanout(&msg_id);
+        } else {
+            self.storage
+                .put_outbound_fanout(&fanout)
+                .map_err(|e| format!("put_outbound_fanout failed: {e}"))?;
+        }
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok(MarmotFanoutAttemptResult {
+            confirmed_now,
+            fully_settled,
+            released_welcomes,
+            groups,
             partition_ops,
             effects,
         })
@@ -371,6 +773,13 @@ impl MdkAccountSession {
                 let spec: history::HistoryDeliveryBuildSpec = serde_json::from_str(&content)
                     .map_err(|e| format!("invalid HistoryDeliveryBuildSpec JSON: {e}"))?;
                 return self.build_encrypted_history_delivery(mls_group_id_hex, spec, now_secs);
+            }
+            if tags.iter().any(|t| {
+                t.first().map(String::as_str) == Some(history::INTERNAL_HISTORY_SEAL_BLOSSOM_TAG)
+            }) {
+                let spec: history::SealBlossomHistorySpec = serde_json::from_str(&content)
+                    .map_err(|e| format!("invalid SealBlossomHistorySpec JSON: {e}"))?;
+                return self.seal_blossom_history_bundle_for_upload(spec, now_secs);
             }
             if tags.iter().any(|t| {
                 t.first().map(String::as_str) == Some(history::INTERNAL_HISTORY_OPEN_BLOSSOM_TAG)
@@ -665,10 +1074,10 @@ impl MdkAccountSession {
         self.commit_timestamps
             .insert(transport_msg.id.as_slice().to_vec(), event_ts);
         if let Some(ref gid) = matched_group_before {
-            self.last_group_activity_secs.insert(
-                gid.as_slice().to_vec(),
-                self.last_known_now_secs.max(event_ts),
-            );
+            let act_ts = self.last_known_now_secs.max(event_ts);
+            self.last_group_activity_secs
+                .insert(gid.as_slice().to_vec(), act_ts);
+            let _ = self.storage.record_group_activity_secs(gid, act_ts);
         }
 
         let ingest_res = self.engine_mut()?.ingest(transport_msg);
@@ -989,7 +1398,9 @@ impl MdkAccountSession {
     pub fn retry_group_hydration(
         &mut self,
         mls_group_id_hex: &str,
+        now_secs: u64,
     ) -> Result<MarmotMutationResult, String> {
+        let now = self.refresh_now(now_secs);
         let gid = parse_group_id(mls_group_id_hex)?;
         let recovered = self
             .engine_mut()?
@@ -998,7 +1409,7 @@ impl MdkAccountSession {
         if !recovered {
             return Err("Group hydration recovery requires a full session reopen".to_string());
         }
-        let effects = self.drain_effects(self.last_known_now_secs)?;
+        let effects = self.drain_effects(now)?;
         let groups = Some(self.list_groups());
         let partition_ops = self
             .storage

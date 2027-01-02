@@ -1079,6 +1079,44 @@ pub fn DMs() -> Element {
 
         // Scrollable unified conversation list
         div { class: "flex-1 min-h-0 overflow-y-auto scrollbar-styled",
+            {
+                let marmot_readiness = nostrblue_core::lifecycle::MARMOT_READINESS_STATE.read().clone();
+                if has_marmot_feed && marmot_readiness.checked && marmot_readiness.needs_setup_action {
+                    let missing_summary = marmot_readiness.missing_items.join(", ");
+                    rsx! {
+                        div { class: "mx-3 mt-2.5 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 flex items-center justify-between gap-2 text-xs",
+                            div { class: "min-w-0 flex-1 space-y-0.5",
+                                p { class: "font-semibold text-foreground", "Finish Marmot Setup" }
+                                p { class: "text-[11px] text-muted-foreground truncate",
+                                    "Missing: {missing_summary}"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-2.5 py-1.5 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-[11px] font-semibold shrink-0 cursor-pointer",
+                                onclick: move |_| {
+                                    let toast = toast;
+                                    spawn(async move {
+                                        match marmot_store::finish_marmot_setup().await {
+                                            Ok(()) => toast.success(
+                                                "Marmot setup complete".to_string(),
+                                                ToastOptions::new(),
+                                            ),
+                                            Err(e) => toast.error(
+                                                format!("Marmot setup failed: {e}"),
+                                                ToastOptions::new(),
+                                            ),
+                                        }
+                                    });
+                                },
+                                "Finish Setup"
+                            }
+                        }
+                    }
+                } else {
+                    rsx! {}
+                }
+            }
             if enabled_feeds.is_empty() {
                 div { class: "text-center py-14 px-5 space-y-3",
                     div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-muted-foreground flex items-center justify-center",
